@@ -183,7 +183,7 @@ const finalizeRecorderBuild = async ({
         testCase,
         values:recorderParameters.exportParameterValues,
         sensitiveNames:recorderParameters.privateParameterNames,
-        repositoryRows: await ports.listLearningCacheRows({projectId:testCase.project_id,appTypeId:testCase.app_type_id,limit:ports.MAX_CACHE_ROWS}),
+        repositoryRows: repositoryModel.boundRows || [],
         updates: appliedSteps.map((step) => ({
           step: {
             id: step.step_id,
@@ -306,9 +306,10 @@ exports.cleanupOrphanRecorderSessions = async ({ limit = 25 } = {}) => {
       }
 
       if (shouldStop) {
-        await readRecorderEngineJson(`${baseUrl}${sessionPath}/${encodeURIComponent(sessionId)}/stop`, {
+        const result = await readRecorderEngineJson(`${baseUrl}${sessionPath}/${encodeURIComponent(sessionId)}/stop`, {
           method: "POST"
-        }).catch(() => null);
+        });
+        if (!['stopped', 'failed'].includes(result?.status)) throw new Error('Recorder stop was not confirmed.');
         stopped += 1;
       }
 
@@ -498,11 +499,11 @@ exports.startRecorderSession = async ({
     action: "test_case_recorder",
     status: "running",
     title: `Recorder session for ${testCase.title}`,
-    description: recorderTarget === "mobile"
+    description: paired ? "The recording is reserved. Waiting for the paired browser to start capturing." : recorderTarget === "mobile"
       ? `A Mobile Engine recorder session is capturing ${mobilePlatform === "ios" ? "iOS" : "Android"} interactions.`
       : "A local Test Engine browser recorder session is capturing user actions and API requests.",
     metadata: {
-      current_phase: "recorder.running",
+      current_phase: paired ? "recorder.paired.prepared" : "recorder.running",
       progress_percent: 20,
       test_case_id: testCase.id,
       automation_case_type: platform.automation_case_type,
@@ -534,8 +535,8 @@ exports.startRecorderSession = async ({
     // Release it immediately when establishing the start receipt fails.
     let stopped = paired;
     if (!paired) try {
-      await (recorderTarget === 'mobile' ? ports.readMobileEngineJson : ports.readEngineJson)(`${sessionEndpoint}/${encodeURIComponent(session.id)}/stop`, { method: 'POST' });
-      stopped = true;
+      const stopReceipt = await (recorderTarget === 'mobile' ? ports.readMobileEngineJson : ports.readEngineJson)(`${sessionEndpoint}/${encodeURIComponent(session.id)}/stop`, { method: 'POST' });
+      stopped = ['stopped', 'failed'].includes(stopReceipt?.status);
     } catch { /* Retain the reservation when the stop acknowledgement is lost. */ }
     await ports.workspaceTransactionService.updateTransaction(reservation.id,stopped
       ? {status:'failed',description:'The recorder ownership receipt could not be completed. The recorder was stopped.',completed_at:new Date().toISOString()}
@@ -544,8 +545,8 @@ exports.startRecorderSession = async ({
   }
 
   await ports.appendEvent(transaction.id, {
-    phase: "recorder.started",
-    message: session.live_view_path || session.live_view_url
+    phase: paired ? "recorder.paired.prepared" : "recorder.started",
+    message: paired ? "Reserved a Web recording for the paired browser." : session.live_view_path || session.live_view_url
       ? `Started a ${recorderTarget} recorder session with a HelloTest live view.`
       : `Started a ${recorderTarget} recorder session.`,
     details: {
@@ -582,6 +583,31 @@ exports.startRecorderSession = async ({
         : `/api/v1/recorder/sessions/${session.id}`)
     )
   };
+};
+
+
+exports.releaseRejectedPairedRecorderStart = async ({ testCase, transactionId, recordingId, userId }) => {
+  const released = await ports.obsDb.transaction(async () => {
+    const transaction = await ports.obsDb.prepare(`SELECT status, metadata->>'current_phase' AS phase
+      FROM workspace_transactions
+      WHERE id = ? AND project_id = ? AND app_type_id = ? AND created_by = ?
+        AND action = 'test_case_recorder' AND related_kind = 'test_case' AND related_id = ?
+        AND metadata->>'local_transport' = 'paired-agent' AND metadata->>'recorder_session_id' = ?
+      FOR UPDATE`).get(transactionId, testCase.project_id, testCase.app_type_id, userId, testCase.id, recordingId);
+    if (!transaction) throw Object.assign(new Error('This paired recording reservation was not found.'), { statusCode: 404 });
+    if (transaction.status === 'cancelled' && transaction.phase === 'recorder.paired.start_rejected') return false;
+    if (transaction.status !== 'running' || transaction.phase !== 'recorder.paired.prepared') {
+      throw Object.assign(new Error('The paired recording reservation is no longer awaiting a start.'), { statusCode: 409 });
+    }
+    await ports.obsDb.prepare(`UPDATE workspace_transactions SET status = 'cancelled',
+      description = 'The paired recorder rejected the start before capture.',
+      metadata = jsonb_set(metadata, '{current_phase}', '"recorder.paired.start_rejected"'::jsonb),
+      completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(transactionId);
+    return true;
+  })();
+  if (released) await ports.appendEvent(transactionId, { phase: 'recorder.paired.start_rejected', level: 'warning',
+    message: 'The paired browser did not start recording. The case is available for another recording.' }).catch(() => null);
+  return { released: true };
 };
 
 
@@ -642,6 +668,9 @@ exports.finishRecorderSession = async ({
   const savedImport = await require(".././recordingImport.service").load(recordingImport);
   if (savedImport) return savedImport;
   if (!transaction) throw Object.assign(new Error('The recording receipt is unavailable. Retry saving from the tab where this recording started.'), { statusCode: transactionId ? 503 : 400, code: 'AUTOMATION_RECORDER_TRANSACTION_REQUIRED' });
+  if (metadata.current_phase === 'recorder.paired.start_rejected') throw Object.assign(new Error('This paired recording was cancelled before capture. Start a new recording.'), {
+    statusCode: 409, code: 'AUTOMATION_RECORDER_RESERVATION_CANCELLED'
+  });
   const engineIntegration = pairedInput ? { base_url: null, config: {} } : await ports.resolveTestEngineIntegration(testCase);
   const targetSteps = await ports.selectStepsForCase.all(testCaseId);
   if (paired && !pairedInput) throw Object.assign(new Error("Read the stopped recording from the paired agent before saving."), { statusCode: 400 });
@@ -667,16 +696,25 @@ exports.finishRecorderSession = async ({
     const access = await ports.getOptionalEvidenceAccess({ id: created_by }, testCase.project_id, ["mobile.manage"]);
     if (!access["mobile.manage"]) throw Object.assign(new Error("Mobile management permission is required to save native automation."), { statusCode: 403 });
   }
-  const localBaseUrl = !paired && ports.normalizeText(recorder_mode) === "local" && target !== "mobile" ? ports.normalizeLocalEngineBaseUrl(engine_base_url) : null;
-  const baseUrl = String(localBaseUrl || metadata.engine_base_url || engineIntegration.base_url || "").replace(/\/+$/, "");
-  const mobileBaseUrl = String(metadata.mobile_engine_base_url || ports.resolveMobileEngineBaseUrl(engineIntegration, ports.normalizeText(recorder_mode) || metadata.recorder_mode || "remote")).replace(/\/+$/, "");
+  const effectiveMode = metadata.recorder_mode || ports.normalizeText(recorder_mode) || "remote";
+  const localBaseUrl = !metadata.engine_base_url && !paired && effectiveMode === "local" && target !== "mobile"
+    ? ports.normalizeLocalEngineBaseUrl(engine_base_url) : null;
+  const baseUrl = String(metadata.engine_base_url || localBaseUrl || engineIntegration.base_url || "").replace(/\/+$/, "");
+  const mobileBaseUrl = String(metadata.mobile_engine_base_url || ports.resolveMobileEngineBaseUrl(engineIntegration, effectiveMode)).replace(/\/+$/, "");
   const sessionBaseUrl = target === "mobile" ? mobileBaseUrl : baseUrl;
   const sessionPath = target === "mobile" ? "/api/v1/mobile/recorder/sessions" : "/api/v1/recorder/sessions";
   const readRecorderEngineJson = target === "mobile" ? ports.readMobileEngineJson : ports.readEngineJson;
-  let session = paired ? pairedCapture : await readRecorderEngineJson(`${sessionBaseUrl}${sessionPath}/${sessionId}`);
+  const sessionUrl = `${sessionBaseUrl}${sessionPath}/${encodeURIComponent(sessionId)}`;
+  const assertSession = value => {
+    if (value?.id !== sessionId) throw Object.assign(new Error('The recorder returned a different session. Existing instructions were retained.'), {
+      statusCode: 409, code: 'AUTOMATION_RECORDER_SCOPE_MISMATCH'
+    });
+    return value;
+  };
+  let session = paired ? pairedCapture : assertSession(await readRecorderEngineJson(sessionUrl));
   // Stop flushes pending input events; compile the returned frozen capture,
   // including the final field value, rather than an earlier polling response.
-  if (!paired && session.status === 'running') session = await readRecorderEngineJson(`${sessionBaseUrl}${sessionPath}/${sessionId}/stop`, { method: 'POST' });
+  if (!paired && session.status === 'running') session = assertSession(await readRecorderEngineJson(`${sessionUrl}/stop`, { method: 'POST' }));
   if (discard) {
     if (!['stopped','failed'].includes(session.status)) throw Object.assign(new Error("The recorder has not confirmed that it stopped. Retry discard from this recording."), {
       statusCode: 409, code: "AUTOMATION_RECORDER_STOP_UNCONFIRMED"
@@ -694,6 +732,11 @@ exports.finishRecorderSession = async ({
     }
     return receipt;
   }
+  if (session.status !== 'stopped') throw Object.assign(new Error(session.status === 'failed'
+    ? 'The recorder failed to finish capturing. Discard this recording and start a new one. Existing instructions were retained.'
+    : 'The recorder has not confirmed that the capture is complete. Try saving this recording again. Existing instructions were retained.'), {
+    statusCode: 409, code: session.status === 'failed' ? 'AUTOMATION_RECORDER_CAPTURE_FAILED' : 'AUTOMATION_RECORDER_STOP_UNCONFIRMED'
+  });
   const mobilePlatform = target === "mobile" ? ports.resolveMobileRecorderPlatform({ applicationPlatform: testCase.app_type_kind, steps: targetSteps, targetStepId, recordedPlatform: session.platform || session.platform_name || metadata.platform_name }) : null;
   const allCapturedActions = ports.normalizeCapturedActions(session.actions || []);
   if ((session.action_count || session.actions?.length || 0) > allCapturedActions.length) throw new Error(`This recording exceeds the ${ports.MAX_CAPTURED_ACTIONS}-action build limit. Record a smaller flow or split it into reusable groups; incomplete recordings will not replace the plan.`);

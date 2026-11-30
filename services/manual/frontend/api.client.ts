@@ -1,5 +1,5 @@
 import { requestAiPreview } from "@hellotest/platform/frontend/src/lib/aiHttpClient";
-import type { AiArtifactAssuranceInput, AiDesignImageInput, AiDesignPreviewResponse, AiEvidenceSource, AiProcessingSnapshot, AiRequirementDescriptionRephraseResponse, Issue, QualityGateAssessmentPreviewResponse, Requirement, RequirementImpactPreviewResponse, RequirementIteration, RequirementIterationHealthResponse, StoryGroomingPreviewResponse, TestCaseDefectLink, TestStep } from "@hellotest/platform/frontend/src/types";
+import type { AiArtifactAssuranceInput, AiDesignImageInput, AiDesignPreviewResponse, AiEvidenceSource, AiProcessingSnapshot, AiRequirementDescriptionRephraseResponse, Issue, QualityGateAssessmentPreviewResponse, Requirement, RequirementImpactPreviewResponse, RequirementIteration, RequirementIterationHealthResponse, StoryGroomingPreviewResponse, TestCase, TestCaseDefectLink, TestStep } from "@hellotest/platform/frontend/src/types";
 import { BatchQueueResponse, PagedResult, request, toQueryString } from "@hellotest/platform/frontend/src/lib/httpClient";
 
 export type AiStoryEvidenceSource = AiEvidenceSource & {
@@ -95,8 +95,8 @@ requirements: {
       request<JiraIssueCreateMetadata>(`/requirements/${id}/edit-metadata${toQueryString(query)}`),
     create: (input: { project_id: string; title: string; description?: string; acceptance_criteria?: string[]; gherkin_scenarios?: string[]; ai_review?: AiStoryReviewInput; external_references?: string[]; labels?: string[]; sprint?: string; fix_version?: string; release?: string; release_id?: string; iteration_id?: string; dev_completion_target_date?: string; qa_completion_target_date?: string; scrum_team?: string; specification_format?: "gherkin" | "speckit"; specification_content?: string; priority?: number; status?: string; additional_fields?: Record<string, unknown>; related_requirement_ids?: string[] }) =>
       request<{ id: string; related_requirement_ids?: string[]; status_warning?: { code: string; message: string; requested_status?: string | null; current_status?: string | null; issue_key?: string | null } }>("/requirements", { method: "POST", body: JSON.stringify(input) }),
-    get: (id: string, query?: { project_id?: string; include_execution?: boolean }) =>
-      request<Requirement>(`/requirements/${id}${toQueryString(query)}`),
+    get: (id: string, query?: { project_id?: string; include_execution?: boolean; include_linked_test_cases?: boolean }) =>
+      request<Requirement & { linked_test_cases?: Pick<TestCase, "id" | "display_id" | "title" | "description" | "status" | "author_id" | "reviewer_id">[] }>(`/requirements/${id}${toQueryString(query)}`),
     previewGrooming: (id: string, input: { project_id: string; integration_id?: string; prompt_guidance?: string; additional_context?: string; proposed_change?: Record<string, unknown> }) =>
       request<StoryGroomingPreviewResponse>(`/requirements/${id}/ai-groom-preview`, {
         method: "POST",
@@ -152,14 +152,16 @@ requirements: {
         method: "POST",
         body: JSON.stringify(input)
       }),
-    previewGherkin: (input: { project_id: string; integration_id?: string; model?: string; additional_context?: string; requirements: Array<{ client_id?: string; title: string; description: string; acceptance_criteria?: string[] }> }) =>
+    previewGherkin: (input: { project_id: string; integration_id?: string; model?: string; additional_context?: string; requirements: Array<{ client_id?: string; title: string; description: string; acceptance_criteria?: string[] }> }, signal?: AbortSignal) =>
       request<{ requirements: Array<{ client_id: string; gherkin_scenarios: string[] }>; fallback_used: boolean; fallback_reason?: string | null; validation?: { story_count: number; scenario_count: number; repaired_story_count: number; skipped_story_count?: number; exact_story_draft_used: boolean } }>("/requirements/ai-gherkin-preview", {
         method: "POST",
-        body: JSON.stringify(input)
+        body: JSON.stringify(input),
+        signal
       }),
-    createGenerationJob: (input: { prompt_guidance?: string; project_id: string; integration_id?: string; model?: string; additional_context?: string; external_links?: string[]; images?: AiDesignImageInput[]; priority?: number; status?: string; max_requirements?: number }) =>
+    createGenerationJob: ({ request_id, ...input }: { request_id?: string; prompt_guidance?: string; project_id: string; integration_id?: string; model?: string; additional_context?: string; external_links?: string[]; images?: AiDesignImageInput[]; priority?: number; status?: string; max_requirements?: number }) =>
       requestAiPreview<AiRequirementGenerationJobResponse>("/requirements/ai-create-jobs", {
         method: "POST",
+        headers: request_id ? { "Idempotency-Key": request_id } : undefined,
         body: JSON.stringify(input)
       }),
     getGenerationJob: (id: string, query?: { project_id?: string }) =>
@@ -274,6 +276,10 @@ requirementIterations: {
   },
 requirementReleases: {
     list: (query?: { project_id?: string }) => request<import("@hellotest/platform/frontend/src/types").RequirementRelease[]>(`/requirement-releases${toQueryString(query)}`),
+    previewScope: (input: { project_id: string; sprint_ids: string[]; requirement_ids: string[] }, signal?: AbortSignal) =>
+      request<{ story_count: number; sprint_count: number }>("/requirement-releases/scope-preview", {
+        method: "POST", body: JSON.stringify(input), signal
+      }),
     listReadiness: (query: { project_id: string }) => request<import("@hellotest/platform/frontend/src/types").RequirementReleaseReadiness[]>(`/requirement-releases/readiness${toQueryString(query)}`),
     get: (id: string) => request<import("@hellotest/platform/frontend/src/types").RequirementRelease>(`/requirement-releases/${id}`),
     readiness: (id: string) => request<import("@hellotest/platform/frontend/src/types").RequirementReleaseReadiness>(`/requirement-releases/${id}/readiness`),

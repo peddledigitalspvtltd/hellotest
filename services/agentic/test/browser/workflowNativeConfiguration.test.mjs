@@ -15,7 +15,8 @@ window.enablePreviewFixture();
 api.evidenceScope.options = async () => ({items:[{id:'sprint-a',label:'Sprint A'},{id:'sprint-b',label:'Sprint B'}],has_more:false});
 api.agenticWorkflows.connections = async () => [{id:'native-http',name:'HelloTest API',kind:'http',url:'https://hellotest.example/api',authenticated:true,methods:['GET','POST','PUT','DELETE']}];
 api.agenticWorkflows.update = async (id, payload) => {window.previewWorkflow={...window.previewWorkflow,...payload,id};return structuredClone(window.previewWorkflow);};
-api.workflowManualCases.list = async () => ({items:[{id:'manual-catalog',display_id:'TC-21',title:'Search Catalog'}]});
+window.manualCaseSearches = [];
+api.workflowManualCases.list = async ({search}) => { window.manualCaseSearches.push(search || ''); return {items:[{id:'manual-catalog',display_id:'TC-21',title:'Search Catalog'}]}; };
 api.workflowTestEnvironments.list = async () => [{id:'qa-test',name:'Catalog QA',base_url:'https://qa.example.test/',variables:[]}];
 `;
 
@@ -49,11 +50,17 @@ test('Automation Build Agent binds a saved case, browser mode and Test Environme
     await page.getByRole('button',{name:'Hide inspector',exact:true}).click();
     assert.equal(await page.locator('.studio-workspace').evaluate(element=>element.classList.contains('has-inspector')),false);
     await page.getByRole('button',{name:'Show inspector',exact:true}).click();
+    await page.getByText(/expected results, authored values \(including explicit blanks\), and linked Test Data Set/).waitFor();
+    await page.getByRole('searchbox',{name:'Find a manual Test Case',exact:true}).pressSequentially('Search');
+    await page.waitForFunction(() => window.manualCaseSearches.includes('Search'));
+    assert.deepEqual(await page.evaluate(() => window.manualCaseSearches.filter(Boolean)), ['Search'], 'Rapid input starts one settled search');
     await page.getByRole('combobox',{name:'Manual Test Case',exact:true}).selectOption('manual-catalog');
     await page.getByRole('combobox',{name:'Test Environment',exact:true}).selectOption('qa-test');
     await page.getByRole('combobox',{name:'Browser generation',exact:true}).selectOption('perform_steps');
     const verificationMode = page.getByRole('combobox',{name:'After generating',exact:true});
     assert.equal(await verificationMode.locator('option[value="verify_cli"]').isEnabled(), true);
+    await verificationMode.selectOption('verify_cli');
+    await page.getByText(/Playwright Test CLI runs the generated browser test in fresh Chromium.*Authored actions run again/).waitFor();
     await verificationMode.selectOption('verify_repair');
     await page.getByText(/one correction from the failure snapshot/).waitFor();
     await page.getByRole('button',{name:'Create Workflow',exact:true}).click();
@@ -88,7 +95,7 @@ test('Automation Build Agent binds a saved case, browser mode and Test Environme
   } finally { await browser?.close(); await Promise.allSettled([unlink(html),unlink(tsx)]); }
 });
 
-test('Sprint template saves editable per-node guidance and previews the current Sprint API URL', { timeout: 90000 }, async () => {
+test('Sprint workflows save editable per-node guidance and preserve an explicitly configured HTTP reader', { timeout: 90000 }, async () => {
   const name = 'native-workflow-config-' + randomUUID(), html = new URL(name + '.html', root), tsx = new URL(name + '.tsx', root);
   const output = '/tmp/qaira-workflow-native-configuration'; let browser, page;
   try {
@@ -104,6 +111,13 @@ test('Sprint template saves editable per-node guidance and previews the current 
     await page.getByRole('combobox', { name: 'Sprint', exact: true }).click();
     await page.getByRole('option', { name: /Sprint A/ }).click();
     await page.locator('.react-flow__node[data-id="sprint-stories"]').click();
+    await page.getByText(/using the workflow actor's current access/).waitFor();
+    const advancedConfiguration = page.locator('details').filter({has:page.getByText('Advanced configuration', {exact:true})});
+    await advancedConfiguration.locator('summary').click();
+    const readerConfiguration = advancedConfiguration.locator('textarea');
+    const readerSettings = JSON.parse(await readerConfiguration.inputValue());
+    await readerConfiguration.fill(JSON.stringify({ ...readerSettings, apiResource: 'sprintStories' }, null, 2));
+    await page.getByRole('button', { name: 'Apply configuration', exact: true }).click();
     await page.getByLabel('API connection', {exact:true}).selectOption('native-http');
     const endpoint = page.getByRole('textbox', { name: 'Endpoint URL', exact: true });
     const url = new URL(await endpoint.inputValue());
@@ -134,6 +148,9 @@ test('Sprint template saves editable per-node guidance and previews the current 
     await page.getByRole('combobox', {name:'Readiness handling',exact:true}).selectOption('require-ready');
     await page.getByRole('button', { name: 'Save changes', exact: true }).click();
     const saved = await page.evaluate(() => window.previewWorkflow);
+    const reader = saved.nodes.find(node => node.id === 'sprint-stories').data;
+    assert.equal(reader.apiResource, 'sprintStories');
+    assert.equal(reader.connectionId, 'native-http');
     for (const id of Object.keys(profiles)) {
       const node = saved.nodes.find(item => item.id === id);
       assert.equal(node.data.task, 'Custom task for ' + id); assert.equal(node.data.instructions, 'Custom instructions for ' + id); assert.equal(node.data.guardrails, 'Custom guardrails for ' + id);

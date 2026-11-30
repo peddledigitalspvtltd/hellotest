@@ -572,8 +572,15 @@ button:active:not(:disabled) .explorer-toggle-glyph {
   gap: 0.45rem;
 }
 
-.notification-delete-all-button {
-  color: var(--danger, #c9372c);
+.notification-filter {
+  display: flex;
+  gap: .25rem;
+}
+
+.notification-filter button[aria-pressed="true"] {
+  background: var(--app-accent-soft);
+  color: var(--app-text);
+  font-weight: 650;
 }
 
 .notification-list-item {

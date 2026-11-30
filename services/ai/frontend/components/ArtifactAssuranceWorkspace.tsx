@@ -3,7 +3,7 @@ import { ChevronDownIcon, SparkIcon } from "@hellotest/platform/frontend/src/pla
 import { InfoTooltip } from "@hellotest/platform/frontend/src/shared/components/InfoTooltip";
 import { useAiPromptRegistry } from "@hellotest/integration/frontend/hooks/useAiPromptRegistry";
 import { AI_METRIC_CRITERIA_REGISTRY } from "@hellotest/integration/frontend/lib/aiPromptRegistry";
-import type { AiArtifactAssuranceAnalysis, AiAssuranceDimensionStatus } from "@hellotest/platform/frontend/src/types";
+import type { AiArtifactAssuranceAnalysis, AiArtifactAssuranceReview, AiAssuranceDimensionStatus } from "@hellotest/platform/frontend/src/types";
 import "./ArtifactAssuranceWorkspace.css";
 
 type AssuranceReviewState = "review-required" | "pending-review" | "human-reviewed";
@@ -37,6 +37,7 @@ export function ArtifactAssuranceWorkspace({
   onAnalyze,
   onInspectImpact,
   impactContent,
+  stepReferences = [],
   criteriaKey
 }: {
   analysis: AiArtifactAssuranceAnalysis;
@@ -53,6 +54,7 @@ export function ArtifactAssuranceWorkspace({
   onAnalyze?: () => void;
   onInspectImpact?: () => void;
   impactContent?: ReactNode;
+  stepReferences?: AiArtifactAssuranceReview["story_step_references"];
   criteriaKey?: "metric.assurance.story" | "metric.assurance.test_case";
 }) {
   const instanceId = useId();
@@ -68,6 +70,7 @@ export function ArtifactAssuranceWorkspace({
   const governedMetric = AI_METRIC_CRITERIA_REGISTRY.find((item) => item.key === criteriaKey) || null;
   const organizationCriteria = criteriaKey ? getMetricCriteria(criteriaKey) : "";
   const overallTone = scoreTone(normalizedScore);
+  const indexedSteps = new Map(stepReferences.map(step => [step.ref, step]));
   const sourceLabel = analysisSource === "ai"
     ? "AI-refined · deterministic scores"
     : analysisSource === "fallback"
@@ -206,7 +209,7 @@ export function ArtifactAssuranceWorkspace({
       <section aria-labelledby={insightsTitleId} className="artifact-assurance-insights">
         <header>
           <div>
-            <span>Prioritized by supported impact</span>
+            <span>{analysisSource === "ai" ? "AI findings · independent of the measured score" : "Prioritized by supported impact"}</span>
             <h3 id={insightsTitleId}>Priority insights</h3>
           </div>
           <span>{analysis.insights.length} {analysis.insights.length === 1 ? "action" : "actions"}</span>
@@ -223,7 +226,13 @@ export function ArtifactAssuranceWorkspace({
                   </div>
                   <p>{item.explanation}</p>
                   <span className="artifact-assurance-insight-evidence">Evidence: {item.evidence.join(" · ")}</span>
-                  {item.kind || item.affected_fields?.length || item.step_refs?.length ? <span className="artifact-assurance-insight-evidence">{[item.kind?.replace(/_/g, " "), ...(item.affected_fields || []), ...(item.step_refs || [])].filter(Boolean).join(" · ")}</span> : null}
+                  {item.kind || item.affected_fields?.length || item.step_refs?.length ? <span className="artifact-assurance-insight-evidence">{[item.kind?.replace(/_/g, " "), ...(item.affected_fields || []), ...(item.step_refs || []).filter(ref => !indexedSteps.has(ref))].filter(Boolean).join(" · ")}</span> : null}
+                  {(item.step_refs || []).flatMap(ref => {
+                    const step = indexedSteps.get(ref);
+                    return step ? [<details key={ref}><summary>{step.scenario_title} · line {step.line}</summary>
+                      <p><b>{step.keyword[0]?.toUpperCase()}{step.keyword.slice(1)}</b> {step.text}</p>
+                    </details>] : [];
+                  })}
                   <p className="artifact-assurance-insight-action"><b>Action:</b> {item.recommendation}</p>
                 </div>
               </li>

@@ -41,14 +41,15 @@ function regenerateExecutionHooks(value) {
   return hookArray(value).map(hook => ({ ...hook, steps: regenerateSharedStepData(Array.isArray(hook.steps) ? hook.steps : []).map(step => {
     const templates = normalizeParameterLayer(parse(step.source_case_parameter_templates || step.source_case_parameters, {}), "t");
     const key = `${step.test_case_id || step.id}:${JSON.stringify(templates)}`;
-    if (!caseValues.has(key)) caseValues.set(key, materializeParameterValues(templates));
     const context=step.source_case_context;
-    if(context && !sourceContexts.has(step.test_case_id))sourceContexts.set(step.test_case_id,{...context,
+    if (!context && !caseValues.has(key)) caseValues.set(key, materializeParameterValues(templates));
+    const contextKey = JSON.stringify([step.test_case_id || step.id, context?.suite_id ?? null]);
+    if(context && !sourceContexts.has(contextKey))sourceContexts.set(contextKey,{...context,
       case_parameters:materializeParameterValues(context.case_parameter_templates || context.case_parameters),
       suite_parameters:materializeParameterValues(context.suite_parameter_templates || context.suite_parameters),
       data_set:materializeDataSetSnapshot(context.data_set)});
-    return { ...step, source_case_parameter_templates: templates, source_case_parameters: context ? sourceContexts.get(step.test_case_id).case_parameters : caseValues.get(key),
-      ...(context?{source_case_context:sourceContexts.get(step.test_case_id)}:{}) };
+    return { ...step, source_case_parameter_templates: templates, source_case_parameters: context ? sourceContexts.get(contextKey).case_parameters : caseValues.get(key),
+      ...(context?{source_case_context:sourceContexts.get(contextKey)}:{}) };
   }) }));
 }
 
@@ -74,21 +75,24 @@ async function snapshotExecutionHooks(hooks, { projectId, appTypeId, userId, own
     const failBehavior = hook.fail_behavior || (hook.phase === "post" ? "continue" : "fail-run");
     if (!["fail-run", "mark-blocked", "continue"].includes(failBehavior)) throw invalid("Choose a supported hook failure behavior.");
     let ids;
+    const suiteByCase = new Map();
     if (kind === "suite") {
       if (!access["suite.view"]) throw invalid("Suite view permission is required for suite hook sources.");
-      ids = [...new Set((await db.prepare(`WITH RECURSIVE selected AS (
+      const members = await db.prepare(`WITH RECURSIVE selected AS (
         SELECT s.id, s.app_type_id FROM test_suites s JOIN app_types a ON a.id = s.app_type_id
         WHERE s.id = ? AND a.project_id = ? AND s.app_type_id = ?
         UNION SELECT child.id, child.app_type_id FROM test_suites child JOIN selected parent ON child.parent_id = parent.id
           WHERE child.app_type_id = parent.app_type_id
-      ) SELECT stc.test_case_id AS id FROM selected s JOIN suite_test_cases stc ON stc.suite_id = s.id
+      ) SELECT stc.test_case_id AS id, s.id AS suite_id FROM selected s JOIN suite_effective_test_cases stc ON stc.suite_id = s.id
         ORDER BY CASE WHEN s.id = ? THEN 0 ELSE 1 END, s.id, stc.sort_order, stc.test_case_id`)
-        .all(targetId, projectId, appTypeId, targetId)).map((row) => row.id))];
+        .all(targetId, projectId, appTypeId, targetId);
+      for (const row of members) if (!suiteByCase.has(row.id)) suiteByCase.set(row.id, row.suite_id);
+      ids = [...suiteByCase.keys()];
     } else if (kind === "test") ids = [targetId];
     else throw invalid("Select a saved case or suite as the hook source.");
     if (!ids.length || ids.length > 100) throw invalid("Hook source must contain between 1 and 100 cases.");
-    const cases = [];
-    const resolvedIds = new Set(), sourceOrder = new Map();
+    const sources = new Map();
+    const authoringOrder = new Map(ids.map((id, index) => [id, index]));
     // Shared source locks are compatible across runs. Acquire each selection
     // in deterministic order while preserving the configured execution order.
     for (const id of [...ids].sort()) {
@@ -116,12 +120,13 @@ async function snapshotExecutionHooks(hooks, { projectId, appTypeId, userId, own
       }
       if (ownerCaseId && row.id === ownerCaseId) throw Object.assign(invalid('A case cannot run itself through its Before / After sources.'),{code:'AUTOMATION_CASE_HOOK_CYCLE'});
       if (parse(row.execution_hooks, []).length) throw Object.assign(invalid('This Before / After source has its own setup or teardown cases. Select a source without nested hooks; nested hook scheduling is not supported.'),{code:'AUTOMATION_CASE_HOOK_NESTED_UNSUPPORTED'});
-      sourceOrder.set(row.id,Math.min(sourceOrder.get(row.id) ?? Number.MAX_SAFE_INTEGER,ids.indexOf(id)));
-      if (resolvedIds.has(row.id)) continue;
-      resolvedIds.add(row.id);
-      cases.push(row);
+      const order = authoringOrder.get(id);
+      const earlier = sources.get(row.id);
+      if (!earlier || order < earlier.order) sources.set(row.id, {
+        order, source: { ...row, ...(kind === 'suite' ? { suite_id: suiteByCase.get(id) } : {}) }
+      });
     }
-    cases.sort((left,right)=>sourceOrder.get(left.id)-sourceOrder.get(right.id));
+    const cases = [...sources.values()].sort((left, right) => left.order - right.order).map(item => item.source);
     const byCase = await loadSteps(cases.map(source => source.id));
     const sourceContexts=await require("./execution.service").freezeHookSourceData(cases,{projectId,appTypeId,userId});
     const steps = cases.flatMap((source) => {

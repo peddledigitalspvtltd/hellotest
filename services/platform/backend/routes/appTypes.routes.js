@@ -10,7 +10,7 @@ module.exports = async function (fastify) {
 
     fastify.validate({
       project_id: { required: true, type: "string" },
-      name: { required: true, type: "string", minLength: 2 },
+      name: { required: true, type: "string" },
       type: { required: true, enum: APP_TYPE_VALUES },
       is_unified: { required: false }
     }, req.body);

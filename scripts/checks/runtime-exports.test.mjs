@@ -91,3 +91,27 @@ test('the API Dockerfile runtime copy surface contains all public runtime ports 
  assert.equal(existsSync(join(image,'services/automation/frontend')),false);
  assert.ok(checkRuntimeExports(image)>200,'Exercise the actual short, conditional and consumed runtime surface.');
 });
+
+test('Docker dependency layers use workspace manifests and share the UI install', () => {
+  const source = path => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
+  const lockfile = JSON.parse(source('package-lock.json'));
+  const manifests = Object.keys(lockfile.packages)
+    .filter(path => /^services\/[^/]+$/.test(path))
+    .map(path => `${path}/package.json`).sort();
+  const installs = path => {
+    const content = source(path);
+    const sourceCopy = content.indexOf('\nCOPY services ./services');
+    assert.ok(sourceCopy > 0, `Missing workspace source copy in ${path}`);
+    const dependencies = content.slice(0, sourceCopy);
+    const copied = Array.from(dependencies.matchAll(/^COPY (services\/[^/]+\/package\.json) /gm), match => match[1]).sort();
+    assert.deepEqual(copied, manifests, `Workspace manifests in ${path}`);
+    assert.match(dependencies, /^RUN [^\n]*npm ci /m);
+    const lines = dependencies.split('\n');
+    return lines.slice(lines.findIndex(line => line.startsWith('ARG NPM_CONFIG_')))
+      .filter(line => line && !line.startsWith('#'));
+  };
+  const api = installs('services/platform/backend/Dockerfile');
+  const frontend = installs('services/platform/frontend/Dockerfile');
+  installs('services/agentic/Dockerfile.durable');
+  assert.deepEqual(frontend, api, 'API and frontend must generate the same BuildKit UI dependency keys');
+});

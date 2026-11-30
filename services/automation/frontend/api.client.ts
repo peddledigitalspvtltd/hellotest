@@ -9,7 +9,7 @@ export const automationApi = {
     test_suite_id?: string; integration_id?: string;
   }, signal?: AbortSignal) => request<{status:"ready";browser:"reachable";environment?:{id:string;name:string}}>('/automation/browser-preflight', {
     method: 'POST', body: JSON.stringify(input), signal
-  }),
+  }, 90_000),
   authoringState: (caseId:string, signal?:AbortSignal) => request<AutomationAuthoringState>(`/test-cases/${encodeURIComponent(caseId)}/automation/authoring-state`,{signal,cache:'no-store'}),
 localAgent: {
     status: () =>

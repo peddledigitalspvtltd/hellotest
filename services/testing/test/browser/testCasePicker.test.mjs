@@ -82,7 +82,11 @@ test('Suite and nested case tile bars show coverage and finalized outcome counts
   const name='suite-case-progress-'+randomUUID(),html=new URL(name+'.html',root),tsx=new URL(name+'.tsx',root);let browser;
   const progressFixture=fixture.replace('const client=new QueryClient', `
   localStorage.setItem('hellotest.default_catalog_view_mode','tile');window.holdFirst=false;window.holdNext=false;
-  api.executionResults.list=async()=>['passed','passed','failed','blocked','running'].map((status,index)=>({id:'outcome-'+index,execution_id:'run-'+index,test_case_id:'case-1',suite_id:'suite-existing',status,created_at:'2026-09-15T10:0'+index+':00Z'}));
+  suites.push({id:'suite-active',display_id:'SUITE-3',app_type_id:'picker-app',name:'Activity only suite',test_case_count:1,labels:[],revision:1});
+  api.executionResults.list=async()=>[
+    ...['passed','passed','failed','blocked','running'].map((status,index)=>({id:'outcome-'+index,execution_id:'run-'+index,test_case_id:'case-1',suite_id:'suite-existing',status,created_at:'2026-09-15T10:0'+index+':00Z'})),
+    {id:'outcome-pending',execution_id:'run-pending',test_case_id:'case-pending',suite_id:'suite-active',status:'pending',created_at:'2026-09-15T11:00:00Z'}
+  ];
   const client=new QueryClient`);
   try{
     await writeFile(html,`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/${name}.tsx"></script></body></html>`);
@@ -91,7 +95,7 @@ test('Suite and nested case tile bars show coverage and finalized outcome counts
     const page=await browser.newPage({viewport:{width:1440,height:1000},reducedMotion:'reduce'});page.setDefaultTimeout(15000);
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     await page.route('**/api/**',route=>{errors.push('Unexpected live API request');return route.abort()});
-    await page.goto(`${process.env.VITE_TEST_URL||'http://127.0.0.1:5189'}/${name}.html?mode=design`);
+    await page.goto(`${process.env.VITE_TEST_URL||'http://127.0.0.1:5189'}/${name}.html?mode=design`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     const suite=page.locator('.test-suite-card').filter({hasText:'Checkout regression'});
     const coverage=suite.locator('.tile-card-progress').filter({hasText:'Story Coverage'});
     await assertCountSegments(coverage.locator('.metric-status-bar'),60,[
@@ -107,6 +111,8 @@ test('Suite and nested case tile bars show coverage and finalized outcome counts
     const empty=page.locator('.test-suite-card').filter({hasText:'Empty suite'});
     assert.equal(await empty.locator('.metric-status-segment').count(),0);
     assert.match(await empty.innerText(),/No cases/);assert.match(await empty.innerText(),/No runs/);
+    const activityOnly = page.locator('.test-suite-card').filter({ hasText: 'Activity only suite' });
+    assert.match(await activityOnly.innerText(), /No finalized runs/i);
     await suite.locator('.tile-card-open-button').click();
     await page.getByRole('button',{name:'Expand Unassigned module',exact:true}).click();
     const nested=page.locator('.suite-case-workspace-card').filter({hasText:'Checkout case 01'});

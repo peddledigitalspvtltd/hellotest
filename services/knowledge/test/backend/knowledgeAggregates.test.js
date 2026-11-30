@@ -12,6 +12,25 @@ test("simple count questions are recognised with the entity and qualifier they n
   assert.deepEqual(aggregates.detect("how many critical bugs"), { entity: "bug", qualifiers: ["critical"] });
 });
 
+test("only complete typed grouping, duration, comparison and calendar intents are recognised", () => {
+  assert.deepEqual(aggregates.detect("Show defect counts by severity in a pie chart"), { entity: "bug", qualifiers: [], groupBy: "severity" });
+  assert.deepEqual(aggregates.detect("What is the average test run duration?"), { entity: "execution", qualifiers: [], metric: "average" });
+  assert.deepEqual(aggregates.detect("Show the average test run duration in plain text"), { entity: "execution", qualifiers: [], metric: "average" });
+  assert.deepEqual(aggregates.detect("Show defect counts by severity as bullet points"), { entity: "bug", qualifiers: [], groupBy: "severity" });
+  assert.deepEqual(aggregates.detect("What is the mean execution time of failed test results?"), { entity: "execution_result", qualifiers: ["failed"], metric: "average" });
+  assert.deepEqual(aggregates.detect("Compare the average duration of passed versus failed test runs"), {
+    entity: "execution", qualifiers: ["passed", "failed"], metric: "average", comparison: true
+  });
+  assert.deepEqual(aggregates.detect("Daily defect count over the last 7 days as a line chart"), { entity: "bug", qualifiers: [], days: 7 });
+  assert.deepEqual(aggregates.detectWithHistory("What about closed ones?", [{ role: "user", content: "How many open defects are there?" }]), {
+    entity: "bug", qualifiers: ["closed"], previousQualifier: "open"
+  });
+  for (const question of ["Count only mobile defects", "How many open defects were created this week?", "How many open bugs tagged urgent?",
+    "Average defects per test run", "Average test run duration in seconds", "Open or critical defect counts", "Count by day", "Daily defect counts in the last 60 days",
+    "Count resolved defects by day for the last 7 days that users reopened", "Daily count of closed defects by closure date over the last 7 days"])
+    assert.equal(aggregates.detect(question), null, question);
+});
+
 test("a question that is richer than a total is declined, never answered with an unqualified number", () => {
   for (const question of [
     "How many defects were opened last sprint?",
@@ -19,20 +38,72 @@ test("a question that is richer than a total is declined, never answered with an
     "How many stories are assigned to Priya?",
     "How many defects since January?",
     "How many test cases in the checkout module?",
-    "How many defects by severity?",
+    "How many defects by assignee?",
     "What is the defect lifecycle?",
     "Tell me about the open defects",
     "how many tests"
   ]) assert.equal(aggregates.detect(question), null, question);
 });
 
-const store = ({ statuses = ["open", "closed"], severities = ["critical", "low"], count = 7, log = [] } = {}) => ({
+const store = ({ statuses = ["open", "closed"], severities = ["critical", "low"], count = 7, mean = {}, groups = [], log = [] } = {}) => ({
   prepare(sql) {
     return {
-      all: async () => { log.push(sql); return (/severity/.test(sql) ? severities : statuses).map((value) => ({ value })); },
-      get: async (...params) => { log.push({ sql, params }); return { count }; }
+      all: async (...params) => {
+        if (/GROUP BY/.test(sql)) { log.push({ sql, params }); return groups; }
+        log.push(sql);
+        return (/severity/.test(sql) ? severities : statuses).map((value) => ({ value }));
+      },
+      get: async (...params) => { log.push({ sql, params }); return /AVG\(/.test(sql) ? mean : { count }; }
     };
   }
+});
+
+test("duration aggregates return scoped measured sample sizes and preserve null when no duration exists", async () => {
+  const log = [];
+  const result = await aggregates.compute({ projectId: "p1", appTypeId: "app1", spec: { entity: "execution", qualifiers: [], metric: "average" },
+    store: store({ log, mean: { value: "2500.25", sample_count: "2" } }) });
+  assert.equal(result.value, 2500.25);
+  assert.equal(result.unit, "milliseconds");
+  assert.equal(result.sample_count, 2);
+  assert.match(result.query, /executions\.project_id = :project_id AND executions\.app_type_id = :app_type_id/);
+  assert.match(result.query, /executions\.status IN \('passed', 'failed'/);
+  assert.match(log[0].sql, /EXTRACT\(EPOCH FROM/);
+  assert.deepEqual(log[0].params, ["p1", "app1"]);
+  const empty = await aggregates.compute({ projectId: "p1", spec: { entity: "execution_result", qualifiers: [], metric: "average" },
+    store: store({ mean: { value: null, sample_count: "0" } }) });
+  assert.equal(empty.value, null);
+  assert.equal(empty.sample_count, 0);
+});
+
+test("grouped counts include every returned bucket, while comparisons validate matching dimensions and never claim a partition", async () => {
+  const grouped = await aggregates.compute({ projectId: "p1", spec: { entity: "bug", qualifiers: [], groupBy: "severity" },
+    store: store({ groups: [{ label: "critical", count: 2 }, { label: "low", count: 1 }, { label: null, count: 1 }] }) });
+  assert.deepEqual(grouped.series, [{ label: "critical", value: 2 }, { label: "low", value: 1 }, { label: "No severity set", value: 1 }]);
+  assert.equal(grouped.total, 4);
+  assert.equal(grouped.complete, true);
+  assert.equal(grouped.partition, true);
+  const compare = { entity: "bug", qualifiers: ["open", "closed"], comparison: true };
+  const log = [];
+  const compared = await aggregates.compute({ projectId: "p1", spec: compare,
+    store: store({ log, groups: [{ label: "closed", count: 4 }, { label: "open", count: 7 }] }) });
+  assert.deepEqual(compared.series, [{ label: "open", value: 7 }, { label: "closed", value: 4 }]);
+  assert.deepEqual(compared.difference, { value: 3, higher_label: "open" });
+  assert.equal(compared.partition, false);
+  assert.deepEqual(log.find(entry => entry.params).params, ["p1", "open", "closed"]);
+  assert.equal(await aggregates.compute({ projectId: "p1", spec: { ...compare, qualifiers: ["open", "critical"] }, store: store() }), null);
+  assert.equal(await aggregates.compute({ projectId: "p1", spec: { ...compare, comparison: false, qualifiers: ["open"], previousQualifier: "critical" }, store: store() }), null);
+  assert.equal(await aggregates.compute({ projectId: "p1", spec: { entity: "bug", qualifiers: [], groupBy: "status" },
+    store: store({ groups: Array.from({ length: 13 }, (_, index) => ({ label: `bucket ${index}`, count: 1 })) }) }), null);
+});
+
+test("daily counts bind a full UTC window, fill days with no records and exclude the incomplete day", async () => {
+  const log = [];
+  const result = await aggregates.compute({ projectId: "p1", observedAt: new Date("2026-11-30T05:30:00Z"), spec: { entity: "execution", qualifiers: [], days: 3 },
+    store: store({ log, groups: [{ label: "2026-11-28", count: 2 }] }) });
+  assert.deepEqual(result.period, { start_date: "2026-11-27", end_date_exclusive: "2026-11-30", time_zone: "UTC", complete_calendar_days: 3 });
+  assert.deepEqual(result.series, [{ label: "2026-11-27", value: 0 }, { label: "2026-11-28", value: 2 }, { label: "2026-11-29", value: 0 }]);
+  assert.deepEqual(log[0].params, ["p1", "2026-11-27T00:00:00.000Z", "2026-11-30T00:00:00.000Z"]);
+  assert.match(log[0].sql, /GROUP BY TO_CHAR\(executions.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD'\)/);
 });
 
 test("a count is computed by a typed, parameterised query and reports the query it ran", async () => {
@@ -71,4 +142,9 @@ test("the fact is evidence that says it was computed and names its query, and is
   assert.deepEqual(await aggregates.hits({ projectId: "p1", user: { id: "stranger" }, question: "How many open defects are there?", store: store(), now: at }), [], "no view permission, no number");
   assert.deepEqual(await aggregates.hits({ projectId: "p1", user: null, question: "How many open defects are there?", store: store() }), []);
   assert.deepEqual(await aggregates.hits({ projectId: "p1", user: { id: "viewer" }, question: "Describe the checkout flow", store: store() }), []);
+  const input = { projectId: "p1", user: { id: "viewer" }, question: "How many open defects are there?", store: store() };
+  for (const filters of [{ requested_scopes: [] }, { requested_scopes: ["runs"] }, { source_kinds: ["test_case"] }, { source_ids: ["source"] },
+    { collection_ids: ["collection"] }, { evidence_scope: { test_case_id: "chosen-case" } }, { as_of: "2026-09-01" }]) {
+    assert.deepEqual(await aggregates.hits({ ...input, filters }), [], "an active scope cannot widen into a whole-project number");
+  }
 });

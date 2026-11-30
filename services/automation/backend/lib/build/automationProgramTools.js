@@ -2,7 +2,7 @@ const { parse, parseExpressionAt } = require('acorn');
 const { nativeConstraintValiditySource } = require("./automationNativeValidity");
 const { fieldValidationStateSource, legacyFieldValidationStateSource } = require("./automationFieldValidity");
 const { effectiveInputTypeSource } = require("./automationInputType");
-const { compileRecordedProgram, recordedLocatorSource, validRecordedFramePath } = require("../browser/automationRecordedProgram");
+const { compileRecordedProgram, recordedLocatorSource, recordedRoleNameParameter, validRecordedFramePath } = require("../browser/automationRecordedProgram");
 const { normalizeParameterKey } = require('@hellotest/platform/backend/src/utils/stepParameterResolution');
 const { recordedScopedSelectionLocatorSource } = require("./automationOptionParameterBinding");
 
@@ -101,7 +101,7 @@ function locator(node, aliases) {
     const base = locator(node.callee.object, aliases);
     // Repository locator parsing permits one explicit suffix, never an
     // implicit first match or an arbitrary locator chain.
-    if (!base || /\.(?:first|last|nth)\(/.test(base.locator) || recordedScopedSelectionLocatorSource(base.locator)) return null;
+    if (!base || /\.(?:first|last|nth)\(/.test(base.locator) || recordedScopedSelectionLocatorSource(base.locator) || recordedRoleNameParameter(base.locator)) return null;
     if (method !== 'nth') return node.arguments.length === 0 ? { ...base, locator: `${base.locator}.${method}()` } : null;
     const index = node.arguments[0];
     return node.arguments.length === 1 && index?.type === 'Literal' && Number.isInteger(index.value)
@@ -119,6 +119,7 @@ function locator(node, aliases) {
   if (method === 'getByTestId') return node.arguments.length === 1 ? targetArguments(`getByTestId(${JSON.stringify(value)})`, frame) : null;
   if (method !== 'getByRole' && !textLocators.has(method)) return null;
   const options = new Map([['exact', false]]);
+  let boundRoleName;
   if (node.arguments.length === 2) {
     const argument = node.arguments[1];
     if (argument?.type !== 'ObjectExpression') return null;
@@ -128,9 +129,17 @@ function locator(node, aliases) {
       if (property.type !== 'Property' || property.computed || property.method || property.shorthand || seen.has(key)) return null;
       seen.add(key);
       if (key === 'name' && method === 'getByRole' && bounded(quoted(property.value))) options.set(key, quoted(property.value));
+      else if (key === 'name' && method === 'getByRole' && property.value?.type === 'MemberExpression' && property.value.property?.type === 'Literal' && inputValue(property.value)) {
+        boundRoleName = normalizeParameterKey(inputValue(property.value), 't');
+      }
       else if (key === 'exact' && property.value?.type === 'Literal' && typeof property.value.value === 'boolean') options.set(key, property.value.value);
       else return null;
     }
+  }
+  if (boundRoleName) {
+    if (node.arguments[0].type !== 'Literal' || options.get('exact') !== true) return null;
+    const candidate = `getByRole(${JSON.stringify(value)}, {name: params[${JSON.stringify(boundRoleName)}], exact: true})`;
+    return recordedRoleNameParameter(candidate) ? targetArguments(candidate, frame) : null;
   }
   // Native getBy matching defaults to false, while MCP's expression parser
   // defaults to true. Spell it out so lowering cannot narrow the locator.

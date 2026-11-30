@@ -20,4 +20,12 @@ export function deriveStoryReadiness(story?:Requirement|null, { forceRelease = f
     checks:definitions[mode].map(([key,label]) => ({ key,label,status:'unverified',source:'unverified',evidence:'Readiness evidence is unavailable. Refresh the Story to verify.' })) };
 }
 
+export function storyReadinessMetricIdentity(mode: StoryReadiness["mode"]) {
+  return {
+    criteriaKey: `metric.story.${mode}_readiness`,
+    population: `story_${mode}_readiness_scope`,
+    unit: "percent"
+  };
+}
+
 export const storyReadinessMethodology = 'Five equally weighted checks, 20% each. Unverified evidence earns no credit; reviewed checks include the reviewer and time. Content changes require a new review.';

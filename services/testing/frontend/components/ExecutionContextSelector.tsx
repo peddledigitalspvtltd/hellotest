@@ -19,6 +19,7 @@ type ExecutionContextSelectorProps = {
   prefillFirstAvailable?: boolean;
   preserveMissingSelection?: boolean;
   hideDataSet?: boolean;
+  dataSetPlaceholder?: string;
 };
 
 function filterScopedResources<T extends { app_type_id: string | null }>(items: T[], appTypeId: string) {
@@ -40,7 +41,8 @@ export function ExecutionContextSelector({
   onDataSetChange,
   prefillFirstAvailable = false,
   preserveMissingSelection = false,
-  hideDataSet = false
+  hideDataSet = false,
+  dataSetPlaceholder = "No test data"
 }: ExecutionContextSelectorProps) {
   const { can } = useCapabilityAccess(projectId);
   const canViewEnvironments = can("environment.view");
@@ -180,7 +182,7 @@ export function ExecutionContextSelector({
           loading={dataSetsQuery.isPending}
           label="Test data"
           onChange={onDataSetChange}
-          placeholder="No test data"
+          placeholder={dataSetPlaceholder}
           selectedId={selectedDataSetId}
         /> : null}
       </div>

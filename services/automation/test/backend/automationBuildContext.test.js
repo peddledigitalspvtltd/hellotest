@@ -38,9 +38,19 @@ test('disabled or unauthorized story evidence is omitted before database reads',
 });
 test('linked manual context preserves complete actions and expectations and scopes reads',async()=>{
  const reads=[];const module={exports:{}};let allowed=true;
- vm.runInNewContext(source,{module,require:id=>id.endsWith('/db')?{prepare:sql=>({all:async(...params)=>{reads.push({sql,params});return sql.includes('automation_case_links')?[{id:'manual',title:'Checkout',description:'Complete flow'}]:[{id:'step',step_order:1,action:'Submit checkout',expected_result:'Order confirmed'}];}})}:{getOptionalEvidenceAccess:async()=>({'testcase.view':allowed})}});
- const result=await module.exports.loadAutomationManualContext({caseId:'automation',projectId:'project',userId:'author'});
+ const cases=[{id:'manual',title:'Checkout',description:'Complete flow'},{id:'manual-empty',title:'Pending setup'},{id:'manual-second',title:'Cleanup'}];
+ const steps=[{test_case_id:'manual',id:'step',step_order:1,action:'Submit checkout',expected_result:'Order confirmed'},
+  {test_case_id:'manual',id:'step-next',step_order:2,action:'Read the receipt',expected_result:'Total matches the order'},
+  {test_case_id:'manual-second',id:'step-cleanup',step_order:1,action:'Sign out',expected_result:'Login form shown'}];
+ vm.runInNewContext(source,{module,require:id=>id.endsWith('/db')?{prepare:sql=>({all:async(...params)=>{reads.push({sql,params});return sql.includes('automation_case_links')?cases:steps;}})}:{getOptionalEvidenceAccess:async()=>({'testcase.view':allowed})}});
+ const result=await module.exports.loadAutomationManualContext({caseId:'automation',projectId:'project',userId:'author',lock:true});
  assert.equal(result[0].steps[0].expected_result,'Order confirmed');assert.deepEqual(reads[0].params,['automation','project']);assert.match(reads[0].sql,/app.project_id = \?/);assert.match(reads[0].sql,/tc\.app_type_id=target\.app_type_id/);assert.match(reads[0].sql,/target\.automated='yes'/);assert.match(reads[0].sql,/tc\.automated,'no'\)='no'/);
+ assert.match(reads[0].sql,/FOR SHARE OF tc, link, app/);
+ assert.equal(reads.length,2,'multiple linked cases use a single step read');
+ assert.deepEqual(JSON.parse(reads[1].params[0]),cases.map(item=>item.id));
+ assert.match(reads[1].sql,/ORDER BY test_case_id, step_order, id FOR SHARE/);
+ assert.deepEqual(Array.from(result,item=>Array.from(item.steps,step=>step.id)),[['step','step-next'],[],['step-cleanup']]);
+ assert.equal(Object.hasOwn(result[0].steps[0],'test_case_id'),false,'query grouping preserves the evidence output shape');
  allowed=false;reads.length=0;assert.equal((await module.exports.loadAutomationManualContext({caseId:'automation',projectId:'project',userId:'author'})).length,0);assert.equal(reads.length,0);
 });
 
@@ -53,4 +63,16 @@ test('automation prompt parameters enforce data access and preserve private refe
  assert.ok(!JSON.stringify(result).includes(':"private"'));assert.equal(result['t.otp'],'[private parameter reference]');
  assert.equal(result['t.verification_code'],'[private parameter reference]');assert.equal(result['t.one_time_code'],'[private parameter reference]');
  assert.equal(result['r.mode'],'[private parameter reference]');assert.doesNotMatch(JSON.stringify(result),/opaque-private/);
+});
+
+test('parameter context compares effective data options for legacy and normalized Automation cases', async () => {
+ const module={exports:{}};
+ vm.runInNewContext(source,{module,require:id=>id.endsWith('/optionalEvidenceAccess.service')
+  ? {getOptionalEvidenceAccess:async()=>({'data.view':true,'testcase.view':false})} : require(id)});
+ const load = testCase => module.exports.loadAutomationParameterContext({testCase,projectId:'project',userId:'author'});
+ const legacy = {id:'automation',automated:'yes',test_data_options:{override_shared_sections:false}};
+ const normalized = {...legacy,test_data_options:{shared_data_kind:'sections',override_shared_sections:false,override_shared_steps:false}};
+ const original = await load(legacy);
+ assert.equal((await load(normalized)).source_key,original.source_key);
+ assert.notEqual((await load({...legacy,test_data_options:{override_shared_sections:true}})).source_key,original.source_key);
 });

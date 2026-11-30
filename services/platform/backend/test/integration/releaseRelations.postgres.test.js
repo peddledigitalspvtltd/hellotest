@@ -32,6 +32,12 @@ test('native Release and Sprint relations preserve scope, history, isolation and
     }
     const scope = await service.getRelease(id('release'));
     assert.deepEqual([...scope.requirement_ids].sort(),['inherited','legacy','shared'].map(id).sort(), 'manual, inherited and unambiguous legacy scope survive; stale Sprint rows do not');
+    assert.deepEqual(await service.previewScope({ project_id: id('project'), sprint_ids: [id('sprint'), id('sprint')],
+      requirement_ids: [id('inherited'), id('shared')] }), { story_count: 2, sprint_count: 1 });
+    await assert.rejects(service.previewScope({ project_id: id('project'), sprint_ids: [id('foreign-sprint')] }), /same project/);
+    const started = await service.updateRelease(id('release'), { state: 'in_progress' });
+    assert.equal(started.release.requirements.find(story => story.id === id('inherited')).release_membership_source, 'sprint');
+    assert.equal(started.release.requirements.find(story => story.id === id('shared')).release_membership_source, 'manual');
     for (const [name,story] of [['case-a','inherited'],['case-b','shared']]) {
       await db.prepare('INSERT INTO test_cases(id,app_type_id,title,requirement_id) VALUES(?,?,?,?)').run(id(name),id('app'),name,id(story));
     }

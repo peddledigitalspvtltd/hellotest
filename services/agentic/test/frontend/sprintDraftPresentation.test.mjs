@@ -14,9 +14,29 @@ function load(path, modules = {}) {
 const results = load('../../frontend/workflows/sprintDraftResults.ts');
 const dataView = { WorkflowDataView: ({ value }) => React.createElement('pre', null, JSON.stringify(value)) };
 const automationSections = load('../../frontend/workflows/WorkflowAutomationSections.tsx', {
+  './sprintDraftResults': results,
   './WorkflowCodeView': { WorkflowCodeView: ({ code }) => React.createElement('pre', null, code) },
   './WorkflowDataView': dataView,
 });
+const testData = load('../../frontend/workflows/WorkflowTestDataResult.tsx', {
+  './sprintDraftResults': results,
+  './WorkflowDataView': dataView,
+});
+const sprintOutcome = load('../../frontend/workflows/WorkflowSprintOutcome.tsx', {
+  './sprintDraftResults': results,
+  './WorkflowSprintOutcome.css': {},
+});
+const automationEvidence = load('../../frontend/workflows/WorkflowAutomationEvidence.tsx', { './sprintDraftResults': results });
+const automationResult = load('../../frontend/workflows/WorkflowAutomationResult.tsx', {
+  './sprintDraftResults': results,
+  '@hellotest/platform/frontend/src/platform/hooks/useCapabilityAccess': { useCapabilityAccess: () => ({ can: () => true }) },
+  '../api.client': { agenticApi: {} },
+  './WorkflowFailureDetails': { WorkflowFailureResolution: () => null },
+  './WorkflowAutomationSections': automationSections,
+  './WorkflowTestDataResult': testData,
+  './WorkflowAutomationEvidence': automationEvidence,
+});
+const { WorkflowAutomationResult, WorkflowSprintAutomationResult } = automationResult;
 const { WorkflowSprintDrafts } = load('../../frontend/workflows/WorkflowSprintDrafts.tsx', {
   './sprintDraftResults': results,
   '@hellotest/platform/frontend/src/platform/hooks/useCapabilityAccess': { useCapabilityAccess: () => ({ can: () => true }) },
@@ -26,13 +46,9 @@ const { WorkflowSprintDrafts } = load('../../frontend/workflows/WorkflowSprintDr
   './WorkflowFailureDetails': { WorkflowFailureResolution: () => null },
   './WorkflowDataView': dataView,
   './WorkflowAutomationSections': automationSections,
-});
-const { WorkflowAutomationResult } = load('../../frontend/workflows/WorkflowAutomationResult.tsx', {
-  './sprintDraftResults': results,
-  '@hellotest/platform/frontend/src/platform/hooks/useCapabilityAccess': { useCapabilityAccess: () => ({ can: () => true }) },
-  '../api.client': { agenticApi: {} },
-  './WorkflowFailureDetails': { WorkflowFailureResolution: () => null },
-  './WorkflowAutomationSections': automationSections,
+  './WorkflowTestDataResult': testData,
+  './WorkflowSprintOutcome': sprintOutcome,
+  './WorkflowAutomationEvidence': automationEvidence,
 });
 const { renderToStaticMarkup } = require('react-dom/server');
 
@@ -42,22 +58,55 @@ test('direct workflow results distinguish isolated verification and show the inp
     value: { manual_case: { id: 'case', title: 'Check catalog' }, ...output }
   }));
   const verified = renderResult({ automation: { validation: { status: 'passed' }, verification_status: 'verified',
-    verification: { status: 'passed', verification_id: 'check-1' } } });
+    verification: { status: 'passed', verification_id: 'check-1', execution_driver: 'playwright_test_cli', completed_operations: 5, assertion_count: 2 } } });
   assert.match(verified, /Verified in an isolated browser check/);
   assert.match(verified, /Verification receipt check-1/);
+  assert.match(verified, /Playwright Test CLI/);
+  assert.match(verified, /Assertions checked<\/dt><dd>2/);
   assert.match(verified, /Save automation draft/);
+  const hooks = renderResult({ automation: { validation: { status: 'passed' }, execution_evidence: { grounding: 'not_established', verification: 'unsupported',
+    limitation: 'Run the saved automation case in a Test Run to execute its linked Before/After cases with the main sections.' } } });
+  assert.match(hooks, /Verification requires a Test Run/);
+  assert.match(hooks, /execute its linked Before\/After cases with the main sections/);
   const saved = renderResult({ saved_automation_case_id: 'saved-automation', automation: { validation: { status: 'passed' } } });
   assert.match(saved, /Saved for review/);
+  assert.match(saved, /Verify the Library case in a Test Run/);
   assert.match(saved, /href="\/automation\?case=saved-automation"/);
   assert.doesNotMatch(saved, /Save automation draft/);
-  const blocked = renderResult({ automation_input_required: { message: 'Provide missing test inputs.',
+  const blocked = renderResult({ test_data: { source: 'dataset', status: 'needs_input', parameter_sources: { email: { source: 'case_ai_template' } },
+    missing_parameter_details: [{ parameter: 'email', reason: 'dataset_ai_intent_conflict', step_orders: [1] }] },
+  automation_input_required: { message: 'Provide missing test inputs.',
     required_context: ['A test product'], required_parameters: ['@t.itemId'],
     blocked_steps: [{ reason: 'The request needs an item ID.' }], review_prior_actions: true } });
   assert.match(blocked, /The request needs an item ID/);
   assert.match(blocked, /A test product/);
   assert.match(blocked, /@t.itemId/);
-  assert.match(blocked, /Review the browser actions and reset the test data/);
+  assert.match(blocked, /Authored AI data request/);
+  assert.match(blocked, /Choose the authored AI value or the matching Test Data Set column/);
+  assert.match(blocked, /Reconcile the application state before rerunning/);
   assert.doesNotMatch(blocked, /Save automation draft/);
+});
+
+test('automation results require reconciliation for an unknown browser outcome and link only confirmed Library saves', () => {
+  const questionableReceipt = { verification_status: 'verified', verification: { status: 'passed', verification_id: 'unknown-receipt', outcome_unknown: true } };
+  const markup = renderToStaticMarkup(React.createElement(WorkflowSprintAutomationResult, {
+    projectId: 'project',
+    value: [{ story: {title: 'Browse catalog'}, automation: [{ ...questionableReceipt, title: 'Add product to cart', client_id: 'cart' }],
+      test_data: { cart: { status: 'ready', source: 'dataset', parameter_sources: { itemId: { source: 'test_data_set' } } } } },
+    {title: 'Load product', automation_input_required: [{case_index: 0, message: 'The product needs a fixture.', required_parameters: ['@t.productId'] }]}],
+    publication: { mode: 'automatic', status: 'partial', receipts: [
+      { id: 'saved-cart', kind: 'automation', saved: true, title: 'Check cart count' },
+      { id: 'unconfirmed-save', kind: 'automation', saved: false },
+      { id: 'manual-case', kind: 'manual', saved: true },
+    ] },
+  }));
+  assert.match(markup, /Generated, unverified · Browser action outcome needs review/);
+  assert.match(markup, /Reconcile the application state before rerunning/);
+  assert.match(markup, /itemId<\/code> · Selected Test Data Set/);
+  assert.match(markup, /Required parameters"><li><code>@t.productId/);
+  assert.match(markup, /1 automation draft saved for review/);
+  assert.match(markup, /href="\/automation\?case=saved-cart"/);
+  assert.doesNotMatch(markup, /unknown-receipt|unconfirmed-save|manual-case/);
 });
 
 test('a completed draft with blocked live validation explains the blocker without claiming generation or execution passed', () => {
@@ -71,10 +120,12 @@ test('a completed draft with blocked live validation explains the blocker withou
     { node_id: 'generate', node_type: 'artifactTask', status: 'completed', output: { data: [{ ...row, cases: [draft] }] } },
     { node_id: 'build', node_type: 'artifactTask', status: 'completed', output: { data: [{ ...row, case_index: 0, client_id: draft.client_id, automation: [automation] }] } }
   ] };
-  const packet = results.collectSprintDrafts(run)[0].packet;
+  const drafts = results.collectSprintDrafts(run);
+  const packet = drafts[0].packet;
   assert.deepEqual(packet.automation_progress, { completed: 1, failed: 0, needs_input: 0, processed: 1, total: 1 });
   assert.deepEqual(packet.automation[0].live_validation, automation.live_validation);
-  const markup = renderToStaticMarkup(React.createElement(WorkflowSprintDrafts, { run }));
+  const markup = renderToStaticMarkup(React.createElement(WorkflowSprintDrafts, { run, drafts }));
+  assert.match(markup, /Draft · Live validation blocked/);
   assert.match(markup, /Draft generated · Live validation blocked.*unverified/);
   assert.match(markup, /application returned HTTP 503/);
   assert.match(markup, /Live validation stopped at section 2/);

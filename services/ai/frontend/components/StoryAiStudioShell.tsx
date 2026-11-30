@@ -1,5 +1,5 @@
 import { AiFailureNotice, useAiFailureCooldown, type AiGenerationFailure } from "./AiFailureNotice";
-import { Children, cloneElement, isValidElement, useState, type ReactElement, type ReactNode } from "react";
+import { Children, cloneElement, isValidElement, useEffect, useState, type ReactElement, type ReactNode } from "react";
 import { IconAdjustmentsHorizontal, IconBraces, IconLayoutGrid, IconListDetails, IconRefresh, IconSearch, IconSparkles, IconX } from "@tabler/icons-react";
 import { type AgenticFeatureProfileId, type AgenticProcessStageId, type AgenticProcessStatus, type AgenticProcessingSnapshot } from "@hellotest/ai/agent-experience";
 import { AiGenerationProgress } from "./AiGenerationProgress";
@@ -58,8 +58,23 @@ export type StoryAiStudioShellProps = {
   reviewStatus?: "awaiting_review" | "accepted" | "discarded" | string;
   hasProposal?: boolean;
   failure?: AiGenerationFailure | null;
+  canViewModelCalls?: boolean;
+  scenarioInFlight?: boolean;
+  scenarioOnlyReview?: boolean;
+  deliveryScope?: string;
 };
 
+function OptionalStoryScenarioProgress({ fieldsSaved }: { fieldsSaved: boolean }) {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const started = Date.now();
+    const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return <p className="story-studio-state-message" role="status">
+    {fieldsSaved ? "Story fields saved." : "Story fields are ready to review."} Generating optional Gherkin scenarios… <span aria-hidden="true">{seconds}s</span>
+  </p>;
+}
 export function StoryAiSettingsGroup({
   children,
   description,
@@ -88,7 +103,7 @@ export function StoryAiStudioShell({
   studioTitle, studioDescription, entityLabel = "Story", settingsAriaLabel, inspectorAriaLabel,
   agentName = "Story Architect", agentStatus = "idle", contextLabel = "Review context", mission = "", onMissionChange, missionPlaceholder,
   integrationId = "", integrations = [], outputLabel, approvalLabel = "Explicit review before any saved change", stageEvidence = {}, processing,
-  reviewStatus = "awaiting_review", hasProposal = true, failure
+  reviewStatus = "awaiting_review", hasProposal = true, failure, canViewModelCalls, scenarioInFlight = false, scenarioOnlyReview = false, deliveryScope
 }: StoryAiStudioShellProps) {
   const retrySeconds = useAiFailureCooldown(failure);
   const [contextOpen, setContextOpen] = useState(false);
@@ -113,7 +128,7 @@ export function StoryAiStudioShell({
     const element = child as ReactElement<{ children?: ReactNode }>;
     return element.props.children ? cloneElement(element, { children: contextOnly(element.props.children) }) : child;
   });
-  const stateLabel = agentStatus === "completed"
+  const stateLabel = scenarioInFlight ? "Optional scenarios in progress" : scenarioOnlyReview ? "Scenarios require a separate review" : agentStatus === "completed"
     ? !hasProposal ? "Processing complete · no proposal" : reviewStatus === "accepted" ? "Proposal accepted" : "Proposal ready · review required"
     : agentStatus === "running" ? "Generation in progress" : agentStatus === "failed" ? "Generation needs attention" : "Ready to generate";
 
@@ -137,7 +152,7 @@ export function StoryAiStudioShell({
             /> : <button className="ai-context-chip" onClick={() => setContextOpen(true)} type="button">Add instructions and evidence</button>}
 
           <div className="ai-test-generator-workspace__header">
-            <div className="ai-test-generator-workspace__identity"><div><h2>{mode === "create" ? `${entityLabel} Drafts` : `${entityLabel} Completion`}</h2><p>{mode === "create" ? `Review, refine, and accept only the ${entityLabel === "Story" ? "Stories" : `${entityLabel}s`} you want.` : `Review the regenerated ${entityLabel} proposal and apply selected fields.`}</p></div><span>{mode === "create" ? `${draftCount} Generated` : hasProposal ? "Proposal ready" : "Ready to generate"}</span></div>
+            <div className="ai-test-generator-workspace__identity"><div><h2>{mode === "create" ? `${entityLabel} Drafts` : `${entityLabel} Completion`}</h2><p>{mode === "create" ? `Review, refine, and accept only the ${entityLabel === "Story" ? "Stories" : `${entityLabel}s`} you want.` : `Review the regenerated ${entityLabel} proposal and apply selected fields.`}</p></div><span>{mode === "create" ? `${draftCount} Generated` : scenarioInFlight ? "Generating scenarios" : scenarioOnlyReview ? "Review scenarios" : hasProposal ? "Proposal ready" : "Ready to generate"}</span></div>
             <div className="ai-test-generator-view-controls">
               {showOutputFormat ? <div aria-label={`${entityLabel} output format`} className="ai-test-generator-authoring-tabs" role="radiogroup">
                 <button aria-checked={outputFormat === "structured"} className={outputFormat === "structured" ? "is-active" : ""} onClick={() => setOutputFormat("structured")} role="radio" type="button"><IconListDetails size={15} />Structured</button>
@@ -147,9 +162,13 @@ export function StoryAiStudioShell({
 
             </div>
           </div>
-          <div className={`ai-test-generator-toast${statusContent ? " has-message" : ""}`}>{statusContent}</div>
+          <div className={`ai-test-generator-toast${statusContent || deliveryScope || scenarioInFlight ? " has-message" : ""}`}>
+            {deliveryScope ? <p className="story-studio-delivery-scope">{deliveryScope}</p> : null}
+            {statusContent}
+            {scenarioInFlight ? <OptionalStoryScenarioProgress fieldsSaved={scenarioOnlyReview} /> : null}
+          </div>
           <div className="story-studio-output-workspace" aria-busy={agentStatus === "running"}>
-            {failure ? <AiFailureNotice failure={failure} /> : null}
+            {failure ? <AiFailureNotice failure={failure} canViewModelCalls={canViewModelCalls} /> : null}
             {agentStatus === "running" ? <AiGenerationProgress modelLabel={providerLabel} onCancel={onCancel} processing={processing} /> : null}
             {queue ? cloneElement(queue, { activeContent: inspector, searchQuery: draftSearch, viewMode }) : inspector}
           </div>

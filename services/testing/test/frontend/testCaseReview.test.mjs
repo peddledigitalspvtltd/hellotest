@@ -6,7 +6,7 @@ const exports = {};
 new Function('exports', ts.transpileModule(readFileSync(new URL('../../frontend/lib/testCaseReview.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
 }).outputText)(exports);
-const { ownsCaseReview, isPendingCaseReview } = exports;
+const { getReviewControlledCaseStatus, ownsCaseReview, isPendingCaseReview } = exports;
 
 test('manual and every AI source use assigned reviewer ownership; creators cannot override another reviewer', () => {
   for (const ai_generation_source of [undefined, 'interactive', 'scheduler', 'repository']) {
@@ -31,4 +31,16 @@ test('decisions exclude cases even if a legacy AI pending marker remains', () =>
   }
   assert.equal(isPendingCaseReview(null), false);
   assert.equal(ownsCaseReview(null, 'reviewer'), false);
+});
+
+test('the authoring status follows approval, requested changes and reviewer reassignment', () => {
+  const accepted = { review_status: 'accepted', reviewer_id: 'reviewer' };
+  assert.equal(getReviewControlledCaseStatus(accepted), 'ready');
+  assert.equal(getReviewControlledCaseStatus(accepted, 'replacement'), 'draft');
+  assert.equal(getReviewControlledCaseStatus(accepted, ''), null);
+  assert.equal(getReviewControlledCaseStatus({ ...accepted, review_status: 'changes_requested' }), 'draft');
+  assert.equal(getReviewControlledCaseStatus({ ...accepted, review_status: 'pending' }), 'draft');
+  assert.equal(getReviewControlledCaseStatus(null, 'reviewer'), 'draft');
+  assert.equal(getReviewControlledCaseStatus(null, '', true), 'draft');
+  assert.equal(getReviewControlledCaseStatus(null, ''), null);
 });

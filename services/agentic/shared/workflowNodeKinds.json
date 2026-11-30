@@ -30,7 +30,7 @@
       "ui": {
         "icon": "webAgent",
         "panel": "operation",
-        "paletteGroup": "AI reviews and source analysis"
+        "paletteGroup": "Connections and servers"
       },
       "defaults": {
         "label": "Browser Quality Agent",
@@ -387,7 +387,7 @@
     },
     "webAgent": {
       "kind": "webAgent",
-      "label": "Read web page over HTTP",
+      "label": "Fetch web content",
       "description": "Fetch the page from the configured endpoint with an HTTP GET request.",
       "executor": "operation",
       "executable": true,
@@ -411,7 +411,7 @@
         "paletteGroup": "AI reviews and source analysis"
       },
       "defaults": {
-        "label": "Read web page over HTTP",
+        "label": "Fetch web content",
         "kind": "webAgent",
         "summary": "Fetch page content for use in downstream steps.",
         "retryCount": "2",
@@ -419,22 +419,13 @@
         "timeoutMs": "60000",
         "onError": "stop",
         "logLevel": "standard",
-        "redactSecrets": "true",
-        "agentId": "quality-orchestrator",
-        "model": "Default workspace LLM",
-        "intent": "Produce a quality-engineering decision grounded in the connected evidence.",
-        "instructions": "Return a concise result with evidence, risks, and the recommended next action.",
-        "prompt": "Use the workflow input and connected tools to produce a structured answer.",
-        "toolPolicy": "approved-tools-only",
-        "knowledgeScope": "requirements,test-cases,test-runs,knowledge",
-        "webSourceMode": "supplied-evidence-only",
-        "externalLinksKey": "external_links"
+        "redactSecrets": "true"
       }
     },
     "apiAgent": {
       "kind": "apiAgent",
-      "label": "API Agent",
-      "description": "Design and interpret approved API requests and responses",
+      "label": "HTTP request (legacy)",
+      "description": "Send a configured HTTP request and return the response.",
       "executor": "operation",
       "executable": true,
       "specialist": false,
@@ -454,28 +445,19 @@
       "ui": {
         "icon": "apiAgent",
         "panel": "operation",
-        "paletteGroup": "AI reviews and source analysis"
+        "paletteGroup": "Connections and servers"
       },
       "defaults": {
-        "label": "API Agent step",
+        "label": "HTTP request (legacy)",
         "kind": "apiAgent",
-        "summary": "Design and interpret approved API requests and responses",
+        "summary": "Send a configured HTTP request and return the response.",
         "retryCount": "2",
         "retryDelayMs": "1000",
         "timeoutMs": "60000",
         "onError": "stop",
         "logLevel": "standard",
         "redactSecrets": "true",
-        "agentId": "quality-orchestrator",
-        "model": "Default workspace LLM",
-        "intent": "Produce a quality-engineering decision grounded in the connected evidence.",
-        "instructions": "Return a concise result with evidence, risks, and the recommended next action.",
-        "prompt": "Use the workflow input and connected tools to produce a structured answer.",
-        "toolPolicy": "approved-tools-only",
-        "knowledgeScope": "requirements,test-cases,test-runs,knowledge",
-        "apiMethod": "GET",
-        "apiResponseStyle": "json",
-        "apiValidationMode": "schema-and-status"
+        "apiMethod": "GET"
       }
     },
     "apiTool": {
@@ -559,8 +541,8 @@
     },
     "repositoryTool": {
       "kind": "repositoryTool",
-      "label": "Repository evidence",
-      "description": "Read repository or object metadata",
+      "label": "Search repository evidence",
+      "description": "Retrieve permitted repository and object evidence indexed in Knowledge Repo.",
       "executor": "operation",
       "executable": true,
       "specialist": false,
@@ -583,9 +565,9 @@
         "paletteGroup": "Project capabilities"
       },
       "defaults": {
-        "label": "Repository lookup",
+        "label": "Search repository evidence",
         "kind": "repositoryTool",
-        "summary": "Resolve code, locator, and repository metadata through configured integrations.",
+        "summary": "Search indexed repository and object evidence.",
         "retryCount": "0",
         "retryDelayMs": "1000",
         "timeoutMs": "30000",
@@ -598,8 +580,8 @@
     },
     "testOpsTool": {
       "kind": "testOpsTool",
-      "label": "Run evidence",
-      "description": "Read permitted run and execution evidence",
+      "label": "Search TestOps evidence",
+      "description": "Retrieve permitted test-run evidence indexed in Knowledge Repo.",
       "executor": "operation",
       "executable": true,
       "specialist": false,
@@ -622,9 +604,9 @@
         "paletteGroup": "Project capabilities"
       },
       "defaults": {
-        "label": "TestOps tool",
+        "label": "Search TestOps evidence",
         "kind": "testOpsTool",
-        "summary": "Use HelloTest TestOps adapters for controlled background activity.",
+        "summary": "Search indexed test-run and execution evidence.",
         "retryCount": "0",
         "retryDelayMs": "1000",
         "timeoutMs": "30000",
@@ -768,6 +750,7 @@
         "redactSecrets": "true",
         "inputMode": "allIncoming",
         "mergeMode": "waitAllAppend",
+        "mergeMissingInput": "fail",
         "outputKey": "aggregated_results"
       }
     },
@@ -929,7 +912,7 @@
     "errorHandler": {
       "kind": "errorHandler",
       "label": "Error handler",
-      "description": "Handle failed node output",
+      "description": "Capture routed failure details for downstream steps.",
       "executor": "operation",
       "executable": true,
       "specialist": false,
@@ -952,16 +935,15 @@
         "paletteGroup": "Results and recovery"
       },
       "defaults": {
-        "label": "Error recovery",
+        "label": "Error handler",
         "kind": "errorHandler",
-        "summary": "Collect failed node context and route it to a safe recovery path.",
+        "summary": "Record routed failures and pass their details to connected steps.",
         "retryCount": "0",
         "retryDelayMs": "1000",
         "timeoutMs": "30000",
         "onError": "stop",
         "logLevel": "standard",
         "redactSecrets": "true",
-        "errorRoute": "notify-and-continue",
         "outputKey": "error_recovery"
       }
     },
@@ -1005,8 +987,8 @@
     },
     "output": {
       "kind": "output",
-      "label": "Output",
-      "description": "Publish result",
+      "label": "Result",
+      "description": "Record reviewable results in this workflow run.",
       "executor": "output",
       "executable": true,
       "specialist": false,
@@ -1029,9 +1011,9 @@
         "paletteGroup": "Results and recovery"
       },
       "defaults": {
-        "label": "Output step",
+        "label": "Result",
         "kind": "output",
-        "summary": "Publish result",
+        "summary": "Record reviewable results in this workflow run.",
         "retryCount": "0",
         "retryDelayMs": "1000",
         "timeoutMs": "30000",

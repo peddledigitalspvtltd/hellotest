@@ -38,6 +38,20 @@ test('malformed JSON output can recover but authorization and cancellation are n
  }
 });
 
+test('a truncated provider turn preserves earlier validated sections and narrows the next proposal to unfinished work',async()=>{
+ const requests=[];
+ const result=await completeAutomationBuild({steps,validate,generate:async request=>{
+  requests.push(request);
+  if(request.attempt===1)return {steps:[candidate('one')]};
+  if(request.attempt===2)throw Object.assign(new Error('Output limit'),{code:'AI_OUTPUT_TRUNCATED'});
+  return {steps:[candidate('two')]};
+ }});
+ assert.equal(result.completion_attempts,3);
+ assert.deepEqual(requests[2].feedback.completed_step_ids,['one']);
+ assert.deepEqual(requests[2].feedback.required_sections.map(step=>step.step_id),['two']);
+ assert.equal(requests[2].feedback.validation_errors[0].code,'AI_OUTPUT_TRUNCATED');
+});
+
 test('linked manual steps and expected results are accounted for, including coverage-only bounded retries',async()=>{
  const manual=[{id:'m-one',test_case_id:'manual',step_order:1,step_type:'web',action:'Open page',expected_result:'Page loaded'},{id:'m-new',test_case_id:'manual',step_order:2,step_type:'web',action:'Confirm new behavior',expected_result:'New behavior is visible'}];
  const requests=[],events=[];

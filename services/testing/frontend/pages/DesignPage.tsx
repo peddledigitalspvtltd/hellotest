@@ -1,6 +1,7 @@
 import "../components/ScopedRunCreation.css";
 import type { TestDataOptions } from "@hellotest/platform/frontend/src/types";
 import { RunDataSetup } from "../components/RunDataSetup";
+import { getReviewControlledCaseStatus } from "../lib/testCaseReview";
 import { DragEvent, FormEvent, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
@@ -70,7 +71,8 @@ import {
 import { type AssigneeOption, buildAssigneeOptions } from "@hellotest/platform/frontend/src/platform/lib/userDisplay";
 import { findByRoutableId, getRoutableId } from "@hellotest/platform/frontend/src/shared/lib/urlSelection";
 import { formatReferenceList } from "@hellotest/platform/frontend/src/shared/lib/externalReferences";
-import { selectLatestExecutionResultInstances } from "../lib/executionResultMetrics";
+import { aggregateSuiteOutcome, selectLatestExecutionResultInstances } from "../lib/executionResultMetrics";
+import { EXECUTION_CASE_FINAL_STATUSES } from "../lib/executionCaseLifecycle";
 import { buildHistoryStatusBreakdown } from "@hellotest/platform/frontend/src/shared/lib/tileProgressBreakdown";
 import { readDefaultCatalogViewMode } from "@hellotest/platform/frontend/src/shared/lib/viewPreferences";
 import type { AppType, ExecutionResult, Project, ProjectMember, Requirement, RequirementIteration, RequirementRelease, TestCase, TestCaseModule, TestStep, TestSuite } from "@hellotest/platform/frontend/src/types";
@@ -143,25 +145,6 @@ const areSuiteParameterValuesEqual = (
   left?: Record<string, unknown> | null,
   right?: Record<string, unknown> | null
 ) => serializeSuiteParameterValues(left) === serializeSuiteParameterValues(right);
-
-const aggregateExecutionResultStatus = (
-  current: ExecutionResult["status"] | undefined,
-  next: ExecutionResult["status"]
-): ExecutionResult["status"] => {
-  if (current === "failed" || next === "failed") {
-    return "failed";
-  }
-
-  if (current === "blocked" || next === "blocked") {
-    return "blocked";
-  }
-
-  if (current === "running" || next === "running") {
-    return "running";
-  }
-
-  return "passed";
-};
 
 type SuiteExecutionHistoryItem = {
   execution_id: string;
@@ -476,6 +459,11 @@ export function DesignPage() {
     queryKey: ["design-case-results", appTypeId],
     queryFn: ({ signal }) => api.executionResults.list({ project_id: projectId, app_type_id: appTypeId, run_limit: 10, limit: 100, projection: "summary" }, { signal }),
     enabled: (can("result.view")) && Boolean(appTypeId)
+  }), can("result.view"));
+  const selectedSuiteHistoryQuery = optionalQueryView(useQuery({
+    queryKey: ["execution-results", "suite-history", projectId, appTypeId, selectedSuiteId],
+    queryFn: ({ signal }) => api.executionResults.list({ project_id: projectId, app_type_id: appTypeId, suite_id: selectedSuiteId, run_limit: 10, limit: 5000, projection: "summary" }, { signal }),
+    enabled: can("result.view") && Boolean(projectId && appTypeId && selectedSuiteId)
   }), can("result.view"));
   const selectedCaseHistoryQuery = optionalQueryView(useQuery({
     queryKey: ["execution-results", "suite-case-detail", projectId, appTypeId, selectedTestCaseId],
@@ -828,7 +816,6 @@ export function DesignPage() {
 
   const openSuiteWorkspace = (suiteId: string) => {
     const targetSuite = suites.find((suite) => suite.id === suiteId) || null;
-
     syncSuiteSearchParams(getRoutableId(targetSuite) || suiteId);
     setSelectedSuiteId(suiteId);
   };
@@ -914,10 +901,10 @@ export function DesignPage() {
   );
   const historyByCaseId = useMemo(() => {
     const map: Record<string, ExecutionResult[]> = {};
-
+    const visibleRows = [...new Map([...executionResults, ...(selectedSuiteHistoryQuery.data || [])].map(row => [row.id, row])).values()];
     const rows = selectedCaseHistoryQuery.data
-      ? [...executionResults.filter(result => result.test_case_id !== selectedTestCaseId), ...selectedCaseHistoryQuery.data]
-      : executionResults;
+      ? [...visibleRows.filter(result => result.test_case_id !== selectedTestCaseId), ...selectedCaseHistoryQuery.data]
+      : visibleRows;
     selectLatestExecutionResultInstances(rows).forEach((result) => {
       map[result.test_case_id] = map[result.test_case_id] || [];
       map[result.test_case_id].push(result);
@@ -928,22 +915,28 @@ export function DesignPage() {
     });
 
     return map;
-  }, [executionResults, selectedCaseHistoryQuery.data, selectedTestCaseId]);
+  }, [executionResults, selectedSuiteHistoryQuery.data, selectedCaseHistoryQuery.data, selectedTestCaseId]);
   const historyBySuiteId = useMemo(() => {
     const map: Record<string, Record<string, SuiteExecutionHistoryItem>> = {};
+    const rows = selectedSuiteHistoryQuery.data
+      ? [...executionResults.filter(result => result.suite_id !== selectedSuiteId), ...selectedSuiteHistoryQuery.data]
+      : executionResults;
+    const executionStatuses = new Map(selectedSuiteHistoryQuery.data?.map(row => [row.execution_id, row.execution_status]));
 
-    selectLatestExecutionResultInstances(executionResults).forEach((result) => {
+    selectLatestExecutionResultInstances(rows).forEach((result) => {
       if (!result.suite_id) {
         return;
       }
 
       map[result.suite_id] = map[result.suite_id] || {};
       const current = map[result.suite_id][result.execution_id];
+      const executionStatus = executionStatuses.get(result.execution_id);
+      const runIsActive = executionStatus && ["queued", "running", "retrying"].includes(executionStatus);
 
       map[result.suite_id][result.execution_id] = {
         execution_id: result.execution_id,
-        status: aggregateExecutionResultStatus(current?.status, result.status),
-        isFinalized: (current?.isFinalized ?? true) && result.status !== "running",
+        status: runIsActive ? executionStatus === "queued" ? "pending" : "running" : aggregateSuiteOutcome(current?.status, result.status),
+        isFinalized: (current?.isFinalized ?? true) && !runIsActive && EXECUTION_CASE_FINAL_STATUSES.some(status => status === result.status),
         created_at:
           String(result.created_at || "") > String(current?.created_at || "")
             ? result.created_at
@@ -957,7 +950,7 @@ export function DesignPage() {
         Object.values(resultsByExecution).sort((left, right) => String(right.created_at || "").localeCompare(String(left.created_at || "")))
       ])
     ) as Record<string, SuiteExecutionHistoryItem[]>;
-  }, [executionResults]);
+  }, [executionResults, selectedSuiteHistoryQuery.data, selectedSuiteId]);
   const stepCountByCaseId = useMemo(() => {
     return Object.fromEntries(appTypeCases.map((testCase) => [testCase.id, Number(testCase.step_count || 0)]));
   }, [appTypeCases]);
@@ -994,14 +987,8 @@ export function DesignPage() {
             return left.title.localeCompare(right.title);
           })
       : appTypeCases;
-
     const normalizedSearch = searchTerm.trim().toLowerCase();
-
     return sourceCases.filter((testCase) => {
-      if (selectedSuiteId && !(testCase.suite_ids || []).includes(selectedSuiteId)) {
-        return false;
-      }
-
       const requirementTitle =
         (testCase.requirement_ids || [testCase.requirement_id]).map((id) => (id ? requirementTitleById[id] || "" : "")).find(Boolean) || "";
       const history = historyByCaseId[testCase.id] || [];
@@ -1168,6 +1155,7 @@ export function DesignPage() {
   }, [suites]);
 
   useEffect(() => {
+    setSearchTerm("");
     setSelectedTestCaseId("");
     setIsCreatingCase(false);
     setIsTestCaseEditorModalOpen(false);
@@ -1501,6 +1489,7 @@ export function DesignPage() {
         setDraftSteps([]);
         showSuccess("Test case created.");
       } else {
+        const status = getReviewControlledCaseStatus(selectedTestCase) || caseDraft.status;
         await updateTestCaseMutation.mutateAsync({
           id: selectedTestCase.id,
           input: {
@@ -1512,7 +1501,7 @@ export function DesignPage() {
             description: caseDraft.description,
             automated: caseDraft.automated,
             priority: Number(caseDraft.priority || 3),
-            status: caseDraft.status,
+            status,
             ...(can("requirement.view") ? { requirement_id: caseDraft.requirement_id || undefined } : {})
           }
         });
@@ -1530,7 +1519,7 @@ export function DesignPage() {
                   description: caseDraft.description || null,
                   automated: caseDraft.automated,
                   priority: Number(caseDraft.priority || 3),
-                  status: caseDraft.status,
+                  status,
                   requirement_id: can("requirement.view") ? caseDraft.requirement_id || null : testCase.requirement_id
                 }
               : testCase
@@ -2621,7 +2610,9 @@ function SuiteSidebar({
                     : coverageScore < 70
                       ? "Signal: Story coverage is thin. Link more mapped cases to stories to improve traceability."
                       : !finalizedHistory.length
-                        ? "Signal: Run this suite to establish a stability baseline before using it as release evidence."
+                        ? runCount
+                          ? "Signal: Suite runs are recorded. Stability becomes available when a run finalizes."
+                          : "Signal: Run this suite to establish a stability baseline before using it as release evidence."
                       : automationScore >= 70
                         ? "Signal: Strong suite candidate for scheduled regression because most mapped cases are automated."
                         : "Signal: Traceability is healthy. Automate the highest-repeat cases next to reduce manual run effort.";
@@ -2688,7 +2679,7 @@ function SuiteSidebar({
                         />
                         <TileCardProgress
                           breakdown={buildHistoryStatusBreakdown(finalizedHistory)}
-                          displayValue={finalizedHistory.length ? `${stabilityScore}%` : "No runs"}
+                          displayValue={finalizedHistory.length ? `${stabilityScore}%` : runCount ? "No finalized runs" : "No runs"}
                           label="Suite stability"
                           title={finalizedHistory.length ? `${stabilityScore}% of the last ${finalizedHistory.length} finalized suite runs passed` : "No finalized suite stability data"}
                           tone={!finalizedHistory.length ? "neutral" : stabilityScore >= 80 ? "success" : stabilityScore >= 60 ? "warning" : "danger"}
@@ -2986,12 +2977,14 @@ function TestCaseList({
     },
     {
       key: "status",
-      label: "Status",
-      render: (testCase) => {
-        const history = historyByCaseId[testCase.id] || [];
-        const latest = history[0];
-        return formatTileCardLabel(latest?.status || testCase.status || defaultCaseStatus, "Active");
-      }
+      label: "Authoring status",
+      render: (testCase) => formatTileCardLabel(testCase.status || defaultCaseStatus, "Active")
+    },
+    {
+      key: "latestOutcome",
+      label: "Last run outcome",
+      render: (testCase) => (historyByCaseId[testCase.id] || [])[0]
+        ? <StatusBadge value={historyByCaseId[testCase.id][0].status} /> : "—"
     },
     {
       key: "module",
@@ -3268,7 +3261,7 @@ function TestCaseList({
                 const latest = history[0];
                 const requirement = requirements.find((item) => (testCase.requirement_ids || [testCase.requirement_id]).includes(item.id));
                 const stepCount = stepCountByCaseId[testCase.id] || 0;
-                const caseStatusValue = latest?.status || testCase.status || defaultCaseStatus;
+                const caseStatusValue = testCase.status || defaultCaseStatus;
                 const caseStatusLabel = formatTileCardLabel(caseStatusValue, "Active");
                 const suiteCount = (testCase.suite_ids || []).length || 0;
                 const failedRunCount = history.filter((result) => ["failed", "blocked"].includes(String(result.status || "").toLowerCase())).length;
@@ -3345,6 +3338,7 @@ function TestCaseList({
 	                        </div>
 	                      </div>
 	                      <div className="suite-case-module-label"><ModuleIcon /><span>{moduleLabel}</span></div>
+	                      {latest ? <span>Last run <StatusBadge value={latest.status} /></span> : null}
 	                      <div className="test-case-requirement-block">
 	                        <span className="test-case-requirement-label">
 	                          <TileCardLinkIcon />
@@ -3520,6 +3514,7 @@ function SuiteCaseEditorModal({
     ? "Review the latest preserved run evidence for this reusable case."
     : "No run history has been recorded yet for this case.";
   const groupedStepCount = displaySteps.filter((step) => Boolean(step.group_id)).length;
+  const reviewControlledStatus = getReviewControlledCaseStatus(isCreatingCase ? null : selectedTestCase);
   const sharedGroupCount = new Set(
     displaySteps
       .filter((step) => step.group_kind === "reusable" && step.group_id)
@@ -3567,7 +3562,7 @@ function SuiteCaseEditorModal({
 
           <div className="editor-accordion">
             <EditorAccordionSection
-              countLabel={isCreatingCase ? "Draft" : caseDraft.status || defaultCaseStatus}
+              countLabel={isCreatingCase ? "Draft" : reviewControlledStatus || caseDraft.status || defaultCaseStatus}
               isExpanded={expandedSections.case}
               onToggle={() => onToggleSection("case")}
               summary={caseSectionSummary}
@@ -3595,8 +3590,8 @@ function SuiteCaseEditorModal({
                       ))}
                     </select>
                   </FormField>
-                  <FormField className="form-field--compact-enum" label="Status">
-                    <select value={caseDraft.status} onChange={(event) => onCaseDraftChange({ ...caseDraft, status: event.target.value })}>
+                  <FormField className="form-field--compact-enum" label="Status" hint={reviewControlledStatus ? "The review decision controls this status." : undefined} hintVisible>
+                    <select disabled={Boolean(reviewControlledStatus)} value={reviewControlledStatus || caseDraft.status} onChange={(event) => onCaseDraftChange({ ...caseDraft, status: event.target.value })}>
                       {testCaseStatusOptions.map((option) => (
                         <option key={option.value} value={option.value}>{option.label}</option>
                       ))}

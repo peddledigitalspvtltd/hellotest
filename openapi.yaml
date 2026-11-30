@@ -1457,6 +1457,11 @@ paths:
     post:
       tags: [Test Cases]
       summary: Create test case
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Optional client request identity for an application-scoped save. Resubmit the same body and key after a lost response to recover the original Case.
+          schema: { type: string, minLength: 8, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }
       requestBody:
         required: true
         content:
@@ -1465,11 +1470,37 @@ paths:
               $ref: "#/components/schemas/CreateTestCaseRequest"
       responses:
         "200":
-          description: Test case created
+          description: Test case created or recovered from the original request.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/IdResponse"
+        "409":
+          $ref: "#/components/responses/ErrorResponse"
+  /test-cases/create-receipts/{requestId}:
+    get:
+      tags: [Test Cases]
+      summary: Check the caller's Case save receipt in the selected application
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, minLength: 8, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' } }
+        - { name: app_type_id, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Committed Case receipt, or null if the save has not committed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipt]
+                properties:
+                  receipt:
+                    type: object
+                    nullable: true
+                    properties:
+                      id: { type: string }
+                      display_id: { type: string }
+                      idempotent_replay: { type: boolean }
+        "403": { $ref: "#/components/responses/ErrorResponse" }
   /test-cases/resolve-requirements:
     post:
       tags: [Test Cases]
@@ -1593,11 +1624,17 @@ paths:
               $ref: "#/components/schemas/UpdateTestStepRequest"
       responses:
         "200":
-          description: Update result
+          description: Persisted step with permission-filtered source and the committed Case readiness, when automated.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/UpdatedResponse"
+                type: object
+                required: [updated, saved_step]
+                properties:
+                  updated: { type: boolean }
+                  saved_step: { $ref: "#/components/schemas/TestStep" }
+                  automation_status: { type: string, enum: [ready, incomplete] }
+                  case_revision: { type: integer, minimum: 1 }
     delete:
       tags: [Test Steps]
       summary: Delete test step
@@ -1733,6 +1770,36 @@ paths:
               schema:
                 $ref: "#/components/schemas/DeletedResponse"
 
+  /executions/plan-revisions:
+    post:
+      tags: [Executions]
+      summary: Capture persisted Case and step identities before reviewing automation execution
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project_id, app_type_id, test_case_ids, execution_mode]
+              properties:
+                project_id: { type: string }
+                app_type_id: { type: string }
+                test_case_ids: { type: array, minItems: 1, maxItems: 50, items: { type: string } }
+                execution_mode: { type: string, enum: [local, remote] }
+      responses:
+        "200":
+          description: Persisted identities for the selected Cases.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [case_revisions]
+                properties:
+                  case_revisions:
+                    type: array
+                    items: { $ref: "#/components/schemas/ExecutionCaseRevision" }
+        "403": { $ref: "#/components/responses/ErrorResponse" }
+        "409": { $ref: "#/components/responses/ErrorResponse" }
   /executions/parameter-plan:
     post:
       summary: Collect scoped input columns for all selected cases and descendant suites
@@ -3049,6 +3116,34 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CreateRequirementReleaseResponse" }
+  /requirement-releases/scope-preview:
+    post:
+      tags: [Releases]
+      summary: Count the deduplicated Story and Sprint scope for a Release
+      description: Requires requirement_iteration.view and requirement.view in the selected project.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project_id]
+              properties:
+                project_id: { type: string }
+                sprint_ids: { type: array, items: { type: string }, maxItems: 1000 }
+                requirement_ids: { type: array, items: { type: string }, maxItems: 5000 }
+      responses:
+        "200":
+          description: Scope counts for the explicitly selected and inherited records.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [story_count, sprint_count]
+                properties:
+                  story_count: { type: integer, minimum: 0 }
+                  sprint_count: { type: integer, minimum: 0 }
+        "403": { $ref: "#/components/responses/ErrorResponse" }
   /requirement-releases/readiness:
     get:
       tags: [Releases]
@@ -3466,6 +3561,11 @@ paths:
     post:
       tags: [Requirements]
       summary: Create and persist a bounded Story generation job
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: An optional client-generated job identity. Use it to check the original submission after a lost response.
+          schema: { type: string, minLength: 8, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }
       requestBody:
         required: true
         content:
@@ -6308,6 +6408,50 @@ paths:
       summary: Read defects linked to a test case
       responses:
         "200": { description: Successful response }
+  /test-cases/ai-preview-jobs:
+    post:
+      tags: [Test Cases]
+      summary: Queue a durable AI Case proposal for author review
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Reuse the same request ID and body to recover an unacknowledged submission.
+          schema: { type: string, minLength: 8, maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [app_type_id, kind]
+              properties:
+                app_type_id: { type: string }
+                kind: { type: string, enum: [design, authoring] }
+                requirement_ids: { type: array, items: { type: string }, maxItems: 10 }
+                requirement_id: { type: string }
+                integration_id: { type: string }
+                max_cases: { type: integer, minimum: 1, maximum: 10 }
+                additional_context: { type: string, maxLength: 18000 }
+                authoring_mode: { type: string, enum: [structured, gherkin] }
+                external_links: { type: array, items: { type: string }, maxItems: 10 }
+                images: { type: array, items: { type: object }, maxItems: 6 }
+                test_case: { type: object }
+      responses:
+        "202": { description: Private job receipt and latest reported processing stage. Retry-After indicates polling cadence. }
+        "409":
+          $ref: "#/components/responses/ErrorResponse"
+  /test-cases/ai-preview-jobs/{requestId}:
+    get:
+      tags: [Test Cases]
+      summary: Recover or poll a Case proposal using the caller's original request ID
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string } }
+        - { name: app_type_id, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Latest operation status, proposal, or typed authoring failure. A completed proposal awaits explicit acceptance. }
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
   /test-cases/ai-generation-jobs:
     get:
       tags: [Test Cases]
@@ -7064,6 +7208,26 @@ paths:
       summary: Execute recorder session finish
       responses:
         "200": { description: Successful response }
+  /test-cases/{id}/automation/recorder-session/{reservationId}/start-rejected:
+    post:
+      tags: [Test Cases]
+      summary: Release the caller's paired recording reservation after a definite local start rejection
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: reservationId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [paired_recording_id]
+              properties:
+                paired_recording_id: { type: string, maxLength: 100 }
+      responses:
+        "200": { description: The matching reservation was released. A repeat returns the same outcome. }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "409": { $ref: "#/components/responses/ErrorResponse" }
   /test-cases/{id}/review:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -13804,6 +13968,7 @@ components:
       properties:
         ai_generation_source: { type: string, enum: [interactive], description: Marks a new AI-authored draft. The server defaults its reviewer to the acting user and starts pending review. }
         app_type_id: { type: string }
+        module_id: { type: string, description: Optional explicit Module in the same application. Saved with the Case and requires testcase.update. }
         source_issue_id: { type: string, description: Source Defect for an explicit conversion. Must be visible and belong to the Test Case project. }
         suite_id: { type: string }
         suite_ids: { type: array, items: { type: string } }
@@ -14495,6 +14660,14 @@ components:
         defect_count: { type: integer, minimum: 0 }
         story_count: { type: integer, minimum: 0 }
         failed_story_count: { type: integer, minimum: 0 }
+    ExecutionCaseRevision:
+      type: object
+      required: [test_case_id, revision, content_hash]
+      properties:
+        test_case_id: { type: string }
+        title: { type: string }
+        revision: { type: integer, minimum: 1 }
+        content_hash: { type: string, pattern: '^[a-f0-9]{64}$' }
     CreateExecutionRequest:
       type: object
       required: [project_id, created_by]
@@ -14510,6 +14683,11 @@ components:
           type: array
           items:
             type: string
+        suite_context_id: { type: string, description: Optional Suite data context for explicitly selected member Cases. Includes only the selected Cases. }
+        expected_case_revisions:
+          type: array
+          maxItems: 50
+          items: { $ref: "#/components/schemas/ExecutionCaseRevision" }
         test_environment_id: { type: string }
         test_configuration_id: { type: string }
         test_data_set_id: { type: string }

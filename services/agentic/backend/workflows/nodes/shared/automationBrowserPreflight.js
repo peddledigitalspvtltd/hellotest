@@ -7,18 +7,27 @@ module.exports = async ({workflow,node,user,payload,hasInput,warnOnce}) => {
   const run = {project_id:workflow.project_id,app_type_id:workflow.app_type_id,input_payload:payload};
   const access = artifactTasks.access;
   const manual = inputs.manualCaseSource(node.data);
-  await access(user,run.project_id,['automation.ai','automation.build','automation.code.view']);
-  const source = manual && (hasInput || node.data.automationManualCaseId)
+  const loadManualSource = manual && (hasInput || node.data.automationManualCaseId);
+  if (!loadManualSource) {
+    await access(user,run.project_id,['automation.ai','automation.build','automation.code.view']);
+  }
+  const source = loadManualSource
     ? await require('../../manualAutomationTask').loadSource({run,node,user,access,automationSteps:artifactTasks.automationSteps}) : null;
   const resolved = await inputs.resolveNodeInputs({run,node,user,access,startUrlFallback:source?.source.automation_start_url});
   if ((source?.verificationMode || resolved.verificationMode) !== 'generate_only') {
     await access(user, run.project_id, ['automation.run.local', 'run.create']);
   }
   if (source) {
-    const {supplied,availableNames}=await require('../../manualAutomationTask').prepareInputs({run,node,user,access,draft:source.draft,resolved});
-    const gap=artifactTasks.draftParameterInputGap(supplied.inputDraft,supplied.draft.steps,source.source.id,0,availableNames);
+    if (source.draft.execution_hooks?.length && resolved.browserMode === 'perform_steps') {
+      warnOnce('Linked Before/After cases require a full Test Run. The authoring browser will only inspect the application.');
+    }
+    const {preparedData,supplied,availableNames}=await require('../../manualAutomationTask').prepareInputs({run,node,user,access,draft:source.draft,resolved});
+    const gap=artifactTasks.dataPreparationGap(preparedData,source.draft,source.source.id,0)
+      || artifactTasks.draftParameterInputGap(supplied.inputDraft,supplied.draft.steps,source.source.id,0,availableNames);
     if (gap) throw Object.assign(new Error(gap.message),{statusCode:422,code:gap.code,effect_dispatched:false,
-      publicMessage:`Configure the required Test Case parameters ${gap.required_parameters.join(', ')} before building automation.`});
+      publicMessage:gap.required_parameters.length
+        ? `${gap.blocked_steps[0]?.reason || gap.message} Required Test Case parameters ${gap.required_parameters.join(', ')}.`
+        : gap.blocked_steps[0]?.reason || gap.message});
   }
   if (resolved.browserMode === 'offline' || manual && !source) return;
   if (source && !source.nativeSteps.some(step => step.step_type === 'web')) return;

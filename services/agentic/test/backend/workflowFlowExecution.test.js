@@ -204,6 +204,27 @@ test('unknown operation outcomes stop before an Error handler or downstream acti
   assert.doesNotMatch(JSON.stringify(saved),/PRIVATE_REMOTE_BODY/);
 });
 
+test('an unacknowledged database commit prevents retry and any downstream error route', async t => {
+  setup(t);
+  const adapter = require('../../backend/workflows/nodeRegistry').get('apiTool').implementation;
+  let calls = 0;
+  t.mock.method(adapter, 'execute', async () => {
+    calls++;
+    throw Object.assign(new Error('Lost database acknowledgement.'), { statusCode: 503, transactionOutcomeUnknown: true });
+  });
+  const definition = graph([
+    node('request', 'trigger'), node('lookup', 'apiTool', { apiUrl: 'https://example.test', retryCount: 2, onError: 'errorOutput' }),
+    node('handler', 'errorHandler'), node('finish', 'output')
+  ], [wire('request', 'lookup'), wire('lookup', 'handler'), wire('handler', 'finish')]);
+  const saved = await execute(definition, {});
+  assert.equal(saved.status, 'failed');
+  assert.equal(calls, 1);
+  assert.equal(result(saved, 'handler').attempts, 0);
+  assert.equal(result(saved, 'finish').attempts, 0);
+  assert.equal(result(saved, 'lookup').error_details.reconciliation_required, true);
+  assert.equal(saved.output_payload.error_details.retryable, false);
+});
+
 test('known nested input exceeding the shared batch budget stops before any body work', async t => {
   setup(t);
   const definition = graph([node('request', 'trigger'),
@@ -251,6 +272,108 @@ test('Switch sends exact route subsets to branches and fan-in preserves input-po
   const one = await execute(switchGraph(), { items: [items[0]] });
   assert.equal(one.status, 'completed'); assert.equal(result(one, 'other').status, 'skipped');
   assert.deepEqual(result(one, 'finish').output.data, [{ branch: 'passed', values: [items[0]] }]);
+});
+
+test('Merge preserves exact same-parent input ports and distinguishes an empty result from an inactive route', async t => {
+  setup(t);
+  const definition = graph([
+    node('request', 'trigger'),
+    node('switch', 'dataOperation', { dataOperation: 'switch', dataSourceKey: 'input.items' }),
+    node('filter', 'dataOperation', { dataOperation: 'filter', dataSourceKey: 'input.filtered' }),
+    node('merge', 'aggregator', { mergeMissingInput: 'fail' }), node('finish', 'output')
+  ], [
+    wire('request', 'switch'), wire('request', 'filter'),
+    wire('switch', 'merge', 'fallback', 'input-2'), wire('switch', 'merge', 'passed', 'input-1'),
+    wire('filter', 'merge'), wire('merge', 'finish')
+  ]);
+  const passed = { id: 'a', status: 'passed' }, failed = { id: 'b', status: 'failed' };
+  const both = await execute(definition, { items: [failed, passed], filtered: [failed] });
+  assert.deepEqual(result(both, 'merge').output.data, [passed, failed]);
+  const one = await execute(definition, { items: [passed], filtered: [failed] });
+  const merge = result(one, 'merge');
+  assert.equal(one.status, 'completed');
+  assert.deepEqual(merge.output.data, [passed]);
+  assert.deepEqual(merge.output.sources.map(source => [source.input_index, source.source_handle, source.input_state, source.item_count]), [
+    [1, 'passed', 'available', 1], [2, 'fallback', 'inactive', 0], [3, null, 'empty', 0]
+  ]);
+  assert.deepEqual(merge.input.merge_inputs, merge.output.sources);
+});
+
+test('Choose input uses the selected condition port and strict Merge reports an inactive chosen input', async t => {
+  setup(t);
+  const definition = graph([
+    node('request', 'trigger'), node('condition', 'condition', { conditionPath: 'input.ready', conditionOperator: 'isTrue' }),
+    node('merge', 'aggregator', { mergeMode: 'chooseInput', mergeChooseInput: 2, mergeMissingInput: 'fail' }),
+    node('finish', 'output')
+  ], [wire('request', 'condition'), wire('condition', 'merge', 'true', 'input-1'), wire('condition', 'merge', 'false', 'input-2'), wire('merge', 'finish')]);
+  const selected = await execute(definition, { ready: false });
+  assert.deepEqual(result(selected, 'finish').output.data, [{ ready: false }]);
+  const inactive = await execute(definition, { ready: true });
+  assert.equal(inactive.status, 'failed');
+  assert.match(result(inactive, 'merge').error, /Merge input 2 was not selected/);
+  assert.deepEqual(result(inactive, 'merge').input.merge_inputs.map(source => source.input_state), ['available', 'inactive']);
+
+  const sparse = { ...definition, edges: definition.edges.filter(edge => edge.targetHandle !== 'input-1') };
+  const withOnlyInputTwo = await execute(sparse, { ready: false });
+  assert.equal(result(withOnlyInputTwo, 'merge').output.selected_input, 2);
+  assert.deepEqual(result(withOnlyInputTwo, 'finish').output.data, [{ ready: false }]);
+  const duplicatePort = { ...definition, edges: definition.edges.map(edge => edge.targetHandle === 'input-1' ? { ...edge, targetHandle: 'input-2' } : edge) };
+  assert.ok(runtime.readiness(duplicatePort).blockers.some(blocker => /single branch/.test(blocker.message)));
+});
+
+test('Merge reports failed and blocked inputs and preserves the saved partial behavior when permitted', async t => {
+  setup(t);
+  const definition = graph([
+    node('request', 'trigger'), node('stop', 'stop', { stopMessage: 'This branch failed its review.', onError: 'errorOutput' }), node('handler', 'errorHandler'),
+    node('blocked', 'transform', { transformMapping: '{}' }), node('merge', 'aggregator', { mergeMissingInput: 'fail' }),
+    node('finish', 'output'), node('receipt', 'output')
+  ], [
+    wire('request', 'stop'), wire('stop', 'handler'), wire('handler', 'receipt'), wire('stop', 'blocked'),
+    wire('stop', 'merge', undefined, 'input-1'), wire('blocked', 'merge', undefined, 'input-2'),
+    wire('request', 'merge'), wire('merge', 'finish')
+  ]);
+  const strict = await execute(definition, { release: 'a' });
+  assert.equal(strict.status, 'failed');
+  assert.equal(result(strict, 'blocked').skip_code, 'upstream_failed');
+  assert.match(result(strict, 'merge').error, /Input 1 \(failed\), Input 2 \(blocked\)/);
+  assert.deepEqual(result(strict, 'merge').input.merge_inputs.map(source => source.input_state), ['failed', 'blocked', 'available']);
+  const onlyFailures = { ...definition, edges: definition.edges.filter(edge => edge.id !== wire('request', 'merge').id) };
+  assert.equal(result(await execute(onlyFailures, {}), 'merge').status, 'failed');
+
+  const merge = definition.nodes.find(item => item.id === 'merge');
+  merge.data.mergeMissingInput = 'allowPartial';
+  const partial = await execute(definition, { release: 'a' });
+  assert.equal(partial.status, 'needs_review');
+  assert.deepEqual(result(partial, 'finish').output.data, [{ release: 'a' }]);
+  assert.equal(result(partial, 'handler').output.recovery_status, 'failure_routed');
+  assert.match(partial.output_payload.summary, /continued after a routed failure/);
+
+  delete merge.data.mergeMissingInput;
+  const legacy = await execute(definition, { release: 'a' });
+  assert.equal(legacy.status, 'needs_review');
+  assert.deepEqual(result(legacy, 'finish').output.data, result(partial, 'finish').output.data);
+});
+
+test('named Result projects selected fields per row and preserves explicit null and falsy values', async t => {
+  setup(t);
+  const definition = graph([
+    node('request', 'trigger'), node('extract', 'dataOperation', { dataOperation: 'limit', dataSourceKey: 'input.items' }),
+    node('finish', 'output', { resultTitle: '  Release checks  ', resultFields: 'customer.email, ready\ncount, note, missing' })
+  ], [wire('request', 'extract'), wire('extract', 'finish')]);
+  const items = [{ customer: { email: 'fixture@example.test' }, ready: false, count: 0, note: null, private: 'excluded' }];
+  const saved = await execute(definition, { items });
+  const { output } = result(saved, 'finish');
+  assert.equal(output.title, 'Release checks');
+  assert.deepEqual(output.data, [{ 'customer.email': 'fixture@example.test', ready: false, count: 0, note: null }]);
+  assert.deepEqual(saved.output_payload.results, [{ node_id: 'finish', output }]);
+  assert.equal(output.requires_human_review, true);
+  assert.deepEqual(output.sources.map(source => source.node_id), ['extract']);
+  const terminal = definition.nodes.at(-1);
+  terminal.data.resultFields = 'constructor.prototype';
+  assert.ok(runtime.readiness(definition).blockers.some(blocker => blocker.node_id === terminal.id && /field paths/.test(blocker.message)));
+  delete terminal.data.resultFields;
+  delete terminal.data.resultTitle;
+  assert.deepEqual(result(await execute(definition, { items }), 'finish').output.data, items);
 });
 
 test('empty Filter output skips connected work rather than passing a fabricated item to it', async t => {

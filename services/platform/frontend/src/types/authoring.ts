@@ -2,6 +2,8 @@ import type { AiProcessingSnapshot, AiDesignedTestCaseCandidate, AiAuthoredTestC
 
 export type AiDesignPreviewResponse = {
   processing?: AiProcessingSnapshot;
+  context_reduced?: boolean;
+  context_reduction_reason?: string | null;
   generated: number;
   cases: AiDesignedTestCaseCandidate[];
   integration: {
@@ -22,6 +24,8 @@ export type AiDesignPreviewResponse = {
 
 export type AiCaseAuthoringPreviewResponse = {
   processing?: AiProcessingSnapshot;
+  context_reduced?: boolean;
+  context_reduction_reason?: string | null;
   integration: {
     id: string;
     name: string;

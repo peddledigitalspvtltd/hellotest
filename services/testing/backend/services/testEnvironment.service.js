@@ -8,39 +8,49 @@ const hydrateEnvironment = (row) => ({
   variables: sanitizeVariablesForRead(row.variables)
 });
 
+const environmentName = value => {
+  const name = typeof value === "string" ? value.trim() : "";
+  if (!name) throw Object.assign(new Error("Test Environment name is required."), { statusCode: 400 });
+  return name;
+};
+
+async function assertUniqueEnvironmentName(projectId, name, id = null) {
+  // Serialize creates and renames without forcing destructive cleanup of legacy duplicates.
+  await db.query("SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))", ["hellotest.test-environment-name", projectId]);
+  const collision = await db.prepare(`SELECT id FROM test_environments
+    WHERE project_id = ? AND LOWER(BTRIM(name)) = LOWER(?) AND id IS DISTINCT FROM ? LIMIT 1`).get(projectId, name, id);
+  if (collision) throw Object.assign(new Error("A Test Environment with this name already exists in this project."), {
+    code: "TEST_ENVIRONMENT_NAME_EXISTS", statusCode: 409
+  });
+}
+
 exports.createTestEnvironment = async ({ project_id, app_type_id, name, description, base_url, browser, notes, variables }) => {
-  if (!project_id || !name) {
+  if (!project_id) {
     throw new Error("Missing required fields");
   }
 
+  const normalizedName = environmentName(name);
   await validateProjectAppTypeScope(project_id, app_type_id);
 
   const id = uuid();
 
-  await db.prepare(`
-    INSERT INTO test_environments (
+  await db.transaction(async () => {
+    await assertUniqueEnvironmentName(project_id, normalizedName);
+    await db.prepare(`
+      INSERT INTO test_environments (id, project_id, app_type_id, name, description, base_url, browser, notes, variables)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
       id,
       project_id,
-      app_type_id,
-      name,
-      description,
-      base_url,
-      browser,
-      notes,
-      variables
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    project_id,
-    app_type_id || null,
-    String(name).trim(),
-    description || null,
-    base_url || null,
-    browser || null,
-    notes || null,
-    buildVariablesForStorage(variables)
-  );
+      app_type_id || null,
+      normalizedName,
+      description || null,
+      base_url || null,
+      browser || null,
+      notes || null,
+      buildVariablesForStorage(variables)
+    );
+  })();
 
   return { id };
 };
@@ -101,11 +111,11 @@ exports.getTestEnvironment = async (id) => {
   return hydrateEnvironment(environment);
 };
 
-exports.updateTestEnvironment = async (id, data) => {
+exports.updateTestEnvironment = (id, data) => db.transaction(async () => {
   const existing = await db.prepare(`
     SELECT *
     FROM test_environments
-    WHERE id = ?
+    WHERE id = ? FOR UPDATE
   `).get(id);
 
   if (!existing) {
@@ -114,8 +124,10 @@ exports.updateTestEnvironment = async (id, data) => {
 
   const projectId = data.project_id ?? existing.project_id;
   const appTypeId = data.app_type_id === undefined ? existing.app_type_id : data.app_type_id || null;
+  const name = data.name === undefined ? existing.name : environmentName(data.name);
 
   await validateProjectAppTypeScope(projectId, appTypeId);
+  if (projectId !== existing.project_id || name !== existing.name) await assertUniqueEnvironmentName(projectId, name, id);
 
   await db.prepare(`
     UPDATE test_environments
@@ -132,7 +144,7 @@ exports.updateTestEnvironment = async (id, data) => {
   `).run(
     projectId,
     appTypeId,
-    data.name !== undefined ? String(data.name).trim() : existing.name,
+    name,
     data.description !== undefined ? data.description || null : existing.description,
     data.base_url !== undefined ? data.base_url || null : existing.base_url,
     data.browser !== undefined ? data.browser || null : existing.browser,
@@ -142,7 +154,7 @@ exports.updateTestEnvironment = async (id, data) => {
   );
 
   return { updated: true };
-};
+})();
 
 exports.deleteTestEnvironment = async (id) => {
   const deleted = await db.prepare(`

@@ -42,6 +42,7 @@ export type EngineApiRequest = {
 };
 
 export type EngineRunStep = {
+  source_case_id?: string | null;
   source_case_parameters?: Record<string, string>;
   source_case_context?: Pick<EngineRunEnvelope, "case_parameters" | "suite_parameters" | "data_policy" | "data_set">;
   shared_parameter_values?: Record<string, string>;
@@ -75,6 +76,7 @@ export type EngineRunHook = {
 export type EngineObjectRepositoryEntry = {
   id: string;
   test_case_id?: string | null;
+  source_case_ids?: string[];
   page_url?: string | null;
   page_key: string;
   locator_intent: string;

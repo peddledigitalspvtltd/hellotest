@@ -408,6 +408,8 @@ test("incomplete evidence remains partial independently of budget or authorizati
   assert.equal(packet({ retrieval: { retrieval_failed: true } }).limitations.retrieval_status, "FAILED");
   assert.equal(k.classifyQuery("Status of UX-227"), "LOOKUP");
   assert.equal(k.classifyQuery("Show platform-91"), "LOOKUP");
+  assert.equal(k.classifyQuery("Average duration of runs"), "ANALYTICAL");
+  assert.equal(k.classifyQuery("Compare runs RUN-22 and RUN-29"), "ANALYTICAL");
 });
 
 test('relationship facts require trusted provenance and the exact retained excerpt witness after packet truncation',()=>{

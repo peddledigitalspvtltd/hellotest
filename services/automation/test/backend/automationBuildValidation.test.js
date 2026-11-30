@@ -107,13 +107,14 @@ test("API builds reject requests whose normalization would discard behavior or a
   assert.equal(result.updates[0].api_request.validations.length, 2);
 });
 
-test('API regeneration preserves existing assertions and captures needed by later sections',()=>{
+test('API regeneration preserves the authored endpoint, assertions and captures needed by later sections',()=>{
  const {normalizeLlmBuild}=builderFunctions();
  const request={method:'POST',url:'/accounts',body_mode:'json',body:'{"email":"@t.email"}',validations:[{kind:'json_path',target:'$.status',expected:'active'}],captures:[{path:'$.id',parameter:'@t.account_id'}]};
  const steps=[{id:'api',step_order:1,step_type:'api',api_request:request}];
  const build=next=>normalizeLlmBuild({steps:[{step_id:'api',api_request:next}]},steps,[],null);
  for(const next of [{...request,validations:[]},{...request,validations:[{kind:'json_path',target:'$.status',expected:'pending'}]},{...request,captures:[]}])assert.throws(()=>build(next),/existing API/);
- const result=build({...request,url:'/v2/accounts'});assert.deepEqual(result.updates[0].api_request.validations,request.validations);assert.deepEqual(result.updates[0].api_request.captures,request.captures);
+ assert.throws(()=>build({...request,url:'/v2/accounts'}),/Preserve the authored request field url/);
+ const result=build(request);assert.deepEqual(result.updates[0].api_request.validations,request.validations);assert.deepEqual(result.updates[0].api_request.captures,request.captures);
 });
 
 test('completion feedback repairs invalid generated bodies and retains complete validated sections',async()=>{

@@ -1,6 +1,7 @@
 import type { SessionPayload, DomainOption, TestCaseReviewStatus } from '@hellotest/platform/frontend/src/types';
 import type { AiAssuranceAssessment } from '@hellotest/ai/frontend/lib/aiAssurance';
 import { TEST_CASE_REVIEW_STATUS_LABELS, EMPTY_STEP_DRAFT } from "./testCaseWorkspaceUtils";
+import { getReviewControlledCaseStatus } from "../../lib/testCaseReview";
 import { TestCaseSparkIcon } from "./CaseLibraryActions";
 import { CaseLabelsField, EditorAccordionSection } from "./CaseWorkspacePrimitives";
 import { type TestCaseDraft, type StepDraft, type DraftTestStep, type StepInsertionGroupContext, type TestCaseEditorSectionKey, type TestCaseDetailTab } from "./testCaseWorkspaceTypes";
@@ -21,6 +22,7 @@ import type { Requirement, TestCase, TestCaseModule, TestSuite, User } from "@he
 
 export interface CaseMetadataAuthoringInputs {
   appTypeId: string;
+  linkedDataSetName?: string;
   session: SessionPayload | null;
   canCreateTestCases: boolean;
   canUpdateTestCases: boolean;
@@ -95,11 +97,18 @@ export interface CaseMetadataAuthoringInputs {
   caseSectionTitleContent: "New test case" | "Case details";
 }
 
-export function CaseMetadataAuthoring({ appTypeId, session, canCreateTestCases, canUpdateTestCases, canViewRequirements, canViewDeliveryScopes, canUseAutomationWorkspace, setActiveTestCaseDetailTab, testCaseModules, isCreating, setIsCreating, reviewComment, setReviewComment, setIsQualitySuggestionModalOpen, caseDeliveryRelease, setCaseDeliveryRelease, caseDeliverySprint, setCaseDeliverySprint, expandedSections, setExpandedSections, defaultTestCaseStatus, testCaseStatusOptions, caseDraft, setCaseDraft, testCaseTypeOptions, setNewStepDraft, setStepInsertIndex, setStepInsertGroupContext, setDraftSteps, setSelectedStepIds, caseSectionRef, createSuiteContextId, setCreateSuiteContextId, activeBugConversion, setActiveBugConversion, createTestCase, assignCasesToModule, removeCasesFromModule, reviewTestCase, updateSuite, updateTestCase, updateStep, requirements, deliveryReleaseOptions, deliverySprintOptions, creationRequirementOptions, visibleCreationRequirementOptions, suites, userById, assigneeOptions, updateCaseDeliveryScope, updateCaseRequirement, existingCaseLabels, selectedTestCase, selectedCaseDisplayId, linkedAutomationCases, isSelectedTestCaseDetailPending, canReviewSelectedTestCase, isSelectedReviewPending, selectedReviewStatus, handleSaveCase, handleDeleteCase, handleSubmitReview, openReviewSuggestionDialog, computedCaseAiQualityScore, caseQualitySuggestions, testCaseReviewReadiness, isTestCaseWorkspaceMutationPending, readableCaseTitle, readableCaseDescription, hasReadableCasePreview, caseSectionSummary, caseSectionTitleContent }: CaseMetadataAuthoringInputs) {
+export function CaseMetadataAuthoring({ appTypeId, linkedDataSetName, session, canCreateTestCases, canUpdateTestCases, canViewRequirements, canViewDeliveryScopes, canUseAutomationWorkspace, setActiveTestCaseDetailTab, testCaseModules, isCreating, setIsCreating, reviewComment, setReviewComment, setIsQualitySuggestionModalOpen, caseDeliveryRelease, setCaseDeliveryRelease, caseDeliverySprint, setCaseDeliverySprint, expandedSections, setExpandedSections, defaultTestCaseStatus, testCaseStatusOptions, caseDraft, setCaseDraft, testCaseTypeOptions, setNewStepDraft, setStepInsertIndex, setStepInsertGroupContext, setDraftSteps, setSelectedStepIds, caseSectionRef, createSuiteContextId, setCreateSuiteContextId, activeBugConversion, setActiveBugConversion, createTestCase, assignCasesToModule, removeCasesFromModule, reviewTestCase, updateSuite, updateTestCase, updateStep, requirements, deliveryReleaseOptions, deliverySprintOptions, creationRequirementOptions, visibleCreationRequirementOptions, suites, userById, assigneeOptions, updateCaseDeliveryScope, updateCaseRequirement, existingCaseLabels, selectedTestCase, selectedCaseDisplayId, linkedAutomationCases, isSelectedTestCaseDetailPending, canReviewSelectedTestCase, isSelectedReviewPending, selectedReviewStatus, handleSaveCase, handleDeleteCase, handleSubmitReview, openReviewSuggestionDialog, computedCaseAiQualityScore, caseQualitySuggestions, testCaseReviewReadiness, isTestCaseWorkspaceMutationPending, readableCaseTitle, readableCaseDescription, hasReadableCasePreview, caseSectionSummary, caseSectionTitleContent }: CaseMetadataAuthoringInputs) {
+  const reviewControlledStatus = getReviewControlledCaseStatus(isCreating ? null : selectedTestCase, caseDraft.reviewer_id, Boolean(caseDraft.ai_generation_source));
+  const showAutomationDetails = !isCreating && Boolean(selectedTestCase) && canUseAutomationWorkspace;
+  const showReviewDetails = !isCreating && Boolean(selectedTestCase) && canReviewSelectedTestCase;
+  const hasAdvancedDetails = hasReadableCasePreview || showAutomationDetails || showReviewDetails;
+  const storyTitle = [...requirements, ...visibleCreationRequirementOptions].find(story => story.id === caseDraft.requirement_id)?.title;
+  const moduleName = testCaseModules.find(module => module.id === caseDraft.module_id)?.name;
+
   return (<aside className="test-case-detail-sidebar" aria-label="Test case details and preconditions">
                   <div className="test-case-detail-case-region" ref={caseSectionRef}>
                     <EditorAccordionSection
-                      countLabel={isCreating ? "Draft" : caseDraft.status || defaultTestCaseStatus}
+                      countLabel={isCreating ? "Draft" : reviewControlledStatus || caseDraft.status || defaultTestCaseStatus}
                       isExpanded={expandedSections.case}
                       onToggle={() => setExpandedSections((current) => ({ ...current, case: !current.case }))}
                       summary={caseSectionSummary}
@@ -240,9 +249,10 @@ export function CaseMetadataAuthoring({ appTypeId, session, canCreateTestCases, 
                               onChange={(description) => setCaseDraft((current) => ({ ...current, description }))}
                             />
                           </FormField>
-                          <FormField className="form-field--compact-enum test-case-status-field authoring-property-field" label="Status">
+                          <FormField className="form-field--compact-enum test-case-status-field authoring-property-field" label="Status" hint={reviewControlledStatus ? "The review decision controls this status." : undefined} hintVisible>
                             <ContextSelect label="Status"
-                              value={caseDraft.status}
+                              disabled={Boolean(reviewControlledStatus)}
+                              value={reviewControlledStatus || caseDraft.status}
                               onChange={(event) => setCaseDraft((current) => ({ ...current, status: event.target.value }))}
                             >
                               {testCaseStatusOptions.map((option) => (
@@ -262,6 +272,11 @@ export function CaseMetadataAuthoring({ appTypeId, session, canCreateTestCases, 
                               <option value={5}>5 - Lowest</option>
                             </ContextSelect>
                           </FormField>
+                          <dl className="test-case-scope-summary" aria-label="Selected Case scope">
+                            {canViewRequirements ? <div><dt>Story</dt><dd>{storyTitle || (caseDraft.requirement_id ? "Selected Story" : "No Story")}</dd></div> : null}
+                            <div><dt>Module</dt><dd>{moduleName || (caseDraft.module_id ? "Selected Module" : "No Module")}</dd></div>
+                            {linkedDataSetName !== undefined ? <div><dt>Data Set</dt><dd>{linkedDataSetName || "No Data Set"}</dd></div> : null}
+                          </dl>
                           <details id="test-case-context-properties" className="test-case-context-properties authoring-disclosure" open={!caseDraft.author_id}>
                             <summary><span>Properties & linked work</span><small>{caseDraft.requirement_id ? "Story linked" : caseDraft.module_id ? "Module linked" : caseDraft.test_case_type || "Functional"}</small></summary>
                             <div className="authoring-disclosure-body record-grid">
@@ -315,8 +330,11 @@ export function CaseMetadataAuthoring({ appTypeId, session, canCreateTestCases, 
                               ))}
                             </select>
                           </FormField>
-                          {isCreating && canViewDeliveryScopes ? (
-                            <FormField label="Release" hint="Filters the Story choices without storing duplicate release data on the test case.">
+                          {isCreating && canViewDeliveryScopes && canViewRequirements ? (
+                            <p className="test-case-story-filter-caption">Story filters <small>Limit the Story choices by Release and Sprint.</small></p>
+                          ) : null}
+                          {isCreating && canViewDeliveryScopes && canViewRequirements ? (
+                            <FormField label="Release">
                               <select
                                 aria-label="Test case release scope"
                                 value={caseDeliveryRelease}
@@ -331,8 +349,8 @@ export function CaseMetadataAuthoring({ appTypeId, session, canCreateTestCases, 
                               </select>
                             </FormField>
                           ) : null}
-                          {isCreating && canViewDeliveryScopes ? (
-                            <FormField label="Sprint" hint="Filters Story choices to the selected sprint.">
+                          {isCreating && canViewDeliveryScopes && canViewRequirements ? (
+                            <FormField label="Sprint">
                               <select
                                 aria-label="Test case sprint scope"
                                 value={caseDeliverySprint}
@@ -386,13 +404,16 @@ export function CaseMetadataAuthoring({ appTypeId, session, canCreateTestCases, 
                             </div>
                           </details>
                         </div>
-                        <AuthoringContextMenu sections={[{ id: "test-case-context-properties", label: "Properties & linked work", icon: <TestCaseIcon size={16} />, summary: "Ownership, scope and labels" }, { id: "test-case-advanced-properties", label: "Advanced details", icon: <PencilIcon size={16} />, disabled: !(canUseAutomationWorkspace || hasReadableCasePreview || (!isCreating && selectedTestCase && canReviewSelectedTestCase)) }]} disabled={isTestCaseWorkspaceMutationPending} />
+                        <AuthoringContextMenu sections={[
+                          { id: "test-case-context-properties", label: "Properties & linked work", icon: <TestCaseIcon size={16} />, summary: "Ownership, scope and labels" },
+                          ...(hasAdvancedDetails ? [{ id: "test-case-advanced-properties", label: "Advanced details", icon: <PencilIcon size={16} /> }] : [])
+                        ]} disabled={isTestCaseWorkspaceMutationPending} />
                         <ExternalReferencesField
                           value={caseDraft.externalReferencesText}
                           onChange={(externalReferencesText) => setCaseDraft((current) => ({ ...current, externalReferencesText }))}
                         />
 
-                        {canUseAutomationWorkspace || hasReadableCasePreview || (!isCreating && selectedTestCase && canReviewSelectedTestCase) ? (
+                        {hasAdvancedDetails ? (
                           <details id="test-case-advanced-properties" className="test-case-details-advanced">
                             <summary>
                               <span>
@@ -410,7 +431,7 @@ export function CaseMetadataAuthoring({ appTypeId, session, canCreateTestCases, 
                                 </div>
                               ) : null}
 
-                              {!isCreating && selectedTestCase && canUseAutomationWorkspace ? (
+                              {showAutomationDetails ? (
                           <div className="detail-summary automation-link-summary">
                             <strong>Automation cases</strong>
                             <span>
@@ -424,7 +445,7 @@ export function CaseMetadataAuthoring({ appTypeId, session, canCreateTestCases, 
                           </div>
                               ) : null}
 
-                              {!isCreating && selectedTestCase && canReviewSelectedTestCase ? (
+                              {showReviewDetails && selectedTestCase ? (
                           <details
                             className="detail-summary test-case-review-summary"
                             key={`${selectedTestCase.id}:${selectedReviewStatus}`}

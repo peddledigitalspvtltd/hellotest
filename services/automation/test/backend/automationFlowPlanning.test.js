@@ -1,11 +1,61 @@
 const { expandManagedInstructions } = require('../../../platform/backend/test/helpers/managedInstructions');
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizeFlowPlan, planAutomationFlow, observeUpstreamEntry, projectFlowPlanningBrief } = require("../../backend/lib/build/automationFlowPlanning");
+const { normalizeFlowPlan, planAutomationFlow, observeUpstreamEntry, projectFlowPlanningBrief, resolveAutomationFlowSource } = require("../../backend/lib/build/automationFlowPlanning");
+const { requireGroundedManualCoverage } = require('../../backend/lib/build/automationBuildCompletion');
 const {createBrowserParameterResolver}=require("../../backend/lib/parameters/automationBrowserParameters");
 
 const flow = [{ action: 'Enter @t.email', expected_result: 'The supplied email appears', step_type: 'web' },
   { action: 'Continue', expected_result: 'The review page displays the email', step_type: 'web' }];
+
+test('an empty linked Plan comes from the full authored sequence with repeated actions and exact data references', () => {
+  const manualCases = [{ id: 'manual', steps: [flow[0], flow[0], { ...flow[1], expected_result: '' }]
+    .map((step, index) => ({ ...step, id: `manual-${index + 1}`, step_order: index + 1, automation_code: 'not imported' })) }];
+  const result = resolveAutomationFlowSource({ manualLinkIds: ['manual'], manualCases,
+    brief: '', allowedTypes: ['web'], resolveStepType: step => step.step_type });
+  assert.equal(result.kind, 'linked_manual');
+  assert.deepEqual(result.steps, [flow[0], flow[0], { ...flow[1], expected_result: '' }]
+    .map((step, index) => ({ ...step, step_order: index + 1 })));
+  const saved = result.steps.map((step, index) => ({ ...step, id: `saved-${index + 1}` }));
+  const lineage = requireGroundedManualCoverage(saved, manualCases);
+  assert.deepEqual(lineage.manualCoverage.map(item => [item.manual_step_id, item.section_step_id]),
+    [['manual-1', 'saved-1'], ['manual-2', 'saved-2'], ['manual-3', 'saved-3']]);
+});
+
+test('linked plans require every scoped source and do not fall back to a brief when source actions are unavailable', () => {
+  const options = { manualLinkIds: ['manual', 'other'], allowedTypes: ['web'], resolveStepType: step => step.step_type, brief: 'Open contact details' };
+  for (const manualCases of [[], [{ id: 'manual', steps: flow }],
+    [{ id: 'manual', steps: flow }, { id: 'other', steps: [] }],
+    [{ id: 'manual', steps: flow }, { id: 'other', steps: [{ action: ' ' }] }]]) {
+    assert.throws(() => resolveAutomationFlowSource({ ...options, manualCases }),
+      { code: 'AUTOMATION_LINKED_MANUAL_SOURCE_REQUIRED', generation_provider_requests: 0, browser_actions: 0, nonRetryable: true });
+  }
+  assert.deepEqual(resolveAutomationFlowSource({ ...options, manualLinkIds: [], manualCases: [] }), { kind: 'agent_brief' });
+  assert.throws(() => resolveAutomationFlowSource({ ...options, manualLinkIds: [], manualCases: [], brief: '' }),
+    { code: 'AUTOMATION_FLOW_BRIEF_REQUIRED', generation_provider_requests: 0, browser_actions: 0 });
+});
+
+test('a later linked case can repeat controls in its own authored order', () => {
+  const manualCases = [[flow[0], flow[1]], [flow[1], flow[0]]].map((rows, caseIndex) => ({
+    id: `manual-${caseIndex}`, steps: rows.map((step, index) => ({ ...step, id: `step-${caseIndex}-${index}`, step_order: index + 1 }))
+  }));
+  const source = resolveAutomationFlowSource({ manualLinkIds: manualCases.map(item => item.id), manualCases,
+    brief: '', allowedTypes: ['web'], resolveStepType: step => step.step_type });
+  const steps = source.steps.map((step, index) => ({ ...step, id: `saved-${index + 1}` }));
+  assert.deepEqual(requireGroundedManualCoverage(steps, manualCases).manualCoverage.map(item => item.manual_step_id),
+    ['step-0-0', 'step-0-1', 'step-1-0', 'step-1-1']);
+  assert.throws(() => requireGroundedManualCoverage(steps.slice(0, 2), manualCases), { code: 'AUTOMATION_MANUAL_ORDER_CONFLICT' });
+});
+
+test('a linked Plan preserves its precondition grouping with fresh local group IDs', () => {
+  const sourceSteps = flow.map(step => ({ ...step, group_id: 'original-group', group_name: 'Preconditions', group_kind: 'local' }));
+  const result = resolveAutomationFlowSource({ manualLinkIds: ['manual'], manualCases: [{ id: 'manual', steps: sourceSteps }],
+    brief: '', allowedTypes: ['web'], resolveStepType: step => step.step_type });
+  assert.ok(result.steps[0].group_id);
+  assert.notEqual(result.steps[0].group_id, 'original-group');
+  assert.equal(result.steps[1].group_id, result.steps[0].group_id);
+  assert.ok(result.steps.every(step => step.group_name === 'Preconditions' && step.group_kind === 'local'));
+});
 
 test('intent planning receives bounded redacted native entry evidence without images or form actions',async()=>{
  const calls=[],secret='PRIVATE_ENTRY_FIXTURE',raw='Observed login '+secret+'\n'+'x'.repeat(65000);let models=0;
@@ -56,6 +106,21 @@ test('entry inspection honors cancellation before dispatch and after its pending
   await assert.rejects(observeUpstreamEntry({browser:{call:async name=>{calls.push(name);controller.abort();return {content:[]};}},startUrl:'https://app.test',signal:controller.signal}),{name:'AbortError'});
   assert.deepEqual(calls,before?[]:['browser_navigate']);
  }
+});
+
+test('entry inspection uses the shared build deadline and does not dispatch when it is exhausted', async () => {
+  const calls = [];
+  const browser = { call: async (name, _args, options) => {
+    calls.push([name, options.deadlineMs]);
+    return { content: [{ type: 'text', text: 'Observed entry' }] };
+  } };
+  const deadlineMs = Date.now() + 10000;
+  await observeUpstreamEntry({ browser, startUrl: 'https://app.test', deadlineMs });
+  assert.deepEqual(calls, [['browser_navigate', deadlineMs], ['browser_snapshot', deadlineMs]]);
+  calls.length = 0;
+  await assert.rejects(observeUpstreamEntry({ browser, startUrl: 'https://app.test', deadlineMs: Date.now() - 1 }),
+    { code: 'AUTOMATION_BUILD_DEADLINE', nonRetryable: true });
+  assert.equal(calls.length, 0);
 });
 
 test('a brief becomes ordered manual specifications without invented code or identifiers', () => {

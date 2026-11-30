@@ -118,6 +118,37 @@ test('Test Case details retain readable IDs during loading and with no steps, an
   assert.ok(idBounds&&titleBounds&&idBounds.x+idBounds.width<=titleBounds.x,'The readable ID does not overlap the case title');
   await page.screenshot({path:artifacts+'/empty-steps-readable-id.png'});
 
+  const actions = header.locator('.test-case-workspace-primary-actions');
+  const actionNames = ['Visual builder', 'AI Improve Test Cases', 'Test Params', 'Run manually', 'Preview execution script'];
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    const layout = await actions.evaluate(toolbar => {
+      const available = toolbar.getBoundingClientRect();
+      const buttons = Array.from(toolbar.querySelectorAll('button'), button => {
+        const label = button.querySelector('span');
+        const bounds = button.getBoundingClientRect();
+        const text = document.createRange();
+        text.selectNodeContents(label);
+        return {
+          name: label.textContent.trim(),
+          center: (bounds.top + bounds.bottom) / 2,
+          fits: bounds.left >= available.left - 1 && bounds.right <= available.right + 1
+            && Array.from(text.getClientRects()).every(line => line.left >= bounds.left - 1 && line.right <= bounds.right + 1)
+        };
+      });
+      return { buttons, hasHorizontalOverflow: toolbar.scrollWidth > toolbar.clientWidth + 1 };
+    });
+    assert.deepEqual(layout.buttons.map(button => button.name), actionNames);
+    assert.ok(!layout.hasHorizontalOverflow, `Test Case actions fit the toolbar at ${width}px`);
+    for (const button of layout.buttons) {
+      assert.ok(button.fits, `The full ${button.name} label fits at ${width}px`);
+    }
+    const centers = layout.buttons.map(button => button.center);
+    const wraps = Math.max(...centers) - Math.min(...centers) > 20;
+    assert.equal(wraps, width < 720, `The header action row wraps according to the available space at ${width}px`);
+  }
+  await page.setViewportSize({ width: 1440, height: 1000 });
+
   await page.evaluate(()=>window.fixtureNavigate('/away'));
   await page.getByRole('heading',{name:'Away from Test Cases'}).waitFor();
   await page.evaluate(()=>window.fixtureNavigate('/test-cases?case='+window.caseIds[1]));

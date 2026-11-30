@@ -65,6 +65,7 @@ const retrieve = async ({ request, user, history = [], smartContext = {}, integr
   const filters = request.filters || {};
   const pinned = array(filters.source_ids).length || array(filters.collection_ids).length;
   const scopedLive = Object.keys(require('@hellotest/platform/backend/src/utils/agentEvidenceScopeSql').normalize(filters.evidence_scope)).length > 0;
+  const exactAggregate = aggregates && require('./knowledgeAggregates.service').matchRequest({ question: request.query, history, filters });
   const scopeKinds = { stories: ['requirement','release','sprint'], 'test-cases': ['test_case','test_suite','test_module'], automation: ['test_case'], runs: ['execution','execution_result'], bugs: ['bug'] };
   const exactScopeKinds = { story_id: 'requirement', release_id: 'release', sprint_id: 'sprint', test_case_id: 'test_case', execution_id: 'execution', bug_id: 'bug' };
   const scopedKinds = Object.keys(filters.evidence_scope || {}).map(key => exactScopeKinds[key]).filter(Boolean);
@@ -135,6 +136,13 @@ const retrieve = async ({ request, user, history = [], smartContext = {}, integr
   let skippedQueryCount = 0;
   let accessChangedBeforeAssembly = false;
   const searchMode = execution.current()?.searchMode || "hybrid";
+  const computedEvidence = () => exactAggregate ? live.hits.find(hit => hit.computed_fact === true) : null;
+  const rankedHits = () => {
+    const limit = Math.min(budget.limits.max_evidence_items, 30);
+    const ranked = merge(results, limit, { perSourceCap: pinned ? ranking.PINNED_PER_SOURCE_CAP : ranking.PER_SOURCE_CAP, primaryQuery: request.query });
+    const exact = computedEvidence();
+    return exact ? [exact, ...ranked.filter(hit => identity(hit) !== identity(exact))].slice(0, limit) : ranked;
+  };
   // A short question that leans on an earlier one is also searched as that earlier question + this one.
   const resolvedFollowUps = followUp.buildSeedQueries(request.query, history).slice(1);
   let initialQueries = Array.isArray(filters.requested_scopes) && !filters.requested_scopes.length ? [] : [...new Set([request.query, ...array(intentPlan?.queries), smartContext.query, route.retrieval_query, ...resolvedFollowUps].filter(Boolean))]
@@ -153,7 +161,10 @@ const retrieve = async ({ request, user, history = [], smartContext = {}, integr
       && ["LOOKUP", "ANALYTICAL", "INVESTIGATIVE"].includes(request.query_class);
     const graphEligible = (forceGraph || anchoredCandidate) && !strategy.graph_tool_calls && expandRelationships && !scopedLive && !pinned && !array(filters.source_kinds).length && !filters.as_of;
     const graphToolReserve = graphEligible && budget.remaining().tool_calls >= 2 ? 1 : 0;
-    const liveEnabled = !productGuide && (!Array.isArray(filters.requested_scopes) || array(route.live_scopes).length > 0) && !rounds.length && (!pinned || scopedLive) && !filters.as_of && budget.remaining().tool_calls >= 2 + graphToolReserve;
+    // A wide search is useful for finding possible passages, but unrelated
+    // project snapshots must not become an answer to an unmatched question.
+    const weakUnscopedSearch = !explicitSelection && route.scope_widened && route.query_category === "project_knowledge" && request.query_class === "SEARCH";
+    const liveEnabled = !productGuide && (!weakUnscopedSearch || exactAggregate) && (!Array.isArray(filters.requested_scopes) || array(route.live_scopes).length > 0) && !rounds.length && (!pinned || scopedLive) && !filters.as_of && budget.remaining().tool_calls >= 2 + graphToolReserve;
     // Reserve part of the candidate budget for current native facts. Previously
     // indexed queries could consume every slot before the failed run or pinned
     // Story was added, silently losing the very evidence the user selected.
@@ -184,15 +195,18 @@ const retrieve = async ({ request, user, history = [], smartContext = {}, integr
         timeoutMs: Math.max(1, timeoutMs - Math.min(50, Math.floor(timeoutMs / 10))), maxCandidates
       }), "INDEXED_SEARCH_TIMEOUT", timeoutMs);
       const jobs = [indexedSelectionConflict || !indexedCandidateBudget ? Promise.resolve({results:[],errors:[]}) : readIndexed(indexedCandidateBudget, searchTimeoutMs)];
-      // Count questions are answered by typed, permission-checked queries that return a
-      // computed fact with its query as provenance; they ride in the live job and never
-      // fail it. Anything the aggregates cannot express exactly yields no fact at all.
+      // A trusted calculation owns the native evidence slot for its exact
+      // request. Ordinary snapshots supply evidence when calculation declines.
       const liveWithAggregates = async (signal) => {
-        const [liveResult, computed] = await Promise.all([
-          liveEvidence({ projectId: request.project_id, appTypeId: filters.app_type_id, prompt: request.query, user, route, sourceKinds: scopedLive ? nativeSourceKinds : effectiveFilters.source_kinds, evidenceScope: filters.evidence_scope, signal, timeoutMs: liveTimeoutMs }),
-          aggregates && !scopedLive ? Promise.resolve().then(() => aggregates({ projectId: request.project_id, user, question: request.query, signal })).catch(() => []) : []
-        ]);
-        return array(computed).length ? { ...liveResult, hits: [...computed, ...array(liveResult?.hits)] } : liveResult;
+        if (exactAggregate) {
+          const computed = await boundedRetrievalStage(aggregateSignal => aggregates({ projectId: request.project_id, user,
+            question: request.query, history, filters, signal: aggregateSignal }),
+          { timeoutMs: Math.min(1_500, Math.max(1, liveTimeoutMs - 250)), signal, code: "AGGREGATE_TIMEOUT" }).catch(() => []);
+          if (array(computed).length) return { hits: computed, counts: {}, route };
+        }
+        signal?.throwIfAborted();
+        return liveEvidence({ projectId: request.project_id, appTypeId: filters.app_type_id, prompt: request.query, user, route,
+          sourceKinds: scopedLive ? nativeSourceKinds : effectiveFilters.source_kinds, evidenceScope: filters.evidence_scope, signal, timeoutMs: liveTimeoutMs });
       };
       const liveIndex = liveEnabled ? jobs.push(stage(liveWithAggregates, "LIVE_CONTEXT_TIMEOUT", liveTimeoutMs)) - 1 : -1;
       let graphIndex = -1;
@@ -271,7 +285,7 @@ const retrieve = async ({ request, user, history = [], smartContext = {}, integr
         execution.emit("SEMANTIC_SEARCH", "completed", { degraded });
       }
       // RRF is ranking, not a claim that a cross-encoder reranker ran.
-      hits = merge(results, Math.min(budget.limits.max_evidence_items, 30), { perSourceCap: pinned ? ranking.PINNED_PER_SOURCE_CAP : ranking.PER_SOURCE_CAP, primaryQuery: request.query });
+      hits = rankedHits();
       const authorized = await authorizeHits(hits);
       hits = authorized.allowed;
       partialAuthorization ||= Boolean(authorized.partial || authorized.denied_ids?.length);
@@ -323,7 +337,7 @@ const retrieve = async ({ request, user, history = [], smartContext = {}, integr
           relationships.push(...array(expansion.value.relationships));
           execution.emit(expansionJobs[index].stage, "completed", { evidence_count: additions.length });
         }
-        hits = merge(results, Math.min(budget.limits.max_evidence_items, 30), { perSourceCap: pinned ? ranking.PINNED_PER_SOURCE_CAP : ranking.PER_SOURCE_CAP, primaryQuery: request.query });
+        hits = rankedHits();
         const expandedAccess = await authorizeHits(hits);
         hits = expandedAccess.allowed;
         partialAuthorization ||= Boolean(expandedAccess.partial);
@@ -380,7 +394,9 @@ const retrieve = async ({ request, user, history = [], smartContext = {}, integr
   // access check, so only evidence the caller may see is ever sent to it, and a
   // failure leaves the fused order in place and is reported, never hidden.
   let reranking = { applied: false, reason: rerank ? "not_attempted" : "not_available" };
-  if (rerank && hits.length > 1 && budget.remaining().deadline_ms > 0 && budget.limits.max_reranker_candidates !== 0) {
+  const computed = computedEvidence();
+  const retainedComputation = computed && hits.some(hit => identity(hit) === identity(computed));
+  if (rerank && hits.length > 1 && !retainedComputation && budget.remaining().deadline_ms > 0 && budget.limits.max_reranker_candidates !== 0) {
     execution.emit("RERANKING", "started", { message: "Reranking the top passages with the configured relevance model." });
     try {
       const candidates = hits.slice(0, Math.max(2, Math.min(budget.limits.max_reranker_candidates || 40, 100)));

@@ -40,9 +40,10 @@ const PAGE_TITLES: Record<string, { key?: string; fallback: string }> = {
   "/admin-space": { key: "page.adminSpace", fallback: "Admin Space" },
   "/projects": { key: "page.projects", fallback: "Project Overview" },
   "/integrations": { key: "page.integrations", fallback: "Integrations" },
-  "/design": { key: "page.design", fallback: "Test Plan" },
+  "/design": { key: "workspace.testSuites", fallback: "Test Suites" },
   "/requirements": { key: "page.requirements", fallback: "Backlog" },
   "/backlog": { fallback: "Backlog" },
+  "/stories": { key: "workspace.stories", fallback: "Stories" },
   "/sprints": { fallback: "Sprints" },
   "/releases": { fallback: "Releases" },
   "/issues": { key: "page.issues", fallback: "Defects" },
@@ -63,9 +64,19 @@ const PAGE_TITLES: Record<string, { key?: string; fallback: string }> = {
   "/test-data": { key: "page.testData", fallback: "Test Data" },
   "/test-configurations": { key: "page.testConfigurations", fallback: "Test Configurations" },
   "/knowledge-repo": { key: "page.knowledgeRepo", fallback: "Knowledge Repo" },
+  "/mcp-servers": { fallback: "MCP Servers" },
   "/login": { fallback: "Sign In" },
   "/signup": { fallback: "Sign Up" },
   "/mcp/oauth/authorize": { fallback: "Connect MCP Host" }
+};
+
+const WORKSPACE_VIEW_TITLES: typeof PAGE_TITLES = {
+  "/executions?view=scheduled-runs": { key: "workspace.scheduledRuns", fallback: "Test Plans" },
+  "/executions?view=suite-runs": { key: "workspace.suiteRuns", fallback: "Suite Runs" },
+  "/executions?view=local-runs": { key: "workspace.localRuns", fallback: "Local Runs" },
+  "/agentic-workflows?view=agents": { key: "workspace.aiAgents", fallback: "AI Agents" },
+  "/agentic-workflows?view=workflows": { key: "workspace.workflows", fallback: "Workflows" },
+  "/agentic-workflows?view=runs": { key: "workspace.workflowRuns", fallback: "Workflow Runs" }
 };
 
 function PersonalLocalization({ children }: { children: React.ReactNode }) {
@@ -86,9 +97,10 @@ function PageTitleUpdater() {
   const { t } = useLocalization();
 
   useEffect(() => {
-    const meta = PAGE_TITLES[location.pathname];
+    const view = new URLSearchParams(location.search).get("view");
+    const meta = WORKSPACE_VIEW_TITLES[`${location.pathname}?view=${view}`] || PAGE_TITLES[location.pathname];
     document.title = meta ? `${meta.key ? t(meta.key, meta.fallback) : meta.fallback} · HelloTest` : "HelloTest";
-  }, [location.pathname, t]);
+  }, [location.pathname, location.search, t]);
 
   return null;
 }

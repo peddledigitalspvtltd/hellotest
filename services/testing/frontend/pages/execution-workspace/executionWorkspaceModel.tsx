@@ -19,6 +19,7 @@ export type ExecutionSuiteNode = {
 
 export type ExecutionCaseView = {
   id: string;
+  display_id?: string | null;
   title: string;
   description: string | null;
   external_references: string[];
@@ -308,6 +309,7 @@ export function suiteBoardStatus(metric: {
 export function toCaseView(snapshot: ExecutionCaseSnapshot, execution?: Execution | null): ExecutionCaseView {
   return {
     id: snapshot.test_case_id,
+    display_id: snapshot.test_case_display_id,
     title: snapshot.test_case_title || "Unnamed Test Case",
     description: snapshot.test_case_description,
     external_references: snapshot.external_references || [],

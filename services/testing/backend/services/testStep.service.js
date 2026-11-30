@@ -77,11 +77,6 @@ const updateStep = db.prepare(`
   WHERE id = ?
 `);
 
-const deleteStep = db.prepare(`
-  DELETE FROM test_steps
-  WHERE id = ?
-`);
-
 const shiftStepOrdersForward = db.prepare(`
   UPDATE test_steps
   SET step_order = step_order + ?
@@ -182,6 +177,24 @@ const listStepsForCase = async (testCaseId) => {
   return selectStepsForCase.all(testCaseId);
 };
 
+async function lockCases(caseIds) {
+  for (const id of [...new Set(caseIds)].sort()) await db.prepare('SELECT id FROM test_cases WHERE id = ? FOR UPDATE').get(id);
+}
+
+async function lockSharedGroups(groupIds) {
+  for (const id of [...new Set(groupIds.filter(Boolean))].sort()) await db.prepare('SELECT id FROM shared_step_groups WHERE id = ? FOR UPDATE').get(id);
+}
+
+async function refreshPlanReadiness(testCase) {
+  if (testCase.automated !== 'yes') return {};
+  const steps = await listStepsForCase(testCase.id);
+  const { issues } = await require('@hellotest/automation/plan-readiness').prepareExecutablePlan(steps);
+  const status = steps.length && !issues.length ? 'ready' : 'incomplete';
+  await db.prepare(`UPDATE test_cases SET automation_status = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ? AND automation_status IS DISTINCT FROM ?`).run(status, testCase.id, status);
+  return { automation_status: status, case_revision: await require('./testCaseVersion.service').currentRevision(testCase.id) };
+}
+
 const syncSharedGroupFromStep = async (step, previousSteps) => {
   if (!step?.reusable_group_id || !step?.group_id) {
     return;
@@ -217,21 +230,21 @@ exports.createTestStep = async ({
   group_name,
   group_kind,
   reusable_group_id
-}) => {
+}, options = {}) => {
   if (!test_case_id || step_order === undefined) {
     throw new Error("Missing required fields");
   }
 
-  const testCase = await ensureTestCase(test_case_id);
-  assertCaseStepRuntime(testCase, [{ step_order, action, expected_result, step_type, automation_code, api_request }]);
   validateAuthoredApiRequest(api_request, { stepOrder:step_order });
   await assertMobileStepMutationEnabled(test_case_id, { step_type });
 
   const id = uuid();
-  let previousSteps;
-  const transaction = db.transaction(async () => {
+  return db.transaction(async () => {
+    if (options.syncSharedGroup !== false) await lockSharedGroups([reusable_group_id]);
+    await lockCases([test_case_id]);
+    const testCase = await ensureTestCase(test_case_id);
+    assertCaseStepRuntime(testCase, [{ step_order, action, expected_result, step_type, automation_code, api_request }]);
     const existingSteps = await listStepsForCase(test_case_id);
-    previousSteps = existingSteps;
     const targetOrder = normalizeStepOrder(step_order, existingSteps.length + 1);
     const boundedOrder = Math.min(targetOrder, existingSteps.length + 1);
 
@@ -250,32 +263,28 @@ exports.createTestStep = async ({
       normalizeGroupKind(group_kind || (group_id ? "local" : null)),
       normalizeText(reusable_group_id)
     );
-  });
-
-  await transaction();
-  await syncSharedGroupFromStep({
-    test_case_id,
-    group_id: normalizeText(group_id),
-    reusable_group_id: normalizeText(reusable_group_id)
-  }, previousSteps);
-  return { id };
+    if (options.syncSharedGroup === false) return { id };
+    await syncSharedGroupFromStep({ test_case_id, group_id: normalizeText(group_id), reusable_group_id: normalizeText(reusable_group_id) }, existingSteps);
+    return { id, ...(await refreshPlanReadiness(testCase)) };
+  })();
 };
 
 exports.createTestSteps = async ({ test_case_id, insertion_index = 0, steps = [] } = {}) => {
-  const testCase = await ensureTestCase(test_case_id);
   if (!Array.isArray(steps) || !steps.length) throw new Error("Select at least one step to insert");
   if (steps.length > 100) throw new Error("Insert at most 100 steps at a time");
-  assertCaseStepRuntime(testCase, steps);
   steps.forEach((step,index)=>validateAuthoredApiRequest(step.api_request,{stepOrder:index+1}));
   await assertMobileStepMutationEnabled(test_case_id, steps);
 
-  const existingSteps = await listStepsForCase(test_case_id);
-  const parsedIndex = Number.parseInt(String(insertion_index), 10);
-  const boundedIndex = Math.max(0, Math.min(Number.isFinite(parsedIndex) ? parsedIndex : existingSteps.length, existingSteps.length));
-  const firstOrder = boundedIndex + 1;
   const ids = steps.map(() => uuid());
-
-  const transaction = db.transaction(async () => {
+  return db.transaction(async () => {
+    await lockSharedGroups(steps.map(step => step.reusable_group_id));
+    await lockCases([test_case_id]);
+    const testCase = await ensureTestCase(test_case_id);
+    assertCaseStepRuntime(testCase, steps);
+    const existingSteps = await listStepsForCase(test_case_id);
+    const parsedIndex = Number.parseInt(String(insertion_index), 10);
+    const boundedIndex = Math.max(0, Math.min(Number.isFinite(parsedIndex) ? parsedIndex : existingSteps.length, existingSteps.length));
+    const firstOrder = boundedIndex + 1;
     await shiftStepOrdersForward.run(steps.length, test_case_id, firstOrder);
     for (const [index, step] of steps.entries()) {
       await insertStep.run(
@@ -293,17 +302,11 @@ exports.createTestSteps = async ({ test_case_id, insertion_index = 0, steps = []
         normalizeText(step.reusable_group_id)
       );
     }
-  });
-
-  await transaction();
-  const sharedGroups = new Map();
-  steps.forEach((step) => {
-    if (step.reusable_group_id && step.group_id) sharedGroups.set(`${step.reusable_group_id}:${step.group_id}`, step);
-  });
-  for (const step of sharedGroups.values()) {
-    await syncSharedGroupFromStep({ ...step, test_case_id }, existingSteps);
-  }
-  return { ids, created: ids.length };
+    const sharedGroups = new Map();
+    for (const step of steps) if (step.reusable_group_id && step.group_id) sharedGroups.set(`${step.reusable_group_id}:${step.group_id}`, step);
+    for (const step of sharedGroups.values()) await syncSharedGroupFromStep({ ...step, test_case_id }, existingSteps);
+    return { ids, created: ids.length, ...(await refreshPlanReadiness(testCase)) };
+  })();
 };
 
 exports.deleteTestSteps = async ({ test_case_id, step_ids = [] } = {}) => {
@@ -319,22 +322,28 @@ exports.deleteTestSteps = async ({ test_case_id, step_ids = [] } = {}) => {
     throw error;
   }
 
-  let previousSteps;
-  const transaction = db.transaction(async () => {
-    previousSteps = await listStepsForCase(test_case_id);
+  return db.transaction(async () => {
+    await lockSharedGroups(selected.map(step => step.reusable_group_id));
+    await lockCases([test_case_id]);
+    const testCase = await ensureTestCase(test_case_id);
+    const previousSteps = await listStepsForCase(test_case_id);
+    const current = new Map(previousSteps.map(step => [step.id, step]));
+    if (selected.some(step => !current.has(step.id) || current.get(step.id).reusable_group_id !== step.reusable_group_id)) {
+      throw Object.assign(new Error('The selected sections changed before deletion. Refresh the plan and try again.'), { statusCode: 409, code: 'TEST_STEP_SCOPE_CHANGED' });
+    }
     await db.prepare(`DELETE FROM test_steps WHERE test_case_id = ? AND id IN (${placeholders})`).run(test_case_id, ...ids);
     const remaining = await listStepsForCase(test_case_id);
     for (const [index, step] of remaining.entries()) {
       if (Number(step.step_order) !== index + 1) await updateOrder.run(index + 1, step.id);
     }
-  });
-  await transaction();
-  const sharedGroups = new Map();
-  selected.forEach((step) => {
-    if (step.reusable_group_id && step.group_id) sharedGroups.set(`${step.reusable_group_id}:${step.group_id}`, step);
-  });
-  for (const step of sharedGroups.values()) await syncSharedGroupFromStep(step, previousSteps);
-  return { deleted: ids.length };
+    const sharedGroups = new Map();
+    for (const id of ids) {
+      const step = current.get(id);
+      if (step.reusable_group_id && step.group_id) sharedGroups.set(`${step.reusable_group_id}:${step.group_id}`, step);
+    }
+    for (const step of sharedGroups.values()) await syncSharedGroupFromStep(step, previousSteps);
+    return { deleted: ids.length, ...(await refreshPlanReadiness(testCase)) };
+  })();
 };
 
 exports.getTestSteps = async ({ test_case_id }) => {
@@ -365,56 +374,35 @@ exports.runApiRequestPreview = async (input) => {
 };
 
 exports.updateTestStep = async (id, data = {}, options = {}) => {
-  const existing = await ensureStep(id);
-  const previousSteps = existing.reusable_group_id ? await listStepsForCase(existing.test_case_id) : undefined;
-  const nextTestCaseId = data.test_case_id ?? existing.test_case_id;
-  const nextStepOrder = data.step_order !== undefined ? normalizeStepOrder(data.step_order, existing.step_order) : existing.step_order;
-  const apiRequestChanged = data.api_request !== undefined && !authoredApiRequestUnchanged(data.api_request, existing.api_request);
-  if (apiRequestChanged) validateAuthoredApiRequest(data.api_request, { stepOrder: nextStepOrder });
-  const nextApiRequest = apiRequestChanged ? normalizeApiRequest(data.api_request) : parseJsonValue(existing.api_request, null);
-  const nextStepType = apiRequestChanged || data.step_type !== undefined
-    ? authoredStepType({ ...existing, ...data, api_request: nextApiRequest }) : existing.step_type;
-  const sourceTestCase = await ensureTestCase(existing.test_case_id);
-  const targetTestCase = await ensureTestCase(nextTestCaseId);
-  assertCaseStepRuntime(targetTestCase, [{ ...existing, ...data }]);
-  if (sourceTestCase.app_type_id !== targetTestCase.app_type_id) {
-    throw new Error("Test Steps can only move between Test Cases in the same app type");
-  }
-  await assertMobileStepMutationEnabled(existing.test_case_id, [existing, data]);
-  if (nextTestCaseId !== existing.test_case_id) {
-    await assertMobileStepMutationEnabled(nextTestCaseId, [existing, data]);
-  }
-
-  const transaction = db.transaction(async () => {
-    const syncReference = async () => {
-      if (options.syncSharedGroup !== false) await syncSharedGroupFromStep(await ensureStep(id), previousSteps);
-    };
-    if (nextTestCaseId !== existing.test_case_id) {
-      const targetSteps = await listStepsForCase(nextTestCaseId);
-      const boundedOrder = Math.min(nextStepOrder, targetSteps.length + 1);
-
-      await shiftStepOrdersBackward.run(existing.test_case_id, existing.step_order);
-      await shiftStepOrdersForward.run(1, nextTestCaseId, boundedOrder);
-
-      await updateStep.run(
-        nextTestCaseId,
-        boundedOrder,
-        data.action !== undefined ? normalizeText(data.action) : existing.action,
-        data.expected_result !== undefined ? normalizeText(data.expected_result) : existing.expected_result,
-        nextStepType,
-        data.automation_code !== undefined ? normalizeRichText(data.automation_code) : existing.automation_code,
-        nextApiRequest,
-        data.group_id !== undefined ? normalizeText(data.group_id) : existing.group_id,
-        data.group_name !== undefined ? normalizeText(data.group_name) : existing.group_name,
-        data.group_kind !== undefined ? normalizeGroupKind(data.group_kind) : existing.group_kind,
-        data.reusable_group_id !== undefined ? normalizeText(data.reusable_group_id) : existing.reusable_group_id,
-        id
-      );
-      await syncReference();
-      return;
+  const observed = await ensureStep(id);
+  const nextTestCaseId = data.test_case_id ?? observed.test_case_id;
+  return db.transaction(async () => {
+    if (options.syncSharedGroup !== false) await lockSharedGroups([observed.reusable_group_id, data.reusable_group_id]);
+    await lockCases([observed.test_case_id, nextTestCaseId]);
+    const existing = await ensureStep(id);
+    if (existing.test_case_id !== observed.test_case_id || existing.reusable_group_id !== observed.reusable_group_id
+      || options.expectedTestCaseId && existing.test_case_id !== options.expectedTestCaseId) {
+      throw Object.assign(new Error('The step case or shared group changed while saving. Refresh before editing.'), { statusCode: 409, code: 'TEST_STEP_SCOPE_CHANGED' });
     }
-
-    if (nextStepOrder < existing.step_order) {
+    const moved = nextTestCaseId !== existing.test_case_id;
+    const sourceTestCase = await ensureTestCase(existing.test_case_id);
+    const targetTestCase = moved ? await ensureTestCase(nextTestCaseId) : sourceTestCase;
+    if (sourceTestCase.app_type_id !== targetTestCase.app_type_id) throw new Error('Test Steps can only move between Test Cases in the same app type');
+    assertCaseStepRuntime(targetTestCase, [{ ...existing, ...data }]);
+    await assertMobileStepMutationEnabled(existing.test_case_id, [existing, data]);
+    if (moved) await assertMobileStepMutationEnabled(nextTestCaseId, [existing, data]);
+    const previousSteps = existing.reusable_group_id ? await listStepsForCase(existing.test_case_id) : undefined;
+    let nextStepOrder = data.step_order !== undefined ? normalizeStepOrder(data.step_order, existing.step_order) : existing.step_order;
+    const apiRequestChanged = data.api_request !== undefined && !authoredApiRequestUnchanged(data.api_request, existing.api_request);
+    if (apiRequestChanged) validateAuthoredApiRequest(data.api_request, { stepOrder: nextStepOrder });
+    const nextApiRequest = apiRequestChanged ? normalizeApiRequest(data.api_request) : parseJsonValue(existing.api_request, null);
+    const nextStepType = apiRequestChanged || data.step_type !== undefined
+      ? authoredStepType({ ...existing, ...data, api_request: nextApiRequest }) : existing.step_type;
+    if (moved) {
+      nextStepOrder = Math.min(nextStepOrder, (await listStepsForCase(nextTestCaseId)).length + 1);
+      await shiftStepOrdersBackward.run(existing.test_case_id, existing.step_order);
+      await shiftStepOrdersForward.run(1, nextTestCaseId, nextStepOrder);
+    } else if (nextStepOrder < existing.step_order) {
       await moveStepsUp.run(existing.test_case_id, nextStepOrder, existing.step_order);
     } else if (nextStepOrder > existing.step_order) {
       await moveStepsDown.run(existing.test_case_id, existing.step_order, nextStepOrder);
@@ -434,11 +422,12 @@ exports.updateTestStep = async (id, data = {}, options = {}) => {
       data.reusable_group_id !== undefined ? normalizeText(data.reusable_group_id) : existing.reusable_group_id,
       id
     );
-    await syncReference();
-  });
-
-  await transaction();
-  return { updated: true };
+    const savedStep = await ensureStep(id);
+    if (options.syncSharedGroup === false) return { updated: true };
+    await syncSharedGroupFromStep(savedStep, previousSteps);
+    if (moved) await refreshPlanReadiness(sourceTestCase);
+    return { updated: true, saved_step: savedStep, ...(await refreshPlanReadiness(targetTestCase)) };
+  })();
 };
 
 exports.moveTestStepAutomation = async ({ source_step_id, target_step_id } = {}) => {
@@ -559,14 +548,15 @@ exports.duplicateTestSteps = async ({ test_case_id, source_test_case_id = test_c
   const source = await ensureTestCase(source_test_case_id);
   const target = await ensureTestCase(test_case_id);
   if (source.app_type_id !== target.app_type_id) throw copyError("Copy sections within the same application scope.",403);
-  await db.transaction(async () => {
-    for (const id of [...new Set([test_case_id, source_test_case_id])].sort()) await db.prepare('SELECT id FROM test_cases WHERE id = ? FOR UPDATE').get(id);
+  return db.transaction(async () => {
+    await lockCases([test_case_id, source_test_case_id]);
+    const lockedTarget = await ensureTestCase(test_case_id);
     const existingSteps = await listStepsForCase(test_case_id);
     const sourceSteps = source_test_case_id === test_case_id ? existingSteps : await listStepsForCase(source_test_case_id);
     const ids = new Set(step_ids);
     const selectedSteps = sourceSteps.filter(step => ids.has(step.id));
     if (selectedSteps.length !== ids.size) throw copyError("All copied sections must belong to the source case.");
-    assertCaseStepRuntime(target, selectedSteps);
+    assertCaseStepRuntime(lockedTarget, selectedSteps);
     await assertMobileStepMutationEnabled(test_case_id, selectedSteps);
     if (!as_standalone && selectedSteps.some(step => step.group_id && sourceSteps.some(other => other.group_id === step.group_id && !ids.has(other.id)))) throw copyError("Copy the complete group, or copy a section as a standalone section.");
     const anchor = insert_after_step_id ? existingSteps.find(step => step.id === insert_after_step_id) : source_test_case_id === test_case_id ? selectedSteps.at(-1) : existingSteps.at(-1);
@@ -579,8 +569,8 @@ exports.duplicateTestSteps = async ({ test_case_id, source_test_case_id = test_c
       if (step.group_id && !groupIds.has(step.group_id)) groupIds.set(step.group_id, uuid());
       await insertStep.run(uuid(), test_case_id, insertionOrder + index, step.action, step.expected_result, step.step_type || "web", step.automation_code, parseJsonValue(step.api_request, null), as_standalone ? null : step.group_id ? groupIds.get(step.group_id) : null, as_standalone ? null : step.group_name, as_standalone ? null : step.group_kind, as_standalone ? null : step.reusable_group_id);
     }
+    return { duplicated: true, ...(await refreshPlanReadiness(lockedTarget)) };
   })();
-  return { duplicated: true };
 };
 
 exports.groupTestSteps = async ({ test_case_id, step_ids = [], name, kind = "local", reusable_group_id, group_id, create_shared_group = false, created_by }) => db.transaction(async () => {
@@ -688,20 +678,12 @@ exports.insertSharedStepGroup = async ({ test_case_id, shared_step_group_id, ins
         sharedGroup.id
       );
     }
-    return { inserted: true };
+    return { inserted: true, ...(await refreshPlanReadiness(testCase)) };
   })();
 };
 
 exports.deleteTestStep = async (id) => {
   const step = await ensureStep(id);
-  const previousSteps = step.reusable_group_id ? await listStepsForCase(step.test_case_id) : undefined;
-
-  const transaction = db.transaction(async () => {
-    await deleteStep.run(id);
-    await shiftStepOrdersBackward.run(step.test_case_id, step.step_order);
-  });
-
-  await transaction();
-  await syncSharedGroupFromStep(step, previousSteps);
-  return { deleted: true };
+  const outcome = await exports.deleteTestSteps({ test_case_id: step.test_case_id, step_ids: [id] });
+  return { ...outcome, deleted: true };
 };

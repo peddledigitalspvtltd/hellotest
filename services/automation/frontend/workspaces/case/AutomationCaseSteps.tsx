@@ -209,7 +209,7 @@ return (<><section className="automation-plan-workspace automation-program-works
                     </AutomationAccordionSection>;
                     })}
                     <AutomationAccordionSection title="Data Sets" countLabel={effectiveCaseDataSetId ? caseDataSetId ? "1 linked" : "Inherited" : undefined} isExpanded={flowExpanded.dataSets} onToggle={() => setFlowExpanded(current => ({ ...current, dataSets: !current.dataSets }))}>
-                      <AutomationCaseData {...{activeCase, appTypeId, canUpdateAutomationCase, canViewTestData, caseDataSetId, dataSettingsChanged, saveAutomationDataSettings, detectedStepParameters, effectiveCaseDataSetId, mergedParameterValues, overrideSharedSteps, projectId, session, setCaseDataSetId, setIsParameterDialogOpen, setOverrideSharedSteps, setSelectedExecutionDataSetId, testDataSets, testDataSetsQuery}} />
+                      <AutomationCaseData {...{activeCase, appTypeId, canUpdateAutomationCase, canViewTestData, caseDataSetId, dataSettingsChanged, saveAutomationDataSettings, detectedStepParameters, effectiveCaseDataSetId, mergedParameterValues, overrideSharedSteps, projectId, session, setCaseDataSetId, setIsParameterDialogOpen, setOverrideSharedSteps, testDataSets, testDataSetsQuery}} />
                     </AutomationAccordionSection>
                     </div>
                     </div>

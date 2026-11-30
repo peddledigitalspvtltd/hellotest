@@ -214,13 +214,17 @@ module.exports = async function (fastify) {
       project_id: { required: false, type: "string" },
       execution_id: { required: false, type: "string" },
       test_case_id: { required: false, type: "string" },
+      suite_id: { required: false, type: "string", maxLength: 255 },
       app_type_id: { required: false, type: "string" },
       run_limit: { required: false, type: "string" },
       projection: { required: false, enum: ["summary", "detail"] },
       limit: { required: false, type: "string" }
     }, req.query || {});
 
-    const { project_id, execution_id, test_case_id, app_type_id } = req.query;
+    const { project_id, execution_id, test_case_id, suite_id, app_type_id } = req.query;
+    if (suite_id && (!project_id || !app_type_id)) {
+      throw Object.assign(new Error("Suite history requires a project and application scope."), { statusCode: 400 });
+    }
     const accessibleProjectIds = new Set();
 
     if (project_id) {
@@ -264,6 +268,7 @@ module.exports = async function (fastify) {
       project_id,
       execution_id,
       test_case_id,
+      suite_id,
       app_type_id,
       run_limit: runLimit,
       projection: req.query.projection,

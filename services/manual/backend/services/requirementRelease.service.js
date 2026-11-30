@@ -124,6 +124,12 @@ const resolveMembership = async ({ requirementIds, sprintIds, projectId }) => {
   return sourceById;
 };
 
+exports.previewScope = async ({ project_id, requirement_ids = [], sprint_ids = [] }) => {
+  const sprintIds = normalizeList(sprint_ids);
+  const membership = await resolveMembership({ requirementIds: normalizeList(requirement_ids), sprintIds, projectId: project_id });
+  return { story_count: membership.size, sprint_count: sprintIds.length };
+};
+
 const deriveState = (release) => {
   if (release.state === "released") return "released";
   const today = new Date();
@@ -444,7 +450,8 @@ exports.updateRelease = async (id, data = {}) => {
   const duplicate = await db.prepare("SELECT id FROM requirement_releases WHERE project_id = ? AND id != ? AND (LOWER(name) = LOWER(?) OR LOWER(fix_version) = LOWER(?)) LIMIT 1").get(existing.project_id, id, nextName, nextVersion);
   if (duplicate) throw new Error("A release with this name or fix version already exists in the project");
   const sprintIds = data.sprint_ids !== undefined ? normalizeList(data.sprint_ids) : existing.sprint_ids;
-  const requirementIds = data.requirement_ids !== undefined ? normalizeList(data.requirement_ids) : existing.requirement_ids;
+  const requirementIds = data.requirement_ids !== undefined ? normalizeList(data.requirement_ids)
+    : existing.requirements.filter(story => story.release_membership_source !== "sprint").map(story => story.id);
   const nextState = data.state !== undefined ? normalizeState(data.state, existing.persisted_state) : existing.persisted_state;
   if (nextState === "released" && (existing.persisted_state !== "released" || data.requirement_ids !== undefined || data.sprint_ids !== undefined)) {
     await ensureReleaseStoriesComplete(existing, requirementIds, sprintIds);
@@ -455,12 +462,14 @@ exports.updateRelease = async (id, data = {}) => {
       SET name = ?, description = ?, fix_version = ?, target_date_label = ?, plan_date = ?, target_date = ?, external_link = ?, state = ?, sprint_ids = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `).run(nextName, data.description !== undefined ? normalizeText(data.description) : existing.description, nextVersion, data.target_date_label !== undefined ? normalizeText(data.target_date_label) : existing.target_date_label, data.plan_date !== undefined ? normalizeDate(data.plan_date) : existing.plan_date, data.target_date !== undefined ? normalizeDate(data.target_date) : existing.target_date, data.external_link !== undefined ? normalizeText(data.external_link) : existing.external_link, nextState, JSON.stringify(sprintIds), normalizeText(data.updated_by) || existing.updated_by || existing.created_by, id);
-    await replaceMembership(
-      { ...existing, name: nextName, fix_version: nextVersion },
-      requirementIds,
-      sprintIds,
-      { name: existing.name, fixVersion: existing.fix_version }
-    );
+    if (data.requirement_ids !== undefined || data.sprint_ids !== undefined || nextName !== existing.name || nextVersion !== existing.fix_version) {
+      await replaceMembership(
+        { ...existing, name: nextName, fix_version: nextVersion },
+        requirementIds,
+        sprintIds,
+        { name: existing.name, fixVersion: existing.fix_version }
+      );
+    }
   });
   await transaction();
   return { updated: true, release: await exports.getRelease(id) };

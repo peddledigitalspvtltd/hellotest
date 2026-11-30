@@ -18,8 +18,13 @@
 // suite module membership and durable generation failure/stage contracts.
 // Version 26 stores exact tool scope on manual MCP host credentials.
 // Version 27 persists a single preferred active LLM integration.
-const REQUIRED_SCHEMA_VERSION = 27;
+// Version 28 permits the supported minute-based execution schedules.
+// Version 29 initializes compact Case counters and durable create receipts.
+// Version 30 aligns native Knowledge projections with the source ontology.
+const REQUIRED_SCHEMA_VERSION = 30;
+const { NODE_KINDS } = require("@hellotest/knowledge/backend/services/knowledgeOntology");
 const MAIN_SCHEMA_CONTRACTS = [
+  ['test_cases','source_request_fingerprint'],['record_display_sequences','value'],['ai_knowledge_native_outbox','last_error_code'],
   ['integrations','is_default'],
   ['mcp_credentials','tool_names'],
   ['auth_login_protection','email'],['auth_login_protection','failure_count'],['auth_login_protection','locked_until'],['auth_login_protection','last_notice_at'],
@@ -29,10 +34,18 @@ const MAIN_SCHEMA_CONTRACTS = [
   ['ai_test_case_generation_jobs','error_code'],['ai_test_case_generation_jobs','failure_payload'],['ai_test_case_generation_jobs','processing_payload']
 ].map(([table_name,column_name])=>({table_name,column_name}));
 async function verifyMainContracts(db){
-  const contracts=await db.prepare(`SELECT COUNT(*)::integer AS missing_columns
-    FROM jsonb_to_recordset(?::jsonb) expected(table_name text,column_name text)
-    WHERE NOT EXISTS (SELECT 1 FROM information_schema.columns actual WHERE actual.table_schema='public'
-      AND actual.table_name=expected.table_name AND actual.column_name=expected.column_name)`).get(MAIN_SCHEMA_CONTRACTS);
+  const contracts=await db.prepare(`SELECT (
+    (SELECT COUNT(*) FROM jsonb_to_recordset(?::jsonb) expected(table_name text,column_name text)
+     WHERE NOT EXISTS (SELECT 1 FROM information_schema.columns actual WHERE actual.table_schema='public'
+       AND actual.table_name=expected.table_name AND actual.column_name=expected.column_name)) +
+    (SELECT COUNT(*) FROM jsonb_array_elements_text(?::jsonb) AS expected(kind)
+     WHERE NOT EXISTS (SELECT 1 FROM pg_constraint constraint_info
+       JOIN pg_class relation ON relation.oid=constraint_info.conrelid
+       JOIN pg_namespace namespace ON namespace.oid=relation.relnamespace
+       WHERE relation.relname='ai_knowledge_sources' AND namespace.nspname='public'
+         AND conname='ai_knowledge_sources_source_kind_check' AND contype='c' AND convalidated
+         AND POSITION(quote_literal(expected.kind) IN pg_get_constraintdef(constraint_info.oid)) > 0))
+    )::integer AS missing_columns`).get(MAIN_SCHEMA_CONTRACTS, NODE_KINDS);
   if(Number(contracts?.missing_columns)!==0)throw missing('main');
 }
 const requiredVersion = component => component === "main" ? REQUIRED_SCHEMA_VERSION : 3;

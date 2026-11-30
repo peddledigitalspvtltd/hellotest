@@ -20,16 +20,27 @@ export function useDurableAuthoringJob(projectId: string, onCheckpoint?: (job: A
     let next = await create();
     active.id = next.id;
     if (active.cancelRequested) next = await manualApi.requirements.cancelGenerationJob(active.id, active.projectId);
-    while (!active.stopped) {
+    let pollFailures = 0;
+    while (!active.stopped && current.current === active) {
       setJob(next);
       checkpointCallback.current?.(next);
       if (next.status === "completed") return next.result_payload as T;
       if (["failed", "cancelled"].includes(next.status)) {
         throw Object.assign(new Error(next.last_error || (next.status === "cancelled" ? "Generation stopped. Saved proposals remain available." : "Generation could not complete.")), next.failure || {}, { code: next.error_code || next.failure?.code || "AI_JOB_CANCELLED" });
       }
-      await new Promise(resolve => window.setTimeout(resolve, 2000));
-      if (active.stopped) break;
-      next = await manualApi.requirements.getGenerationJob(active.id, { project_id: projectId });
+      while (!active.stopped && current.current === active) {
+        await new Promise(resolve => window.setTimeout(resolve, 2000 * 2 ** pollFailures));
+        if (active.stopped || current.current !== active) break;
+        try {
+          next = await manualApi.requirements.getGenerationJob(active.id, { project_id: projectId });
+          pollFailures = 0;
+          break;
+        } catch (error) {
+          const status = (error as { status?: number } | null)?.status;
+          if (status && status < 500 && status !== 408 && status !== 429) throw error;
+          if (++pollFailures >= 3) throw Object.assign(new Error("The saved generation request is temporarily unreachable. Check its status in the job history before starting another request."), { code: "AI_JOB_STATUS_UNAVAILABLE", jobId: active.id, cause: error });
+        }
+      }
     }
     throw Object.assign(new Error("The workspace changed. Generation remains available in the saved job history."), { code: "AI_JOB_INTERRUPTED" });
   }, [projectId]);

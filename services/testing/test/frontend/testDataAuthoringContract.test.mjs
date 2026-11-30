@@ -3,8 +3,30 @@ import { readApiSources } from "../../../platform/frontend/test/helpers/readApiS
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import ts from "typescript";
 
 const readSource = (path) => readSourceFile(new URL(path, import.meta.url), "utf8");
+
+test("test data format conversion preserves table columns and rejects destructive conversions", async () => {
+  const source = await readFile(new URL("../../frontend/lib/testDataImport.ts", import.meta.url), "utf8");
+  const exports = {};
+  new Function("require", "exports", ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+  }).outputText)(() => ({}), exports);
+  const { convertTestDataFormat } = exports;
+  const table = { mode: "table", columns: ["user", "empty field", "account"], rows: [{ user: "Ada", "empty field": "", account: "1" }] };
+  const pairs = convertTestDataFormat(table, "key_value");
+  assert.deepEqual(pairs.rows, [
+    { key: "user", value: "Ada" },
+    { key: "empty field", value: "" },
+    { key: "account", value: "1" }
+  ]);
+  pairs.rows[2].value = "2";
+  assert.deepEqual(convertTestDataFormat(pairs, "table"), { ...table, rows: [{ ...table.rows[0], account: "2" }] });
+  assert.throws(() => convertTestDataFormat({ ...table, rows: [...table.rows, { user: "Grace" }] }, "key_value"), /preserve all rows/);
+  assert.throws(() => convertTestDataFormat({ ...pairs, rows: [{ ...pairs.rows[0], is_secret: "true", has_stored_value: "true" }] }, "table"), /secret/);
+  assert.throws(() => convertTestDataFormat({ ...pairs, rows: [{ key: "user", value: "Ada" }, { key: "USER", value: "Grace" }] }, "table"), /unique name/);
+});
 
 test("Test Case author is selectable and defaults to the signed-in user", async () => {
   const [page, api] = await Promise.all([

@@ -27,6 +27,7 @@ function fixture(){
    if(sql.includes('FROM execution_case_snapshots'))return caseSnapshots[args[0]]?.find(item=>item.test_case_id===args[1]);
    if(sql.includes('FROM executions'))return runs[args[0]];
    if(sql.includes('FROM test_data_sets'))return {id:'negative'};
+   if(sql.includes('FROM test_cases'))return current;
    throw Error('Unexpected get: '+sql);
   },all:async(...args)=>{
    reads.push(sql);onRead(sql,'all');
@@ -62,7 +63,7 @@ function fixture(){
   runs[id]={...clone(failure),id,status:'queued',test_data_options:{override_shared_sections:true},test_data_set_snapshot:input.test_data_set_id==='negative'?{mode:'key_value',rows:[{key:'r.input',value:'invalid'}]}:clone(failure.test_data_set_snapshot)};
   caseSnapshots[id]=[{...clone(originalCase),execution_id:id}];stepSnapshots[id]=steps.map(step=>({...clone(step),execution_id:id,snapshot_step_id:id+'-'+step.id,shared_parameter_values:{'t.shared_probe':'REGENERATED-'+id},shared_parameter_template_values:{'t.shared_probe':'edited-template'},shared_parameter_sensitive_names:[]}));return{id};
  }};
- const obsDb={prepare:()=>({all:async()=>[]})},module={exports:{}};
+ const obsDb={prepare:()=>({all:async()=>[]}),query:async()=>{},transaction:work=>async()=>work()},module={exports:{}};
  vm.runInNewContext(code,{module,Buffer,require:id=>{
   if(id.endsWith('/obsDb'))return obsDb;if(id.endsWith('/db'))return db;
   if(id.endsWith('/optionalEvidenceAccess.service'))return {getOptionalEvidenceAccess:async(user,project,codes)=>Object.fromEntries(codes.map(code=>[code,true]))};
@@ -116,6 +117,19 @@ test('fresh proposal planning retains frozen run policies and refuses stale sour
  assert.equal(f.runs[result.validation.negative.id].test_data_set_snapshot.rows[0].value,'invalid','the negative dataset remains independent of copied shared bindings');
  const id=result.validation.patched.id;f.runs[id].test_data_options.runtime_policy.override_shared_sections=true;
  const changed=await f.service.load('project','repair');assert.equal(changed.verification.checks.find(check=>check.phase==='patched').status,'unknown');
+});
+
+test('Web repair cannot start validation or apply after the recorded failure inputs change',async()=>{
+ const f=fixture(),prepared=await f.prepare();
+ await f.service.save('project',{id:'reviewer'},'repair',prepared,f.patch(prepared));
+ await f.service.plan('project','repair',{id:'reviewer'},{neighbor_ids:[],negative_data_set_id:'negative',oracle_step_id:'oracle',
+   fixture_contract:'Reset the isolated case before each phase and use the known-invalid value to fail the oracle.'});
+ f.failure.failure_error='A different failure was recorded';
+ const stale=await f.service.load('project','repair');
+ assert.equal(stale.status,'stale');assert.equal(stale.source_current,true);assert.equal(stale.failure_current,false);
+ await assert.rejects(f.service.start('project','repair',{id:'reviewer'},{phase:'original'}),/recorded failure evidence or frozen test data changed/);
+ await assert.rejects(f.service.apply('project','repair',{id:'reviewer'}),/recorded failure evidence or frozen test data changed/);
+ assert.equal(f.repairs.repair.applied_at,undefined);
 });
 
 test('aborted reviews cannot persist proposals and cancellation during save rolls back its write',async()=>{

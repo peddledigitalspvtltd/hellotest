@@ -9,18 +9,34 @@ ARG NPM_CONFIG_FETCH_TIMEOUT=120000
 ARG NPM_CONFIG_MAXSOCKETS=4
 ARG NPM_CONFIG_PREFER_OFFLINE=true
 
-WORKDIR /app/services/platform/frontend
+WORKDIR /app
 
-COPY services/platform/frontend/package.json services/platform/frontend/package-lock.json ./
+COPY services/platform/frontend/package*.json ./services/platform/frontend/
 # Avoid esbuild's install-time binary rewrite/exec (ETXTBSY on Docker).
 # Keep its platform package and validate the native API after npm exits.
-RUN --mount=type=cache,id=hellotest-npm,target=/root/.npm,sharing=locked npm ci --ignore-scripts --include=optional --no-audit --no-fund \
-    && node -e "const esbuild = require('esbuild'); esbuild.transformSync('const value: number = 1', { loader: 'ts' }); console.log('Verified esbuild ' + esbuild.version);"
+RUN --mount=type=cache,id=hellotest-npm,target=/root/.npm,sharing=locked npm ci --prefix services/platform/frontend --ignore-scripts --include=optional --no-audit --no-fund \
+    && node -e "const esbuild = require('./services/platform/frontend/node_modules/esbuild'); esbuild.transformSync('const value: number = 1', { loader: 'ts' }); console.log('Verified esbuild ' + esbuild.version);"
 
-COPY services/platform/frontend .
-COPY services /app/services
-COPY package.json package-lock.json /app/
-RUN --mount=type=cache,id=hellotest-npm,target=/root/.npm,sharing=locked npm ci --prefix /app --ignore-scripts --no-audit --no-fund
+# Keep these manifests and install commands aligned with the API capability UI
+# stage so BuildKit can share the dependency layers across both builds.
+COPY package.json package-lock.json ./
+COPY services/platform/package.json ./services/platform/package.json
+COPY services/mcp/package.json ./services/mcp/package.json
+COPY services/testing/package.json ./services/testing/package.json
+COPY services/knowledge/package.json ./services/knowledge/package.json
+COPY services/manual/package.json ./services/manual/package.json
+COPY services/dashboard/package.json ./services/dashboard/package.json
+COPY services/automation/package.json ./services/automation/package.json
+COPY services/agentic/package.json ./services/agentic/package.json
+COPY services/chatbot/package.json ./services/chatbot/package.json
+COPY services/ai/package.json ./services/ai/package.json
+COPY services/trace/package.json ./services/trace/package.json
+COPY services/integration/package.json ./services/integration/package.json
+COPY services/contracts/package.json ./services/contracts/package.json
+RUN --mount=type=cache,id=hellotest-npm,target=/root/.npm,sharing=locked npm ci --ignore-scripts --no-audit --no-fund
+
+COPY services ./services
+WORKDIR /app/services/platform/frontend
 ARG HELLOTEST_DEBUG_SOURCEMAPS=false
 ENV HELLOTEST_DEBUG_SOURCEMAPS=$HELLOTEST_DEBUG_SOURCEMAPS
 RUN npm run build:all

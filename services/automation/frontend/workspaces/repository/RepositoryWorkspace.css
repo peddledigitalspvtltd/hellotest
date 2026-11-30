@@ -43,10 +43,6 @@
   overflow-wrap: anywhere;
 }
 
-.repository-case-heading {
-  margin: 0;
-}
-
 @media (max-width: 720px) {
   .automation-workspace-grid--repository .pom-workspace {
     grid-template-columns: minmax(0, 1fr);

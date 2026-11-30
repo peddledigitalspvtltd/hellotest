@@ -8,11 +8,23 @@ const module = {};
 new Function('exports', ts.transpileModule(readFileSync(new URL('../../frontend/workflows/sprintDraftResults.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
 }).outputText)(module);
-const { collectSprintDrafts, savedSprintCaseIds, sprintReviewLinks } = module;
+const { collectSprintDrafts, savedSprintCaseIds, sprintReviewLinks, automationVerificationId, automationExecutionIssue, automationBuildProgress } = module;
 const stage = (id, data) => ({node_id:id,node_type:'artifactTask',status:'completed',output:{data}});
 const story = id => ({story_id:id,story_revision:'r1',story:{title:'Story '+id}});
 const draft = id => ({client_id:'case-'+id,title:'Case '+id});
 const assessment = id => ({client_id:'case-'+id,case_index:0,analysis:{},assurance_review:{summary:'Reviewed '+id}});
+
+test('automation evidence keeps mismatched receipts unverified and presents recorded build progress', () => {
+  const draft = {verification_status:'verified',verification:{status:'passed',verification_id:'receipt-1'}};
+  assert.equal(automationVerificationId(draft),'receipt-1');
+  const mismatch = {...draft, execution_evidence:{grounding:'observed',verification:'receipt_mismatch'}};
+  assert.equal(automationVerificationId(mismatch),undefined);
+  assert.match(automationExecutionIssue(mismatch),/different build/);
+  const progress = { current_case:2, total_cases:4, completed_items:[{automation_progress:{
+    active_message:'Validating browser steps',completed_sections:0,total_sections:5
+  }}] };
+  assert.deepEqual(automationBuildProgress(progress),{message:'Validating browser steps',detail:'Case 2 of 4 · 0 of 5 sections finished'});
+});
 
 test('connected foreach results retain every Story, publication receipt and exact historical acceptance target', () => {
   const row = (id, task) => ({...story(id), ...(task === 'generate' ? {cases:[draft(id)]} : task === 'assess' ? {case_assurance:[assessment(id)]} : {automation:[{client_id:'case-'+id,case_index:0}]})});

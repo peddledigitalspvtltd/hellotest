@@ -83,29 +83,65 @@ async function loadRunDefects(executionIds, { database = db } = {}) {
   }));
 }
 
-async function forUser(execution, user) {
+async function forUser(execution, user, { includeCaseDisplayIds = false } = {}) {
   const allowed=await hasPermission(user,'feedback.view',execution.project_id);
   const defects=allowed?(await loadRunDefects([execution.id])).get(execution.id):[];
   const projected={...execution,linked_defects:allowed?defects:undefined,defects_available:allowed,
     metrics:{...execution.metrics,defect_count:allowed?defects.length:null},
     instance_summary:execution.instance_summary?{...execution.instance_summary,defect_count:allowed?defects.length:null}:undefined};
-  if (Array.isArray(execution.case_snapshots)) projected.failure_evidence = await require('./executionFailureEvidence.service').loadFailureEvidence(projected, {
-    resultAccess: await hasPermission(user,'result.view',execution.project_id), defectAccess: allowed
-  });
+  if (Array.isArray(execution.case_snapshots)) {
+    if (includeCaseDisplayIds && execution.case_snapshots.length) {
+      const ids = [...new Set(execution.case_snapshots.map(snapshot => snapshot.test_case_id))];
+      const rows = await db.prepare(`
+        SELECT test_cases.id, test_cases.display_id FROM test_cases
+        JOIN app_types ON app_types.id = test_cases.app_type_id
+        WHERE app_types.project_id = ?
+          AND test_cases.id IN (SELECT jsonb_array_elements_text(?::jsonb))
+      `).all(execution.project_id, ids);
+      const displayIds = new Map(rows.map(row => [row.id, row.display_id]));
+      projected.case_snapshots = execution.case_snapshots.map(snapshot => ({
+        ...snapshot, test_case_display_id: displayIds.get(snapshot.test_case_id) || null
+      }));
+    } else if (execution.case_snapshots.some(snapshot => Object.hasOwn(snapshot, 'test_case_display_id'))) {
+      projected.case_snapshots = execution.case_snapshots.map(({ test_case_display_id, ...snapshot }) => snapshot);
+    }
+    projected.failure_evidence = await require('./executionFailureEvidence.service').loadFailureEvidence(projected, {
+      resultAccess: await hasPermission(user, 'result.view', execution.project_id), defectAccess: allowed
+    });
+  }
   return projected;
 }
 
 // An exact origin is optional; when supplied it must identify one real frozen
 // run/case/step. Never fan a new defect out into historical result attempts.
-async function assertOrigin({projectId,runId,resultId,stepId,testCaseIds=[]}) {
-  if(!runId&&!resultId&&!stepId)return;
-  const fail=message=>Object.assign(new Error(message),{statusCode:422,code:'DEFECT_ORIGIN_INVALID'});
-  const run=runId?await db.prepare('SELECT id FROM executions WHERE id=? AND project_id=?').get(runId,projectId):null;
-  if(!run)throw fail('Select a run in the defect project before linking execution evidence.');
-  if(stepId&&!resultId)throw fail('A step origin requires an exact execution result.');
-  if(!resultId)return;
-  const result=await db.prepare('SELECT id,test_case_id FROM execution_results WHERE id=? AND execution_id=?').get(resultId,runId);
-  if(!result||!testCaseIds.includes(result.test_case_id))throw fail('The result must belong to the selected run and linked test case.');
-  if(stepId&&!await db.prepare('SELECT snapshot_step_id FROM execution_step_snapshots WHERE execution_id=? AND test_case_id=? AND snapshot_step_id=?').get(runId,result.test_case_id,stepId))throw fail('The step must belong to the exact frozen result case.');
+async function assertOrigin({ projectId, runId, resultId, stepId, testCaseIds = [] }) {
+  if (!runId && !resultId && !stepId) return testCaseIds;
+  const fail = message => Object.assign(new Error(message), { statusCode: 422, code: 'DEFECT_ORIGIN_INVALID' });
+  const run = runId ? await db.prepare('SELECT id FROM executions WHERE id = ? AND project_id = ?').get(runId, projectId) : null;
+  if (!run) throw fail('Select a run in the defect project before linking execution evidence.');
+  if (stepId && !resultId) throw fail('A step origin requires an exact execution result.');
+  const result = resultId
+    ? await db.prepare('SELECT id, test_case_id FROM execution_results WHERE id = ? AND execution_id = ?').get(resultId, runId)
+    : null;
+  if (resultId && !result) throw fail('The result must belong to the selected run and linked test case.');
+
+  const candidateCaseIds = [...new Set([...testCaseIds, ...(result ? [result.test_case_id] : [])])];
+  const archivedRows = candidateCaseIds.length ? await db.prepare(`
+    SELECT snapshot.test_case_id
+    FROM execution_case_snapshots snapshot
+    LEFT JOIN test_cases live_case ON live_case.id = snapshot.test_case_id
+    WHERE snapshot.execution_id = ? AND live_case.id IS NULL
+      AND snapshot.test_case_id IN (SELECT jsonb_array_elements_text(?::jsonb))
+  `).all(runId, candidateCaseIds) : [];
+  const archivedCaseIds = new Set(archivedRows.map(row => row.test_case_id));
+  if (result && !testCaseIds.includes(result.test_case_id) && !archivedCaseIds.has(result.test_case_id)) {
+    throw fail('The result must belong to the selected run and linked test case.');
+  }
+  if (stepId && !await db.prepare(
+    'SELECT snapshot_step_id FROM execution_step_snapshots WHERE execution_id = ? AND test_case_id = ? AND snapshot_step_id = ?'
+  ).get(runId, result.test_case_id, stepId)) throw fail('The step must belong to the exact frozen result case.');
+
+  // A frozen run case remains valid provenance after the library case is deleted.
+  return testCaseIds.filter(caseId => !archivedCaseIds.has(caseId));
 }
 module.exports={loadRunEvidence,loadRunDefects,forUser,assertOrigin};

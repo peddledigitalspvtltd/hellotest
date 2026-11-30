@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
 import { WorkflowExecutionLog, executionDuration } from "./WorkflowExecutionLog";
 import { IconArrowLeft, IconDownload, IconRefresh, IconArrowsMaximize, IconArrowsMinimize, IconLayoutSidebarLeftCollapse, IconLayoutSidebarRightCollapse, IconChevronLeft, IconChevronRight, IconFocusCentered } from "@tabler/icons-react";
 import type {
@@ -8,13 +8,15 @@ import type {
 } from "@hellotest/platform/frontend/src/types";
 import { WorkflowResume } from "./WorkflowResume";
 import {request} from "@hellotest/platform/frontend/src/lib/httpClient";
-import {AgentActivity} from "@hellotest/agentic/activity";
-import { WorkflowSprintDrafts } from "./WorkflowSprintDrafts";
+import { AgentActivityDisclosure } from "@hellotest/ai/agent-activity";
 import { WorkflowReviewSummary } from "../agents/WorkflowReviewSummary";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 import { WorkflowNodeInspector } from "./WorkflowNodeInspector";
 import { decorateFlowEdge } from "./workflowGraph";
+import { automationBuildProgress, collectSprintDrafts, savedSprintCaseIds } from './sprintDraftResults';
 import "./WorkflowStudio.css";
+
+const WorkflowSprintDrafts = lazy(() => import("./WorkflowSprintDrafts").then(module => ({ default: module.WorkflowSprintDrafts })));
 
 function LiveDuration({ start, end, active }: { start?: string | null; end?: string | null; active: boolean }) {
   const [, tick] = useState(0);
@@ -67,6 +69,8 @@ export function WorkflowExecutionView({
   const contentRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLElement>(null);
   const [exportNotice, setExportNotice] = useState("");
+  // Mount review on demand, then retain its open details and accepted receipts between tabs.
+  const [openedResultsRunId, setOpenedResultsRunId] = useState("");
   const active = ["running", "queued"].includes(run.status);
   useEffect(() => { setSelectedId(""); setExpanded(false); setTab("steps"); setFollowing(presentation === "live"); }, [run.id, presentation]);
   useEffect(() => setExportNotice(""), [run.id]);
@@ -97,59 +101,69 @@ export function WorkflowExecutionView({
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setExportNotice('Execution snapshot downloaded.');
   };
-  const nodes: AgenticWorkflowNode[] = (
-    Array.isArray(run.workflow_snapshot.nodes)
-      ? (run.workflow_snapshot.nodes as AgenticWorkflowNode[])
-      : []
-  ).map((node) => ({
-    ...node,
-    type: "agenticStep",
-    data: {
-      ...node.data,
-      runStatus: String(
-        run.node_results.find((result) => result.node_id === node.id)?.status ||
-          "pending",
-      ),
-    },
-  }));
-  const automationNodes = new Set(nodes.filter(node => node.data.kind === 'artifactTask' && node.data.artifactTask === 'automation-engineer').map(node => node.id));
-  const logs = run.node_results.filter(result => !automationNodes.has(String(result.node_id)))
+  const { nodes, edges, nodeById, resultById, automationNodes } = useMemo(() => {
+    const resultById = new Map<string, AgenticWorkflowRun["node_results"][number]>();
+    for (const result of run.node_results) {
+      if (typeof result.node_id === "string" && !resultById.has(result.node_id)) resultById.set(result.node_id, result);
+    }
+    const savedNodes = Array.isArray(run.workflow_snapshot.nodes) ? run.workflow_snapshot.nodes as AgenticWorkflowNode[] : [];
+    const nodes: AgenticWorkflowNode[] = savedNodes.map(node => ({ ...node, type: "agenticStep", data: { ...node.data, runStatus: String(resultById.get(node.id)?.status || "pending") } }));
+    const nodeById = new Map(nodes.map(node => [node.id, node]));
+    const automationNodes = new Set(nodes.filter(node => node.data.kind === "artifactTask" && node.data.artifactTask === "automation-engineer").map(node => node.id));
+    const savedEdges = Array.isArray(run.workflow_snapshot.edges) ? run.workflow_snapshot.edges as AgenticWorkflowEdge[] : [];
+    const edges = savedEdges.map(savedEdge => {
+      const edge = decorateFlowEdge(savedEdge);
+      const source = nodeById.get(edge.source)?.data.runStatus;
+      const target = nodeById.get(edge.target)?.data.runStatus;
+      const state = target === "running" && source === "completed" ? "running"
+        : source === "completed" && target === "completed" ? "completed"
+        : target === "failed" ? "failed"
+        : ["skipped", "cancelled", "interrupted"].includes(String(target)) ? "inactive" : "pending";
+      return { ...edge, animated: false, className: `studio-execution-edge is-${state}` };
+    });
+    return { nodes, edges, nodeById, resultById, automationNodes };
+  }, [run.workflow_snapshot, run.node_results]);
+  const logs = useMemo(() => tab === "logs" ? run.node_results.filter(result => !automationNodes.has(String(result.node_id)))
     .flatMap(result => (Array.isArray(result.logs) ? result.logs : []).map(entry => ({ ...entry as Record<string, unknown>, node_id: result.node_id, node_name: result.node_name })))
-    .sort((a, b) => String((a as Record<string, unknown>).at || "").localeCompare(String((b as Record<string, unknown>).at || "")));
-  const edges = (
-    Array.isArray(run.workflow_snapshot.edges)
-      ? (run.workflow_snapshot.edges as AgenticWorkflowEdge[])
-      : []
-  ).map(decorateFlowEdge).map(edge => {
-    const source = nodes.find(node => node.id === edge.source)?.data.runStatus;
-    const target = nodes.find(node => node.id === edge.target)?.data.runStatus;
-    const state = target === "running" && source === "completed" ? "running"
-      : source === "completed" && target === "completed" ? "completed"
-      : target === "failed" ? "failed"
-      : ["skipped", "cancelled", "interrupted"].includes(String(target)) ? "inactive" : "pending";
-    return { ...edge, animated: false, className: `studio-execution-edge is-${state}` };
-  });
+    .sort((a, b) => String((a as Record<string, unknown>).at || "").localeCompare(String((b as Record<string, unknown>).at || ""))) : [], [tab, run.node_results, automationNodes]);
   const runningNode = nodes.find(node => node.data.runStatus === "running");
+  const runningAutomation = run.node_results.find(item => item.status === "running" && automationNodes.has(String(item.node_id)));
+  const automationProgress = runningAutomation && automationBuildProgress(runningAutomation.progress);
   const followNode = runningNode || (active ? nodes.find(node => ["pending", "queued"].includes(String(node.data.runStatus))) : undefined);
   const inputRequiredNode = run.node_results.find(item => {
     const output = item.output as Record<string, unknown> | undefined;
     return (output?.verification as Record<string, unknown> | undefined)?.status === "needs_input";
   })?.node_id;
   const selected =
-    nodes.find((node) => node.id === selectedId) ||
+    nodeById.get(selectedId) ||
     nodes.find((node) => ["failed", "interrupted", "cancelled"].includes(String(node.data.runStatus))) ||
-    nodes.find((node) => node.data.runStatus === "running") ||
-    nodes.find((node) => node.id === inputRequiredNode) ||
+    runningNode ||
+    (typeof inputRequiredNode === "string" ? nodeById.get(inputRequiredNode) : undefined) ||
     nodes.find((node) => automationNodes.has(node.id) && node.data.automationSource === 'manual_case' && node.data.runStatus === 'completed') ||
     nodes.find((node) => node.data.kind === "output" && node.data.runStatus === "completed") ||
     nodes[0];
-  const result = run.node_results.find((item) => item.node_id === selected?.id);
+  const result = selected ? resultById.get(selected.id) : undefined;
   const selectedIndex = nodes.findIndex(node => node.id === selected?.id);
   const completedCount = run.node_results.filter(item => item.status === "completed").length;
-  const hasSprintResults = run.node_results.some(item => {
-    const packets = (item.output as { data?: Array<{ cases?: unknown[] }> })?.data;
-    return item.node_type === "artifactTask" && Array.isArray(packets) && packets.some(packet => packet?.cases?.length);
-  });
+  const { sprintDrafts, hasSprintResults } = useMemo(() => {
+    const sprintDrafts = collectSprintDrafts(run);
+    return { sprintDrafts, hasSprintResults: sprintDrafts.length > 0 || savedSprintCaseIds(run).length > 0 };
+  }, [run]);
+  const storyLoop = nodes.some(node => node.id === "each-story" && node.data.kind === "loop" && node.data.loopAction === "workflow")
+    ? run.node_results.find(item => item.node_id === "each-story") : undefined;
+  const storyProgress = storyLoop?.progress as { current_item?: number; total_items?: number; percent?: number } | undefined;
+  const currentStory = storyProgress?.current_item;
+  const totalStories = storyProgress?.total_items;
+  const processedStories = (storyLoop?.output as { processed?: number } | undefined)?.processed
+    ?? (currentStory ? currentStory - 1 : storyProgress?.percent === 100 ? totalStories : undefined);
+  const sprintProgress = totalStories == null || processedStories == null ? undefined : {
+    total: totalStories,
+    processed: processedStories,
+    message: active && storyLoop?.status === "running" && currentStory ? `Processing Story ${currentStory} of ${totalStories}`
+      : `${processedStories} of ${totalStories} Stories processed`,
+  };
+  const processedSteps = run.summary_only || !run.node_results.length ? undefined
+    : run.node_results.filter(item => ["completed", "failed", "skipped", "cancelled", "interrupted"].includes(String(item.status))).length;
   const selectNode = (id: string) => { setSelectedId(id); setDetailsOpen(true); setTab("steps"); setFollowing(false); };
   const hideDetails = () => { setDetailsOpen(false); detailsToggleRef.current?.focus(); };
   const runtime = run.workflow_snapshot.runtime_contract as
@@ -196,7 +210,7 @@ export function WorkflowExecutionView({
           >
             {presentation === "live" ? "Execution canvas" : "Steps & data"}
           </button>
-          {hasSprintResults && <button type="button" aria-pressed={tab === "results"} onClick={() => setTab("results")}>Results</button>}
+          {hasSprintResults && <button type="button" aria-pressed={tab === "results"} onClick={() => { setOpenedResultsRunId(run.id); setTab("results"); }}>Results</button>}
           <button
             type="button"
             aria-pressed={tab === "summary"}
@@ -225,7 +239,10 @@ export function WorkflowExecutionView({
           </button>
         )}
       </div>
-      <details className="studio-activity-history"><summary>Agent activity and delivery history</summary><AgentActivity compact projectId={run.project_id} appTypeId={run.app_type_id||undefined} system="workflow" initialSourceRunId={run.id} renderDetail={activity=><div><p>Native execution: {activity.source_run_id}</p><button type="button" className="ghost-button" disabled={!onResumed||activity.source_run_id===run.id} onClick={()=>{void request<AgenticWorkflowRun>(`/agentic-workflow-runs/${encodeURIComponent(activity.source_run_id)}`).then(value=>onResumed?.(value)).catch(reason=>setExportNotice(reason instanceof Error?reason.message:'Unable to open this execution.'));}}>Open execution steps and evidence</button></div>}/></details>
+      <div className="studio-activity-history"><AgentActivityDisclosure key={run.id} projectId={run.project_id} appTypeId={run.app_type_id || undefined} system="workflow" initialSourceRunId={run.id}
+        renderDetail={activity => <div><p>Native execution: {activity.source_run_id}</p><button type="button" className="ghost-button" disabled={!onResumed || activity.source_run_id === run.id} onClick={() => {
+          void request<AgenticWorkflowRun>(`/agentic-workflow-runs/${encodeURIComponent(activity.source_run_id)}`).then(value => onResumed?.(value)).catch(reason => setExportNotice(reason instanceof Error ? reason.message : "Unable to open this execution."));
+        }}>Open execution steps and evidence</button></div>} /></div>
       <div ref={contentRef} className="studio-execution-content" role="region" tabIndex={0} aria-label="Execution content">
       {exportNotice && <p className="studio-export-notice" role="status">{exportNotice}</p>}
       {error && (
@@ -237,7 +254,7 @@ export function WorkflowExecutionView({
         </p>
       )}
       <details className="studio-execution-context">
-      <summary><span>Run details</span><span>{run.status.replace(/_/g, " ")} · {completedCount}/{run.node_results.length} complete · <LiveDuration start={run.started_at || run.created_at} end={run.completed_at} active={active} /></span></summary>
+      <summary><span>Run details</span><span>{run.status.replace(/_/g, " ")} · {sprintProgress?.message || `${completedCount}/${run.node_results.length} complete`} · <LiveDuration start={run.started_at || run.created_at} end={run.completed_at} active={active} /></span></summary>
       <p className="studio-execution-summary" role="status">
         {String(
           run.output_payload?.summary ||
@@ -248,17 +265,23 @@ export function WorkflowExecutionView({
       </p>
       <div className="studio-run-metrics" aria-label="Execution metrics">
         <span><strong><LiveDuration start={run.started_at || run.created_at} end={run.completed_at} active={active} /></strong>elapsed</span>
-        <span><strong>{run.node_results.filter(item => item.status === "completed").length}/{run.node_results.length}</strong>completed</span>
-        <span><strong>{run.node_results.filter(item => item.status === "failed").length}</strong>failed</span>
-        <span><strong>{run.node_results.filter(item => item.status === "skipped").length}</strong>skipped</span>
+        <span><strong>{completedCount}/{run.node_results.length}</strong>{storyLoop ? "latest steps completed" : "completed"}</span>
+        <span><strong>{run.node_results.filter(item => item.status === "failed").length}</strong>{storyLoop ? "latest steps failed" : "failed"}</span>
+        <span><strong>{run.node_results.filter(item => item.status === "skipped").length}</strong>{storyLoop ? "latest steps skipped" : "skipped"}</span>
       </div>
       </details>
-      {active && <div className="studio-run-progress"><progress aria-label="Recorded execution progress" max={Math.max(1, run.node_results.length)} value={run.summary_only || !run.node_results.length ? undefined : run.node_results.filter(item => ["completed", "failed", "skipped", "cancelled", "interrupted"].includes(String(item.status))).length} /><span>{run.status === "queued" ? "Waiting for a worker" : "Execution in progress"}</span></div>}
-      {hasSprintResults && <div className="studio-execution-document" hidden={tab !== "results"}><WorkflowSprintDrafts key={run.id} run={run} /></div>}
+      {active && <div className="studio-run-progress">
+        <progress aria-label="Recorded execution progress" aria-valuetext={sprintProgress?.message} max={Math.max(1, storyLoop ? totalStories ?? 1 : run.node_results.length)} value={storyLoop ? processedStories : processedSteps} />
+        <span>{[sprintProgress?.message, automationProgress?.message].filter(Boolean).join(" · ") || (run.status === "queued" ? "Waiting for a worker" : "Execution in progress")}</span>
+      </div>}
+      {hasSprintResults && openedResultsRunId === run.id && <div className="studio-execution-document" hidden={tab !== "results"}>
+        <Suspense fallback={<p role="status">Loading Sprint results…</p>}><WorkflowSprintDrafts key={run.id} run={run} drafts={sprintDrafts} /></Suspense>
+      </div>}
       {tab === "results" ? null : tab === "logs" ? <div className="studio-run-log"><WorkflowExecutionLog logs={logs} onSelectNode={selectNode} /></div> : tab === "summary" ? (
         <div className="studio-review-summary">
           <WorkflowReviewSummary
             run={run}
+            storyProgress={sprintProgress}
             canStop={false}
             stopping={stopping}
             onStop={onStop}
@@ -277,13 +300,7 @@ export function WorkflowExecutionView({
           {stepsOpen && <aside id={stepsId} className="studio-execution-steps" aria-label="Execution steps" tabIndex={0}>
             <header>
               <strong>Execution steps</strong>
-              <small>
-                {
-                  run.node_results.filter((item) => item.status === "completed")
-                    .length
-                }
-                /{run.node_results.length} complete
-              </small>
+              <small>{completedCount}/{run.node_results.length} {storyLoop ? "latest steps completed" : "complete"}</small>
             </header>
             <ol>
               {run.node_results.map((item, index) => (
@@ -367,7 +384,9 @@ export function WorkflowExecutionView({
               onOpenReview={onOpenReview}
               onOpenSource={onOpenSource}
             />
-            {canRun && ["failed","interrupted","cancelled","needs_review"].includes(run.status) && onResumed && <WorkflowResume key={`${run.id}:${selected.id}`} run={run} nodeId={selected.id} onResumed={onResumed}/>}
+            {canRun && ["failed","interrupted","cancelled","needs_review"].includes(run.status) && onResumed && (runtime?.orchestrator === "local"
+              ? <p className="studio-caption">Checkpoint resume requires the durable Temporal worker. Previously saved results are available in this execution.</p>
+              : <WorkflowResume key={`${run.id}:${selected.id}`} run={run} nodeId={selected.id} onResumed={onResumed}/>)}
             </div>
           )}
         </div>

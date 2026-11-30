@@ -69,16 +69,17 @@ test('pending Defect progress shares the backend stage contract and never invent
 test('direct case authoring displays confirmed response or failure stages and keeps pending work unconfirmed',()=>{
  const source=fs.readFileSync(new URL('../../frontend/pages/TestCasesPage.tsx',import.meta.url),'utf8');
  const ast=ts.createSourceFile('case-authoring.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
- for(const [component,mutation] of [['AiCaseAuthoringModal','previewCaseAuthoring'],['AiDesignStudioModal','previewDesignedCases']]){
+ for(const [component,mutation,progress] of [['AiCaseAuthoringModal','previewCaseAuthoring','aiAuthoringProgress'],['AiDesignStudioModal','previewDesignedCases','aiDesignProgress']]){
   let element;const visit=node=>{if(ts.isJsxSelfClosingElement(node)&&node.tagName.getText(ast)===component)element=node;ts.forEachChild(node,visit);};visit(ast);
   assert.ok(element,component+' is connected to the route');
   const attr=element.attributes.properties.find(attribute=>attribute.name?.getText(ast)==='processing');
   assert.ok(attr?.initializer?.expression,component+' has the actual processing binding');
-  const resolve=new Function(mutation,'pendingAuthoringProcessing','getAiFailureProcessing',`return (${attr.initializer.expression.getText(ast)});`);
+  const resolve=new Function(mutation,'pendingAuthoringProcessing','getAiFailureProcessing',progress,`return (${attr.initializer.expression.getText(ast)});`);
   const pending={active_stage_id:'intake',completed_stage_count:0,progress_mode:'indeterminate'};
   const confirmed={active_stage_id:'review',completed_stage_count:7,progress_mode:'complete'};
   const failure={active_stage_id:'guardrails',completed_stage_count:2};
   assert.equal(resolve({isPending:true,data:{processing:confirmed}},()=>pending,error=>error?.processing),pending,'old completed output is never presented as current pending progress');
+  assert.equal(resolve({isPending:true},()=>pending,error=>error?.processing,failure),failure,'durable polling preserves the latest server-reported stage');
   assert.equal(resolve({isPending:false,data:{processing:confirmed}},()=>pending,error=>error?.processing),confirmed,'use the server response without re-deriving stages');
   assert.equal(resolve({isPending:false,error:{processing:failure}},()=>pending,error=>error?.processing),failure,'retain the exact confirmed failure stage');
   assert.equal(resolve({isPending:false},()=>pending,error=>error?.processing),undefined,'absence of telemetry does not invent completion');

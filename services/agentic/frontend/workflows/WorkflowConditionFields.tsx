@@ -1,4 +1,4 @@
-import { useId, useRef } from "react";
+import { useId, useRef, useState } from "react";
 import type { AgenticWorkflowNodeData } from "@hellotest/platform/frontend/src/types";
 import "./WorkflowConditionFields.css";
 
@@ -19,7 +19,79 @@ const comparisons = [
   ["less", "Less than"], ["lessOrEqual", "Less than or equal"],
 ] as const;
 const initial: Comparison = { conditionPath: "input.status", conditionOperator: "equals", conditionValue: '"passed"' };
-const validJson = (value: string) => { try { JSON.parse(value); return true; } catch { return false; } };
+
+type ValueType = "text" | "number" | "boolean" | "null" | "json";
+const initialValues: Record<ValueType, string> = { text: '""', number: "0", boolean: "true", null: "null", json: "{}" };
+
+function parsedValue(value: string): { type: ValueType; value?: unknown } {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (typeof parsed === "string") return { type: "text", value: parsed };
+    if (typeof parsed === "number" && Number.isFinite(parsed)) return { type: "number", value: parsed };
+    if (typeof parsed === "boolean") return { type: "boolean", value: parsed };
+    if (parsed === null) return { type: "null", value: null };
+    if (typeof parsed === "object") return { type: "json", value: parsed };
+  } catch { /* Keep legacy values editable in JSON mode. */ }
+  return { type: "json" };
+}
+
+function ComparisonValue({ value, suffix, onChange }: { value: string; suffix: string; onChange: (value: string) => void }) {
+  const id = useId();
+  const parsed = parsedValue(value || "true");
+  const [draft, setDraft] = useState<{type: ValueType; value: string; input?: string}>();
+  const current = draft?.value === value ? draft : undefined;
+  const type = current?.type ?? parsed.type;
+  const update = (nextType: ValueType, nextValue: string, input?: string) => {
+    setDraft({ type: nextType, value: nextValue, input });
+    onChange(nextValue);
+  };
+  const invalid = type === "number" ? parsed.type !== "number" : type === "json" && parsed.value === undefined;
+  return <>
+    <label>
+      <span>Value type</span>
+      <select aria-label={`Value type${suffix}`} value={type} onChange={event => {
+        const nextType = event.target.value as ValueType;
+        let nextValue = initialValues[nextType];
+        if (parsed.type === nextType || nextType === "json" && parsed.value !== undefined) nextValue = value || "true";
+        if (nextType === "text" && (parsed.type === "number" || parsed.type === "boolean")) nextValue = JSON.stringify(String(parsed.value));
+        if ((nextType === "number" || nextType === "boolean") && typeof parsed.value === "string" && parsedValue(parsed.value).type === nextType) nextValue = parsed.value;
+        update(nextType, nextValue);
+      }}>
+        <option value="text">Text</option>
+        <option value="number">Number</option>
+        <option value="boolean">Boolean</option>
+        <option value="null">Null</option>
+        <option value="json">JSON (advanced)</option>
+      </select>
+    </label>
+    {type === "text" && <label>
+      <span>Compare with text</span>
+      <input aria-label={`Compare with text${suffix}`} value={typeof parsed.value === "string" ? parsed.value : ""}
+        onChange={event => update(type, JSON.stringify(event.target.value))} />
+    </label>}
+    {type === "boolean" && <label>
+      <span>Compare with Boolean</span>
+      <select aria-label={`Compare with Boolean${suffix}`} value={String(parsed.value)} onChange={event => update(type, event.target.value)}>
+        <option value="true">True</option>
+        <option value="false">False</option>
+      </select>
+    </label>}
+    {(type === "number" || type === "json") && <label>
+      <span>{type === "number" ? "Compare with number" : "Compare with JSON"}</span>
+      <input aria-label={`${type === "number" ? "Compare with number" : "Compare with JSON"}${suffix}`} value={current?.input ?? value}
+        inputMode={type === "number" ? "decimal" : undefined} spellCheck={false}
+        aria-invalid={invalid || undefined} aria-describedby={invalid ? id : undefined}
+        onChange={event => {
+          const input = event.target.value;
+          if (!input || type === "number" && parsedValue(input).type !== "number") update(type, " ", input);
+          else update(type, input);
+        }} />
+      {invalid && <small id={id} className="workflow-condition-error">
+        {type === "number" ? "Enter a number such as -2 or 0.5." : 'Enter JSON, such as "passed", 3, or true.'}
+      </small>}
+    </label>}
+  </>;
+}
 
 export function WorkflowConditionFields({ data, onChange, defaultPath = "input.status", routingHint = true }: {
   data: AgenticWorkflowNodeData;
@@ -27,7 +99,6 @@ export function WorkflowConditionFields({ data, onChange, defaultPath = "input.s
   defaultPath?: string;
   routingHint?: boolean;
 }) {
-  const id = useId();
   const focusTarget = useRef<number | null>(null);
   const initialRow = { ...initial, conditionPath: defaultPath };
   const rows: Comparison[] = Array.isArray(data.conditions) && data.conditions.length
@@ -57,8 +128,6 @@ export function WorkflowConditionFields({ data, onChange, defaultPath = "input.s
     {rows.map((row, index) => {
       const suffix = index ? ` ${index + 1}` : "";
       const operator = row.conditionOperator || "equals";
-      const value = row.conditionValue ?? "";
-      const invalid = !unary.has(operator) && !validJson(value);
       return <div className="workflow-condition" role="group" aria-label={`Condition ${index + 1}`} key={index}>
         {grouped ? <div className="workflow-condition-heading">
           <span>Condition {index + 1}</span>
@@ -79,13 +148,8 @@ export function WorkflowConditionFields({ data, onChange, defaultPath = "input.s
             {comparisons.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
           </select>
         </label>
-        {!unary.has(operator) ? <label>
-          <span>Compare with JSON</span>
-          <input aria-label={`Compare with JSON${suffix}`} value={value} placeholder={'"passed"'} spellCheck={false}
-            aria-invalid={invalid || undefined} aria-describedby={invalid ? `${id}-error-${index}` : undefined}
-            onChange={event => change(index, { conditionValue: event.target.value })} />
-          {invalid ? <small id={`${id}-error-${index}`} className="workflow-condition-error">Enter JSON, such as "passed", 3, or true.</small> : null}
-        </label> : null}
+        {!unary.has(operator) && <ComparisonValue value={row.conditionValue ?? ""} suffix={suffix}
+          onChange={value => change(index, { conditionValue: value })} />}
       </div>;
     })}
     <button type="button" className="workflow-condition-add" disabled={rows.length >= 20}

@@ -68,6 +68,32 @@ test('prompt-only AI planning is allowed without inventing a saved step and exec
   assert.equal(results[0].issues[0].severity, 'warning');
 });
 
+test('build reads and reuses scoped manual steps for empty plans without opening execution readiness', async () => {
+  const calls = [];
+  const manual = { ...item, id: 'manual', automated: 'no' };
+  const reader = {
+    getCase: async id => {
+      calls.push(id);
+      return id === 'manual' ? manual : { ...item, id, manual_test_case_ids: ['manual'] };
+    },
+    getSteps: async id => id === 'manual' ? [{ ...step, test_case_id: id, automation_code: '' }] : [],
+  };
+  const results = await lib.inspectAutomationTargets(['one', 'two'], 'app', reader, 'build');
+  assert.deepEqual(results.map(result => [result.ready, result.stepCount, result.manualStepCount]), [[true, 0, 1], [true, 0, 1]]);
+  assert.match(results[0].issues[0].message, /linked manual steps and their expected results/);
+  assert.equal(calls.filter(id => id === 'manual').length, 1);
+  const [execution] = await lib.inspectAutomationTargets(['one'], 'app', reader, 'run');
+  assert.equal(execution.ready, false);
+  assert.equal(calls.filter(id => id === 'manual').length, 1);
+
+  const wrongApplication = { ...reader, getCase: async id => id === 'manual' ? { ...manual, app_type_id: 'other' } : reader.getCase(id) };
+  const blocked = await lib.inspectAutomationTargets(['one'], 'app', wrongApplication, 'build', [], undefined, true, 'Complete signup');
+  assert.throws(() => lib.requireReadyAutomation(blocked), /Load every linked manual case/);
+  await assert.rejects(lib.readLinkedManualSteps('manual', 'app', {
+    ...reader, getSteps: async id => [...await reader.getSteps(id), { ...step, id: 'empty', test_case_id: id, action: '<p>&nbsp;</p>' }],
+  }), /saved actions for every step/);
+});
+
 test('API case readiness keeps its runtime in a Web application, including an empty authored plan', () => {
   const apiCase = { ...item, automation_case_type: 'api', description: 'Create an order through the REST API.' };
   assert.deepEqual(lib.assessAutomationReadiness(apiCase, [], 'build').runtimes, ['api']);

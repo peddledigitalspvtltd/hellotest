@@ -26,7 +26,7 @@ test('JSONPath captures preserve richer prototype selections without evaluating 
 });
 
 test('queued and direct API runs share JSONPath assertions, captures, and authored timeouts', async (t) => {
-  const responseBody = { users: [{ token: 'kept-token' }], 'release.name': 'R1', list: [1, 2] };
+  const responseBody = { users: [{ token: 'kept-token' }], 'release.name': 'R1', list: [1, 2], records: [{ id: 1, state: 'ready' }] };
   const timeouts = [];
   const visited = [];
   t.mock.method(AbortSignal, 'timeout', (milliseconds) => { timeouts.push(milliseconds); return new AbortController().signal; });
@@ -45,7 +45,9 @@ test('queued and direct API runs share JSONPath assertions, captures, and author
     validations: [
       { kind: 'json_path', target: '$..token', expected: 'kept-token' },
       { kind: 'json_path', target: "$['release.name']", expected: 'R1' },
-      { kind: 'json_path', target: '$.list', expected: '[1,2]' }
+      { kind: 'json_path', target: '$.list', expected: '[1,2]' },
+      { kind: 'json_path', target: '$.records[0]', expected: '{"state":"ready","id":1}' },
+      { kind: 'json_path', target: '$.records', operator: 'contains', expected: '{"state":"ready","id":1}' }
     ],
     captures: [{ path: '$.users[*].token', parameter: 'token' }]
   } };

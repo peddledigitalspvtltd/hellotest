@@ -59,16 +59,33 @@ test('Grooming still rejects actor objects/null and blank evidence references', 
 });
 test('Grooming terminal diagnostics contain final correction issues rather than stale first-response failures', async () => {
  const first = groomingCandidate(); first.walkthrough.purpose.evidence_refs = ['forged:PRIVATE_FIRST_RESPONSE'];
- const second = groomingCandidate(); second.walkthrough.user_journey.actors = [{ name: 'Invalid object' }];
+ const second = groomingCandidate(); second.walkthrough.purpose.expected_outcomes = [{ value: 'Invalid object' }];
  const f = fixture([first, second]);
  await assert.rejects(f.run(), error => {
   assert.equal(error.code, 'AI_GROOMING_OUTPUT_INVALID'); assert.equal(error.model_calls, 2);
-  assert.ok(error.validation_errors.some(item => item.path === 'walkthrough.user_journey.actors'));
+  assert.ok(error.validation_errors.some(item => item.path === 'walkthrough.purpose.expected_outcomes'));
   assert.ok(!error.validation_errors.some(item => item.path === 'walkthrough.purpose.evidence_refs'));
+  assert.deepEqual(error.authoring_failure.validation_issues.map(item => item.path), ['walkthrough.purpose.expected_outcomes']);
+  assert.doesNotMatch(JSON.stringify(error.authoring_failure), /PRIVATE_FIRST_RESPONSE|Invalid object/);
   assert.doesNotMatch(error.message, /PRIVATE_FIRST_RESPONSE/); return true;
  });
  assert.equal(f.calls.length, 2);
  assert.match(f.calls[1].body.messages[2].content, /walkthrough.purpose.evidence_refs/);
+});
+test('Grooming repairs the rejected section without replacing another valid section', async () => {
+ const original = groomingCandidate();
+ original.walkthrough.purpose.evidence_refs = ['forged:correction'];
+ original.walkthrough.user_journey.actors = ['Workspace administrator'];
+ original.walkthrough.user_journey.evidence_refs = ['requirement:story'];
+ const fixed = groomingCandidate().walkthrough.purpose;
+ const f = fixture([original, { walkthrough: { purpose: fixed } }]);
+ const result = await f.run();
+ assert.deepEqual(result.grooming.walkthrough.user_journey.actors, ['Workspace administrator']);
+ assert.deepEqual(result.grooming.walkthrough.purpose, fixed);
+ const correction = JSON.parse(f.calls[1].body.messages.at(-1).content.split('\n').at(-1));
+ assert.deepEqual(correction.repair_fields, ['walkthrough.purpose']);
+ assert.deepEqual(correction.linked_test_case_refs, []);
+ assert.equal(Object.hasOwn(correction, 'previous_response'), false);
 });
 test('Grooming keeps model checks beside explicit server measured readiness adjustments', async () => {
  const candidate = groomingCandidate();

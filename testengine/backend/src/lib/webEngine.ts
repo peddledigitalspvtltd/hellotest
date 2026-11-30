@@ -233,6 +233,7 @@ type WebScrollOptions = {
 
 type WebSession = {
   readonly provider: EngineWebEngineProvider;
+  repositoryLocators: (target: string) => string[];
   start: () => Promise<void>;
   stop: (finalStatus?: EngineStepOutcomeStatus) => Promise<WebSessionArtifacts>;
   setStepTimeout?: (timeoutMs?: number) => Promise<() => Promise<void> | void> | (() => Promise<void> | void);
@@ -876,7 +877,7 @@ const repositoryMatchKeysForEntry = (entry: ObjectRepositoryEntry) => {
   ]).map(normalizeRepositoryKey).filter(Boolean);
 };
 
-const resolveObjectRepositoryLocatorCandidates = (envelope: EngineRunEnvelope, target: string) => {
+const resolveObjectRepositoryLocatorCandidates = (envelope: EngineRunEnvelope, target: string, caseId: string | null) => {
   const targetKey = normalizeRepositoryKey(stripWrappingQuotes(target));
 
   if (!targetKey || !Array.isArray(envelope.object_repository)) {
@@ -884,23 +885,32 @@ const resolveObjectRepositoryLocatorCandidates = (envelope: EngineRunEnvelope, t
   }
 
   const entries = envelope.object_repository.filter(entry => !normalizeRecord(entry.metadata).merged_into_entry_id);
-  let match = entries.find(entry => {
+  const select = (candidates: ObjectRepositoryEntry[], label: string) => {
+    const owned = caseId ? candidates.filter(entry => entry.test_case_id === caseId || entry.source_case_ids?.includes(caseId)) : [];
+    const shared = candidates.filter(entry => !entry.test_case_id && !entry.source_case_ids?.length);
+    const preferred = owned.length ? owned : shared.length ? shared : candidates;
+    if (new Set(preferred.map(entry => entry.locator)).size > 1) {
+      throw new Error(`This ${label} repository reference matches multiple fields. Choose a unique saved Screen.Field reference.`);
+    }
+    return preferred[0];
+  };
+  const canonical = entries.filter(entry => {
     const metadata = normalizeRecord(entry.metadata);
     const screen = normalizeText(entry.screen_name || (typeof metadata.screen_name === 'string' ? metadata.screen_name : null) || entry.page_key) || '';
     const name = normalizeText(entry.object_name || (typeof metadata.object_name === 'string' ? metadata.object_name : null) || entry.locator_intent) || '';
     const field = name.startsWith(`${screen}.`) ? name.slice(screen.length + 1) : name;
     return screen && field && normalizeRepositoryKey(`${screen}.${field}`) === targetKey;
   });
+  let match = select(canonical, 'canonical');
   if (!match) {
     const aliases = entries.filter(entry => {
       const metadata = normalizeRecord(entry.metadata);
       return [...(Array.isArray(entry.reference_aliases) ? entry.reference_aliases : []), ...(Array.isArray(metadata.reference_aliases) ? metadata.reference_aliases : [])]
         .some(alias => typeof alias === 'string' && normalizeRepositoryKey(alias) === targetKey);
     });
-    if (new Set(aliases.map(entry => entry.locator)).size > 1) throw new Error('This historical repository reference matches multiple fields. Use a unique canonical Screen.Field reference.');
-    match = aliases[0];
+    match = select(aliases, 'historical');
   }
-  match ||= entries.find(entry => repositoryMatchKeysForEntry(entry).includes(targetKey));
+  match ||= select(entries.filter(entry => repositoryMatchKeysForEntry(entry).includes(targetKey)), 'unqualified');
 
   if (!match) {
     return [target];
@@ -908,9 +918,6 @@ const resolveObjectRepositoryLocatorCandidates = (envelope: EngineRunEnvelope, t
 
   return uniqueTextValues([...repositoryLocatorCandidatesForEntry(match), target]);
 };
-
-const resolveObjectRepositoryLocator = (envelope: EngineRunEnvelope, target: string) =>
-  resolveObjectRepositoryLocatorCandidates(envelope, target)[0] || target;
 
 const unescapeLocatorLiteral = (value: string) => value.replace(/\\(["'`\\])/g, "$1");
 
@@ -1209,7 +1216,7 @@ class PlaywrightWebSession implements WebSession {
   private readonly baseTimeouts: ReturnType<typeof resolveTimeoutPolicy>;
   private timeouts: ReturnType<typeof resolveTimeoutPolicy>;
 
-  constructor(private readonly envelope: EngineRunEnvelope) {
+  constructor(private readonly envelope: EngineRunEnvelope, readonly repositoryLocators: WebSession['repositoryLocators']) {
     this.baseTimeouts = resolveTimeoutPolicy(envelope);
     this.timeouts = this.baseTimeouts;
   }
@@ -1481,7 +1488,7 @@ class PlaywrightWebSession implements WebSession {
 
   private async resolveLocator(target: string, resolutionState: LocatorResolutionState = "visible", deferWait = false) {
     const page = this.pageOrThrow;
-    const candidateTargets = resolveObjectRepositoryLocatorCandidates(this.envelope, target);
+    const candidateTargets = this.repositoryLocators(target);
     if (deferWait) {
       const locators = candidateTargets.map((candidate) => resolveRepositoryLocator(page, candidate));
       for (const locator of locators) if (await locator.count().catch(() => 0)) return locator;
@@ -2072,7 +2079,7 @@ class SeleniumWebSession implements WebSession {
   private readonly baseTimeouts: ReturnType<typeof resolveTimeoutPolicy>;
   private timeouts: ReturnType<typeof resolveTimeoutPolicy>;
 
-  constructor(private readonly envelope: EngineRunEnvelope) {
+  constructor(private readonly envelope: EngineRunEnvelope, readonly repositoryLocators: WebSession['repositoryLocators']) {
     this.baseTimeouts = resolveTimeoutPolicy(envelope);
     this.timeouts = this.baseTimeouts;
   }
@@ -2233,7 +2240,7 @@ class SeleniumWebSession implements WebSession {
 
   private async resolveElement(target: string) {
     const driver = this.driverOrThrow;
-    const resolvedTargets = resolveObjectRepositoryLocatorCandidates(this.envelope, target);
+    const resolvedTargets = this.repositoryLocators(target);
     let lastError: unknown = null;
 
     for (const resolvedTarget of resolvedTargets) {
@@ -2531,7 +2538,7 @@ class SeleniumWebSession implements WebSession {
   async waitForSelector(target: string, state: "attached" | "detached" | "visible" | "hidden" = "visible", timeoutMs?: number) {
     if (!['attached', 'detached', 'visible', 'hidden'].includes(state)) throw new Error('Wait state must be "attached", "detached", "visible" or "hidden".');
     const driver = this.driverOrThrow;
-    const targets = resolveObjectRepositoryLocatorCandidates(this.envelope, target);
+    const targets = this.repositoryLocators(target);
     const findMatches = async () => {
       for (const candidate of targets) {
         for (const strategy of this.byStrategies(candidate)) {
@@ -2711,10 +2718,10 @@ class SeleniumWebSession implements WebSession {
   }
 }
 
-const createWebSession = (envelope: EngineRunEnvelope): WebSession =>
+const createWebSession = (envelope: EngineRunEnvelope, repositoryLocators: WebSession['repositoryLocators']): WebSession =>
   normalizeProvider(envelope.web_engine?.active) === "selenium"
-    ? new SeleniumWebSession(envelope)
-    : new PlaywrightWebSession(envelope);
+    ? new SeleniumWebSession(envelope, repositoryLocators)
+    : new PlaywrightWebSession(envelope, repositoryLocators);
 
 const applyGeneratedAction = async (
   session: WebSession,
@@ -2954,7 +2961,7 @@ const buildBindings = (
     bindings = createPlaywrightCodeBindings(current, {
     parameterExpressions,
     interpolate: (value) => interpolateText(value, context),
-    resolveLocator: (value) => resolveObjectRepositoryLocator(envelope, value),
+    resolveLocator: (value) => session.repositoryLocators(value)[0] || value,
     resolveUrl: (value) => resolveNavigationTarget(value, envelope),
     assertionTimeout: session.getTimeoutPolicy?.().assertion ?? resolveTimeoutPolicy(envelope).assertion,
     navigationTimeout: session.getTimeoutPolicy?.().navigation ?? resolveTimeoutPolicy(envelope).navigation,
@@ -3272,7 +3279,9 @@ export type EngineWebRunSession = {
 };
 
 export const createWebRunSession = (envelope: EngineRunEnvelope, capturedValues: Record<string, string> = {}): EngineWebRunSession => {
-  const session = createWebSession(envelope);
+  const ownerCaseId = envelope.hellotest_test_case_id || null;
+  let repositoryCaseId = ownerCaseId;
+  const session = createWebSession(envelope, target => resolveObjectRepositoryLocatorCandidates(envelope, target, repositoryCaseId));
   const context = buildInitialContext(envelope, capturedValues);
   let stopped = false;
   let recoveryDeadline = 0;
@@ -3298,6 +3307,7 @@ export const createWebRunSession = (envelope: EngineRunEnvelope, capturedValues:
     runStep: async (inputStep: EngineRunStep) => {
       const options = automationStepOptions(inputStep);
       const restoreStepTimeout = await session.setStepTimeout?.(options.timeoutMs);
+      repositoryCaseId = inputStep.source_case_id || ownerCaseId;
       try {
       // A caller changing an in-memory draft cannot replace the source whose
       // first attempt and retry eligibility belong to this execution.
@@ -3443,6 +3453,7 @@ export const createWebRunSession = (envelope: EngineRunEnvelope, capturedValues:
         recovery_succeeded: recoverySucceeded
       };
       } finally {
+        repositoryCaseId = ownerCaseId;
         await restoreStepTimeout?.();
       }
     }

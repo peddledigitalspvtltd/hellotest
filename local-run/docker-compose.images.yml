@@ -25,7 +25,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-hellotest}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hellotest}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hellotest} -d ${POSTGRES_DB:-hellotest}"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "${POSTGRES_USER:-hellotest}", "-d", "${POSTGRES_DB:-hellotest}"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -97,6 +97,7 @@ services:
       OPS_GRAFANA_PASSWORD: ${OPS_GRAFANA_PASSWORD:-}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://hellotest-ops-otel-collector:4318}
       API_STARTUP_TIMEOUT_MS: ${API_STARTUP_TIMEOUT_MS:-180000}
+      HELLOTEST_SCHEMA_MODE: ${HELLOTEST_SCHEMA_MODE:-migrate}
       HELLOTEST_INSTANCE_SETUP_MODULES: ${HELLOTEST_INSTANCE_SETUP_MODULES:-}
       HELLOTEST_ENABLED_CAPABILITIES: ${HELLOTEST_ENABLED_CAPABILITIES:-all}
       DATABASE_URL: ${DATABASE_URL:-postgresql://hellotest:hellotest@postgres:5432/hellotest}
@@ -149,7 +150,7 @@ services:
       minio:
         condition: service_healthy
       tika:
-        condition: service_healthy
+        condition: service_started
     networks:
       - default
       - knowledge-parser
@@ -223,6 +224,8 @@ services:
       ENGINE_NAME: hellotest-local-testengine-web-worker
       RECORDER_MAX_INSPECTION_SESSIONS: ${RECORDER_MAX_INSPECTION_SESSIONS:-6}
       RECORDER_ALLOWED_PRIVATE_HOSTS: ${RECORDER_ALLOWED_PRIVATE_HOSTS:-}
+      RECORDER_TARGET_ORIGIN_ALIASES: ${RECORDER_TARGET_ORIGIN_ALIASES:-}
+      HELLOTEST_LOCAL_FRONTEND_PORT: ${FRONTEND_PORT:-8080}
       TESTENGINE_WORKER_CLASS: web
       TESTENGINE_API_RESPONSE_MAX_BYTES: ${TESTENGINE_API_RESPONSE_MAX_BYTES:-8388608}
       TESTENGINE_LIVE_PEER_HOST: testengine-web-worker

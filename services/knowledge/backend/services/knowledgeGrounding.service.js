@@ -1,4 +1,5 @@
 const { PRESENTATIONS } = require("./knowledgeContractSchemas.service");
+const { CHART_TYPES, readComputedFact, validateChart } = require("./knowledgeChartGrounding");
 const object = value => value && typeof value === "object" && !Array.isArray(value) ? value : {};
 const array = value => Array.isArray(value) ? value : [];
 const text = (value, max = 4000) => typeof value === "string" ? value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim().slice(0, max) : "";
@@ -10,6 +11,29 @@ const supportedText = (value, evidence) => {
   return Boolean(normalized) && evidence.some(item => new RegExp(`(?:^|[^\\p{L}\\p{N}])${escape(normalized)}(?:$|[^\\p{L}\\p{N}])`, "u").test(normalize(item.content)));
 };
 const inlineIds = value => [...text(value, 12000).matchAll(/\[([A-Za-z0-9][A-Za-z0-9_.:-]*)\]/g)].map(match => match[1]);
+
+// Exact cells from a typed read must come from the same record or group.
+// Checking them independently could pair one Test Case's title with another's status.
+function sameStructuredRow(cells, sources, projectId) {
+  let usesStructuredRows = false;
+  const matches = sources.some(source => {
+    if (source.source_kind !== "live_project") return false;
+    let snapshot;
+    try { snapshot = JSON.parse(source.content); } catch { return false; }
+    const fact = readComputedFact(source, projectId);
+    const rows = snapshot?.evidence_type === "authorized_record_projection" ? snapshot.rows : Array.isArray(fact?.series)
+      ? fact.series.map(item => ({ ...item, group: item.label, [fact.group_by || "group"]: item.label, ...(fact.unit ? { unit: fact.unit } : {}) })) : null;
+    if (!Array.isArray(rows)) return false;
+    usesStructuredRows = true;
+    return rows.some(row => row && typeof row === "object" && Object.entries(cells).every(([key, cell]) => {
+      if (!cell) return true;
+      const values = Object.hasOwn(row, key) ? [row[key]] : Object.values(row);
+      return values.some(value => ["string", "number", "boolean"].includes(typeof value) && normalize(String(value)) === normalize(cell));
+    }));
+  });
+  return !usesStructuredRows || matches;
+}
+
 function validateGroundedClaims(rawClaims, evidence, { claimVerifier, trustDeterministic = false } = {}) {
   const byId = new Map(array(evidence).map(item => [item.evidence_id, item]));
   const accepted = [];
@@ -91,11 +115,11 @@ function validatePresentation(raw, packet, claims) {
       rejected: false
     };
   const payload = object(candidate.structured_payload);
+  const citedEvidence = new Set(claims.flatMap(claim => claim.evidence_ids));
   const evidence = new Map(array(packet.evidence).map(item => [item.evidence_id, item]));
-  const claimEvidence = new Set(claims.filter(item => item.classification === "SUPPORTED").flatMap(item => item.evidence_ids));
   const sourcesFor = row => {
     const cited = ids(row.evidence_ids || (row.evidence_id ? [row.evidence_id] : []));
-    return cited.length && cited.every(id => evidence.has(id) && claimEvidence.has(id)) ? cited.map(id => evidence.get(id)) : null;
+    return cited.length && cited.every(id => evidence.has(id) && citedEvidence.has(id)) ? cited.map(id => evidence.get(id)) : null;
   };
   const validText = (value, sources) => typeof value === "string" && value.length <= 2000 && (!value.trim() || supportedText(value, sources));
   const simpleLabel = value => typeof value === "string" && value.length > 0 && value.length <= 120 && !/[<>\u0000-\u001f]/.test(value);
@@ -105,7 +129,23 @@ function validatePresentation(raw, packet, claims) {
     rejected: true
   });
   let structured;
-  if (type === "TABLE" || type === "COMPARISON") {
+  if (type === "BULLET_LIST") {
+    if (!exactKeys(payload, ["items"]) || !array(payload.items).length || payload.items.length > 40) return fail();
+    const seen = new Set();
+    const items = [];
+    for (const item of payload.items) {
+      const key = normalize(item?.text);
+      const bound = ids(item?.evidence_ids);
+      const claim = claims.find(item => normalize(item.statement) === key && bound.length === item.evidence_ids.length
+        && bound.every(id => item.evidence_ids.includes(id)));
+      if (!exactKeys(item, ["text", "evidence_ids"]) || !key || seen.has(key) || !claim || claim.statement.length > 2000) return fail();
+      seen.add(key);
+      items.push({ text: claim.statement, evidence_ids: claim.evidence_ids });
+    }
+    structured = { items };
+  } else if (CHART_TYPES.has(type)) {
+    structured = validateChart(type, payload, packet, citedEvidence);
+  } else if (type === "TABLE" || type === "COMPARISON") {
     if (!exactKeys(payload, ["columns", "rows"]) || !array(payload.columns).length || payload.columns.length > 12 || !array(payload.rows).length || payload.rows.length > 40)
       return fail();
     const columns = payload.columns;
@@ -115,7 +155,8 @@ function validatePresentation(raw, packet, claims) {
     const rows = [];
     for (const row of payload.rows) {
       const sources = sourcesFor(row);
-      if (!sources || !exactKeys(row, ["cells", "evidence_ids"]) || !exactKeys(row.cells, keys) || Object.keys(row.cells).length !== keys.length || !Object.values(row.cells).every(value => validText(value, sources)))
+      if (!sources || !exactKeys(row, ["cells", "evidence_ids"]) || !exactKeys(row.cells, keys) || Object.keys(row.cells).length !== keys.length
+        || !Object.values(row.cells).every(value => validText(value, sources)) || !sameStructuredRow(row.cells, sources, packet.project_id))
         return fail();
       rows.push({
         cells: {
@@ -209,6 +250,7 @@ function validatePresentation(raw, packet, claims) {
 module.exports = {
   validateGroundedClaims,
   validatePresentation,
+  readComputedFact,
   supportedText,
   normalizeClaimText: normalize
 };

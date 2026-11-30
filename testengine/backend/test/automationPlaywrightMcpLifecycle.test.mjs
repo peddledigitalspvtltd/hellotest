@@ -11,6 +11,28 @@ const upstream = createRequire(require.resolve('@playwright/mcp/package.json'))(
 const invoke = (app, method, params = {}, session, id = 1) => app.inject({ method: 'POST', url: PLAYWRIGHT_MCP_ENDPOINT,
   headers: session ? { 'mcp-session-id': session } : {}, payload: { jsonrpc: '2.0', ...(id === null ? {} : { id }), method, params } });
 
+test('an internal startup failure returns a typed rejection and keeps raw worker details private', async t => {
+  const app = Fastify();
+  let proxyAttempts = 0;
+  await registerAutomationPlaywrightMcp(app, async () => {}, {
+    validateTarget: async () => ({ address: '127.0.0.1', port: 8080 }),
+    createProxy: async () => { proxyAttempts++; throw new Error('PRIVATE_WORKER_SETUP_DETAIL'); }
+  });
+  t.after(() => app.close());
+  const parameters = { protocolVersion:'2025-03-26', _meta:{hellotest:{start_url:'https://application.test/'}} };
+  const invalid = await invoke(app, 'initialize', {...parameters, _meta:{hellotest:{...parameters._meta.hellotest,capture_preview:'yes'}}});
+  assert.equal(invalid.statusCode,400);
+  assert.equal(invalid.json().error.data.entry_code,'PLAYWRIGHT_INITIALIZATION_INPUT_INVALID');
+  assert.equal(proxyAttempts,0);
+  const failed = await invoke(app, 'initialize', parameters);
+  assert.equal(failed.statusCode,503);
+  assert.equal(failed.headers['mcp-session-id'],undefined);
+  assert.deepEqual(failed.json().error,{code:-32000,message:'TestEngine could not initialize its Playwright MCP session.',
+    data:{entry_code:'PLAYWRIGHT_INITIALIZATION_FAILED'}});
+  assert.doesNotMatch(failed.body,/PRIVATE_WORKER_SETUP_DETAIL/);
+  assert.equal(proxyAttempts,1);
+});
+
 async function fixture(t, mode = 'fresh') {
   const prior = process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
   process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = [prior, '127.0.0.1'].filter(Boolean).join(',');
@@ -72,7 +94,7 @@ test('actual lazy native context factory proves only its initial storage before 
   const list = (await invoke(f.app, 'tools/list', {}, f.session, 2)).json();
   assert.equal(f.launches(), 0); assert.equal(list._meta?.hellotest?.browser_context, undefined);
   const opened = (await invoke(f.app, 'tools/call', { name: 'browser_navigate', arguments: { url: f.url } }, f.session, 3)).json();
-  assert.notEqual(opened.result.isError, true);
+  assert.notEqual(opened.result.isError, true, JSON.stringify(opened.result.content));
   assert.equal(opened._meta.hellotest.navigation_http_status, 200);
   assert.deepEqual(opened._meta.hellotest.browser_context, { schema: 'hellotest.browser-context.v1', owned: true, context_mode: 'fresh_isolated',
     initial_storage_empty: true, storage_state_loaded: false, created_before_navigation: true });

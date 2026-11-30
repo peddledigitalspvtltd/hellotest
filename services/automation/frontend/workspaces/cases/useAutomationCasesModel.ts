@@ -71,13 +71,13 @@ const canDeleteAutomationCases = isAutomationWorkspaceEnabled
     && areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.automation.builder"])
     && hasPermission(session, "testcase.delete", projectId);
 const selectedRuntimeType = appTypes.find((item) => item.id === appTypeId)?.type || "web";
-const inspectSavedPlans = (ids: string[], intent: "build" | "run" = "run") => inspectAutomationTargets(ids, appTypeId, {
-    getCase: id => api.testCases.get(id, { project_id: projectId }),
-    getSteps: id => api.testSteps.list({ test_case_id: id })
-}, intent, [], undefined, canViewAutomationCode, intent === "build" ? [agentMission, builderContext].filter(Boolean).join("\n\n") : "", selectedRuntimeType);
+const inspectSavedPlans = (ids: string[], intent: "build" | "run" = "run", signal?: AbortSignal) => inspectAutomationTargets(ids, appTypeId, {
+    getCase: (id, requestSignal) => api.testCases.get(id, { project_id: projectId }, { signal: requestSignal }),
+    getSteps: (id, requestSignal) => api.testSteps.list({ test_case_id: id }, { signal: requestSignal })
+}, intent, [], signal, canViewAutomationCode, intent === "build" ? [agentMission, builderContext].filter(Boolean).join("\n\n") : "", selectedRuntimeType);
 const batchBuildReadinessQuery = useQuery({
     queryKey: ["automation-build-preflight", projectId, appTypeId, batchBuildTargetIds, [], Boolean(agentMission.trim() || builderContext.trim())],
-    queryFn: () => inspectSavedPlans(batchBuildTargetIds, "build"),
+    queryFn: ({ signal }) => inspectSavedPlans(batchBuildTargetIds, "build", signal),
     enabled: isBatchAgentOpen && Boolean(batchBuildTargetIds.length),
     staleTime: 0, retry: false
 });

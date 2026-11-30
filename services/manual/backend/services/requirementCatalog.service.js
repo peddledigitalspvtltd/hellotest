@@ -76,6 +76,16 @@ function pageOptions(query, scope) {
   return { limit, cursor };
 }
 
+async function countRows(sql, params) {
+  const row = await db.prepare(`SELECT COUNT(*)::INTEGER AS total FROM requirements r WHERE ${sql}`).get(...params);
+  return Number(row?.total || 0);
+}
+
+exports.count = (query = {}) => {
+  const { sql, params } = buildWhere(query);
+  return countRows(sql, params);
+};
+
 exports.getPage = async (query = {}, hydrate) => {
   const { sql, params } = buildWhere(query);
   const scope = createHash('sha256').update(JSON.stringify([sql, params])).digest('base64url');
@@ -103,7 +113,7 @@ exports.getPage = async (query = {}, hydrate) => {
   const includeTotal = query.include_total !== false && query.include_total !== 'false';
   const [rows, count] = await Promise.all([
     db.prepare(`SELECT ${projection}, COALESCE(r.updated_at, r.created_at)::text AS cursor_activity, r.created_at::text AS cursor_created_at FROM requirements r WHERE ${pageWhere} ORDER BY COALESCE(r.updated_at, r.created_at) DESC NULLS LAST, r.created_at DESC NULLS LAST, r.id DESC LIMIT ?`).all(...pageParams),
-    includeTotal ? db.prepare(`SELECT COUNT(*)::INTEGER AS total FROM requirements r WHERE ${sql}`).get(...params) : Promise.resolve(null)
+    includeTotal ? countRows(sql, params) : Promise.resolve(null)
   ]);
   const hasNext = rows.length > limit;
   const pageRows = rows.slice(0, limit);
@@ -111,7 +121,7 @@ exports.getPage = async (query = {}, hydrate) => {
   const last = pageRows.at(-1);
   // PostgreSQL timestamp text retains microseconds that JS Date would truncate.
   const nextCursor = hasNext && last ? Buffer.from(JSON.stringify({ scope, id: last.id, activity: last.cursor_activity === null ? null : String(last.cursor_activity), created_at: last.cursor_created_at === null ? null : String(last.cursor_created_at) })).toString('base64url') : null;
-  return { items: query.projection === 'summary' ? items.map((row) => ({ ...row, detail_complete: false })) : items, ...(includeTotal ? { total: Number(count?.total || 0) } : {}), next_cursor: nextCursor, is_last: !hasNext };
+  return { items: query.projection === 'summary' ? items.map((row) => ({ ...row, detail_complete: false })) : items, ...(includeTotal ? { total: count } : {}), next_cursor: nextCursor, is_last: !hasNext };
 };
 
 // Case ownership exists in both legacy direct FKs and the many-to-many links.
@@ -319,3 +329,15 @@ exports.getMetrics = async (query = {}) => {
 
 exports.buildWhere = buildWhere;
 exports.pageOptions = pageOptions;
+
+exports.getLinkedTestCaseSummaries = async (requirement) => {
+  const ids = requirement.test_case_ids || [];
+  if (!ids.length) return [];
+  return db.prepare(`
+    SELECT tc.id, tc.display_id, tc.title, LEFT(tc.description, 1600) AS description,
+      tc.status, tc.author_id, tc.reviewer_id
+    FROM test_cases tc LEFT JOIN app_types app ON app.id = tc.app_type_id
+    WHERE tc.id IN (SELECT jsonb_array_elements_text(?::jsonb)) AND (tc.app_type_id IS NULL OR app.project_id = ?)
+    ORDER BY tc.title, tc.id
+  `).all(ids, requirement.project_id);
+};

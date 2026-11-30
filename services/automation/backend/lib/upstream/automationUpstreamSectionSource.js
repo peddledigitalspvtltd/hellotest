@@ -92,7 +92,8 @@ async function mapGeneratedSectionInstructions({step,source,complete,guard=async
   catch(error){
    if(require("../build/automationProgressDiagnostics").isCriticalAutomationError(error))throw error;
    const mappingRejection=['AUTOMATION_INSTRUCTION_MAPPING_INVALID','AI_INVALID_JSON','AI_OUTPUT_SCHEMA_VIOLATION'].includes(error.code);
-   const providerFailure=/^(?:LLM_|MODEL_|DEPENDENCY_)/.test(error.code||'')&&!/CANCELLED|REQUEST_CLOSED/.test(error.code||'');
+   const providerFailure=error.code==='AI_OUTPUT_TRUNCATED'
+    || /^(?:LLM_|MODEL_|DEPENDENCY_)/.test(error.code||'')&&!/CANCELLED|REQUEST_CLOSED/.test(error.code||'');
    if(!mappingRejection&&!providerFailure)throw error;
    await guard();
    signal?.throwIfAborted();
@@ -145,11 +146,13 @@ async function generateUpstreamSectionSource({step,emitted,brief='',taskContext,
      proposal=json(await complete({phase:'upstream_source',step,prompt,referenceImages}));
     }
     catch(error){
-     if(!(error instanceof SyntaxError)&&error.code!=='AI_INVALID_JSON')throw error;
+     if(!(error instanceof SyntaxError)&&!['AI_INVALID_JSON','AI_OUTPUT_TRUNCATED'].includes(error.code))throw error;
      // Correct only the buffered source response. Native actions are already
      // retained and must never be repeated to repair a serialization error.
-     feedback='Return valid JSON with one automation_code string containing the retained native Playwright statements and supported authored assertions. No browser actions were replayed.';
-     if(attempt===2)throw fail('The source model did not return valid executable-section JSON after three proposals. No browser actions were replayed.','AI_INVALID_JSON');
+     feedback=error.code==='AI_OUTPUT_TRUNCATED'
+       ? 'The response exceeded its output budget. Return only a compact automation_code JSON string with the current section’s required statements. Omit comments, earlier sections, optional checks and explanation. Keep every authored action and assertion.'
+       : 'Return valid JSON with one automation_code string containing the retained native Playwright statements and supported authored assertions. No browser actions were replayed.';
+     if(attempt===2)throw fail('The source model did not return valid executable-section JSON after three proposals. No browser actions were replayed.',error.code||'AI_INVALID_JSON');
      continue;
     }
     try{

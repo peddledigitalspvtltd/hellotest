@@ -37,7 +37,8 @@
 }
 
 .impact-select-dropdown {
-  position: relative;
+  min-width: 0;
+  align-self: start;
 }
 
 .impact-select-summary {
@@ -70,16 +71,11 @@
 }
 
 .impact-select-popover {
-  position: absolute;
-  z-index: 20;
-  top: calc(100% + 0.3rem);
-  right: 0;
-  left: 0;
+  margin-top: 0.3rem;
   padding: 0.6rem;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--panel-strong);
-  box-shadow: 0 10px 28px rgba(9, 30, 66, 0.18);
 }
 
 /* Reporting order follows the investigator's flow: identify, record evidence,
@@ -278,9 +274,11 @@
 }
 
 .issue-detail-header-actions > .defect-ai-form-actions {
+  display: flex;
+  flex-wrap: wrap;
   min-width: 0;
   max-width: 100%;
-  justify-content: flex-start;
+  justify-content: flex-end;
 }
 
 .issue-detail-convert-button {
@@ -299,6 +297,7 @@
   font-weight: 700;
   line-height: 16px;
   white-space: nowrap;
+  flex: 0 0 auto;
   cursor: pointer;
 }
 
@@ -370,6 +369,7 @@
   font-weight: 600;
   line-height: 30px;
   letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
 }
 
 .issue-detail-heading p {
@@ -846,11 +846,11 @@
 
   .issue-detail-header-actions {
     grid-column: 1 / -1;
-    justify-content: stretch;
+    justify-content: flex-start;
   }
 
-  .issue-detail-convert-button {
-    width: 100%;
+  .issue-detail-header-actions > .defect-ai-form-actions {
+    justify-content: flex-start;
   }
 
   .issue-detail-header-icon {

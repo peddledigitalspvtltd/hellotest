@@ -43,14 +43,15 @@ export const humanizeColumnKey = (key: string) => {
     .join(" ");
 };
 
+const isPrimitive = (value: unknown) => ["string", "number", "boolean"].includes(typeof value);
 const isDisplayableValue = (value: unknown) => {
   if (value === null || value === undefined || value === "") {
     return false;
   }
-  if (["string", "number", "boolean"].includes(typeof value)) {
+  if (isPrimitive(value)) {
     return true;
   }
-  return Array.isArray(value) && value.every((entry) => ["string", "number", "boolean"].includes(typeof entry));
+  return Array.isArray(value) && value.length > 0 && value.every(isPrimitive);
 };
 
 const inferDataType = (key: string, values: unknown[]): DiscoveredColumn["dataType"] => {
@@ -88,7 +89,7 @@ export const discoverRowColumns = <T>(rows: T[], declaredKeys: string[]): Discov
 };
 
 export const formatDiscoveredValue = (value: unknown, dataType: DiscoveredColumn["dataType"]) => {
-  if (value === null || value === undefined || value === "") return "—";
+  if (!isDisplayableValue(value)) return "—";
   if (dataType === "boolean") return value ? "Yes" : "No";
   if (dataType === "list" && Array.isArray(value)) return value.length ? value.join(", ") : "—";
   if (dataType === "date" && typeof value === "string") {

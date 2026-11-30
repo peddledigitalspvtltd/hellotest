@@ -53,7 +53,14 @@ export function isPrivateInspectionAddress(value: string): boolean {
  * prompt, request body or page. No wildcard host/port grants are accepted. */
 function configuredOriginTarget(origin: string): URL | null {
   const raw = process.env.RECORDER_TARGET_ORIGIN_ALIASES;
-  if (!raw?.trim()) return null;
+  if (!raw?.trim()) {
+    // The local Compose web worker can reach its own UI over the service
+    // network. Never forward other loopback ports or private hosts.
+    const port = Number(process.env.HELLOTEST_LOCAL_FRONTEND_PORT);
+    if (Number.isInteger(port) && port > 0 && port <= 65_535 &&
+      ["localhost", "127.0.0.1"].some(host => new URL(`http://${host}:${port}`).origin === origin)) return new URL("http://frontend");
+    return null;
+  }
   let entries: Record<string, unknown>;
   try {
     entries = JSON.parse(raw);

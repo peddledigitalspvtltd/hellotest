@@ -16,8 +16,7 @@ api.agenticWorkflows.update = async (id,input) => { window.previewWorkflow={...w
 window.acceptedDrafts = [];
 api.agenticWorkflows.acceptWorkflowDraft = async (id,input) => { window.acceptedDrafts.push({id,input}); return {id:'saved-'+input.kind,title:'Read saved invoice',kind:input.kind,saved:true}; };
 api.agenticWorkflows.getRun = async () => structuredClone(window.previewRecord);
-api.agenticWorkflows.connections = async () => [{id:'stories-api',name:'HelloTest Stories API',kind:'http',url:'https://testing.example/api',authenticated:true,methods:['GET'],tools:[]}];
-window.openSprintRun = async (blocked=false,automatic=false,failed=false) => {
+window.openSprintRun = async (blocked=false,automatic=false,failed=false,looping=false) => {
   const {buildStoryAssuranceAnalysis,buildTestCaseAssuranceAnalysis}=await import('/services/ai/frontend/lib/artifactAssurance.ts');
   const story={id:'story-a',title:'Customer reads a saved invoice',description:'A customer reads a saved invoice so that the recorded amount can be confirmed.',acceptance_criteria:['Return status 200 and the saved amount.']};
   const draft={client_id:'draft-a',title:'Read saved invoice',description:'Given an existing invoice, read its saved amount.',steps:[{action:'GET /invoices/one',expected_result:'Response status equals 200 and amount equals 10',step_type:'manual'}]};
@@ -40,7 +39,12 @@ window.openSprintRun = async (blocked=false,automatic=false,failed=false) => {
     if(node.data.artifactTask==='automation-engineer')return {data:[other,packet].map(p=>({...identity(p),automation:p.automation,automation_input_required:p.automation_input_required||[],automation_failures:p.automation_failures||[],automation_progress:p.automation_progress})),...(automatic&&!blocked?{library_publication:{mode:'automatic',receipts:[{id:'auto-automation',story_id:'story-a',case_index:0,kind:'automation',saved:true,requires_review:true}]}}:{})};
     return {};
   };
-  window.previewRecord={id:automatic?'sprint-automatic':blocked?'sprint-needs-input':'sprint-run',workflow_id:w.id,workflow_name:'Sprint Automator',project_id:'project',app_type_id:'app',status:blocked?'needs_review':'completed',execution_mode:'review',trigger_kind:'manual',workflow_snapshot:{...w,execution_mode:'review'},input_payload:{sprint_id:'sprint-a'},node_results:w.nodes.map(node=>({node_id:node.id,node_name:node.data.label,node_type:node.data.kind,status:'completed',attempts:1,output:outputFor(node)})),output_payload:{summary:'Sprint drafts generated for review.'},created_at:'2026-10-22T10:00:00Z',started_at:'2026-10-22T10:00:00Z',completed_at:'2026-10-22T10:01:00Z'};
+  window.previewRecord={id:automatic?'sprint-automatic':blocked?'sprint-needs-input':failed?'sprint-build-failed':'sprint-run',workflow_id:w.id,workflow_name:automatic?'Sprint Automator with saved Cases':blocked?'Sprint Automator needing input':failed?'Sprint Automator with failed build':'Sprint Automator',project_id:'project',app_type_id:'app',status:blocked?'needs_review':'completed',execution_mode:'review',trigger_kind:'manual',workflow_snapshot:{...w,execution_mode:'review'},input_payload:{sprint_id:'sprint-a'},node_results:w.nodes.map(node=>({node_id:node.id,node_name:node.data.label,node_type:node.data.kind,status:'completed',attempts:1,output:outputFor(node)})),output_payload:{summary:'Sprint drafts generated for review.'},created_at:'2026-10-22T10:00:00Z',started_at:'2026-10-22T10:00:00Z',completed_at:'2026-10-22T10:01:00Z'};
+  if(looping){
+    Object.assign(window.previewRecord,{id:'sprint-live-iteration',status:'running',completed_at:null});
+    const storyLoop=window.previewRecord.node_results.find(node=>node.node_id==='each-story');
+    Object.assign(storyLoop,{status:'running',progress:{current_item:2,total_items:6}});
+  }
   window.navigateWorkspace('/agentic-workflows?view=runs&workflow_run='+window.previewRecord.id);
 };
 `;
@@ -50,12 +54,14 @@ test('Sprint template exposes its real native chain and lets assessed manual/API
   const html=new URL(name+'.html',root),tsx=new URL(name+'.tsx',root);
   let browser, page;
   const errors=[];
+  const executionModuleRequests=[];
   try {
     await writeFile(html,`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/${name}.tsx"></script></body></html>`);
     await writeFile(tsx,fixture);
     browser=await chromium.launch({headless:true,...(process.env.CHROME_EXECUTABLE?{executablePath:process.env.CHROME_EXECUTABLE}:{})});
     page=await browser.newPage({viewport:{width:1440,height:1100}});page.setDefaultTimeout(15000);
     page.on('pageerror',error=>errors.push(error.message));
+    page.on('request',request=>{if (new URL(request.url()).pathname.endsWith('/workflows/WorkflowExecutionView.tsx')) executionModuleRequests.push(request.url());});
     await page.route('**/api/**',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({message:'Unexpected isolated test API request'})}));
     await page.goto(`${process.env.VITE_TEST_URL||'http://127.0.0.1:5197'}/${name}.html?route=${encodeURIComponent('/agentic-workflows?view=workflows')}`,{waitUntil:'domcontentloaded',timeout:30000});
     await page.getByRole('button',{name:'Preview SpecToScript',exact:true}).click();
@@ -79,6 +85,9 @@ test('Sprint template exposes its real native chain and lets assessed manual/API
     assert.equal(spec.settings.sprint_input_defaults.source.repository_url,'https://github.com/example/app');
     await page.getByRole('button',{name:'Back to workflows',exact:true}).click();
     await page.getByRole('button',{name:'Create Workflow from Sprint Automator',exact:true}).click();
+    await page.getByText('Run plan',{exact:true}).click();
+    await page.getByText('Inspect the starting page',{exact:true}).waitFor();
+    await page.getByText('Generated automation remains unverified until a Test Run passes',{exact:true}).waitFor();
     await page.locator('.studio-node[data-kind="artifactTask"]').first().waitFor();
     assert.equal(await page.locator('.studio-node[data-kind="artifactTask"]').count(),5);
     assert.equal(await page.locator('.studio-node[data-kind="loop"]').count(),2);
@@ -86,19 +95,31 @@ test('Sprint template exposes its real native chain and lets assessed manual/API
     for(const port of ['loop','done','continue']) assert.equal(await loop.locator(`[data-handleid="${port}"]`).count(),1,`Sprint foreach exposes its ${port} port`);
     await page.screenshot({path:'/tmp/hellotest-sprint-foreach-editor.png',fullPage:true});
     await page.getByText('Read all Sprint Stories',{exact:true}).click();
-    await page.getByLabel('API connection',{exact:true}).selectOption('stories-api');
-    await page.getByText(/All cursor pages are read/).waitFor();
+    await page.getByText(/using the workflow actor's current access/).waitFor();
     await page.getByRole('button',{name:'Save changes',exact:true}).click();
     await page.waitForFunction(()=>Boolean(window.previewWorkflow));
     assert.equal(await page.evaluate(()=>window.previewWorkflow.nodes.find(node=>node.data.kind==='loop').data.loopAction),'workflow');
     assert.equal(await page.evaluate(()=>window.previewWorkflow.edges.some(edge=>edge.source==='automation-engineer' && edge.target==='each-test-case' && edge.targetHandle==='continue')),true);
     assert.equal(await page.evaluate(()=>window.previewWorkflow.edges.some(edge=>edge.source==='each-test-case' && edge.sourceHandle==='done' && edge.target==='each-story' && edge.targetHandle==='continue')),true);
+    assert.equal(executionModuleRequests.length,0,'The workflow editor loads before the execution view module is requested');
     await page.evaluate(()=>window.openSprintRun());
+    await page.getByRole('button',{name:'Review summary',exact:true}).click();
+    assert.equal(executionModuleRequests.length,1,'Opening a run requests the execution view');
+    const recordedStepCount=await page.evaluate(()=>window.previewRecord.node_results.length);
+    const reviewSummary=page.getByRole('region',{name:'Review workflow progress'});
+    await reviewSummary.getByText(recordedStepCount+' of '+recordedStepCount+' steps completed',{exact:true}).waitFor();
+    assert.equal(await reviewSummary.getByRole('progressbar',{name:'Completed review steps'}).getAttribute('value'),String(recordedStepCount));
+    assert.equal(await page.locator('.studio-sprint-drafts').count(),0,'Sprint draft panels stay unmounted until Results is opened');
+    assert.equal(await page.locator('.studio-activity-history .agent-activity').count(),0,'Closed agent history does not mount its polling view');
     await page.getByRole('button',{name:'Results',exact:true}).click();
     const drafts=page.getByRole('region',{name:'Sprint Test Case drafts'});
     const selectedStory=drafts.locator(':scope > details').filter({hasText:'Customer reads a saved invoice'});
     await drafts.getByText('Sprint drafts ready for review',{exact:true}).waitFor();
-    await drafts.locator('summary').filter({hasText:'Customer reads a saved invoice'}).click();
+    const caseOutcomes=drafts.getByRole('table',{name:'Sprint Test Case outcomes'});
+    assert.equal(await caseOutcomes.getByRole('row').count(),3);
+    await caseOutcomes.getByRole('row').filter({hasText:'Read saved invoice'}).getByText('Draft · Unverified',{exact:true}).waitFor();
+    await caseOutcomes.getByRole('button',{name:'Read saved invoice',exact:true}).click();
+    assert.equal(await drafts.getByRole('heading',{name:'Read saved invoice',exact:true}).evaluate(heading => document.activeElement === heading),true);
     await drafts.getByRole('heading',{name:'Read saved invoice',exact:true}).waitFor();
     await selectedStory.getByText('Prepared data · Invoice cases · Ready',{exact:true}).click();
     await selectedStory.getByRole('list',{name:'Parameter sources'}).getByText('t.invoice_id',{exact:true}).waitFor();
@@ -114,6 +135,9 @@ test('Sprint template exposes its real native chain and lets assessed manual/API
     const automationReceipt=drafts.getByRole('status').filter({hasText:'Saved AI generated automation · Draft · Unverified'});
     await automationReceipt.waitFor();
     assert.equal(await automationReceipt.getByRole('link',{name:'Open Library',exact:true}).getAttribute('href'),'/automation?case=saved-automation');
+    await page.getByRole('button',{name:'Review summary',exact:true}).click();
+    await page.getByRole('button',{name:'Results',exact:true}).click();
+    await automationReceipt.waitFor();
     assert.deepEqual(await page.evaluate(()=>window.acceptedDrafts.map(item=>item.input)),[{node_id:'automation-engineer',story_index:1,case_index:0,kind:'manual'},{node_id:'automation-engineer',story_index:1,case_index:0,kind:'automation'}], 'acceptance uses the latest checkpoint row even though its Story order differs from generation');
     await selectedStory.getByText('Generated draft · Unverified',{exact:true}).click();
     await selectedStory.getByRole('heading',{name:'GET /invoices/one',exact:true}).waitFor();
@@ -128,13 +152,17 @@ test('Sprint template exposes its real native chain and lets assessed manual/API
     assert.deepEqual(JSON.parse(await nativeRequest.inputValue()),{method:'GET',url:'https://invoice.example/invoices/one',validations:[{kind:'status',expected:'200'}]});
     await page.screenshot({path:'/tmp/hellotest-sprint-automator-desktop.png',fullPage:true});
     await page.evaluate(()=>window.openSprintRun(true));
+    await page.getByRole('heading',{name:'Sprint Automator needing input',exact:true}).waitFor();
     await page.getByRole('button',{name:'Results',exact:true}).click();
     await drafts.getByText('Sprint drafts ready for review',{exact:true}).waitFor();
-    await drafts.locator('summary').filter({hasText:'Customer reads a saved invoice'}).click();
+    await drafts.getByRole('checkbox',{name:'Needs attention only'}).check();
+    assert.equal(await caseOutcomes.getByRole('row').count(),2);
+    await caseOutcomes.getByText('Supply the missing API contract before generating automation.',{exact:true}).waitFor();
+    await caseOutcomes.getByRole('button',{name:'Read saved invoice',exact:true}).click();
     await drafts.getByText('Automation needs input',{exact:true}).waitFor();
     await drafts.getByText('Automation readiness · Needs input',{exact:true}).waitFor();
     await drafts.getByText('Provide the reviewed authentication API contract. (step:1)',{exact:true}).waitFor();
-    await drafts.getByText(/Required: API endpoint for authentication/).waitFor();
+    await drafts.getByRole('list',{name:'Required context',exact:true}).getByText('API endpoint for authentication',{exact:true}).waitFor();
     assert.equal(await drafts.getByRole('button',{name:'Accept Test Case into Library',exact:true}).isEnabled(),true);
     assert.equal(await drafts.getByRole('button',{name:'Accept automation into Library',exact:true}).count(),0);
     await page.setViewportSize({width:390,height:1000});
@@ -143,6 +171,7 @@ test('Sprint template exposes its real native chain and lets assessed manual/API
     await drafts.getByText('Automation readiness · Needs input',{exact:true}).scrollIntoViewIfNeeded();
     await page.screenshot({path:'/tmp/hellotest-sprint-automator-mobile.png',fullPage:true});
     await page.evaluate(()=>window.openSprintRun(false,true));
+    await page.getByRole('heading',{name:'Sprint Automator with saved Cases',exact:true}).waitFor();
     await page.getByRole('button',{name:'Results',exact:true}).click();
     await drafts.getByText('Sprint results and Library cases',{exact:true}).waitFor();
     await drafts.locator('summary').filter({hasText:'Customer reads a saved invoice'}).click();
@@ -170,15 +199,57 @@ test('Sprint template exposes its real native chain and lets assessed manual/API
     const nodeReview=page.getByRole('region',{name:'Node output'}).getByRole('link',{name:'Review generated Test Cases',exact:true});
     assert.equal(new URL(await nodeReview.getAttribute('href'),'https://app.example').searchParams.get('review_cases'),'auto-manual','The generator node resolves its exact downstream saved manual receipts');
     await page.evaluate(()=>window.openSprintRun(false,false,true));
+    await page.getByRole('heading',{name:'Sprint Automator with failed build',exact:true}).waitFor();
     await page.getByRole('button',{name:'Results',exact:true}).click();
     await drafts.locator('summary').filter({hasText:'Customer reads a saved invoice'}).click();
     await drafts.getByText('Automation generation failed',{exact:true}).waitFor();
-    await drafts.getByText('Generated source omitted the invoice amount assertion.',{exact:true}).waitFor();
+    await caseOutcomes.getByText('Generated source omitted the invoice amount assertion.',{exact:true}).waitFor();
+    await selectedStory.getByText('Generated source omitted the invoice amount assertion.',{exact:true}).waitFor();
     assert.equal(await drafts.getByText('Automation needs input',{exact:true}).count(),0,'A build failure must not be mislabeled as missing input');
     await drafts.getByText('0 automation drafts · 1 failed · 0 need input',{exact:true}).first().waitFor();
     assert.equal(await drafts.getByRole('progressbar').count(),0);
     assert.equal(await drafts.getByRole('textbox',{name:'Automation failure JSON',exact:true}).count(),0);
     assert.equal(await drafts.getByRole('button',{name:'Accept automation into Library',exact:true}).count(),0);
+
+    await page.evaluate(()=>window.openSprintRun(false,true,false,true));
+    const runDetails=page.locator('.studio-execution-context > summary');
+    await runDetails.getByText(/Processing Story 2 of 6/).waitFor();
+    const runProgress=page.getByRole('progressbar',{name:'Recorded execution progress'});
+    assert.equal(await runProgress.getAttribute('value'),'1');
+    const resultsTab=page.getByRole('button',{name:'Results',exact:true});
+    await resultsTab.click();
+    const savedCases=drafts.getByRole('link',{name:'Review generated Test Cases',exact:true});
+    await savedCases.waitFor();
+    await page.evaluate(()=>{
+      const run=window.previewRecord;
+      for(const result of run.node_results){
+        if(result.node_id==='each-story')result.progress={current_item:3,total_items:6};
+        if(result.node_type!=='artifactTask')continue;
+        result.iterations=[{status:result.status,output:result.output,iteration_path:['each-story',1]}];
+        result.status='queued';
+        delete result.output;
+      }
+    });
+    await runDetails.getByText(/Processing Story 3 of 6/).waitFor();
+    assert.equal(await runProgress.getAttribute('value'),'2');
+    assert.equal(await resultsTab.getAttribute('aria-pressed'),'true');
+    await caseOutcomes.getByRole('button',{name:'Read saved invoice',exact:true}).waitFor();
+    assert.equal(new URL(await savedCases.getAttribute('href'),'https://app.example').searchParams.get('review_cases'),'auto-manual');
+    await page.getByRole('button',{name:'Review summary',exact:true}).click();
+    await reviewSummary.getByText('Processing Story 3 of 6',{exact:true}).waitFor();
+    assert.equal(await reviewSummary.getByRole('progressbar',{name:'Processed Sprint Stories'}).getAttribute('value'),'2');
+    await reviewSummary.getByRole('list',{name:'Latest step statuses'}).waitFor();
+    await resultsTab.click();
+    await page.evaluate(()=>{
+      const run=window.previewRecord;
+      Object.assign(run,{status:'needs_review',completed_at:new Date().toISOString()});
+      Object.assign(run.node_results.find(node=>node.node_id==='each-story'),{
+        status:'completed',progress:{total_items:6,percent:100},output:{processed:6}
+      });
+    });
+    await runDetails.getByText(/6 of 6 Stories processed/).waitFor();
+    assert.equal(await runProgress.count(),0);
+    assert.equal(await savedCases.isVisible(),true);
     assert.deepEqual(errors,[]);
   } catch (failure) { if(page) { await writeFile("/tmp/hellotest-sprint-browser-errors.json",JSON.stringify(errors)); await writeFile("/tmp/hellotest-sprint-browser-dom.txt",await page.locator("body").innerText().catch(()=>"")); await page.screenshot({path:"/tmp/hellotest-sprint-browser-failure.png",fullPage:true}).catch(()=>{}); } throw failure; } finally {await browser?.close();await Promise.allSettled([unlink(html),unlink(tsx)]);}
 });

@@ -87,11 +87,6 @@
 .grounded-assistant-panel .grounding-chip { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; padding: 3px 6px; border-radius: 5px; background: var(--chat-muted); color: var(--chat-secondary); font-size: 9px; font-weight: 500; }
 .grounded-assistant-panel .grounding-chip.is-grounded { background: #eef9f2; color: #23744f; }
 .grounded-assistant-panel .grounding-chip:is(.is-partially_grounded, .is-insufficient_context, .is-provider_unavailable) { background: #fff7e8; color: #946819; }
-.grounded-assistant-structured-answer { display: grid; gap: 12px; }
-.grounded-assistant-structured-answer :is(p, h3, section, ul) { margin: 0; }
-.grounded-assistant-structured-answer section { display: grid; gap: 6px; }
-.grounded-assistant-structured-answer h3 { font-size: 12px; }
-.grounded-assistant-structured-answer ul { padding-left: 18px; }
 .grounded-assistant-sources { margin-top: 12px; }
 .grounded-assistant-sources-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 6px 9px; border: 1px solid var(--chat-border); border-radius: 7px; background: transparent; color: var(--chat-secondary); font-size: 11px !important; }
 .grounded-assistant-sources-toggle:hover { color: var(--chat-accent); background: var(--chat-accent-soft); }
@@ -118,6 +113,10 @@
 .grounded-assistant-follow-ups, .grounded-assistant-turn-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 .grounded-assistant-follow-ups button, .grounded-assistant-turn-actions button, .grounded-assistant-retry, .grounded-assistant-model-error button { display: inline-flex; align-items: center; gap: 5px; padding: 5px 7px; border: 0; border-radius: 6px; background: transparent; color: var(--chat-secondary); font-size: 10px !important; }
 .grounded-assistant-follow-ups button:hover, .grounded-assistant-turn-actions button:hover { color: var(--chat-accent); background: var(--chat-accent-soft); }
+.grounded-assistant-answer-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 12px; }
+.grounded-assistant-answer-tools:empty { display: none; }
+.grounded-assistant-answer-tools > :is(.grounded-assistant-sources, .grounded-assistant-processing, .grounded-assistant-follow-ups) { min-width: 0; max-width: 100%; margin-top: 0; }
+.grounded-assistant-answer-tools > :is(.grounded-assistant-sources.is-expanded, .grounded-assistant-processing[open]) { flex: 1 1 100%; }
 .grounded-assistant-turn-actions .grounded-assistant-retry { background: var(--chat-accent-soft); color: var(--chat-accent); }
 .grounded-assistant-turn-notice, .grounded-assistant-evidence-notice { display: grid; gap: 6px; padding: 12px 14px; border: 1px solid #eadab7; border-radius: 10px; background: #fffbf1; font-size: 12px; line-height: 1.6; }
 .grounded-assistant-turn-notice p { margin: 0; }
@@ -164,27 +163,65 @@
 .grounded-assistant-jump-latest { position: absolute; z-index: 2; top: -43px; left: 50%; display: flex; align-items: center; gap: 5px; transform: translateX(-50%); padding: 7px 11px; border: 1px solid var(--chat-border); border-radius: 20px; background: var(--chat-surface); color: var(--chat-text); box-shadow: 0 3px 14px rgb(20 27 45 / 10%); font-size: 10px !important; white-space: nowrap; }
 .grounded-assistant-model-error { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 9px; color: var(--chat-secondary); font-size: 10px; }
 .grounded-assistant-download-error { margin: 8px 0; padding: 9px 12px; border: 1px solid #efc9c9; border-radius: 8px; background: #fff3f3; color: #a04141; font-size: 11px; }
-.grounded-assistant-panel .knowledge-answer-response { display: grid; gap: 14px; }
-.grounded-assistant-panel .knowledge-answer-paragraphs { display: grid; gap: 14px; line-height: 1.75; }
-.grounded-assistant-panel .knowledge-answer-paragraphs > div { min-width: 0; overflow-wrap: anywhere; }
-.grounded-assistant-panel .knowledge-claim-citations { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.grounded-assistant-panel .knowledge-answer-response { display: grid; gap: 12px; min-width: 0; }
+.grounded-assistant-panel .knowledge-answer-paragraphs { display: grid; gap: 12px; line-height: 1.75; }
+.grounded-assistant-panel .knowledge-answer-paragraphs > :is(div, p) { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.grounded-assistant-panel .knowledge-claim-citations { display: inline-flex; flex-wrap: wrap; gap: 3px; max-width: 100%; margin-inline-start: .35em; vertical-align: baseline; }
+.grounded-assistant-panel .knowledge-claim-citations:empty { display: none; }
 .grounded-assistant-panel .knowledge-claim-citations :is(a, button) { border: 0; padding: 1px 5px; border-radius: 4px; background: var(--chat-accent-soft); color: var(--chat-accent); font-size: 10px; text-decoration: none; }
-.grounded-assistant-panel .knowledge-interpretation-label { display: block; margin-bottom: 4px; font-size: 9px; color: #946819; }
+.grounded-assistant-panel .knowledge-interpretation-label { color: var(--ds-text-warning, var(--chat-secondary)); font-size: .84em; }
+.grounded-assistant-panel .knowledge-answer-bullets { margin: 0; padding-inline-start: 1.4em; }
+.grounded-assistant-panel .knowledge-answer-bullets > li + li { margin-block-start: .45em; }
+.grounded-assistant-panel .knowledge-answer-bullets > li::marker { color: var(--chat-accent); }
 .grounded-assistant-panel .knowledge-answer-limitations { margin-top: 12px; color: var(--chat-secondary); font-size: 11px; line-height: 1.6; }
 .grounded-assistant-panel .knowledge-answer-limitations > summary { cursor: pointer; }
+.grounded-assistant-panel .knowledge-answer-limitations > .knowledge-answer-paragraphs { margin-top: 8px; }
 .grounded-assistant-panel .knowledge-answer-limitations ul { margin: 8px 0 0; padding-left: 17px; }
 .grounded-assistant-panel .knowledge-answer-limitations blockquote { margin: 10px 0; padding: 5px 12px; border-left: 2px solid var(--chat-border); }
-.grounded-assistant-panel .knowledge-answer-freshness { display: grid; gap: 4px; margin-top: 10px; color: #946819; font-size: 10px; }
+.grounded-assistant-panel .knowledge-validated-answer .knowledge-answer-table-scroll { min-width: 0; max-width: 100%; overflow-x: auto; border: 1px solid var(--chat-border); border-radius: 10px; }
+.grounded-assistant-panel .knowledge-validated-answer table { width: 100%; border-collapse: collapse; font-size: .95em; line-height: 1.55; }
+.grounded-assistant-panel .knowledge-validated-answer :is(th, td) { min-width: 5rem; padding: 9px 12px; border-bottom: 1px solid var(--chat-border); text-align: start; vertical-align: top; }
+.grounded-assistant-panel .knowledge-validated-answer thead { background: var(--chat-muted); }
+.grounded-assistant-panel .knowledge-validated-answer thead th { color: var(--chat-secondary); font-weight: 650; }
+.grounded-assistant-panel .knowledge-validated-answer tbody tr:last-child > :is(th, td) { border-bottom: 0; }
+.grounded-assistant-panel .knowledge-validated-answer :is(th, td):last-child { width: 1%; }
+.grounded-assistant-panel .knowledge-validated-answer thead th:last-child { white-space: nowrap; }
+.grounded-assistant-panel .knowledge-validated-answer td .knowledge-claim-citations { margin-inline-start: 0; }
 .grounded-assistant-panel .knowledge-answer-timeline { padding-left: 20px; }
 .grounded-assistant-panel .knowledge-answer-timeline time { font-size: 10px; color: var(--chat-secondary); }
-.grounded-assistant-panel .knowledge-answer-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; }
+.grounded-assistant-panel .knowledge-answer-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); gap: 8px; margin: 0; }
 .grounded-assistant-panel .knowledge-answer-metrics > div { display: grid; gap: 7px; padding: 12px; border: 1px solid var(--chat-border); border-radius: 10px; }
-.grounded-assistant-panel .knowledge-answer-metrics > div > span { color: var(--chat-secondary); font-size: 10px; }
+.grounded-assistant-panel .knowledge-answer-metrics dt { color: var(--chat-secondary); font-size: 11px; }
+.grounded-assistant-panel .knowledge-answer-metrics dd { margin: 0; }
 .grounded-assistant-panel .knowledge-answer-metrics strong { font-size: 20px; font-weight: 600; }
 .grounded-assistant-panel .knowledge-answer-documents { display: grid; gap: 8px; padding: 0; list-style: none; }
 .grounded-assistant-panel .knowledge-answer-documents li { display: grid; gap: 5px; padding: 12px; border: 1px solid var(--chat-border); border-radius: 9px; }
 .grounded-assistant-panel .knowledge-answer-documents li > span { color: var(--chat-secondary); font-size: 10px; }
 .grounded-assistant-panel .knowledge-answer-relationships { display: grid; gap: 9px; padding-left: 17px; }
+.grounded-assistant-panel .knowledge-answer-chart { display: grid; gap: 12px; min-width: 0; margin: 0; padding: 14px; border: 1px solid var(--chat-border); border-radius: 13px; background: var(--chat-surface); }
+.grounded-assistant-panel .knowledge-answer-chart figcaption { font-size: 14px; font-weight: 650; }
+.grounded-assistant-panel .knowledge-chart-pie-layout { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; }
+.grounded-assistant-panel .knowledge-chart-pie { flex: none; width: 120px; aspect-ratio: 1; border-radius: 50%; }
+.grounded-assistant-panel :is(.knowledge-chart-legend, .knowledge-chart-bars) { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.grounded-assistant-panel .knowledge-chart-legend { flex: 1 1 180px; min-width: 0; max-height: 210px; overflow-y: auto; }
+.grounded-assistant-panel .knowledge-chart-bars { max-height: 320px; overflow-y: auto; }
+.grounded-assistant-panel .knowledge-chart-legend li { display: grid; grid-template-columns: 9px minmax(0, 1fr) minmax(3ch, auto); align-items: baseline; gap: 8px; }
+.grounded-assistant-panel .knowledge-chart-swatch { width: 9px; height: 9px; border-radius: 2px; }
+.grounded-assistant-panel .knowledge-chart-bars li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(3ch, auto); align-items: baseline; gap: 4px 12px; }
+.grounded-assistant-panel :is(.knowledge-chart-bars, .knowledge-chart-legend) strong { font-size: 11px; font-variant-numeric: tabular-nums; text-align: end; }
+.grounded-assistant-panel .knowledge-chart-bar-track { position: relative; grid-column: 1 / -1; height: 7px; overflow: hidden; border-radius: 999px; background: var(--chat-muted); }
+.grounded-assistant-panel .knowledge-chart-bar { position: absolute; inset-block: 0; border-radius: 999px; background: var(--chat-accent); }
+.grounded-assistant-panel .knowledge-chart-bar-zero { position: absolute; inset-block: 0; width: 1px; background: var(--chat-secondary); }
+.grounded-assistant-panel .knowledge-chart-line { display: grid; grid-template-columns: minmax(30px, max-content) minmax(0, 1fr); gap: 6px 9px; min-width: 0; }
+.grounded-assistant-panel .knowledge-chart-canvas { display: block; width: 100%; height: 138px; color: var(--chat-accent); background: repeating-linear-gradient(to bottom, transparent 0 calc(33.33% - 1px), var(--chat-border) calc(33.33% - 1px) 33.33%); }
+.grounded-assistant-panel :is(.knowledge-chart-y-axis, .knowledge-chart-x-axis) { display: flex; justify-content: space-between; gap: 6px; min-width: 0; color: var(--chat-secondary); font-size: 10px; line-height: 1.4; }
+.grounded-assistant-panel .knowledge-chart-y-axis { flex-direction: column; max-width: 7rem; text-align: end; }
+.grounded-assistant-panel .knowledge-chart-y-axis:has(> :only-child) { justify-content: center; }
+.grounded-assistant-panel .knowledge-chart-x-axis { grid-column: 2; }
+.grounded-assistant-panel .knowledge-chart-x-axis > :last-child { text-align: end; }
+.grounded-assistant-panel .knowledge-chart-data { color: var(--chat-secondary); font-size: 11px; }
+.grounded-assistant-panel .knowledge-chart-data > summary { cursor: pointer; }
+.grounded-assistant-panel .knowledge-chart-data .knowledge-answer-table-scroll { margin-top: 7px; color: var(--chat-text); }
 .grounded-assistant-panel .knowledge-context-provenance { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--chat-border); border-radius: 10px; min-width: 0; }
 .grounded-assistant-panel .knowledge-context-provenance > strong { font-size: 12px; }
 .grounded-assistant-panel .knowledge-context-provenance dl { display: grid; gap: 9px; margin: 0; }

@@ -2,14 +2,40 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const loop=require('../../backend/services/assistant/readToolLoop');
+const { scopeProjection } = require('../../backend/services/assistant/projectReadEvidence');
 const catalog=require('@hellotest/mcp/backend/server').tools;
 
 test('only analytical questions enter the model-directed read path',()=>{
   assert.equal(loop.classifyIntent({},'Compare failed runs across releases'),'comparison');
   assert.equal(loop.classifyIntent({},'Which tests cover STORY-12?'),'traceability');
   assert.equal(loop.classifyIntent({},'How many open defects are there?'),'aggregate');
+  assert.equal(loop.classifyIntent({},'Average duration of test runs'),'aggregate');
+  assert.equal(loop.classifyIntent({ intent_class: 'lookup' },'Average duration of test runs'),'aggregate');
+  assert.equal(loop.classifyIntent({},'Pie chart of defects by severity'),'aggregate');
   assert.equal(loop.classifyIntent({},'How do I configure a project?'),'lookup');
   assert.equal(loop.classifyIntent({intent_class:'product_help'},'Which tests cover STORY-12?'),'product_help');
+});
+
+test('a verified projection contributes bounded page evidence with the exact selected application', async () => {
+  const args = { entity: 'test_cases', fields: ['id', 'title'], limit: 5, filters: [] };
+  assert.deepEqual(scopeProjection(args, 'app-1').filters, [{ field: 'app_type_id', op: 'eq', value: 'app-1' }]);
+  assert.throws(() => scopeProjection({ ...args, filters: [{ field: 'app_type_id', op: 'eq', value: 'another-app' }] }, 'app-1'),
+    { code: 'MCP_CONTEXT_SCOPE_MISMATCH' });
+  assert.throws(() => scopeProjection({ ...args, entity: 'defects' }, 'app-1'), { code: 'MCP_CONTEXT_SCOPE_MISMATCH' });
+  const result = await loop.run({
+    intentClass: 'comparison', projectId: 'project', appTypeId: 'app-1', maxCalls: 1,
+    proposedCalls: [{ name: 'hellotest_database_query', arguments: args }],
+    dispatch: async () => ({ entity: 'test_cases', source: 'authorized_postgresql_projection', next_offset: 5,
+      rows: [{ id: 'case-1', title: 'Checkout verifies an expired card.' }] })
+  });
+  const [hit] = result.evidence;
+  assert.equal(hit.citation.source_id, 'live-project-project-test-cases');
+  assert.deepEqual(JSON.parse(hit.content), {
+    evidence_type: 'authorized_record_projection', evidence_permissions: ['testcase.view'], scope: 'selected application',
+    rows_returned: 1, more_pages: true, row_subset: true, observed_at: '',
+    rows: [{ id: 'case-1', title: 'Checkout verifies an expired card.' }]
+  });
+  assert.equal(result.results[0].summary.count, undefined);
 });
 
 test('read plan validation drops writes, unknown tools, malformed arguments and duplicates',()=>{

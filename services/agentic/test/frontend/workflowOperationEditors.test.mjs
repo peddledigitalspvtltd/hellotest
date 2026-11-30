@@ -18,7 +18,25 @@ test('every canonical kind has an explicit editor owner and the canonical panel 
   if(entry.Fields)assert.doesNotMatch(readFileSync(resolve(workflowEditorRoot,'operationEditors',entry.Fields.name+'.tsx'),'utf8'),/WorkflowOperationFields|workflowOperationEditor\(/,'A leaf cannot dispatch back into the former conditional owner');
  }
  assert.equal(workflowOperationEditor('unknown-future-kind'),undefined);
- assert.deepEqual(f.render({kind:'output'}).html,'');
+ assert.match(f.render({kind:'output'}).html,/Result title/);
+});
+
+test('flow editors persist merge failure policy, output projection and compatible loop settings', () => {
+ const f = workflowEditorFixture();
+ f.render({kind:'aggregator'});
+ assert.equal(f.control('When an upstream branch fails').props.value,'allowPartial');
+ f.render(definitions.aggregator.defaults);
+ assert.equal(f.control('When an upstream branch fails').props.value,'fail');
+ change(f,'When an upstream branch fails','allowPartial');
+ assert.deepEqual(f.patches.pop(),{mergeMissingInput:'allowPartial'});
+ f.render({kind:'output'});
+ change(f,'Fields to show','customer.email, status');
+ assert.deepEqual(f.patches.pop(),{resultFields:'customer.email, status'});
+ const view = f.render({kind:'loop',loopAction:'workflow',loopItemFailure:'continue',loopBatchSize:2});
+ assert.equal(f.control('Maximum items').props.max,100);
+ assert.match(view.html,/100-batch execution limit/);
+ change(f,'Action for each item','storyPackets');
+ assert.deepEqual(f.patches.pop(),{loopAction:'storyPackets',loopBatchSize:1,loopItemFailure:undefined});
 });
 
 test('inactive and flow editors do not mount model, provider or artifact-resource queries',()=>{
@@ -63,6 +81,7 @@ test('MCP tool editor advertises only project-enabled tools and respects executi
 test('native task editor preserves defaults, source options, dataset identity and environment scope',async()=>{
  const f=workflowEditorFixture({testDataSets:[{id:'data',name:'Case rows'}],testEnvironments:[{id:'environment',name:'QA',base_url:'https://qa.test',variables:[{name:'password',is_secret:true}]}]});
  f.render({kind:'artifactTask',artifactTask:'test-case-generation'});assert.equal(f.control('Test Cases per Story').props.value,'4');assert.equal(f.control('Test Case format').props.value,'gherkin');change(f,'Test Cases per Story','');assert.deepEqual(f.patches.pop(),{maxCasesPerStory:''});
+ f.render({kind:'artifactTask',artifactTask:'test-data-generator',testDataSource:'synthetic'});assert.equal(f.queries.find(query=>query.queryKey[0]==='workflow-test-data-sets').enabled,false);
  f.render({kind:'artifactTask',artifactTask:'test-data-generator',testDataSource:'dataset',testDataSetId:'missing'});assert.match(f.control('Test Data Set').props.children.map(child=>typeof child==='object'?child?.props?.children:child).flat().join(' '),/Unavailable Test Data Set/);await f.queries.find(query=>query.queryKey[0]==='workflow-test-data-sets').queryFn({signal:new AbortController().signal});assert.deepEqual(f.calls[0][1],{project_id:'project',app_type_id:'app'});
  const view=f.render({kind:'artifactTask',artifactTask:'automation-engineer',testEnvironmentId:'environment'});assert.match(view.html,/1 variables, including protected values/);assert.equal(f.control('Browser generation').props.value,'read_only');assert.equal(f.control('Readiness handling').props.value,'verify-inputs');change(f,'Test Environment','');assert.deepEqual(f.patches.pop(),{testEnvironmentId:''});
  change(f,'Native task','test-case-generation');assert.equal(f.patches.at(-1).prompt,'');assert.equal(f.patches.at(-1).artifactTask,'test-case-generation');
@@ -72,6 +91,9 @@ test('manual automation exposes a scoped case picker and live browser verificati
  const f=workflowEditorFixture({manualCases:[{id:'case',display_id:'TC-21',title:'Search Catalog'}]});
  const view=f.render({kind:'artifactTask',artifactTask:'automation-engineer',automationSource:'manual_case',automationBrowserMode:'perform_steps',automationVerificationMode:'verify'});
  assert.match(view.html,/TC-21 · Search Catalog/);
+ assert.match(view.html,/expected results, authored values \(including explicit blanks\), and linked Test Data Set/);
+ assert.match(view.html,/Playwright MCP checks locators and performs the authored browser actions/);
+ assert.match(view.html,/Update the saved settings before running this node/);
  assert.doesNotMatch(view.html,/Readiness handling/);
  assert.equal(f.control('After generating').props.value,'verify');
  change(f,'Manual Test Case','case');assert.deepEqual(f.patches.pop(),{automationManualCaseId:'case'});
@@ -86,8 +108,10 @@ test('Playwright Test CLI verification requires an interactive Web build with an
  const data = {kind:'artifactTask', artifactTask:'automation-engineer', automationBrowserMode:'perform_steps',
   automationRuntime:'web', testEnvironmentId:'qa', automationVerificationMode:'verify_cli'};
  const cliOption = () => f.control('After generating').props.children.find(option => option.props.value === 'verify_cli');
- f.render(data);
+ const cliView = f.render(data);
  assert.equal(cliOption().props.disabled, false);
+ assert.match(cliView.html, /Playwright Test CLI runs the generated browser test in fresh Chromium/);
+ assert.match(cliView.html, /Authored actions run again/);
  change(f, 'Test Environment', '');
  assert.deepEqual(f.patches.pop(), {testEnvironmentId:'', automationVerificationMode:'generate_only'});
  change(f, 'Browser generation', 'read_only');

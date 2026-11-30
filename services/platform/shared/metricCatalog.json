@@ -1,5 +1,39 @@
 [
   {
+    "key": "metric.story.linked_automation_coverage",
+    "label": "Story linked automation coverage",
+    "surface": "Sprint, Story, and Release Story tiles",
+    "aliases": [],
+    "formula": "Distinct automated Test Cases linked to the Story ÷ all distinct Test Cases linked to the same Story × 100.",
+    "criteria": "Use exact project-scoped Story links. A case is counted when its automated flag is yes or its recorded automation status is ready, automated, yes, or covered. Exclude unknown and empty populations from percentage display. Classification does not establish a passing execution.",
+    "feature_ids": [],
+    "calculation_sources": [
+      "services/manual/backend/services/requirementCatalog.service.js",
+      "services/manual/backend/services/requirementRelease.service.js"
+    ],
+    "runtime_keys": [],
+    "runtime_status": "active",
+    "population": "story_linked_cases",
+    "unit": "percent"
+  },
+  {
+    "key": "metric.story.linked_case_pass_rate",
+    "label": "Story linked-case pass rate",
+    "surface": "Sprint, Story, and Release Story tiles",
+    "aliases": [],
+    "formula": "Passed latest finalized outcomes ÷ conclusive latest finalized outcomes for distinct Test Cases linked to the Story in its delivery scope × 100.",
+    "criteria": "Use the latest case outcome in the applicable Release, Sprint, or project delivery scope. Include passed, failed, and blocked outcomes only. When data rows diverge, select the finalized case result using the recorded row aggregation rule. An empty denominator means no runs.",
+    "feature_ids": [],
+    "calculation_sources": [
+      "services/manual/backend/services/requirementCatalog.service.js",
+      "services/manual/backend/services/requirementRelease.service.js"
+    ],
+    "runtime_keys": [],
+    "runtime_status": "active",
+    "population": "story_linked_cases_with_finalized_delivery_outcomes",
+    "unit": "percent"
+  },
+  {
     "key": "metric.story.coverage",
     "label": "Story coverage",
     "surface": "Stories, projects, quality analytics",
@@ -1705,6 +1739,20 @@
     "calculation_sources": [
       "services/testing/backend/services/testCaseCatalog.service.js"
     ],
+    "runtime_keys": [],
+    "runtime_status": "active"
+  },
+  {
+    "key": "metric.module.linked_automation_coverage",
+    "label": "Module linked automation coverage",
+    "population": "module_automation_evaluated_cases",
+    "unit": "percent",
+    "surface": "Module Health",
+    "aliases": [],
+    "formula": "Module cases marked automated or linked to automation divided by module cases with known automation classification or an explicit link, multiplied by 100.",
+    "criteria": "Counts each selected case identity once. A recorded link establishes coverage. Execution and replay require their own recorded evidence.",
+    "feature_ids": [],
+    "calculation_sources": ["services/testing/backend/services/testCaseCatalog.service.js"],
     "runtime_keys": [],
     "runtime_status": "active"
   },

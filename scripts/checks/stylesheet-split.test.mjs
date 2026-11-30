@@ -36,3 +36,18 @@ test('named overlay tokens retain existing modal and menu stacking values', asyn
   assert.equal(values.get('--z-action-menu'), '1400');
   assert.match(source, /z-index: var\(--z-dialog-backdrop\) !important/);
 });
+
+test('workspace errors leave the AI Test Case Generator header usable', async () => {
+  const source = await readFile(resolve(root, 'services/platform/frontend/src/walkthrough-overrides.css'), 'utf8');
+  const ast = postcss.parse(source);
+  const alert = 'body:has(.test-case-ai-studio-backdrop) .global-alert[role="alert"]';
+  const rules = new Map();
+  ast.walkRules(rule => rules.set(rule.selector, rule));
+  const declarations = (selector) => new Map(rules.get(selector)?.nodes.map(decl => [decl.prop, decl]));
+  const placement = declarations(alert);
+  assert.equal(placement.get('top')?.value, 'auto');
+  assert.equal(placement.get('top')?.important, true, 'override the global feedback top inset');
+  assert.ok(placement.has('bottom'), 'position errors away from the header');
+  assert.equal(placement.get('pointer-events')?.value, 'none', 'the alert surface does not intercept dialog actions');
+  assert.equal(declarations(alert + ' > button').get('pointer-events')?.value, 'auto', 'dismiss stays clickable');
+});

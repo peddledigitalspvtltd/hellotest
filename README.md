@@ -44,7 +44,7 @@ Runtime package manifests permit Node 20; contribution tests import TypeScript d
    ./hellotest.sh up --build --stack local
    ```
 
-   The stack includes the application, PostgreSQL, object storage and execution services. The first run downloads and compiles dependencies; allow it to finish before investigating readiness. A monitoring warning is separate from application readiness. Do not use `--no-cache` for routine startup.
+   The first run downloads and compiles dependencies. Routine builds reuse Docker's cache. Local startup runs the database migration job before the API checks readiness. A migration failure can be inspected with `./hellotest.sh logs --stack local schema-migrate`. [Local build and startup guide](local-run/README.md#source-build-vs-image-run)
 
 3. **Confirm readiness.** A started container alone is not the checkpoint:
 

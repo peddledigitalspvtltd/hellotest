@@ -4,6 +4,7 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { IconChevronDown, IconChevronUp, IconSearch, IconX } from "@tabler/icons-react";
 import { platformApi } from "@hellotest/platform/frontend/api.client";
 import { testingApi } from "../api.client";
+import { handleImpactPickerKeyDown } from "./DefectImpactPicker";
 import { richTextToPlainText } from "@hellotest/platform/frontend/src/platform/components/RichTextEditor";
 import type { TestCase } from "@hellotest/platform/frontend/src/types";
 import { HierarchyAutoLoadSentinel } from "./HierarchyLoadMoreButton";
@@ -245,7 +246,7 @@ function ScopedTestCasePicker({
     commitSelection(next);
   };
 
-  if (isImpact) return <details className="form-field impact-checkbox-field impact-select-dropdown test-case-picker--impact" onToggle={event => setImpactOpen(event.currentTarget.open)}>
+  if (isImpact) return <details className="form-field impact-checkbox-field impact-select-dropdown test-case-picker--impact" data-dialog-escape-disclosure onKeyDown={handleImpactPickerKeyDown} onToggle={event => setImpactOpen(event.currentTarget.open)}>
     <summary className="impact-select-summary">
       <span className="form-field-label" id={`${controlId}-heading`}>{heading}</span>
       <span>{selectedIds.length ? `${selectedIds.length} selected` : "Select…"}</span>

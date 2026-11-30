@@ -23,12 +23,19 @@ let item={id:'case1',display_id:'TC-1',app_type_id:'a',title:'Checkout @r.title'
 const steps=[{id:'s1',test_case_id:'case1',step_order:1,action:'Sign in @t.user',expected_result:'Welcome @r.tenant',step_type:'web',automation_code:'',api_request:null},{id:'s2',test_case_id:'case1',step_order:2,action:'Use @r.shared',expected_result:'Done',group_id:'g',group_name:'Login',group_kind:'reusable',reusable_group_id:'g',step_type:'web',automation_code:'',api_request:null}];
 api.testCases.listPage=async()=>({items:[item],next_cursor:null,is_last:true});api.testCases.list=async()=>[item];api.testCases.get=async()=>item;api.testSteps.list=async()=>steps;
 api.testCases.automationParameterPlan=async id=>({test_case_id:id,parameter_plan_key:'fixture-plan:'+id,parameter_values:{},parameter_references:[],private_parameter_references:[],missing_parameter_references:[],deferred_parameter_references:[]});
-api.testDataSets.list=async()=>[data];window.updates=[];api.testCases.update=async(id,input)=>{window.updates.push(input);item={...item,...input,revision:item.revision+1};return item};
+const catalog=window.dataSetCatalog={items:[data],calls:[],hold:false,fail:false};
+api.testDataSets.list=async scope=>{
+  catalog.calls.push(scope);
+  if(catalog.hold){catalog.hold=false;await new Promise(resolve=>{catalog.release=resolve});}
+  if(catalog.fail){catalog.fail=false;throw new Error('Data Set catalog unavailable');}
+  return structuredClone(catalog.items);
+};
+window.updates=[];api.testCases.update=async(id,input)=>{window.updates.push(input);item={...item,...input,revision:item.revision+1};return item};
 const client=new QueryClient({defaultOptions:{queries:{retry:false}}});client.setQueryData(['feature-flags'],flags);
 const router=createMemoryRouter([{path:'/test-cases',element:<TestCasesPage/>}],{initialEntries:['/test-cases?case=case1']});window.navigate=to=>router.navigate(to);
 createRoot(document.getElementById('root')).render(<QueryClientProvider client={client}><AuthProvider><LocalizationProvider userId='author'><main style={{height:'100vh',overflowY:'auto',padding:24,boxSizing:'border-box'}}><RouterProvider router={router}/></main></LocalizationProvider></AuthProvider></QueryClientProvider>);
 `;
-test('Test Case datasets keep compact actions, persist the override, and download complete templates in both modes',{timeout:90000},async()=>{
+test('Test Case datasets refresh on picker open and preserve selection, overrides, and templates',{timeout:90000},async()=>{
  const name='case-data-'+randomUUID();let browser;
  try{
   await writeFile(new URL(name+'.tsx',root),fixture);await writeFile(new URL(name+'.html',root),`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/${name}.tsx"></script></body></html>`);
@@ -48,7 +55,42 @@ test('Test Case datasets keep compact actions, persist the override, and downloa
    await checkbox.uncheck();await page.getByRole('button',{name:'Save test case',exact:true}).click();await page.waitForFunction(()=>window.updates.some(input=>input.test_data_options?.override_shared_steps===false));
    assert.equal(await checkbox.isChecked(),false);
    await panel.scrollIntoViewIfNeeded();await panel.screenshot({path:'/tmp/qaira-authoring-data/case-'+mode+'.png'});
-   await panel.getByRole('button',{name:'Change',exact:true}).click();const picker=page.getByRole('dialog',{name:'Link Existing Data Set'});await picker.waitFor();await page.keyboard.press('Escape');await picker.waitFor({state:'hidden'});
+   const afterMountCallCount=await page.evaluate(()=>{
+    const catalog=window.dataSetCatalog;
+    catalog.items.push({...catalog.items[0],id:'new-data',name:'Newly saved accounts'});
+    catalog.hold=true;
+    return catalog.calls.length;
+   });
+   const change=panel.getByRole('button',{name:'Change',exact:true});
+   const picker=page.getByRole('dialog',{name:'Link Existing Data Set'});
+   const linkedChoice=picker.getByRole('radio',{name:/Checkout data/});
+   const newChoice=picker.getByRole('radio',{name:/Newly saved accounts/});
+   await change.click();
+   await picker.getByRole('status').filter({hasText:'Refreshing data sets…'}).waitFor();
+   assert.equal(await linkedChoice.isChecked(),true);
+   assert.equal(await newChoice.count(),0);
+   assert.equal(await picker.getByRole('button',{name:'Link Data Set',exact:true}).isDisabled(),true);
+   await page.evaluate(()=>window.dataSetCatalog.release());
+   await newChoice.waitFor();
+   assert.equal(await linkedChoice.isChecked(),true);
+   assert.deepEqual(await page.evaluate(count=>window.dataSetCatalog.calls.slice(count),afterMountCallCount),[{project_id:'p',app_type_id:'a'}]);
+   await page.keyboard.press('Escape');
+   await picker.waitFor({state:'hidden'});
+
+   await page.evaluate(()=>{window.dataSetCatalog.fail=true;});
+   await change.click();
+   await picker.getByRole('alert').filter({hasText:'Data sets could not be refreshed.'}).waitFor();
+   assert.equal(await linkedChoice.isChecked(),true);
+   await page.evaluate(()=>{
+    const catalog=window.dataSetCatalog;
+    catalog.items.push({...catalog.items[0],id:'retry-data',name:'Saved during retry'});
+   });
+   await picker.getByRole('button',{name:'Retry',exact:true}).click();
+   await picker.getByRole('radio',{name:/Saved during retry/}).waitFor();
+   await picker.getByRole('alert').waitFor({state:'hidden'});
+   assert.equal(await linkedChoice.isChecked(),true);
+   await page.keyboard.press('Escape');
+   await picker.waitFor({state:'hidden'});
    await page.setViewportSize({width:390,height:844});await panel.scrollIntoViewIfNeeded();assert.equal(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);await panel.screenshot({path:'/tmp/qaira-authoring-data/case-'+mode+'-mobile.png'});await page.setViewportSize({width:1440,height:1000});
   }
   assert.deepEqual(errors,[]);

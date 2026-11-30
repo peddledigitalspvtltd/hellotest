@@ -1,3 +1,18 @@
+x-schema-environment: &schema-environment
+  APP_MODE: ${APP_MODE:-local}
+  API_STARTUP_TIMEOUT_MS: ${API_STARTUP_TIMEOUT_MS:-180000}
+  DATABASE_URL: ${DATABASE_URL:-postgresql://hellotest:hellotest@postgres:5432/hellotest}
+  OBS_DATABASE_URL: ${OBS_DATABASE_URL:-postgresql://hellotest:hellotest@postgres:5432/hellotest}
+
+# The source image is built by testengine-api-worker. Each other role gets its
+# own Compose image tag while sharing the built runtime and browser layers.
+x-testengine-worker-build: &testengine-worker-build
+  context: ../testengine/backend
+  dockerfile_inline: |
+    FROM testengine_runtime
+  additional_contexts:
+    testengine_runtime: service:testengine-api-worker
+
 services:
   postgres:
     image: pgvector/pgvector:0.8.6-pg16-bookworm
@@ -13,7 +28,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-hellotest}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hellotest}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hellotest} -d ${POSTGRES_DB:-hellotest}"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "${POSTGRES_USER:-hellotest}", "-d", "${POSTGRES_DB:-hellotest}"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -95,6 +110,7 @@ services:
       - "${JAEGER_OTLP_BIND:-127.0.0.1}:4318:4318"
 
   api:
+    image: &api-image ${COMPOSE_PROJECT_NAME:-local-run}-api
     build:
       context: ..
       dockerfile: services/platform/backend/Dockerfile
@@ -105,14 +121,11 @@ services:
     ports:
       - "${API_BIND:-127.0.0.1}:${API_PORT:-3000}:3000"
     environment:
-      APP_MODE: ${APP_MODE:-local}
+      <<: *schema-environment
       WORKFLOW_ALLOW_LOCAL_FALLBACK: ${WORKFLOW_ALLOW_LOCAL_FALLBACK:-false}
-      API_STARTUP_TIMEOUT_MS: ${API_STARTUP_TIMEOUT_MS:-180000}
-      HELLOTEST_SCHEMA_MODE: ${HELLOTEST_SCHEMA_MODE:-migrate}
+      HELLOTEST_SCHEMA_MODE: verify
       HELLOTEST_INSTANCE_SETUP_MODULES: ${HELLOTEST_INSTANCE_SETUP_MODULES:-}
       HELLOTEST_ENABLED_CAPABILITIES: ${HELLOTEST_ENABLED_CAPABILITIES:-all}
-      DATABASE_URL: ${DATABASE_URL:-postgresql://hellotest:hellotest@postgres:5432/hellotest}
-      OBS_DATABASE_URL: ${OBS_DATABASE_URL:-postgresql://hellotest:hellotest@postgres:5432/hellotest}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://hellotest-ops-otel-collector:4318}
       OTEL_SERVICE_NAME: "hellotest-api"
@@ -157,6 +170,8 @@ services:
       KNOWLEDGE_QDRANT_COLLECTION_PREFIX: ${KNOWLEDGE_QDRANT_COLLECTION_PREFIX:-hellotest_knowledge_dense_v1}
       KNOWLEDGE_QDRANT_TIMEOUT_MS: ${KNOWLEDGE_QDRANT_TIMEOUT_MS:-4000}
     depends_on:
+      schema-migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       qdrant:
@@ -166,7 +181,7 @@ services:
       minio:
         condition: service_healthy
       tika:
-        condition: service_healthy
+        condition: service_started
     networks:
       - default
       - knowledge-parser
@@ -176,6 +191,31 @@ services:
       interval: 15s
       timeout: 5s
       retries: 10
+
+  schema-migrate:
+    image: *api-image
+    pull_policy: never
+    command:
+      - sh
+      - -ec
+      - |
+        case "$$HELLOTEST_SCHEMA_MODE" in
+          migrate) exec node src/migrate.js ;;
+          verify)
+            node -e 'if (typeof require("./src/migrate").verify !== "function") { console.error("Use a current HelloTest backend image for verify-only schema startup."); process.exitCode = 1; }'
+            exec node src/migrate.js --verify
+            ;;
+          *) printf '%s\n' 'HELLOTEST_SCHEMA_MODE must be migrate or verify' >&2; exit 1 ;;
+        esac
+    restart: "no"
+    environment:
+      <<: *schema-environment
+      HELLOTEST_SCHEMA_MODE: ${HELLOTEST_SCHEMA_MODE:-migrate}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      disable: true
 
   frontend:
     build:
@@ -240,9 +280,7 @@ services:
 
   testengine-web-worker:
     init: true
-    build:
-      context: ../testengine/backend
-      dockerfile: Dockerfile
+    build: *testengine-worker-build
     expose:
       - "4301"
     environment:
@@ -252,6 +290,7 @@ services:
       RECORDER_MAX_INSPECTION_SESSIONS: ${RECORDER_MAX_INSPECTION_SESSIONS:-6}
       RECORDER_ALLOWED_PRIVATE_HOSTS: ${RECORDER_ALLOWED_PRIVATE_HOSTS:-}
       RECORDER_TARGET_ORIGIN_ALIASES: ${RECORDER_TARGET_ORIGIN_ALIASES:-}
+      HELLOTEST_LOCAL_FRONTEND_PORT: ${FRONTEND_PORT:-8080}
       TESTENGINE_WORKER_CLASS: web
       TESTENGINE_API_RESPONSE_MAX_BYTES: ${TESTENGINE_API_RESPONSE_MAX_BYTES:-8388608}
       TESTENGINE_LIVE_PEER_HOST: testengine-web-worker
@@ -283,9 +322,7 @@ services:
 
   testengine-quality-worker:
     init: true
-    build:
-      context: ../testengine/backend
-      dockerfile: Dockerfile
+    build: *testengine-worker-build
     expose:
       - "4301"
     extra_hosts:
@@ -316,9 +353,7 @@ services:
 
   testengine-android-worker:
     init: true
-    build:
-      context: ../testengine/backend
-      dockerfile: Dockerfile
+    build: *testengine-worker-build
     expose:
       - "4301"
     environment:

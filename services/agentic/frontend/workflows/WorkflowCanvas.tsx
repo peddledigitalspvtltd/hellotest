@@ -28,6 +28,10 @@ import { isLoopReturnEdge, isWorkflowLoop, nodeKindLabels, executableNodeKinds, 
 
 const InsertionContext = createContext<((insertion: NodeInsertion) => void) | undefined>(undefined);
 const ConnectedPortsContext = createContext(new Set<string>());
+const portHints: Partial<Record<string, Record<string, string>>> = {
+  condition: { true: "Passes input when the condition matches", false: "Passes input when the condition does not match" },
+  loop: { loop: "Passes the current batch to the loop body", done: "Passes collected batch results after the loop ends" },
+};
 
 export const EXECUTABLE_NODE_KINDS = executableNodeKinds;
 const LoopPresentation = createContext<{ collapsed: Set<string>; bodies: Record<string,Set<string>>; toggle: (id:string)=>void }>({collapsed:new Set(),bodies:{},toggle:()=>{}});
@@ -68,8 +72,8 @@ function WorkflowNode({
       data-multi-output={ports.length > 0 || undefined}
       style={ports.length > 2 ? { minHeight: `${56 + ports.length * 34}px` } : undefined}
     >
-      {kind !== "trigger" && (mergeInputs ? <>{[1, 2].map((number, index) => <span key={number}><Handle type="target" id={`input-${number}`} position={Position.Left} style={{ top: `${32 + index * 44}%` }} aria-label={`Merge input ${number}`} /><span className="studio-input-port-label" style={{ top: `${25 + index * 44}%` }}>{number}</span></span>)}</> : <Handle type="target" position={Position.Left} aria-label="Input" style={connectedLoop ? { top: "32%" } : undefined} />)}
-      {connectedLoop && <><Handle type="target" id="continue" position={Position.Left} style={{ top: "76%" }} aria-label="Continue loop with batch result" /><span className="studio-input-port-label" style={{ top: "69%" }}>continue</span></>}
+      {kind !== "trigger" && (mergeInputs ? <>{[1, 2].map((number, index) => <span key={number}><Handle type="target" id={`input-${number}`} position={Position.Left} style={{ top: `${32 + index * 44}%` }} aria-label={`Merge input ${number}`} title={`Receives the ${index === 0 ? "first" : "second"} branch for this merge`} /><span className="studio-input-port-label" style={{ top: `${25 + index * 44}%` }}>{number}</span></span>)}</> : <Handle type="target" position={Position.Left} aria-label="Input" title={connectedLoop ? "Receives the list to process" : undefined} style={connectedLoop ? { top: "32%" } : undefined} />)}
+      {connectedLoop && <><Handle type="target" id="continue" position={Position.Left} style={{ top: "76%" }} aria-label="Continue loop with batch result" title="Collects one batch result before starting the next batch" /><span className="studio-input-port-label" style={{ top: "69%" }}>continue</span></>}
       {status === "running" && <svg className="studio-node-progress" aria-hidden="true"><rect x="1.5" y="1.5" width="calc(100% - 3px)" height="calc(100% - 3px)" rx="12" /></svg>}
       <span className="studio-node-icon">
         <WorkflowNodeIcon kind={kind} size={23} />
@@ -96,7 +100,8 @@ function WorkflowNode({
       {ports.length ? (
         ports.map((port, index) => {
           const top = `${ports.length === 2 ? 32 + index * 44 : ((index + 1) / (ports.length + 1)) * 100}%`;
-          return <span key={port.id}><Handle type="source" id={port.id} position={Position.Right} style={{ top }} aria-label={`Output ${port.label}`} /><span className="studio-port-label" style={{ top: `calc(${top} - 9px)` }} title={port.label}>{port.label}</span>{addButton(port.id, top)}</span>;
+          const hint = portHints[kind]?.[port.id] || port.label;
+          return <span key={port.id}><Handle type="source" id={port.id} position={Position.Right} style={{ top }} aria-label={`Output ${port.label}`} title={hint} /><span className="studio-port-label" style={{ top: `calc(${top} - 9px)` }} title={hint}>{port.label}</span>{addButton(port.id, top)}</span>;
         })
       ) : (
         !["output", "stop"].includes(kind) && !(kind === "dataOperation" && data.dataOperation === "switch") && <><Handle type="source" position={Position.Right} />{addButton()}</>

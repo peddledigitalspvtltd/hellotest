@@ -16,13 +16,16 @@ const assertBrandLayout = async page => {
   assert.ok(mark.x + mark.width <= name.x && Math.abs(mark.y + mark.height / 2 - name.y - name.height / 2) < 18, 'Target mark and HelloTest stay beside each other');
   assert.ok(subtitle.y >= name.y + name.height && Math.abs(subtitle.x - name.x) < 2, 'Tagline aligns beneath the wordmark');
 };
-const makeFixture = (component = '/services/platform/frontend/pages/AuthPage') => `
+const makeFixture = (component = '/services/platform/frontend/pages/AuthPage', googleEnabled = false) => `
 import React from 'react';import{createRoot}from'react-dom/client';import{createMemoryRouter,RouterProvider}from'react-router-dom';
 import{AuthPage}from'${component}';import{AuthProvider}from'/src/auth/AuthContext';import{api,sessionStorage}from'/src/lib/api';
 import'@fontsource/inter/400.css';import'@fontsource/inter/500.css';import'@fontsource/inter/600.css';import'@fontsource/inter/700.css';
 import'/src/styles.css';import'/src/dark-theme.css';import'/src/modal-system.css';
 sessionStorage.clear();window.authCalls=[];window.rejectLogin=false;
-api.auth.setup=async()=>({google:{enabled:false,clientId:null},emailVerification:{enabled:true,senderEmail:'hello@example.test',senderName:'HelloTest'}});
+if (${googleEnabled}) window.google = { accounts: { id: { initialize() {}, renderButton(mount) {
+  const button = document.createElement('button');button.type='button';button.textContent='Continue with Google';mount.append(button);
+} } } };
+api.auth.setup=async()=>({google:{enabled:${googleEnabled},clientId:${googleEnabled ? "'test-client-id'" : 'null'}},emailVerification:{enabled:true,senderEmail:'hello@example.test',senderName:'HelloTest'}});
 api.auth.login=async input=>{window.authCalls.push({kind:'login',input});if(window.rejectLogin)throw new Error('Email or password is incorrect.');return{token:'fixture-only',user:{id:'author',name:'Author',role:'user'}}};
 api.auth.requestSignupCode=async input=>{window.authCalls.push({kind:'signup',input});return{success:true}};
 api.auth.requestPasswordResetCode=async input=>{window.authCalls.push({kind:'reset',input});return{success:true}};
@@ -84,9 +87,12 @@ test('Login uses a manual navy-and-green coverflow while sign-in stays usable ac
         assert.ok(submit && submit.y >= 0 && submit.y + submit.height <= (width === 390 ? 844 : 900), `${theme} ${width}: sign-in visible without scrolling`);
         const email = await page.getByRole('textbox', { name: 'Email', exact: false }).boundingBox();
         assert.ok(email.width > 250);
-        const google = await page.getByRole('button', { name: 'Continue with Google', exact: true }).boundingBox();
-        const divider = await page.locator('.auth-provider-divider').boundingBox();
-        assert.ok(google.y + google.height <= divider.y && divider.y + divider.height <= email.y, 'Google and the email divider precede the email form');
+        assert.equal(await page.getByRole('button', { name: 'Continue with Google', exact: true }).count(), 0, 'Unconfigured Google has no action');
+        assert.equal(await page.locator('.auth-provider-divider').count(), 0);
+        for (const target of await page.locator('.auth-coverflow-arrow, .auth-coverflow-dots button').all()) {
+          const size = await target.boundingBox();
+          assert.ok(size.width >= 44 && size.height >= 44, 'Carousel target is at least 44 px square');
+        }
         await assertBrandLayout(page);
         assert.equal(await activeCard.evaluate(el => el.scrollHeight <= el.clientHeight + 1), true, 'Feature card content fits');
         await page.screenshot({ path: `${screenshotDir}/${theme}-${width}.png`, fullPage: true, animations: 'disabled' });
@@ -157,6 +163,33 @@ test('Login uses a manual navy-and-green coverflow while sign-in stays usable ac
   } finally {
     await browser?.close();
     await Promise.all(files.map(file => rm(file, { force: true })));
+  }
+});
+
+test('Google SDK supplies the focusable accessible sign-in button', { timeout: 60_000 }, async () => {
+  const name = 'auth-google-sdk-' + randomUUID();
+  const html = new URL(name + '.html', root);
+  const tsx = new URL(name + '.tsx', root);
+  let browser;
+  try {
+    await writeFile(tsx, makeFixture(undefined, true));
+    await writeFile(html, `<!doctype html><html><body><div id="root"></div><script type="module" src="/${name}.tsx"></script></body></html>`);
+    browser = await chromium.launch({ headless: true });
+    const page = await browser.newPage();
+    await page.goto(`${process.env.VITE_TEST_URL || 'http://127.0.0.1:5189'}/${name}.html`, { waitUntil: 'domcontentloaded' });
+    const mount = page.locator('.auth-google-button-shell > div');
+    const button = mount.getByRole('button', { name: 'Continue with Google', exact: true });
+    await button.waitFor();
+    assert.equal(await mount.getAttribute('aria-label'), null);
+    const google = await button.boundingBox();
+    const divider = await page.locator('.auth-provider-divider').boundingBox();
+    const email = await page.getByRole('textbox', { name: 'Email', exact: false }).boundingBox();
+    assert.ok(google.y + google.height <= divider.y && divider.y + divider.height <= email.y, 'Google and its divider precede the email form when configured');
+    await button.focus();
+    assert.equal(await button.evaluate(el => el === document.activeElement), true);
+  } finally {
+    await browser?.close();
+    await Promise.allSettled([rm(html, { force: true }), rm(tsx, { force: true })]);
   }
 });
 

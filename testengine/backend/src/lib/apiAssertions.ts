@@ -1,15 +1,15 @@
 import AjvModule from 'ajv';
+import { isDeepStrictEqual } from 'node:util';
 import type { EngineApiValidation } from '../contracts/hellotest.js';
 const Ajv = AjvModule as unknown as typeof import('ajv').Ajv;
 const ajv = new Ajv({ allErrors: true, strict: true });
 
-export function compare(actual: unknown, expected: unknown, operator = 'eq') {
-  const equal = JSON.stringify(actual) === JSON.stringify(expected);
+export function compare(actual: unknown, expected: unknown, operator = 'eq'): boolean {
   switch (operator) {
-    case 'eq': return equal;
-    case 'ne': return !equal;
+    case 'eq': return actual === expected || isDeepStrictEqual(actual, expected);
+    case 'ne': return actual !== expected && !isDeepStrictEqual(actual, expected);
     case 'exists': return actual !== undefined;
-    case 'contains': return typeof actual === 'string' ? actual.includes(String(expected)) : Array.isArray(actual) && actual.some(value => JSON.stringify(value) === JSON.stringify(expected));
+    case 'contains': return typeof actual === 'string' ? actual.includes(String(expected)) : Array.isArray(actual) && actual.some(value => compare(value, expected));
     case 'lt': return typeof actual === 'number' && Number.isFinite(actual) && typeof expected === 'number' && Number.isFinite(expected) && actual < Number(expected);
     case 'lte': return typeof actual === 'number' && Number.isFinite(actual) && typeof expected === 'number' && Number.isFinite(expected) && actual <= Number(expected);
     case 'gt': return typeof actual === 'number' && Number.isFinite(actual) && typeof expected === 'number' && Number.isFinite(expected) && actual > Number(expected);

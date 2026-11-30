@@ -113,7 +113,7 @@ const CURRENT_PROJECT_FACTS = /\b(?:my|our|current|existing|selected|this projec
 const PRODUCT_USAGE_ACTION = /\b(?:(?:how (?:do|can|to)|where (?:do|can))\s+(?:(?:i|we|you)\s+)?(?:create|add|configure|enable|disable|connect|use|find|view|see|open|access|navigate|set up|select|choose|save|upload|import|export|manage|edit|delete|link|run|start)|show(?: me)? how to|walk(?: me)? through)\b/i;
 const EXPLICIT_PROJECT_REQUEST = /\b(?:how many|which\s+(?!button|menu|screen|tab|page|setting|option|permission|role)\w+(?:\s+\w+){0,4}\s+(?:are|were|have|failed|need)|(?:analy[sz]e|summari[sz]e|investigate|diagnose|improve|fix|compare)\b|(?:and|also|then)\s+(?:show|list|check|tell|find)\b|(?:show|list)\s+(?:me\s+)?(?:all|the|our|my|current|recent)\b|(?:TC|RUN|STORY|BUG|REQ)[_-]\d+)\b/i;
 const REFERENTIAL_FOLLOW_UP = /^(?:and|also|then|so|what about|how about|why|which|where|when)|\b(?:it|its|that|those|them|this|these|same|ones?)\b/i;
-const ANALYTICAL_QUESTION = /\b(?:analy[sz]e|compare|explain|why|risk|recommend|improve|impact|root cause|readiness|trend|gap|quality|insights?|summary|summari[sz]e|overview)\b/i;
+const ANALYTICAL_QUESTION = /\b(?:analy[sz]e|compare|explain|why|risk|recommend|improve|impact|root cause|readiness|trend|gap|quality|insights?|summary|summari[sz]e|overview|average|avg|aggregate|breakdown|distribution|chart)\b/i;
 const DETAILED_ANSWER = /\b(?:detail(?:ed)?|elaborate|deep|thorough|step[- ]by[- ]step|walk ?through|explain|why|how)\b/i;
 const SOURCE_KINDS_BY_SCOPE = Object.freeze({
   stories: ["requirement"],

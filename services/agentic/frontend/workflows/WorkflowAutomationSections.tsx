@@ -1,6 +1,6 @@
 import { WorkflowCodeView } from './WorkflowCodeView';
 import { WorkflowDataView } from './WorkflowDataView';
-import type { SprintAutomation } from './sprintDraftResults';
+import { automationArtifactSections, type SprintAutomation } from './sprintDraftResults';
 
 const evidenceLabels = {
   blocked: 'Live grounding blocked',
@@ -11,7 +11,7 @@ const evidenceLabels = {
 };
 
 export function WorkflowAutomationSections({ draft }: { draft: SprintAutomation }) {
-  const sections = draft.steps?.length ? draft.steps : draft.instructions || [];
+  const sections = automationArtifactSections(draft);
   const apiOnly = sections.length > 0 && sections.every(step => (step.step_type || step.runtime) === 'api');
   const evidence = new Map(draft.browser_checks?.map(check => [check.step_id, evidenceLabels[check.expected_result_evidence]]));
   return <>

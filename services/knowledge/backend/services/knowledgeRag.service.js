@@ -156,6 +156,11 @@ const normalizeSourceKind = (value, { fallback = "text" } = {}) => {
 const classifyIngestionError = (error, { stage = "processing" } = {}) => {
   const internalCode = normalizeText(error?.code, 120);
   const known = {
+    "23514": {
+      code: "source_constraint_rejected",
+      message: "The database rejected this Knowledge projection. Review the source schema before retrying.",
+      retryable: false
+    },
     KNOWLEDGE_LEASE_LOST: {
       code: "processing_interrupted",
       message: "Knowledge processing was interrupted before completion. Retry the job to resume from the retained source.",

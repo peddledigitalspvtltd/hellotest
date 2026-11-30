@@ -207,7 +207,7 @@ test("assistant preserves turns and drafts through progress, pending, Stop, retr
     await page.getByRole("button", { name: "Resume this turn", exact: true }).click();
     await page.getByText("Sources found; answer model unavailable", { exact: true }).waitFor();
     await page.getByText(/Check its credentials in Integrations/).waitFor();
-    await page.getByText(/The model could not complete an answer/).waitFor();
+    assert.equal(await page.getByText(/The model could not complete an answer/).count(), 0, "The provider diagnosis is presented once above the excerpt disclosure.");
     assert.equal(await page.locator(".knowledge-answer-paragraphs").count(), 0);
     const excerpts = page.locator("details").filter({ has: page.locator("summary", { hasText: "Retrieved excerpts" }) });
     assert.equal(await excerpts.getAttribute("open"), null, "excerpts are separate from the model response");

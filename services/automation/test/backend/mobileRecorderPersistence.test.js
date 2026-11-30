@@ -93,7 +93,7 @@ test("repository references are compiled as literal data and targeted actions ke
   const expectedValue = 'line 1\nline 2"; throw new Error("injected")';
   const plan = buildMobileRecorderPlan({ caseId: "case", targetStepId: "target", existingSteps: [{ id: "target", step_type: "ios", step_order: 1 }], capturedActions: [
     { index: 1, type: "tap", locator: "~original" }, { index: 2, type: "type", value: expectedValue }
-  ], repositoryReferences: new Map([[1, { reference: dangerousLocator, locator: "~recorded" }]]) });
+  ], repositoryReferences: new Map([[1, { reference: dangerousLocator, locator: "~recorded", persisted: true }]]) });
   const calls = [];
   const driver = { $: async (selector) => { calls.push(selector); return { waitForDisplayed: async () => {}, click: async () => calls.push("click") }; }, keys: async (value) => calls.push(value) };
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
@@ -101,6 +101,14 @@ test("repository references are compiled as literal data and targeted actions ke
   assert.deepEqual(calls, [['configured-wait', dangerousLocator], dangerousLocator, "click", expectedValue]);
   assert.doesNotMatch(plan[0].input.automation_code, /timeout:\s*10000/);
   assert.equal(plan.length, 1);
+});
+
+test("a newly discovered repository object keeps the observed locator until the object is persisted", () => {
+  const [step] = buildMobileRecorderPlan({ caseId: "case", applicationPlatform: "ios", capturedActions: [
+    { index: 1, type: "tap", locator: "~continue" }
+  ], repositoryReferences: new Map([[1, { reference: "Checkout.Continue", locator: "~continue" }]]) });
+  assert.match(step.input.automation_code, /driver\.\$\("~continue"\)/);
+  assert.doesNotMatch(step.input.automation_code, /Checkout\.Continue/);
 });
 
 test("malformed stored configuration targets do not throw a provider-independent TypeError", () => {

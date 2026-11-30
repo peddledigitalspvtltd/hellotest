@@ -9,12 +9,14 @@ export type RelatedWorkItem = {
   id: string;
   key?: string;
   displayId?: string | null;
+  showInternalId?: boolean;
   title: string;
   description?: string | null;
   relation: string;
   status?: string | null;
   sprint?: string | null;
   owner?: string | null;
+  people?: string[];
   icon?: ReactNode;
   onOpen?: () => void;
   canUnlink?: boolean;
@@ -62,7 +64,7 @@ export function RelatedWorkItemsPanel({
   const visible = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
     return displayedItems.filter(item => (!status || item.status === status) && (!relation || item.relation === relation)
-      && (!query || [item.displayId, item.id, item.title, item.description, item.owner, item.sprint, item.relation, item.status].some(value => value?.toLocaleLowerCase().includes(query))));
+      && (!query || [item.displayId, item.id, item.title, item.description, item.owner, item.sprint, item.relation, item.status, ...(item.people || [])].some(value => value?.toLocaleLowerCase().includes(query))));
   }, [displayedItems, search, status, relation]);
   const changeLink = async (item: RelatedWorkItem, shouldLink: boolean) => {
     const action = shouldLink ? linking?.onLink : onUnlink;
@@ -98,10 +100,10 @@ export function RelatedWorkItemsPanel({
       <div className={`related-work-items is-${view}`} aria-busy={isLoading || (isLinking && candidatesQuery.isFetching)}>
         {visible.map(item => <article className="related-work-item" data-linked={linkedIds.has(item.id)} key={item.key || item.id}>
           <span className="related-work-item-icon" aria-hidden="true">{item.icon || <IconLink size={22} />}</span>
-          <div className="related-work-item-copy"><div className="related-work-item-meta"><span className="related-work-id">{item.displayId || item.id}</span><span className="related-work-relation"><IconLink size={16} aria-hidden="true" />{item.relation}</span>{item.status ? <StatusBadge value={item.status} label={item.status.replace(/[_-]+/g, " ").replace(/\b\w/g, letter => letter.toUpperCase())} /> : null}{item.sprint ? <span className="related-work-sprint">{item.sprint}</span> : null}</div>
+          <div className="related-work-item-copy"><div className="related-work-item-meta">{item.displayId || item.showInternalId !== false ? <span className="related-work-id">{item.displayId || item.id}</span> : null}<span className="related-work-relation"><IconLink size={16} aria-hidden="true" />{item.relation}</span>{item.status ? <StatusBadge value={item.status} label={item.status.replace(/[_-]+/g, " ").replace(/\b\w/g, letter => letter.toUpperCase())} /> : null}{item.sprint ? <span className="related-work-sprint">{item.sprint}</span> : null}</div>
             <h3>{item.title}</h3>{item.description ? <p>{item.description}</p> : null}
           </div>
-          <div className="related-work-item-actions"><span className="related-work-owner"><IconUser size={16} aria-hidden="true" />{item.owner || "Unassigned"}</span>{item.onOpen ? <button aria-label={`Open ${item.title}`} onClick={item.onOpen} type="button"><IconArrowUpRight size={18} /><span>Open in HelloTest</span></button> : null}{linkedIds.has(item.id) ? onUnlink && item.canUnlink !== false ? <button className="related-work-unlink" aria-label={`Unlink ${item.title}`} disabled={pendingId !== null || isLoading} onClick={() => void changeLink(item, false)} type="button"><IconUnlink size={18} /><span>{pendingId === (item.key || item.id) ? "Removing…" : "Unlink"}</span></button> : null : linking ? <button className="related-work-link" aria-label={`Link ${item.title}`} disabled={pendingId !== null || isLoading} onClick={() => void changeLink(item, true)} type="button"><IconLink size={18} /><span>{pendingId === (item.key || item.id) ? "Linking…" : "Link"}</span></button> : null}</div>
+          <div className="related-work-item-actions">{item.people ? item.people.map(person => <span className="related-work-owner" key={person}><IconUser size={16} aria-hidden="true" />{person}</span>) : <span className="related-work-owner"><IconUser size={16} aria-hidden="true" />{item.owner || "Unassigned"}</span>}{item.onOpen ? <button aria-label={`Open ${item.title}`} onClick={item.onOpen} type="button"><IconArrowUpRight size={18} /><span>Open in HelloTest</span></button> : null}{linkedIds.has(item.id) ? onUnlink && item.canUnlink !== false ? <button className="related-work-unlink" aria-label={`Unlink ${item.title}`} disabled={pendingId !== null || isLoading} onClick={() => void changeLink(item, false)} type="button"><IconUnlink size={18} /><span>{pendingId === (item.key || item.id) ? "Removing…" : "Unlink"}</span></button> : null : linking ? <button className="related-work-link" aria-label={`Link ${item.title}`} disabled={pendingId !== null || isLoading} onClick={() => void changeLink(item, true)} type="button"><IconLink size={18} /><span>{pendingId === (item.key || item.id) ? "Linking…" : "Link"}</span></button> : null}</div>
         </article>)}
         {!visible.length ? <div className="related-work-empty" role="status">{isLoading || (isLinking && candidatesQuery.isLoading) ? "Loading items…" : isLinking ? "No items match these filters." : items.length ? "No linked items match these filters." : "No items are linked yet."}{(search || status || relation) && !isLoading ? <button onClick={() => { setSearch(""); setStatus(""); setRelation(""); }} type="button">Clear filters</button> : null}</div> : null}
       </div>

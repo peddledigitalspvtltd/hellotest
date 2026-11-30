@@ -233,7 +233,12 @@ function caseInputs(draft, steps, inputs) {
   const environmentMetadata = { variables: [...environmentNames].map(key => ({ key, value: '', is_secret: environmentPrivateNames.has(key) })) };
   const resolver = createBrowserParameterResolver({ testCase: boundDraft, caseValues: runtimeValues, environment: environmentMetadata, privateParameterNames: privateNames, steps, materialize: false });
   const normalizedBoundValues = normalizeParameterLayer(parameterValues, 't');
-  const publicParameterValues = Object.fromEntries(Object.entries(resolver.exportParameterValues).filter(([key]) => Object.hasOwn(normalizedBoundValues, key)));
+  const privateParameterNames = new Set(resolver.privateParameterNames);
+  // The builder freezes generator samples for the observed execution. The
+  // Library draft keeps its public authored values and reusable templates.
+  const publicParameterValues = Object.fromEntries(Object.entries(normalizedBoundValues)
+    .filter(([key, value]) => value === '' || !privateParameterNames.has(key))
+    .map(([key, value]) => [key, resolver.projectPrivateText(value, { preserveReferences: true })]));
   return { draft: { ...boundDraft, parameter_values: parameterValues, test_data_options: { ...(boundDraft.test_data_options || {}), private_parameter_names: privateNames,
     ...(inputs.testEnvironmentId ? { test_environment_id: inputs.testEnvironmentId } : {}) },
     automation_start_url: inputs.startUrl || draft.automation_start_url || undefined, steps,

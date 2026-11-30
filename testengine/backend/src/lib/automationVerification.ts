@@ -10,7 +10,8 @@ import { assertRemoteInspectionUrl } from "./inspectionSecurity.js";
 import { createPlaywrightCodeBindings, usesExpressionParameterBindings } from "./playwrightBindings.js";
 import { captureAutomationBrowserSnapshot } from "./automationMcp.js";
 import { resolveRepositoryLocator } from "./repositoryLocator.js";
-import { compileRecordedProgram, parameterKey, parameterTemplateParts, hasInvalidParameterTemplate, recordedSelectionNameParameter, recordedScopedSelectionLocator } from "./automationVerificationProgram.js";
+import { compileRecordedProgram, parameterKey, parameterTemplateParts, hasInvalidParameterTemplate, recordedRoleNameParameter,
+  roleNameParameterArguments, recordedSelectionNameParameter, recordedScopedSelectionLocator } from "./automationVerificationProgram.js";
 import { normalizeScopedParameterKey } from "./stepParameterReferences.js";
 import { nativeAutomationAssertionTimeoutMs, validAutomationAssertionTimeoutMs } from "./automationAssertionPolicy.js";
 import { validAutomationNavigationTimeoutMs } from "./automationNavigationPolicy.js";
@@ -57,6 +58,8 @@ function locatorOptions(node: any) {
     || !semanticLocators.has(method) || node.arguments.length < 1 || node.arguments.length > 2) return null;
   const options = node.arguments[1];
   if (options && options.type !== "ObjectExpression") return null;
+  const boundRoleName = method === "getByRole" ? roleNameParameterArguments(node.arguments) : null;
+  if (boundRoleName) return [node.arguments[0], { type: "VerificationLocatorOptions", exact: true, nameParameter: boundRoleName.key }];
   let exact = false, name: string | undefined;
   const seen = new Set();
   for (const property of options?.properties || []) {
@@ -131,10 +134,12 @@ export function validateAutomationVerificationRequest(input: unknown): Automatio
       // A missing frozen binding is a preparation error, never a generator or
       // literal reference to type into the application. Empty values are valid.
       for (const operation of section.operations) {
+        const roleName = recordedRoleNameParameter(operation.arguments.locator);
         const optionParameter = recordedSelectionNameParameter(operation.arguments.locator);
-        if (typeof operation.arguments.locator === 'string' && /(?<![A-Za-z0-9_])@[tsr]\./i.test(operation.arguments.locator)) {
-          if (!optionParameter || !Object.hasOwn(input.parameters, optionParameter.key)
-            || !input.parameters[optionParameter.key].trim() || input.parameters[optionParameter.key].length > 2_000) throw invalid();
+        if (roleName || typeof operation.arguments.locator === 'string' && /(?<![A-Za-z0-9_])@[tsr]\./i.test(operation.arguments.locator)) {
+          const binding = roleName || optionParameter;
+          if (!binding || !Object.hasOwn(input.parameters, binding.key)
+            || !input.parameters[binding.key].trim() || input.parameters[binding.key].length > 2_000) throw invalid();
         }
         for (const field of ["value", "key", "url"]) {
           const key = parameterKey(operation.arguments[field]);
@@ -199,7 +204,7 @@ export async function runAutomationVerification(input: AutomationVerificationReq
     if (request.navigation_timeout_ms !== undefined) page.setDefaultNavigationTimeout(Math.min(request.navigation_timeout_ms, remaining()));
     context.on("page", candidate => { if (candidate !== page) void candidate.close(); });
     const parameters = Object.freeze(Object.assign(Object.create(null), request.parameters)) as Record<string, string>;
-    const bindingsForSection = (section: Section, assertionTimeout: number) => createPlaywrightCodeBindings(page!, { parameterExpressions: usesExpressionParameterBindings(section.automation_code), assertionTimeout, resolveLocator: value => value, resolveUrl: value => value,
+    const bindingsForSection = (section: Section, assertionTimeout: number, literalRoleName: boolean) => createPlaywrightCodeBindings(page!, { parameterExpressions: usesExpressionParameterBindings(section.automation_code), literalRoleName, assertionTimeout, resolveLocator: value => value, resolveUrl: value => value,
       interpolate: value => {
         const key = parameterKey(value);
         if (key) return parameters[key];
@@ -225,6 +230,7 @@ export async function runAutomationVerification(input: AutomationVerificationReq
         const remainingOperation = () => Math.max(1, operationDeadline - Date.now());
         page.setDefaultNavigationTimeout(Math.min(operation.name === 'browser_navigate' ? request.navigation_timeout_ms ?? 15_000 : 15_000, remaining()));
         const compiled = compileRecordedProgram([operation]);
+        const roleName = recordedRoleNameParameter(operation.arguments.locator);
         // Each statement is rendered by the same atomically checked grammar.
         // Tracking its boundary distinguishes a failed read from an unknown
         // interaction acknowledgement; interactions are never replayed here.
@@ -232,7 +238,8 @@ export async function runAutomationVerification(input: AutomationVerificationReq
           const root = (operation.arguments.frame || []).reduce((parent: Page | FrameLocator, selector: string) => parent.frameLocator(selector), page as Page | FrameLocator);
           const optionParameter = recordedSelectionNameParameter(operation.arguments.locator);
           const scopedSelection = recordedScopedSelectionLocator(operation.arguments.locator);
-          const locator = scopedSelection ? root.locator(scopedSelection.scope).getByText(optionParameter ? parameters[optionParameter.key] : scopedSelection.name, { exact: true }) : resolveRepositoryLocator(root, optionParameter
+          const locator = roleName ? root.getByRole(roleName.role as Parameters<Page["getByRole"]>[0], { name: parameters[roleName.key], exact: true })
+            : scopedSelection ? root.locator(scopedSelection.scope).getByText(optionParameter ? parameters[optionParameter.key] : scopedSelection.name, { exact: true }) : resolveRepositoryLocator(root, optionParameter
             ? `getByRole("option", ${JSON.stringify({ name: parameters[optionParameter.key], exact: true })})`
             : operation.arguments.locator);
           // A live UI can render late, or show two matching nodes during a
@@ -249,7 +256,7 @@ export async function runAutomationVerification(input: AutomationVerificationReq
         if (Date.now() >= deadline) timedOut = true;
         if (cancelled || timedOut || Date.now() >= operationDeadline) throw invalid();
         page.setDefaultTimeout(remainingOperation());
-        const bindings = bindingsForSection(section, remainingOperation());
+        const bindings = bindingsForSection(section, remainingOperation(), Boolean(roleName));
         actionStarted = !READ_ONLY.has(operation.name);
         await new AsyncFunction("page", "expect", "params", `"use strict";\n${compiled!.source}`)(bindings.page, bindings.expect, parameters);
         actionStarted = false;

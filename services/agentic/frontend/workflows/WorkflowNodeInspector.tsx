@@ -31,6 +31,8 @@ import { WorkflowLibraryReviewActions } from "./WorkflowLibraryReviewActions";
 import { WorkflowExecutionLog, executionDuration } from "./WorkflowExecutionLog";
 import { WorkflowFailureDetails, WorkflowFailureResolution } from './WorkflowFailureDetails';
 import { WorkflowAutomationResult, WorkflowSprintAutomationResult } from './WorkflowAutomationResult';
+import { AutomationReconciliationNotice } from './WorkflowAutomationEvidence';
+import { automationBuildProgress } from './sprintDraftResults';
 import { WorkflowTestDataResult } from './WorkflowTestDataResult';
 import { EXECUTABLE_NODE_KINDS } from "./WorkflowCanvas";
 import {
@@ -40,6 +42,11 @@ import {
   isWorkflowLoop,
   type WorkflowNodeKind,
 } from "./workflowGraph";
+
+type MergeInput = { input_index?: number; target_handle?: string; source_handle?: string; node_id?: string; node_name?: string; input_state?: string; item_count?: number };
+const mergeInputLabels: Record<string, string> = {
+  available: "Available", empty: "Empty", inactive: "Branch not taken", failed: "Failed", blocked: "Blocked by upstream failure",
+};
 
 export type WorkflowNodeInspectorProps = {
   node: AgenticWorkflowNode;
@@ -70,7 +77,7 @@ export type WorkflowNodeInspectorProps = {
 };
 export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
   const { node, result: recordedResult, run, editable, expanded, incoming } = props;
-  const repositoryCatalog=useQuery({queryKey:["repository-agent-catalog"],queryFn:({signal})=>agenticApi.repositoryAgents.catalog({signal}),staleTime:60000,retry:1});
+  const repositoryCatalog=useQuery({queryKey:["repository-agent-catalog"],queryFn:({signal})=>agenticApi.repositoryAgents.catalog({signal}),enabled:node.data.kind === "repositoryAgent",staleTime:60000,retry:1});
   const repositoryUnavailable=repositoryCatalog.data?.capabilities?.repository_analysis===false || repositoryCatalog.data?.runtime.available===false;
   const [iteration, setIteration] = useState("latest");
   const iterations = Array.isArray(recordedResult?.iterations) ? recordedResult.iterations.filter((value): value is Record<string, unknown> => Boolean(value && typeof value === "object" && !Array.isArray(value))) : [];
@@ -125,8 +132,15 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
   const canRetry = specialist || (["apiTool", "apiAgent", "webAgent"].includes(kind) && ["GET", "HEAD"].includes(kind === "webAgent" ? "GET" : String(node.data.apiMethod || "GET").trim().toUpperCase()));
   const recordedInput = result && Object.prototype.hasOwnProperty.call(result, "input") ? result.input : result?.input_context;
   const inputContext = recordedInput && typeof recordedInput === "object" && !Array.isArray(recordedInput) ? recordedInput as Record<string, unknown> : undefined;
-  const progressPercent = (result?.progress as { percent?: number } | undefined)?.percent;
+  const progress = result?.progress as { percent?: number } | undefined;
+  const automationProgress = automationAgent && result?.status === 'running'
+    ? automationBuildProgress(progress) : undefined;
   const output = result?.output as Record<string, unknown> | undefined;
+  const failure = result?.error_details as AgenticWorkflowFailureDetails | undefined;
+  const titledResult = kind === "output" && typeof output?.title === "string" ? output.title : '';
+  const presentedResult = kind === "output" && output && Object.prototype.hasOwnProperty.call(output, "data") && Boolean(titledResult || node.data.resultFields);
+  const mergeInputs = kind === "aggregator" && (output?.sources ?? inputContext?.merge_inputs);
+  const mergeReceipts = Array.isArray(mergeInputs) ? mergeInputs as MergeInput[] : [];
   const qualityAgentId = kind === 'qualityAgent' && typeof output?.agent_id === 'string' ? output.agent_id : '';
   const qualityRunId = qualityAgentId.startsWith('browser-') && typeof output?.quality_run_id === 'string' ? output.quality_run_id : '';
   const automationCounts = output?.automation_counts as {verified:number;unverified:number;failed:number;needs_input:number} | undefined;
@@ -206,22 +220,48 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
         </p>
       )}
       {result?.error ? <p role="alert" className="studio-notice">{typeof result.error === "string" ? result.error : JSON.stringify(result.error)}</p> : null}
-      {artifactOutput ? <WorkflowFailureResolution value={(result?.error_details as AgenticWorkflowFailureDetails | undefined)?.resolution} /> : <WorkflowFailureDetails value={result?.error_details} />}
-      {run && automationAgent && <WorkflowAutomationResult
-        key={JSON.stringify([run.id,node.id,result?.iteration_path])} value={output?.data} runId={run.id} nodeId={node.id} projectId={run.project_id}
-        iterationPath={Array.isArray(result?.iteration_path) ? result.iteration_path : undefined}
-        canAccept={result?.status==='completed' && ['completed','needs_review'].includes(run.status)}/>}
-      {run && automationAgent && <WorkflowSprintAutomationResult value={output?.data} projectId={run.project_id} />}
-      {kind === 'artifactTask' && node.data.artifactTask === 'test-data-generator' && <WorkflowTestDataResult value={output?.data} />}
+      {artifactOutput ? <WorkflowFailureResolution value={failure?.resolution} /> : <WorkflowFailureDetails value={result?.error_details} />}
+      {automationAgent && (failure?.reconciliation_required || failure?.outcome_unknown) && (failure.code === 'AGENT_LIBRARY_PUBLICATION_OUTCOME_UNKNOWN'
+        ? <p className="studio-notice" role="status">Check the Test Automation Library for the saved case before rerunning the workflow.</p>
+        : <AutomationReconciliationNotice />)}
       {automationCounts && <p role="status">{automationCounts.verified} verified · {automationCounts.unverified} generated, unverified · {automationCounts.failed} failed · {automationCounts.needs_input} need input</p>}
       {executionReviewCount > 0 && <p role="status">{executionReviewCount} generated {executionReviewCount === 1 ? 'draft needs' : 'drafts need'} execution review.</p>}
+      {run && automationAgent && output?.data != null && (Array.isArray(output.data)
+        ? <WorkflowSprintAutomationResult value={output.data} publication={output.library_publication} projectId={run.project_id} />
+        : <WorkflowAutomationResult key={JSON.stringify([run.id,node.id,result?.iteration_path])}
+          value={output.data} runId={run.id} nodeId={node.id} projectId={run.project_id}
+          iterationPath={Array.isArray(result?.iteration_path) ? result.iteration_path : undefined}
+          canAccept={result?.status==='completed' && ['completed','needs_review'].includes(run.status)}/>)}
+      {kind === 'artifactTask' && node.data.artifactTask === 'test-data-generator' && <WorkflowTestDataResult value={output?.data} />}
       {batchFailures.length > 0 && <section aria-label="Failed loop batches"><h4>Failed loop batches</h4><ol>{batchFailures.map((failure,index)=><li key={index}>
         <strong>{failure.origin?.node_name || failure.failed_node_id} · Batch {Number(failure.batch_index)+1}</strong>
         <p>{failure.message}</p>{artifactOutput ? <WorkflowFailureResolution value={failure.resolution}/> : <WorkflowFailureDetails value={failure}/>}
       </li>)}</ol></section>}
-      {result?.status === 'running' && progressPercent != null && <progress max={100} value={progressPercent} aria-label="Workflow step progress" />}
-      {artifactOutput ? !output && !result?.error && <p>{result?.status === 'running' ? 'The automation draft appears here when the build completes.'
-        : result?.status === 'skipped' ? String(result.skip_reason || 'This step was not reached.') : 'No automation draft was recorded.'}</p> : <WorkflowDataView
+      {mergeReceipts.length > 0 && <section aria-label="Merge inputs">
+        <h4>Merge inputs</h4>
+        <ol>{mergeReceipts.map((source, index) => <li key={index}>
+          <strong>{source.target_handle?.replace(/^input-/, "Input ") || `Input ${source.input_index ?? index + 1}`}</strong>
+          {' · '}{source.node_name || props.incoming.find(node => node.id === source.node_id)?.data.label || source.node_id || 'Connected branch'}
+          {source.source_handle ? ` (${source.source_handle})` : ""}
+          <div>{mergeInputLabels[source.input_state || ""] || "State unavailable"}{source.item_count != null ? ` · ${source.item_count} ${source.item_count === 1 ? 'item' : 'items'}` : ""}</div>
+        </li>)}</ol>
+      </section>}
+      {kind === "condition" && typeof output?.matched === "boolean" && <p role="status">Selected branch <strong>{output.matched ? "True" : "False"}</strong></p>}
+      {kind === "errorHandler" && output?.recovery_status === "failure_routed" && <p role="status">Upstream failure recorded and passed to this branch.</p>}
+      {titledResult && <h4>{titledResult}</h4>}
+      {automationProgress && <section aria-label="Automation progress">
+        <h4>Automation progress</h4>
+        {automationProgress.message && <p role="status">{automationProgress.message}</p>}
+        {automationProgress.detail && <p className="studio-caption">{automationProgress.detail}</p>}
+        <progress max={100} value={progress?.percent} aria-label="Automation generation progress" />
+      </section>}
+      {result?.status === 'running' && !automationProgress && <progress max={100} value={progress?.percent} aria-label="Workflow step progress" />}
+      {artifactOutput ? !output && !result?.error && <p>{result?.status === 'running' ? 'Completed automation code appears here when this case finishes.'
+        : result?.status === 'skipped' ? String(result.skip_reason || 'This step was not reached.') : 'No automation draft was recorded.'}</p> : presentedResult ? <>
+          <WorkflowDataView key={`${node.id}-result`} value={output.data} jsonLabel="Result data JSON" />
+          <details><summary>Execution details</summary><WorkflowDataView value={output} defaultMode="json" jsonLabel="Node output JSON" copyJsonLabel="Copy output JSON" /></details>
+        </> : <WorkflowDataView
+        key={node.id}
         value={output}
         defaultMode={run && !qualityRunId ? "json" : "readable"}
         jsonLabel="Node output JSON"
@@ -468,7 +508,7 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
           <label><span>Logging</span><select aria-label="Logging" value={String(node.data.logLevel || "standard")} onChange={event => props.onChange({ logLevel: event.target.value })}><option value="standard">Standard · events and errors</option><option value="audit">Audit · include sizes and source IDs</option></select></label>
           {field("outputKey", "Output label")}
           <p className="studio-caption">
-            Failed steps stop by default. Connect an Error handler to recover.
+            Failed steps stop by default. Route errors to a connected Error handler to handle recorded failures.
             Source analysis and MCP calls run once.
           </p>
         </details>

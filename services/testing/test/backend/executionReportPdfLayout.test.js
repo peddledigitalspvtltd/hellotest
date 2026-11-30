@@ -49,7 +49,7 @@ function fixture({ oversized = false } = {}) {
       logs: JSON.stringify({ stepStatuses: { 'step-1': 'failed' }, stepNotes: { 'step-1': note } }) }]
   };
 }
-function pdfTextAndBounds(pdf) {
+function pdfTextAndBounds(pdf, heading = /HelloTest Run Report - continued/) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hellotest-pdf-layout-'));
   const file = path.join(directory, 'report.pdf'), bounds = path.join(directory, 'bounds.html');
   try {
@@ -83,7 +83,7 @@ print(json.dumps(pages))
       }
       if (index) {
         const header = page.words.filter(word => word.yMin < 90).map(word => word.text).join(' ');
-        assert.match(header, /HelloTest Run Report - continued/);
+        assert.match(header, heading);
         assert.match(header, /Run: RUN-42/);
       }
     }
@@ -97,12 +97,13 @@ print(json.dumps(pages))
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
 
-test('PDF wraps the actual manual-run title inside outcome cells and separates intent from transport', { skip: !hasPoppler }, async () => {
+test('PDF wraps the manual-run title and omits transport used only for storage', { skip: !hasPoppler }, async () => {
   const { execution, results } = fixture();
   const before = JSON.stringify({ execution, results });
   const { service, modelCalls } = renderService(execution, results);
   const result = pdfTextAndBounds(await service.renderReportPdf(execution.id));
-  assert.match(result.text, /Run intent: Manual\s*\| Execution transport: Remote/);
+  assert.match(result.text, /Run intent: Manual/);
+  assert.doesNotMatch(result.text, /Execution transport:/);
   assert.ok(result.compact.includes(execution.name.replace(/\s+/g, '')));
   assert.match(result.text, /2026-11-17 07:35:10 UTC/);
   assert.match(result.text, /2026-11-17 07:44:02 UTC/);
@@ -124,4 +125,21 @@ test('PDF preserves oversized cells and paragraphs across pages with run/case co
   const caseContinuations = result.pages.filter(page => page.words.some(word => word.text === 'Case:'));
   assert.ok(caseContinuations.length > 2);
   for (const page of caseContinuations) assert.ok(page.words.some(word => word.text === 'TC-801'));
+});
+
+test('a single Case PDF retains parent Run, Suite and frozen data identity with private values masked', { skip: !hasPoppler }, async () => {
+  const { execution, results }=fixture();
+  execution.case_snapshots[0].test_data_set_id='fixture-dataset';
+  execution.case_snapshots[0].test_data_set_snapshot={ mode:'table',name:'Sign-in data',rows:[{}],sensitive_names:['r.internal'] };
+  results[0].data_set_iteration_index=0;
+  results[0].data_set_row_snapshot={ 'r.email':'qa@example.test','r.internal':'PRIVATE_VALUE_HIDDEN' };
+  const { service }=renderService(execution,results);
+  const result=pdfTextAndBounds(await service.renderCaseReportPdf(execution.id,'TC-801'), /HelloTest Test Case Report - continued/);
+  assert.match(result.text,/HelloTest Test Case Report/);
+  assert.match(result.text,/Parent run: RUN-42/);
+  assert.match(result.text,/Case outcomes by suite/);
+  assert.match(result.text,/sanity/);
+  assert.match(result.text,/fixture-dataset/);
+  assert.match(result.text,/qa@example.test/);
+  assert.doesNotMatch(result.text,/PRIVATE_VALUE_HIDDEN|Execution transport:/);
 });

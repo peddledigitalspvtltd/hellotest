@@ -4,7 +4,7 @@ const packet=()=>knowledge.buildContextPacket({retrievalRequest:knowledge.buildR
 test('Knowledge compatibility and builders use the exact portable runtime schema/validator owner',()=>{
  const compatibility=require('../../backend/services/knowledgeContractSchemas.service');assert.equal(compatibility,portable);assert.equal(knowledge.JSON_SCHEMAS,portable.JSON_SCHEMAS);assert.equal(knowledge.validateContract,portable.validateContract);const value=packet();assert.equal(portable.validateContract(value,'ContextPacket'),value);
 });
-test('version1 portable move preserves the pre-move contract fingerprint and generated declarations',()=>{
+test('the additive version 1 presentation contract matches its pinned fingerprint and generated declarations',()=>{
  const digest=createHash('sha256').update(JSON.stringify({VERSION:portable.VERSION,PRESENTATIONS:portable.PRESENTATIONS,STAGES:portable.STAGES,JSON_SCHEMAS:portable.JSON_SCHEMAS,MODEL_ANSWER_SCHEMA:portable.MODEL_ANSWER_SCHEMA})).digest('hex');assert.equal(digest,fs.readFileSync(path.resolve(__dirname,'../fixtures/evidence-contract-v1.sha256'),'utf8').trim());execFileSync(process.execPath,[path.resolve(__dirname,'../../../../scripts/build/generate-evidence-contract-types.mjs'),'--check'],{stdio:'pipe'});
 });
 test('portable schema has no service dependencies and scope selection has one canonical key list',()=>{

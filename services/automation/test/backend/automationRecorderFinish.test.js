@@ -5,14 +5,14 @@ const { recorderPlanFingerprint } = require("../../backend/lib/recording/automat
 const source = fs.readFileSync(require.resolve('../../backend/services/builder/recorderImport'), 'utf8');
 const body = source.slice(source.indexOf('exports.finishRecorderSession ='), source.indexOf('return { selectStaleRecorderTransactions'));
 
-function fixture({ stopped = false, changed = false, savedImport = null, owner = 'user', capturedActions } = {}) {
+function fixture({ stopped = false, stoppedStatus = 'stopped', returnedSessionId = 'session', changed = false, savedImport = null, owner = 'user', capturedActions } = {}) {
   const testCase = { id: 'automation', project_id: 'project', app_type_id: 'app', automated: 'yes' };
   const steps = [{ id: 'manual-copy', step_order: 1, step_type: 'web', action: 'Prior manual action' }];
   const calls = [], finalizations = [];
   const metadata = { test_case_id: testCase.id, recorder_session_id: 'session', recorder_target: 'web', recorder_mode: 'remote',
     recorder_plan_key: recorderPlanFingerprint(steps), test_suite_id: 'original-suite', test_environment_id: 'original-environment', engine_base_url: 'https://engine.test' };
   if (changed) steps[0].action = 'Concurrent edit';
-  const capture = { id: 'session', status: 'stopped', start_url: 'https://fixture.test/form', actions: capturedActions || [{ index: 1, type: 'fill', value: 'Exact final input', locator: '#name' }], network: [], action_count: capturedActions?.length || 1 };
+  const capture = { id: returnedSessionId, status: stoppedStatus, start_url: 'https://fixture.test/form', actions: capturedActions || [{ index: 1, type: 'fill', value: 'Exact final input', locator: '#name' }], network: [], action_count: capturedActions?.length || 1 };
   const deps = { exports: {}, normalizeText: value => String(value || '').trim(), selectCaseWithScope: { get: async () => testCase },
     selectStepsForCase: { all: async () => steps }, resolveTestEngineIntegration: async () => ({ base_url: 'https://engine.test', config: {} }),
     workspaceTransactionService: { getTransaction: async () => ({ metadata, created_by: owner, project_id: 'project', action: 'test_case_recorder' }) }, parseTransactionMetadata: transaction => transaction?.metadata || {},
@@ -35,14 +35,29 @@ function fixture({ stopped = false, changed = false, savedImport = null, owner =
 
 test('finishing compiles the frozen stop response including the last input and original suite context', async () => {
   const f = fixture(), bindings = [{ source_action_index: 1, parameter_reference: '@s.name' }];
-  const result = await f.finish({ test_case_id: 'automation', recorder_session_id: 'session', transaction_id: 'transaction', parameter_bindings: bindings, created_by: 'user' });
+  const result = await f.finish({ test_case_id: 'automation', recorder_session_id: 'session', transaction_id: 'transaction', parameter_bindings: bindings, created_by: 'user', recorder_mode: 'local', engine_base_url: 'https://different-engine.test' });
   assert.deepEqual(f.calls.map(call => call[1]), ['GET', 'POST', 'MUTATION']);
+  assert.equal(f.calls[0][0], 'https://engine.test/api/v1/recorder/sessions/session');
   assert.equal(result.generated_step_count, 1);assert.equal(f.finalizations[0].capturedActions[0].value, 'Exact final input');
   assert.deepEqual(f.finalizations[0].parameterBindings, bindings);
   assert.equal(f.finalizations[0].parameterSelection.test_suite_id, 'original-suite');
   assert.equal(f.finalizations[0].parameterSelection.test_environment_id, 'original-environment');
   assert.equal(f.finalizations[0].recordingImport.sourceCaseId, 'automation');
   assert.equal(f.finalizations[0].recordingImport.sessionId, 'session');
+});
+
+test('finish keeps the saved plan when the recorder stop does not yield a complete capture from that session', async () => {
+  const input = { test_case_id: 'automation', recorder_session_id: 'session', transaction_id: 'transaction', created_by: 'user' };
+  for (const [stoppedStatus, code] of [['running', 'AUTOMATION_RECORDER_STOP_UNCONFIRMED'], ['failed', 'AUTOMATION_RECORDER_CAPTURE_FAILED']]) {
+    const fixtureData = fixture({ stoppedStatus });
+    await assert.rejects(fixtureData.finish(input), { code });
+    assert.deepEqual(fixtureData.calls.map(call => call[1]), ['GET', 'POST']);
+    assert.deepEqual(fixtureData.finalizations, []);
+  }
+  const mismatch = fixture({ returnedSessionId: 'another-session' });
+  await assert.rejects(mismatch.finish(input), { code: 'AUTOMATION_RECORDER_SCOPE_MISMATCH' });
+  assert.deepEqual(mismatch.calls.map(call => call[1]), ['GET']);
+  assert.deepEqual(mismatch.finalizations, []);
 });
 
 test('a saved import replays its durable receipt even after plan edits without reading the browser or rebuilding', async () => {

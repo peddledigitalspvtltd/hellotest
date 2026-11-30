@@ -459,6 +459,7 @@ const ROUTE_PERMISSION_RULES = [
   ["POST", "/test-cases/:id/versions/:revision/restore", "testcase.update"],
   ["POST", "/test-cases", "testcase.create"],
   ["POST", "/test-cases/import", "testcase.import"],
+  ["POST", "/test-cases/import/validate", "testcase.import"],
   ["POST", "/test-cases/export", "testcase.export"],
   ["PUT", "/test-cases/:id", "testcase.update"],
   ["POST", "/test-cases/:id/accept-generated", "testcase.update"],

@@ -202,6 +202,24 @@ module.exports = async function (fastify) {
     });
   });
 
+  fastify.post("/executions/plan-revisions", async (req, reply) => {
+    await fastify.authenticate(req);
+    fastify.validate({
+      project_id: { required: true, type: "string", maxLength: 255 },
+      app_type_id: { required: true, type: "string", maxLength: 255 },
+      test_case_ids: { required: true, type: "array", items: "string", minItems: 1, maxItems: 50 },
+      execution_mode: { required: true, type: "string", enum: ["local", "remote"] }
+    }, req.body);
+    const { project_id, app_type_id, test_case_ids, execution_mode } = req.body;
+    await projectService.getProject(project_id, req.user.id);
+    await requireFeaturePermission(fastify, req, resolveExecutionModePermission(execution_mode, "run.create"), project_id);
+    await fastify.requirePermission("testcase.view", { projectId: project_id })(req);
+    const case_revisions = await require("../services/executionPlanPreconditions.service").capture({
+      projectId: project_id, appTypeId: app_type_id, caseIds: test_case_ids
+    });
+    return reply.header("Cache-Control", "private, no-store").send({ case_revisions });
+  });
+
   // CREATE EXECUTION
   fastify.post("/executions", async (req) => {
     await fastify.authenticate(req);
@@ -211,6 +229,7 @@ module.exports = async function (fastify) {
       app_type_id: { required: false, type: "string" },
       suite_ids: { required: false, type: "array", items: "string" },
       test_case_ids: { required: false, type: "array", items: "string" },
+      suite_context_id: { required: false, type: "string", maxLength: 255 },
       expected_case_revisions: { required: false, type: "array", maxItems: 50 },
       test_environment_id: { required: false, type: "string" },
       test_configuration_id: { required: false, type: "string" },
@@ -290,6 +309,7 @@ module.exports = async function (fastify) {
     await projectService.getProject(req.body.project_id, req.user.id);
     await requireMobileExecutionPermission(fastify, req, req.body);
     await requireSelectedTestDataAccess(fastify, req, req.body.project_id, req.body.test_data_set_id);
+    if (req.body.suite_context_id) await fastify.requirePermission("suite.view", { projectId: req.body.project_id })(req);
 
     if (verifiedSmartPlan) {
       const startedAt = new Date().toISOString();
@@ -388,6 +408,8 @@ module.exports = async function (fastify) {
       project_id: { required: true, type: "string" },
       app_type_id: { required: true, type: "string" },
       test_case_ids: { required: false, type: "array", items: "string" },
+      suite_context_id: { required: false, type: "string", maxLength: 255 },
+      expected_case_revisions: { required: false, type: "array", maxItems: 50 },
       suite_ids: { required: false, type: "array", items: "string" },
       test_environment_id: { required: false, type: "string" },
       test_configuration_id: { required: false, type: "string" },
@@ -416,6 +438,7 @@ module.exports = async function (fastify) {
     await projectService.getProject(req.body.project_id, req.user.id);
     await requireMobileExecutionPermission(fastify, req, req.body);
     await requireSelectedTestDataAccess(fastify, req, req.body.project_id, req.body.test_data_set_id);
+    if (req.body.suite_context_id) await fastify.requirePermission("suite.view", { projectId: req.body.project_id })(req);
 
     if(req.body.local_transport==='paired-agent') {
       const security=require('@hellotest/automation/paired-execution').security;
@@ -495,7 +518,17 @@ module.exports = async function (fastify) {
   // GET ONE EXECUTION
   fastify.get("/executions/:id", async (req) => {
     await fastify.authenticate(req);
-    return service.projectExecutionForUser(await ensureExecutionPermission(fastify, req, "run.view"),req.user);
+    const execution = await ensureExecutionPermission(fastify, req, "run.view");
+    let includeCaseDisplayIds = false;
+    if (execution.case_snapshots?.length) {
+      try {
+        await fastify.requirePermission("testcase.view", { projectId: execution.project_id })(req);
+        includeCaseDisplayIds = true;
+      } catch (error) {
+        if (error.statusCode !== 403) throw error;
+      }
+    }
+    return service.projectExecutionForUser(execution, req.user, { includeCaseDisplayIds });
   });
 
   fastify.put("/executions/:id", async (req) => {

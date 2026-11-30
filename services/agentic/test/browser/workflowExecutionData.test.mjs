@@ -132,7 +132,9 @@ test('execution dialog shows actual read-only node JSON, bounds large records an
     assert.deepEqual(await page.evaluate(()=>JSON.parse(window.copiedJson)),await page.evaluate(()=>window.largeRecordedOutput),'copy includes the entire actual recorded value');
     await dialog.getByRole('button',{name:'Execution log',exact:true}).click();
     await dialog.getByRole('group',{name:'Execution log format',exact:true}).getByRole('button',{name:'JSON',exact:true}).click();
-    assert.equal(JSON.parse(await page.getByRole('textbox',{name:'Execution log JSON',exact:true}).inputValue()).length,7);
+    const publicLogs = JSON.parse(await page.getByRole('textbox',{name:'Execution log JSON',exact:true}).inputValue());
+    assert.equal(publicLogs.length,6);
+    assert.doesNotMatch(JSON.stringify(publicLogs),/Recorded event for running-automation/,'Automation generation exposes its bounded progress instead of raw build logs');
     assert.deepEqual(errors,[]);
   } catch(error) {
     if(page){await page.screenshot({path:screenshots+'/failure.png',fullPage:true}).catch(()=>{});await writeFile(screenshots+'/failure.txt',await page.locator('body').innerText().catch(()=>''));}

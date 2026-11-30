@@ -14,13 +14,32 @@ export function ToastMessage({
   const closeTimeoutRef = useRef<number | null>(null);
   const onDismissRef = useRef(onDismiss);
   const [isLeaving, setIsLeaving] = useState(false);
-  const [isPaused, setIsPaused] = useState(false);
+  const [isHovered, setIsHovered] = useState(false);
+  const [hasFocus, setHasFocus] = useState(false);
+  const isPaused = isHovered || hasFocus;
 
   useEffect(() => {
     onDismissRef.current = onDismiss;
   }, [onDismiss]);
 
   useEffect(() => {
+    if (!message) {
+      setIsHovered(false);
+      setHasFocus(false);
+    }
+  }, [message]);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimeoutRef.current !== null) {
+        window.clearTimeout(closeTimeoutRef.current);
+        closeTimeoutRef.current = null;
+      }
+    };
+  }, [message, tone]);
+
+  useEffect(() => {
+    if (closeTimeoutRef.current !== null) return undefined;
     if (!message || isPaused) {
       setIsLeaving(false);
       return undefined;
@@ -40,10 +59,6 @@ export function ToastMessage({
       if (dismissTimeoutRef.current !== null) {
         window.clearTimeout(dismissTimeoutRef.current);
         dismissTimeoutRef.current = null;
-      }
-      if (closeTimeoutRef.current !== null) {
-        window.clearTimeout(closeTimeoutRef.current);
-        closeTimeoutRef.current = null;
       }
     };
   }, [message, tone, isPaused]);
@@ -74,10 +89,10 @@ export function ToastMessage({
       aria-atomic="true"
       aria-live={tone === "error" ? "assertive" : "polite"}
       className={isLeaving ? `toast-message is-${tone} is-leaving` : `toast-message is-${tone}`}
-      onMouseEnter={() => setIsPaused(true)}
-      onMouseLeave={() => setIsPaused(false)}
-      onFocusCapture={() => setIsPaused(true)}
-      onBlurCapture={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setIsPaused(false); }}
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
+      onFocusCapture={() => setHasFocus(true)}
+      onBlurCapture={event => { if (!event.currentTarget.contains(event.relatedTarget)) setHasFocus(false); }}
       role={tone === "error" ? "alert" : "status"}
     >
       <p>{message}</p>

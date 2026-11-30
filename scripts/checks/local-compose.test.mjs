@@ -4,8 +4,41 @@ import { mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync, rmSync, ex
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 
 const root = new URL('../../', import.meta.url);
+const { parse } = createRequire(new URL('services/platform/backend/package.json', root))('yaml');
+
+test('local TestEngine roles share one source image without adding runtime dependencies between roles', () => {
+  const { services } = parse(readFileSync(new URL('local-run/docker-compose.yml', root), 'utf8'));
+  const source = services['testengine-api-worker'];
+  assert.equal(source.build.dockerfile, 'Dockerfile');
+  for (const role of ['web', 'quality', 'android']) {
+    const worker = services[`testengine-${role}-worker`];
+    assert.equal(worker.build.dockerfile_inline.trim(), 'FROM testengine_runtime');
+    assert.equal(worker.build.additional_contexts.testengine_runtime, 'service:testengine-api-worker');
+    assert.equal(worker.depends_on?.['testengine-api-worker'], undefined);
+    assert.notEqual(worker.environment.TESTENGINE_WORKER_CLASS, source.environment.TESTENGINE_WORKER_CLASS);
+  }
+});
+
+test('source startup gates the API on a migration job using the same image and databases', () => {
+  const { services } = parse(readFileSync(new URL('local-run/docker-compose.yml', root), 'utf8'), { merge: true });
+  const api = services.api;
+  const migration = services['schema-migrate'];
+  assert.equal(migration.image, api.image);
+  assert.equal(migration.build, undefined);
+  assert.equal(migration.restart, 'no');
+  assert.equal(migration.depends_on.postgres.condition, 'service_healthy');
+  assert.equal(api.depends_on['schema-migrate'].condition, 'service_completed_successfully');
+  assert.equal(api.environment.HELLOTEST_SCHEMA_MODE, 'verify');
+  assert.deepEqual(
+    [migration.environment.DATABASE_URL, migration.environment.OBS_DATABASE_URL],
+    [api.environment.DATABASE_URL, api.environment.OBS_DATABASE_URL],
+  );
+  assert.equal(api.depends_on.tika.condition, 'service_started');
+});
+
 test('local wrappers preserve Compose selection, argument boundaries and environment files', () => {
   const directory = mkdtempSync(join(tmpdir(), 'hellotest-local-compose-'));
   try {

@@ -85,3 +85,28 @@ test('paired recording stops and caches complete capture before import; a failed
  let first=true;const save=async capture=>{assert.equal(capture.paired_recording_id,'prepare');assert.equal(capture.captured_session.status,'stopped');if(first){first=false;throw new Error('save unavailable');}return {saved:true};};
  await assert.rejects(mod.finishPairedRecording('session',save),/save unavailable/);assert.deepEqual(await mod.finishPairedRecording('session',save),{saved:true});assert.equal(calls.filter(call=>call.url.endsWith('/stop')).length,1);assert.equal(mod.isPairedRecording('session'),false);
 });
+
+test('paired recorder retries a nonterminal stop reply and only releases a confirmed start rejection', async () => {
+ const session = { id: 'session', purpose: 'automation-recording', status: 'running', actions: [] };
+ const prepared = { transaction_id: 'transaction', paired_recording_id: 'reservation', paired_session_payload: { purpose: 'automation-recording' } };
+ let state = 'rejected', releases = 0, saves = 0;
+ const mod = load('../../frontend/lib/pairedRecorder.ts', { '@hellotest/automation/frontend/lib/localAgentPairing': {
+  probePairedLocalAgent: async () => ({ publicBaseUrl: 'http://127.0.0.1:4311', token: 'pair' })
+ } }, { fetch: async (url) => {
+  if (state === 'rejected') return Response.json({ code: 'RECORDER_BROWSER_UNAVAILABLE' }, { status: 503 });
+  if (state === 'network') throw new TypeError('Lost response');
+  return Response.json({ ...session, status: url.endsWith('/stop') && state === 'stopped' ? 'stopped' : 'running' });
+ } });
+ const start = () => mod.startPairedRecording(async () => prepared, async receipt => { assert.equal(receipt.transaction_id, 'transaction'); releases++; });
+ await assert.rejects(start(), { status: 422 });
+ state = 'network';
+ await assert.rejects(start(), { status: 409 });
+ assert.equal(releases, 1);
+ state = 'running';
+ await start();
+ const save = async () => { saves++; return { saved: true }; };
+ await assert.rejects(mod.finishPairedRecording('session', save), /has not confirmed/);
+ state = 'stopped';
+ assert.deepEqual(await mod.finishPairedRecording('session', save), { saved: true });
+ assert.equal(saves, 1);
+});

@@ -2,7 +2,7 @@ import { type ExecutionCaseInstanceView } from "../../components/ExecutionRunLis
 import { executionStepText } from "../../components/ExecutionRunnerStep";
 import { useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useMutation, type QueryClient } from "@tanstack/react-query";
-import { getExecutionResultDurationMs, type ExecutionCaseLifecycleAction } from "../../lib/executionCaseLifecycle";
+import { executionResultQueryKey, getExecutionResultDurationMs, hasWritableExecutionAttempt, type ExecutionCaseLifecycleAction } from "../../lib/executionCaseLifecycle";
 import { api } from "@hellotest/platform/frontend/src/lib/api";
 import { selectLatestExecutionResultInstances } from "../../lib/executionResultMetrics";
 import { deriveCaseStatusFromSteps, parseExecutionLogs, stringifyExecutionLogs, type ExecutionStepEvidence, type ExecutionStepStatus } from "../../lib/executionLogs";
@@ -28,10 +28,12 @@ export interface ExecutionCaseLifecycleScope {
   selectedExecutionCaseSnapshot: ExecutionCaseSnapshot | null;
   selectedExecutionStartMode: "local" | "remote" | "manual";
   executionStepParameterValues: Record<string, string>;
+  isCaseAttemptReadReady: boolean;
 }
 
 export interface ExecutionCaseLifecycleCache {
   queryClient: QueryClient;
+  projectId: string;
   refreshExecutionScope: (executionId?: string) => Promise<void>;
 }
 
@@ -57,8 +59,8 @@ export interface ExecutionCaseLifecycleOptions {
 }
 
 export function useExecutionCaseLifecycle({ scope, cache, access, feedback }: ExecutionCaseLifecycleOptions) {
-  const { selectedExecution, snapshotCases, executionCaseOrder, selectedTestCaseId, selectedExecutionCaseInstance, executionResults, stepsByCaseId, isExecutionLocked, stepNotes, isExecutionStarted, stepStatuses, selectedSteps, bulkSelectedStepIds, resultForCaseInstance, selectedExecutionCaseSnapshot, selectedExecutionStartMode, executionStepParameterValues } = scope;
-  const { queryClient, refreshExecutionScope } = cache;
+  const { selectedExecution, snapshotCases, executionCaseOrder, selectedTestCaseId, selectedExecutionCaseInstance, executionResults, stepsByCaseId, isExecutionLocked, stepNotes, isExecutionStarted, stepStatuses, selectedSteps, bulkSelectedStepIds, resultForCaseInstance, selectedExecutionCaseSnapshot, selectedExecutionStartMode, executionStepParameterValues, isCaseAttemptReadReady } = scope;
+  const { queryClient, projectId, refreshExecutionScope } = cache;
   const { session, canManageRunResults, canExecuteRuns } = access;
   const { showError, setLinkingDefectStepId, showSuccess, setBulkSelectedStepIds, setLiveNow } = feedback;
 const [caseLifecycleAction, setCaseLifecycleAction] = useState<string | null>(null);
@@ -95,11 +97,20 @@ const persistCaseResult = async (
       return;
     }
 
+    if (!isCaseAttemptReadReady) {
+      throw new Error("Reconnect to the saved case attempt before recording results.");
+    }
     const fresh =
-      queryClient.getQueryData<ExecutionResult[]>(["execution-results", selectedExecution.id]) || executionResults;
+      queryClient.getQueryData<ExecutionResult[]>(executionResultQueryKey(selectedExecution.id, projectId)) || executionResults;
     const existing = selectLatestExecutionResultInstances(fresh)
       .find((item) => executionResultMatchesCaseInstance(item, targetInstance));
     if (existing?.derived) throw new Error("Linked automation coverage is read-only. Open the source automation result to manage its evidence.");
+    const hasStatusChanges = Object.keys(patches.stepStatusesPatch || {}).length > 0;
+    if (hasStatusChanges && selectedExecutionStartMode === "manual"
+      && (!hasWritableExecutionAttempt(existing) || existing?.status !== "running" || !existing.started_at)) {
+      await queryClient.invalidateQueries({ queryKey: executionResultQueryKey(selectedExecution.id, projectId), exact: true });
+      throw new Error("Reconnect to the active case attempt, then record the step result again.");
+    }
     const prev = parseExecutionLogs(existing?.logs || null);
     const mergedStatuses = { ...(prev.stepStatuses || {}), ...(patches.stepStatusesPatch || {}) };
     const mergedNotes = { ...(prev.stepNotes || {}), ...(patches.stepNotesPatch || {}) };
@@ -109,7 +120,6 @@ const persistCaseResult = async (
       .slice()
       .sort((left, right) => left.step_order - right.step_order)
       .map((step) => step.id);
-    const hasStatusChanges = Object.keys(patches.stepStatusesPatch || {}).length > 0;
     const allStepsResolved = caseStepIds.length > 0 && caseStepIds.every((id) => ["passed", "failed", "blocked"].includes(mergedStatuses[id]));
     const aggregateStatus = hasStatusChanges
       ? allStepsResolved ? deriveCaseStatusFromSteps(caseStepIds, mergedStatuses) : "running"
@@ -135,7 +145,7 @@ const persistCaseResult = async (
           expected_revision: existing.revision
         }
       });
-      queryClient.setQueryData<ExecutionResult[]>(["execution-results", selectedExecution.id], (current = []) =>
+      queryClient.setQueryData<ExecutionResult[]>(executionResultQueryKey(selectedExecution.id, projectId), (current = []) =>
         current.map((item) =>
           item.id === existing.id
             ? {
@@ -183,7 +193,7 @@ const persistCaseResult = async (
       executed_by: session!.user.id
     });
 
-    queryClient.setQueryData<ExecutionResult[]>(["execution-results", selectedExecution.id], (current = []) => [
+    queryClient.setQueryData<ExecutionResult[]>(executionResultQueryKey(selectedExecution.id, projectId), (current = []) => [
       {
         id: response.id,
         execution_id: selectedExecution.id,
@@ -241,14 +251,14 @@ const handleStepDefectsChange = async (step: TestStep, defectIds: string[]) => {
       }
 
       const cachedResult = queryClient
-        .getQueryData<ExecutionResult[]>(["execution-results", selectedExecution.id])
+        .getQueryData<ExecutionResult[]>(executionResultQueryKey(selectedExecution.id, projectId))
         ?.find((item) => item.id === resultId);
       const linkResponse = await api.executionResults.linkStepDefects(resultId, {
         step_id: step.id,
         defect_ids: [...new Set(defectIds)].slice(0, 50),
         expected_revision: cachedResult?.revision
       });
-      queryClient.setQueryData<ExecutionResult[]>(["execution-results", selectedExecution.id], (current = []) =>
+      queryClient.setQueryData<ExecutionResult[]>(executionResultQueryKey(selectedExecution.id, projectId), (current = []) =>
         current.map((item) => item.id === resultId
           ? { ...item, revision: linkResponse.revision, defects: linkResponse.defects, step_defects: linkResponse.step_defects }
           : item)
@@ -348,7 +358,10 @@ const isSelectedCaseAutomated = selectedExecutionCaseSnapshot?.automated === 'ye
 
 const isSelectedCaseTimerActive = selectedExecutionResult?.status === "running" && Boolean(selectedExecutionResult.timer_started_at);
 
-const canRecordSelectedCase = !isSelectedCaseAutomated && !isSelectedResultDerived && selectedExecutionResult?.status === "running" && Boolean(selectedExecutionResult.started_at || selectedExecutionStartMode !== "manual");
+const canRecordSelectedCase = isCaseAttemptReadReady && !updateResult.isPending
+    && !isSelectedCaseAutomated && hasWritableExecutionAttempt(selectedExecutionResult)
+    && selectedExecutionResult?.status === "running"
+    && Boolean(selectedExecutionResult.started_at || selectedExecutionStartMode !== "manual");
 
 const selectedExecutionCaseEffectiveUser = selectedExecutionCase?.assigned_user || selectedExecution?.assigned_user || null;
 
@@ -370,12 +383,19 @@ const ensureSelectedCaseResult = async () => {
       data_set_iteration_index: selectedExecutionCaseInstance.data_set_iteration_index ?? undefined,
       data_set_iteration_key: selectedExecutionCaseInstance.data_set_iteration_key || undefined
     });
+    queryClient.setQueryData<ExecutionResult[]>(executionResultQueryKey(selectedExecution.id, projectId), (current = []) =>
+      [result, ...current.filter(item => item.id !== result.id)]);
     await refreshExecutionScope(selectedExecution.id);
     return result;
   };
 
 const handleCaseLifecycle = async (action: ExecutionCaseLifecycleAction) => {
-    if (!selectedExecution || !selectedExecutionCaseInstance || caseLifecycleAction) return;
+    if (!selectedExecution || !selectedExecutionCaseInstance || caseLifecycleAction || updateResult.isPending) return;
+    if (!isCaseAttemptReadReady || selectedExecutionResult && !hasWritableExecutionAttempt(selectedExecutionResult) && !isSelectedResultDerived) {
+      showError(new Error("Reconnect to the saved case attempt before changing its status."), "Case attempt unavailable");
+      return;
+    }
+    if ((action === "pass" || action === "fail") && !canRecordSelectedCase) return;
     if (isSelectedCaseAutomated) {
       showError(new Error('TestEngine starts and reports this automated case. Check its queue and engine results.'), 'Automated case');
       return;
@@ -387,7 +407,7 @@ const handleCaseLifecycle = async (action: ExecutionCaseLifecycleAction) => {
     const executionId = selectedExecution.id;
     setCaseLifecycleAction(action);
     try {
-      await api.executionResults.transition({
+      const result = await api.executionResults.transition({
         execution_id: executionId,
         test_case_id: selectedExecutionCaseInstance.test_case_id,
         data_set_iteration_index: selectedExecutionCaseInstance.data_set_iteration_index ?? undefined,
@@ -396,6 +416,9 @@ const handleCaseLifecycle = async (action: ExecutionCaseLifecycleAction) => {
         expected_result_id: selectedExecutionResult?.id,
         action
       });
+      const key = executionResultQueryKey(executionId, projectId);
+      await queryClient.cancelQueries({ queryKey: key, exact: true });
+      queryClient.setQueryData<ExecutionResult[]>(key, (current = []) => [result, ...current.filter(item => item.id !== result.id)]);
       await refreshExecutionScope(executionId);
       setLiveNow(Date.now());
     } catch (error) {
@@ -408,9 +431,9 @@ const handleCaseLifecycle = async (action: ExecutionCaseLifecycleAction) => {
 
 const prepareCaseForBulkResult = async (instance: ExecutionCaseInstanceView) => {
     if (!selectedExecution) throw new Error("Select a run first.");
-    const fresh = queryClient.getQueryData<ExecutionResult[]>(["execution-results", selectedExecution.id]) || executionResults;
+    const fresh = queryClient.getQueryData<ExecutionResult[]>(executionResultQueryKey(selectedExecution.id, projectId)) || executionResults;
     const existing = selectLatestExecutionResultInstances(fresh).find((result) => executionResultMatchesCaseInstance(result, instance));
-    if (existing?.status === "running" && existing.started_at) return existing;
+    if (hasWritableExecutionAttempt(existing) && existing?.status === "running" && existing.started_at) return existing;
     const result = await api.executionResults.transition({
       execution_id: selectedExecution.id, test_case_id: instance.test_case_id,
       data_set_iteration_index: instance.data_set_iteration_index,
@@ -418,7 +441,7 @@ const prepareCaseForBulkResult = async (instance: ExecutionCaseInstanceView) => 
       expected_revision: existing?.revision, expected_result_id: existing?.id,
       action: existing?.status === "paused" ? "resume" : "start"
     });
-    queryClient.setQueryData<ExecutionResult[]>(["execution-results", selectedExecution.id], (current = []) => [result, ...current.filter(item => item.id !== result.id)]);
+    queryClient.setQueryData<ExecutionResult[]>(executionResultQueryKey(selectedExecution.id, projectId), (current = []) => [result, ...current.filter(item => item.id !== result.id)]);
     return result;
   };
 

@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { useAuth } from "../src/auth/AuthContext";
 import { TrashIcon } from "../src/platform/components/AppIcons";
 import { useDeleteConfirmation } from "../src/shared/components/DeleteConfirmationDialog";
+import { CatalogActionMenu } from "../src/shared/components/CatalogActionMenu";
 import { HierarchyLoadMoreButton } from "@hellotest/testing/frontend/components/HierarchyLoadMoreButton";
 import { LoadingState } from "../src/shared/components/LoadingState";
 import { PageHeader } from "../src/shared/components/PageHeader";
@@ -29,6 +30,7 @@ export function NotificationsPage() {
   const [projectId] = useCurrentProject();
   const { confirmDelete, confirmationDialog } = useDeleteConfirmation();
   const [feedback, setFeedback] = useState<{ tone: "success" | "error"; message: string } | null>(null);
+  const [filter, setFilter] = useState<"all" | "unread">("all");
   const operationLockRef = useRef(false);
   const [activeOperation, setActiveOperation] = useState<"mark-one" | "mark-all" | `delete:${string}` | "delete-all" | null>(null);
   const notificationPreferences = readNotificationPreferences();
@@ -38,9 +40,9 @@ export function NotificationsPage() {
   const canManageNotifications = hasPermission(session, "notification.manage");
   const notificationsBusy = activeOperation !== null;
   const serverNotificationsQuery = useInfiniteQuery({
-    queryKey: notificationQueryKey,
+    queryKey: [...notificationQueryKey, filter],
     queryFn: async ({ pageParam }) => {
-      const response = await platformApi.notifications.list({ cursor: pageParam, limit: 25 });
+      const response = await platformApi.notifications.list({ cursor: pageParam, limit: 25, status: filter === "unread" ? "unread" : undefined });
       const normalized = normalizePagedResult<AppNotification>(response);
       const unreadCount = !Array.isArray(response) && Number.isFinite(Number(response?.unread_count))
         ? Math.max(0, Number(response.unread_count))
@@ -95,7 +97,7 @@ export function NotificationsPage() {
       if (operationLockRef.current) return;
       // Reset before the fallback refresh so an infinite feed only reloads its
       // first 25-item page, regardless of how many continuations were viewed.
-      void queryClient.resetQueries({ queryKey: notificationQueryKey, exact: true });
+      void queryClient.resetQueries({ queryKey: notificationQueryKey });
     }, 300_000);
     return () => window.clearInterval(timer);
   }, [notificationScope, queryClient, session]);
@@ -104,7 +106,7 @@ export function NotificationsPage() {
     await Promise.all([
       // Resetting an infinite query discards loaded continuations before the
       // active first page refetches, keeping post-mutation refresh bounded.
-      queryClient.resetQueries({ queryKey: notificationQueryKey, exact: true }),
+      queryClient.resetQueries({ queryKey: notificationQueryKey }),
       queryClient.invalidateQueries({ queryKey: unreadNotificationQueryKey, exact: true })
     ]);
   };
@@ -166,7 +168,7 @@ export function NotificationsPage() {
     try {
       const confirmed = await confirmDelete({
         title: "Delete notification?",
-        message: `Delete “${item.title}”? This removes it only from your notification center in this project.`,
+        message: `Delete “${item.title}” from your notification center?`,
         confirmLabel: "Delete notification"
       });
       if (!confirmed) return;
@@ -196,7 +198,7 @@ export function NotificationsPage() {
     try {
       const confirmed = await confirmDelete({
         title: "Delete all notifications?",
-        message: `Delete all ${count} notification${count === 1 ? "" : "s"} currently in your notification center for this project? New notifications that arrive during cleanup will be kept.`,
+        message: `Delete all ${count} notification${count === 1 ? "" : "s"} currently in your notification center? New notifications that arrive during cleanup will be kept.`,
         confirmLabel: "Delete all"
       });
       if (!confirmed) return;
@@ -236,7 +238,7 @@ export function NotificationsPage() {
         title="Notification Center"
         description="Review recent in-app quality, governance, integration, and execution events."
         meta={[
-          { label: "Recent events", value: totalNotificationCount },
+          ...(filter === "all" ? [{ label: "Recent events", value: totalNotificationCount }] : []),
           { label: "Unread", value: unreadCount },
           { label: "In-app", value: notificationPreferences.inApp ? "Enabled" : "Off" },
           { label: "Event prefs", value: `${enabledEventCount}/${NOTIFICATION_EVENT_PREFERENCES.length}` }
@@ -246,6 +248,10 @@ export function NotificationsPage() {
       <Panel
         actions={(
           <div className="notification-toolbar-actions">
+            <div className="notification-filter" role="group" aria-label="Filter notifications">
+              <button aria-pressed={filter === "all"} className="ghost-button" disabled={notificationsBusy} onClick={() => setFilter("all")} type="button">All</button>
+              <button aria-pressed={filter === "unread"} className="ghost-button" disabled={notificationsBusy} onClick={() => setFilter("unread")} type="button">Unread</button>
+            </div>
             {canManageNotifications ? (<button
               className="ghost-button"
               disabled={!canManageNotifications || !unreadCount || notificationsBusy}
@@ -254,15 +260,15 @@ export function NotificationsPage() {
             >
               <span>{activeOperation === "mark-all" ? "Marking read…" : "Mark all read"}</span>
             </button>) : null}
-            {canManageNotifications ? (<button
-              className="ghost-button notification-delete-all-button"
-              disabled={!canManageNotifications || !totalNotificationCount || notificationsBusy}
-              onClick={() => void handleDeleteAllNotifications()}
-              type="button"
-            >
-              <TrashIcon size={16} />
-              <span>{activeOperation === "delete-all" ? "Deleting…" : "Delete all"}</span>
-            </button>) : null}
+            {canManageNotifications && filter === "all" && (
+              <CatalogActionMenu label="Manage notifications" actions={[{
+                label: activeOperation === "delete-all" ? "Deleting…" : "Delete all",
+                icon: <TrashIcon size={16} />,
+                tone: "danger",
+                disabled: !totalNotificationCount || notificationsBusy,
+                onClick: () => void handleDeleteAllNotifications()
+              }]} />
+            )}
           </div>
         )}
         title="Notification list"
@@ -275,7 +281,7 @@ export function NotificationsPage() {
         ) : null}
 
         {serverNotificationsQuery.isPending ? (
-          <LoadingState label="Loading notifications" description="Retrieving this project's notification history." />
+          <LoadingState label="Loading notifications" />
         ) : serverNotificationsQuery.isError && !serverNotificationsQuery.data ? (
           <div className="empty-state compact notification-error-state" role="alert">
             <p>{serverNotificationsQuery.error instanceof Error ? serverNotificationsQuery.error.message : "Unable to load notifications."}</p>
@@ -325,7 +331,7 @@ export function NotificationsPage() {
                 })}
               </div>
             ) : (
-              <div className="empty-state compact">No notifications to show.</div>
+              <div className="empty-state compact">{filter === "unread" ? "No unread notifications to show." : "No notifications to show."}</div>
             )}
             {serverNotificationsQuery.hasNextPage ? (
               <HierarchyLoadMoreButton
@@ -334,7 +340,7 @@ export function NotificationsPage() {
                 loaded={allServerNotifications.length}
                 onLoad={() => serverNotificationsQuery.fetchNextPage()}
                 placement="footer"
-                scopeLabel="notifications"
+                scopeLabel={filter === "unread" ? "unread notifications" : "notifications"}
                 total={totalNotificationCount}
               />
             ) : null}

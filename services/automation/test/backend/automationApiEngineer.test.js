@@ -8,10 +8,11 @@ const {requiresAutomationStartUrl}=require('../../../platform/backend/src/utils/
 const {executeApiRequestStep}=require('../../backend/services/apiRequestExecution.service');
 // Pinned @playwright/mcp 0.0.84 read-only snapshot contract. Inspected previews
 // advertise real native functions even when the model needs no additional read.
-const nativeReadOnlyTools=[{name:'browser_snapshot',description:'Capture accessibility snapshot of the current page, this is better than screenshot',annotations:{readOnlyHint:true},inputSchema:{type:'object',properties:{target:{type:'string'},filename:{type:'string'},depth:{type:'number'},boxes:{type:'boolean'}},additionalProperties:false}}];
+const nativeReadOnlyTools=[{name:'browser_snapshot',description:'Capture accessibility snapshot of the current page, this is better than screenshot',annotations:{readOnlyHint:true},inputSchema:{type:'object',properties:{target:{type:'string'},filename:{type:'string'},depth:{type:'number'},boxes:{type:'boolean'}},additionalProperties:false}},
+ {name:'browser_navigate',description:'Open the reviewed initial page',inputSchema:{type:'object',properties:{url:{type:'string'}},required:['url']}}];
 const invoiceBrowserEvidence=()=>({content:[{type:'text',text:'### Snapshot\n- heading "Invoice" [ref=e1]'}]});
 
-function loadBuilder({response,providerMessage,dbWrites=[],requests=[],denied=false,browserFixture,upstreamFixture,integrationFixture,environmentFixture,dataSetFixture,resolverInputs=[],mappingResponse=instructionMappingResponse,managedTransport=false}={}){
+function loadBuilder({response,providerMessage,dbWrites=[],requests=[],denied=false,browserFixture,browserEntryFixture,upstreamFixture,integrationFixture,environmentFixture,dataSetFixture,resolverInputs=[],mappingResponse=instructionMappingResponse,managedTransport=false}={}){
  const file=path.resolve(__dirname,'../../backend/services/aiAutomationBuilder.service.js');
  const original=require('node:module').createRequire(file),exports={};
  const db={prepare:sql=>({get:async()=>({id:'app',type:'unified'}),all:async()=>[],run:async()=>{dbWrites.push(sql);}})};
@@ -26,7 +27,10 @@ function loadBuilder({response,providerMessage,dbWrites=[],requests=[],denied=fa
   if(id.endsWith('/automationActorModelPolicy'))return original(id);
   if(id.endsWith('/llmTraceContext'))return original(id);
   if(id.endsWith('/automationCaseType')||id.endsWith('/automationRuntimeSpecialist')||id.endsWith('/automationApiParameterContract')||id.endsWith('/automationExpectedResultTemplate')||id.endsWith('/automationJsonOutputRetry'))return original(id);
-  if(id.endsWith('/optionalEvidenceAccess.service'))return {getOptionalEvidenceAccess:async(_,__,keys)=>Object.fromEntries(keys.map(key=>[key,!denied]))};
+  if(id.endsWith('/optionalEvidenceAccess.service'))return {getOptionalEvidenceAccess:async(_,__,keys)=>{
+    const allowed = !(typeof denied === 'function' ? denied() : denied);
+    return Object.fromEntries(keys.map(key => [key, allowed]));
+  }};
   if(id.endsWith('/testEnvironment.service')&&environmentFixture)return {getTestEnvironment:async()=>environmentFixture};
   if(id.endsWith('/aiLlmSelection.service'))return {resolveLlmIntegrationForUsage:async()=>({type:"llm",is_active:true,id:'llm',api_key:'fixture-only',model:'fixture',base_url:'https://provider.fixture/v1'})};
   if(id.endsWith('/llmHttpClient'))return managedTransport?original(id):{fetchLlmWithRetry:async(url,init)=>{requests.push(JSON.parse(init.body));const request=requests.at(-1),mapping=mappingResponse(request),output=mapping===undefined?(typeof response==='function'?response(requests.length,request):response):mapping;return {ok:true,json:async()=>({choices:[{message:providerMessage?.(request,output)||{content:JSON.stringify(output)}}]})};}};
@@ -37,6 +41,7 @@ function loadBuilder({response,providerMessage,dbWrites=[],requests=[],denied=fa
   if(id.endsWith('/aiFeatureRuntime'))return managedTransport?original(id):{validateValue:async()=>{}};
   if(id.endsWith('/automationBrowserParameters')){const parameters=original(id);return environmentFixture||dataSetFixture?{...parameters,loadBrowserParameterResolver:async input=>{resolverInputs.push(input);return parameters.createBrowserParameterResolver({...input,environment:environmentFixture,dataSet:dataSetFixture});}}:parameters;}
   if(id.endsWith('/automationBrowserAgent')&&browserFixture)return browserFixture;
+  if(id.endsWith('/automationBrowserEntry'))return browserEntryFixture || original(id);
   if(id.endsWith('/automationUpstreamMcpClient')&&upstreamFixture)return upstreamFixture;
   if(id.endsWith('/automationPreviewBrowser')){
     const module={exports:{}};
@@ -47,7 +52,7 @@ function loadBuilder({response,providerMessage,dbWrites=[],requests=[],denied=fa
     return module.exports;
   }
   if(id.endsWith('/automationUpstreamEngineer')||id.endsWith('/automationUpstreamSectionSource')||id.endsWith('/automationBuildPipelineOptions')||id.endsWith('/automationBuildInputPreflight')||id.endsWith('/automationBuildEnvironment')||id.endsWith('/automationReadiness.service'))return original(id);
-  if(id.endsWith('/automationDraftVerification')||id.endsWith('/automationSavedBuildVerificationHooks'))return original(id);
+  if(id.endsWith('/automationDraftVerification')||id.endsWith('/automationSavedBuildVerificationHooks')||id.endsWith('/automationVerificationContract'))return original(id);
   if(id.endsWith('/integration.service'))return {getActiveIntegrationByTypeForProject:async()=>integrationFixture===undefined?{base_url:'http://engine.fixture',config:{}}:integrationFixture};
   if(id.endsWith('/automationAssertionTimeout'))return original(id);
   if(id.endsWith('/automationGeneratedProgram')||id.endsWith('/automationGenerationGrounding')||id.endsWith('/automationBuildCompletion')||id.endsWith('/automationStartUrl')||id.endsWith('/automationKnowledgeContext')||id.endsWith('/automationPortableArtifact'))return original(id);
@@ -92,6 +97,30 @@ test('paired builds inherit only the selected public assertion policy and remain
  assert.equal(paired.paired_browser_bridge,scope);assert.deepEqual(paired.config,{assertion_timeout_ms:45000,navigation_timeout_ms:45000});assert.equal(paired.base_url,undefined);assert.doesNotMatch(JSON.stringify(paired),/PRIVATE_UNUSED_FIXTURE/);
  const absent=await loadBuilder({integrationFixture:null}).testBuildBrowserIntegration({project_id:'project'},scope);assert.deepEqual(absent.config,{});assert.equal(absent.paired_browser_bridge,scope);
  assert.equal(await loadBuilder({integrationFixture:selected}).testBuildBrowserIntegration({project_id:'project'},null),selected);
+});
+
+test('standalone preflight enables one handshake retry by default and rechecks authority on every connection', async () => {
+ const input = { projectId:'project', appTypeId:'app', user:{id:'actor'}, startUrl:'https://application.test/' };
+ let checks = 0;
+ const browserEntryError = require('../../backend/lib/browser/automationBrowserEntry').browserEntryError;
+ const builder = loadBuilder({ denied: () => ++checks === 3, browserEntryFixture: {
+  browserEntryError, probeBrowserEntry: async ({retryStartup,beforeConnect}) => {
+   assert.equal(retryStartup,true);
+   await beforeConnect();
+   await beforeConnect();
+  }
+ } });
+ await assert.rejects(builder.preflightAutomationBrowser(input), {code:'AUTOMATION_BUILD_ACCESS_REQUIRED',statusCode:403});
+ assert.equal(checks,3);
+ checks = 0;
+ const noRetry = loadBuilder({ denied: () => { checks++; return false; }, browserEntryFixture: {
+  browserEntryError, probeBrowserEntry: async ({retryStartup,beforeConnect}) => {
+   assert.equal(retryStartup,false);
+   await beforeConnect();
+  }
+ } });
+ assert.equal((await noRetry.preflightAutomationBrowser({...input,retryStartup:false})).status,'ready');
+ assert.equal(checks,2);
 });
 
 test('API requests retain authentication, query, cookies, redirects, schema and operators through normalization',()=>{
@@ -279,6 +308,29 @@ test('protected runtime inputs stay bound in model requests and executable sourc
  assert.ok(result.parameter_bindings.required_external_parameters.includes('t.password'));
 });
 
+test('offline web drafting recovers a truncated whole-case response with validated individual sections', async () => {
+  const requests=[], progress=[];
+  const builder=loadBuilder({ requests, response: (attempt, request) => {
+    if (attempt===1) throw Object.assign(new Error('Fixture completion limit'), { code:'AI_OUTPUT_TRUNCATED' });
+    const text=request.messages.at(-1).content;
+    const feedback=JSON.parse(text.slice(text.lastIndexOf('\n\n')+2));
+    assert.equal(feedback.required_sections.length, 1);
+    const section=feedback.required_sections[0];
+    const name=section.step_id==='draft-step-1' ? 'Customers' : 'Customer profile';
+    return { summary:'Verify both customer screens', steps:[{ step_id: section.step_id, step_type:'web',
+      automation_code:`await expect(page.getByRole("heading", { name: ${JSON.stringify(name)}, exact: true })).toBeVisible();` }] };
+  }, upstreamFixture: {connectUpstreamPlaywright: async () => assert.fail('Offline recovery must never open a browser')} });
+  const result=await builder.previewAutomationDraft({ project_id:'project', app_type_id:'app', user_id:'actor',
+    draft:{ title:'Customer screens', automation_start_url:'https://ui.fixture/customers', steps:[
+      { action:'Read the Customers heading', expected_result:'Customers is visible', step_type:'web' },
+      { action:'Read the Customer profile heading', expected_result:'Customer profile is visible', step_type:'web' }
+    ]}, onProgress: async event => progress.push(event) });
+  assert.deepEqual(result.steps.map(section=>section.id), ['draft-step-1','draft-step-2']);
+  assert.equal(result.verification_status,'unverified');
+  assert.equal(requests.length, 3);
+  assert.ok(progress.some(event=>event.phase==='automation.agent.generation.partitioned'));
+});
+
 test('private input literals in generated executable source fail explicitly rather than publishing a masked script',async()=>{
  const requests=[];
  const builder=loadBuilder({requests,response:{summary:'Fill password',steps:[{step_id:'draft-step-1',step_type:'web',automation_code:'await page.getByLabel("Password").fill("protected-workflow-login-42!"); await expect(page.getByRole("button", {name:"Sign in"})).toBeVisible();'}]}});
@@ -411,6 +463,7 @@ test('workflow draft, instructions and export use the exact locator correction t
  }));
  assert.equal(result.verification_status, 'verified');
  assert.equal(result.verification.repair_count, 1);
+ assert.equal(result.verification.source_fingerprint, builder.draftVerificationFingerprint(result.steps));
  assert.equal(result.steps[0].automation_code, verificationRuns[1].sections[0].automation_code);
  assert.match(result.executable.code, /#new-save/);
  assert.match(JSON.stringify(result.instructions), /#new-save/);

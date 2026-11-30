@@ -849,7 +849,7 @@ test('publication failure preserves partial receipts and claims project changes 
   t.mock.method(publisher,'publishNodeArtifacts',async()=>{
     calls++;
     throw Object.assign(new Error('Reconcile the incomplete publication.'),{code:'AGENT_LIBRARY_PUBLICATION_OUTCOME_UNKNOWN',outcome_unknown:true,
-      library_publication:{mode:'automatic',status:'partial',receipts:savedReceipt?[{id:'saved-before-failure',saved:true}]:[]}});
+      library_publication:{mode:'automatic',status:'partial',receipts:savedReceipt?[{id:'saved-before-failure',kind:'manual',saved:true}]:[]}});
   });
   const nodes=[node('request','trigger'),node('generate','artifactTask',{artifactTask:'test-case-generation'}),node('finish','output')];
   const graph={...workflow(),nodes,edges:[{source:'request',target:'generate'},{source:'generate',target:'finish'}],settings:{template_id:'sprint-automator',library_publication_mode:'automatic'}};

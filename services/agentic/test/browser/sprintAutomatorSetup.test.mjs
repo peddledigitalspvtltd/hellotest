@@ -13,15 +13,10 @@ window.sprintSetupCalls={lookups:[],dataSets:[],environments:[],readiness:[],exe
 api.evidenceScope.options=async query=>{window.sprintSetupCalls.lookups.push(query);const all=[{id:'sprint-a',label:'Sprint Alpha'},{id:'sprint-b',label:'Sprint Beta'}];return {items:all.filter(item=>!query.search||(item.label+' '+item.id).toLowerCase().includes(query.search.toLowerCase())),has_more:!query.search};};
 api.workflowTestDataSets.list=async query=>{window.sprintSetupCalls.dataSets.push(query);return [{id:'dataset-1',name:'Reviewed login fixtures',project_id:'project',app_type_id:'app',mode:'table',columns:['username','password'],rows:[]}]};
 api.workflowTestEnvironments.list=async query=>{window.sprintSetupCalls.environments.push(query);return [{id:'env-reviewed',name:'Reviewed QA environment',project_id:'project',app_type_id:'app',base_url:'https://invoice.example/app',variables:[{key:'password',value:'',is_secret:true,has_stored_value:true}]}]};
-api.agenticWorkflows.connections=async()=>[
- {id:'stories-api',name:'HelloTest Stories API',kind:'http',url:'https://testing.example/api',authenticated:true,methods:['GET'],tools:[]},
- {id:'no-key',name:'Unauthenticated API',kind:'http',url:'https://testing.example/api',authenticated:false,methods:['GET'],tools:[]},
- {id:'write-only',name:'Write only API',kind:'http',url:'https://testing.example/api',authenticated:true,methods:['POST'],tools:[]},
- {id:'mcp',name:'MCP server',kind:'mcp',url:'https://testing.example/mcp',authenticated:true,methods:['POST'],tools:[]}
-];
+api.agenticWorkflows.connections=async()=>[];
 api.agenticWorkflows.update=async(id,input)=>{window.previewWorkflow={...window.previewWorkflow,...input,id};return structuredClone(window.previewWorkflow);};
 api.agenticWorkflows.get=async()=>structuredClone(window.previewWorkflow);
-api.agenticWorkflows.readiness=async(id,target,input)=>{window.sprintSetupCalls.readiness.push({id,target,input});return {ready:true,execution_mode:'review',blockers:[],warnings:[],limits:{max_steps:20,max_specialists:20,timeout_ms:3600000,input_limit_bytes:16000},steps:[]};};
+api.agenticWorkflows.readiness=async(id,target,input)=>{window.sprintSetupCalls.readiness.push({id,target,input});return {ready:true,execution_mode:'review',blockers:[],warnings:[],recovery:{durable:false,message:'Checkpoint resume requires the durable Temporal worker.'},limits:{max_steps:20,max_specialists:20,timeout_ms:3600000,input_limit_bytes:16000},steps:[]};};
 api.agenticWorkflows.run=async(id,input)=>{window.sprintSetupCalls.preview.push({id,input});throw new Error('Native execution must not call preview');};
 api.agenticWorkflows.execute=async(id,input)=>{window.sprintSetupCalls.execute.push({id,input});window.previewRecord={id:'native-sprint-run',workflow_id:id,workflow_name:'Sprint Automator',project_id:'project',app_type_id:'app',status:'completed',execution_mode:'review',trigger_kind:'manual',workflow_snapshot:{...window.previewWorkflow,execution_mode:'review'},input_payload:input.input_payload,node_results:[],output_payload:{summary:'Native Sprint workflow accepted.'},created_at:'2026-10-27T10:00:00Z',started_at:'2026-10-27T10:00:00Z',completed_at:'2026-10-27T10:01:00Z'};return structuredClone(window.previewRecord);};
 api.agenticWorkflows.getRun=async()=>structuredClone(window.previewRecord);
@@ -39,7 +34,7 @@ test('guided Sprint setup saves and restores input, invalidates stale readiness 
     const errors = []; page.on('pageerror', error => errors.push(error.message));
     await page.route('**/api/**', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ message: 'Unexpected test API request' }) }));
     await page.goto(`${process.env.VITE_TEST_URL || 'http://127.0.0.1:5197'}/${name}.html?route=${encodeURIComponent('/agentic-workflows?view=workflows')}`);
-    await page.getByRole('button', { name: /Data flow Sprint Automator/ }).click();
+    await page.getByRole('button', { name: 'Create Workflow from Sprint Automator', exact: true }).click();
     const setupPanel = page.locator('.sprint-automator-setup');
     await setupPanel.waitFor();
     assert.equal(await setupPanel.getByRole('combobox').count(), 1, 'scope has one searchable Sprint control and no task settings');
@@ -51,8 +46,14 @@ test('guided Sprint setup saves and restores input, invalidates stale readiness 
     await setupPanel.getByRole('option', {name:/Sprint Beta/}).click();
     assert.equal(await sprint.inputValue(), 'Sprint Beta');
     await page.locator('.react-flow__node[data-id="sprint-stories"]').click();
-    await page.getByLabel('API connection', {exact:true}).selectOption('stories-api');
-    assert.equal(await page.getByRole('link', {name:'Settings → API Keys'}).getAttribute('href'), '/admin-space?section=settings#api-keys');
+    await page.getByText(/using the workflow actor's current access/).waitFor();
+    assert.equal(await page.getByLabel('API connection', {exact:true}).count(), 0);
+    const apiSource = page.getByLabel('API source', {exact:true});
+    await apiSource.selectOption('sprintStories');
+    await page.getByLabel('API connection', {exact:true}).waitFor();
+    await apiSource.selectOption('workspaceSprintStories');
+    await page.getByText(/using the workflow actor's current access/).waitFor();
+    assert.equal(await page.getByLabel('API connection', {exact:true}).count(), 0);
     await page.locator('.react-flow__node[data-id="test-case-generation"]').click();
     await page.getByLabel('Model connection',{exact:true}).selectOption('model');
     await page.getByLabel('Test Cases per Story').fill('7');
@@ -71,6 +72,7 @@ test('guided Sprint setup saves and restores input, invalidates stale readiness 
     await page.getByRole('button', { name: 'Save changes', exact: true }).click();
     await page.waitForFunction(() => window.previewWorkflow?.nodes?.find(n=>n.id==='test-case-generation')?.data.maxCasesPerStory === 7);
     await page.getByRole('button',{name:'Ready to execute',exact:true}).waitFor();
+    await page.getByText('Checkpoint resume requires the durable Temporal worker.', {exact:true}).waitFor();
     const saved = await page.evaluate(() => structuredClone(window.previewWorkflow));
     assert.deepEqual(saved.settings.sprint_input_defaults, { sprint_id: 'sprint-b' });
     const generator = saved.nodes.find(node=>node.id==='test-case-generation');
@@ -83,8 +85,10 @@ test('guided Sprint setup saves and restores input, invalidates stale readiness 
     assert.equal(dataNode.data.testDataSetId,'dataset-1');
     const automation = saved.nodes.find(node=>node.id==='automation-engineer');
     assert.equal(automation.data.testEnvironmentId,'env-reviewed');
-    const apiNode = saved.nodes.find(node => node.data.apiResource === 'sprintStories');
-    assert.equal(apiNode.data.connectionId, 'stories-api'); assert.equal(new URL(apiNode.data.apiUrl).origin, 'https://testing.example'); assert.equal(new URL(apiNode.data.apiUrl).pathname, '/api/requirements'); assert.equal(new URL(apiNode.data.apiUrl).searchParams.get('sprint_id'), 'sprint-b'); assert.equal(apiNode.data.apiMethod, 'GET'); assert.equal(apiNode.data.retryCount, '0');
+    const reader = saved.nodes.find(node => node.id === 'sprint-stories').data;
+    assert.equal(reader.apiResource, 'workspaceSprintStories');
+    assert.equal(reader.apiMethod, 'GET');
+    assert.ok(!reader.connectionId && !reader.apiUrl);
     await page.getByRole('button', { name: 'Back to workflows', exact: true }).click();
     await page.locator('.agentic-catalog-stage').getByText('Sprint Automator', { exact: true }).click();
     assert.equal(await sprint.inputValue(), 'Sprint Beta');
@@ -99,6 +103,10 @@ test('guided Sprint setup saves and restores input, invalidates stale readiness 
     await setupPanel.getByRole('option',{name:/Sprint Alpha/}).waitFor();
     await sprint.press('Enter');
     assert.equal(await sprint.inputValue(),'Sprint Alpha');
+    await page.getByRole('button', { name: 'Back to workflows', exact: true }).click();
+    const discard = page.getByRole('dialog', { name: 'Discard workflow changes?', exact: true });
+    await discard.getByRole('button', { name: 'Cancel', exact: true }).click();
+    assert.equal(await sprint.inputValue(), 'Sprint Alpha', 'Cancel preserves the edited Sprint input');
     await page.getByRole('button', { name: 'Readiness', exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Ready to execute', exact: true }).count(), 0);
     await page.getByRole('button', { name: 'Workflow input', exact: true }).click();

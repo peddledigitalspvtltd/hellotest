@@ -304,6 +304,7 @@ export function WorkflowStudio(props: Props) {
             <p>
               Execution uses the saved definition and current input. Generated Library cases remain pending review or draft.
             </p>
+            {props.readinessCurrent && props.readiness?.recovery && <p>{props.readiness.recovery.message}</p>}
           </div>
           {!props.editable && <button
             type="button"

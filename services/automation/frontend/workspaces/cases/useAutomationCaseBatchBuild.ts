@@ -1,7 +1,7 @@
 import { admitAutomationBuild } from './admitAutomationBuild';
 import type { AutomationCasesActionPorts as ActionPorts } from './automationCasesTypes';
 
-import { automationAgentRequest } from "@hellotest/ai/frontend/components/AutomationAgentSetup";
+import { automationAgentRequest } from "@hellotest/ai/frontend/lib/automationAgentContext";
 import { requireReadyAutomation } from "../../lib/automationReadiness";
 import { reviewedAutomationStartUrl } from "../../lib/automationStartUrl";
 import { automationBuildRuntimeRequest } from "../../lib/automationBuildPipeline";
@@ -9,7 +9,6 @@ import { automationBuildRuntimeRequest } from "../../lib/automationBuildPipeline
 import { useMutation } from "@tanstack/react-query";
 
 import { getAutomationSchedule } from "../../lib/automationPlan";
-import { useDialogFocus } from "@hellotest/platform/frontend/src/shared/hooks/useDialogFocus";
 import { api } from "@hellotest/platform/frontend/src/lib/api";
 
 export function useAutomationCaseBatchBuild(ports:ActionPorts){
@@ -18,7 +17,6 @@ const {
     canUseAutomationAi,
     appTypeId,
     batchBuildTargetIds,
-    projectId,
     inspectSavedPlans,
     batchStartUrl,
     reviewBuildParameters,
@@ -26,10 +24,6 @@ const {
     selectedExecutionConfigurationId,
     selectedExecutionDataSetId,
     automatedCases,
-    setAgentBuildChanges,
-    setAgentBuildRetryIds,
-    setAgentBuildOutputIds,
-    testCases,
     allowBrowserActions,
     buildBrowserLocation,
     buildPipelineOptions,
@@ -42,7 +36,6 @@ const {
     searchParams,
     navigate,
     showError,
-    isBatchAgentOpen,
     authoring,
 } = ports;
 const scheduleAiAutomation = useMutation({
@@ -54,7 +47,6 @@ const scheduleAiAutomation = useMutation({
             throw new Error("Select at least one Automation Case to schedule.");
         }
         const caseIds = [...batchBuildTargetIds];
-        const buildProjectId = projectId;
         const savedPlans = await inspectSavedPlans(caseIds, "build");
         const runtimes = savedPlans.flatMap(result => result.runtimes);
         const requestedStartUrl = reviewedAutomationStartUrl(batchStartUrl, runtimes.includes("web"));
@@ -67,14 +59,12 @@ const scheduleAiAutomation = useMutation({
         }, Object.fromEntries(automatedCases.map(item => [item.id, item.title])));
         if (!reviewedParameters)
             return null;
-        setAgentBuildChanges([]);
-        setAgentBuildRetryIds([]);
-        setAgentBuildOutputIds([]);
-        const response = await admitAutomationBuild(authoring,caseIds,getAutomationSchedule(agentScheduledAt),()=>api.testCases.buildAutomationBatch({
+        const scheduledAt = getAutomationSchedule(agentScheduledAt);
+        const response = await admitAutomationBuild(authoring,caseIds,scheduledAt,()=>api.testCases.buildAutomationBatch({
             ...reviewedParameters,
             ai_feature: "ai.agentic.automation-engineer",
             ...automationBuildRuntimeRequest(runtimes, buildBrowserLocation, allowBrowserActions, buildPipelineOptions),
-            scheduled_at: getAutomationSchedule(agentScheduledAt),
+            scheduled_at: scheduledAt,
             app_type_id: appTypeId,
             test_case_ids: caseIds,
             integration_id: buildAgentSelection.integrationId || undefined,
@@ -86,7 +76,7 @@ const scheduleAiAutomation = useMutation({
             test_data_set_id: selectedExecutionDataSetId || undefined,
             ai_requested: true
         }));
-        return { ...response, caseIds, buildProjectId };
+        return { ...response, caseIds };
     },
     onSuccess: response => {
         if (!response)
@@ -101,7 +91,6 @@ const scheduleAiAutomation = useMutation({
     },
     onError: (error) => showError(error, "Unable to schedule AI automation.")
 });
-const batchAgentDialogRef = useDialogFocus<HTMLDivElement>({ active: isBatchAgentOpen, closeDisabled: scheduleAiAutomation.isPending, onClose: () => setIsBatchAgentOpen(false) });
-return {scheduleAiAutomation,batchAgentDialogRef};
+return {scheduleAiAutomation};
 }
 

@@ -193,8 +193,6 @@ const statements = [
       updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
   `,
-  `ALTER TABLE ai_knowledge_sources DROP CONSTRAINT IF EXISTS ai_knowledge_sources_source_kind_check`,
-  `ALTER TABLE ai_knowledge_sources ADD CONSTRAINT ai_knowledge_sources_source_kind_check CHECK(source_kind IN ('requirement', 'test_case', 'execution', 'bug', 'knowledge_item', 'text', 'chat', 'file', 'url'))`,
   `ALTER TABLE ai_knowledge_sources ADD COLUMN IF NOT EXISTS required_permission TEXT`,
   `ALTER TABLE ai_knowledge_sources ADD COLUMN IF NOT EXISTS app_scope_key TEXT`,
   `UPDATE ai_knowledge_sources SET app_scope_key = COALESCE(app_type_id, '') WHERE app_scope_key IS NULL`,
@@ -203,9 +201,6 @@ const statements = [
   `ALTER TABLE ai_knowledge_sources ADD COLUMN IF NOT EXISTS revision_token TEXT`,
   `UPDATE ai_knowledge_sources SET revision_token = id || ':' || EXTRACT(EPOCH FROM updated_at)::TEXT WHERE revision_token IS NULL`,
   `ALTER TABLE ai_knowledge_sources ALTER COLUMN revision_token SET NOT NULL`,
-  `UPDATE ai_knowledge_sources SET required_permission = CASE source_kind WHEN 'requirement' THEN 'requirement.view' WHEN 'test_case' THEN 'testcase.view' WHEN 'execution' THEN 'run.view' WHEN 'bug' THEN 'feedback.view' ELSE NULL END`,
-  `ALTER TABLE ai_knowledge_sources DROP CONSTRAINT IF EXISTS ai_knowledge_sources_required_permission_check`,
-  `ALTER TABLE ai_knowledge_sources ADD CONSTRAINT ai_knowledge_sources_required_permission_check CHECK(required_permission IS NULL OR required_permission IN ('requirement.view', 'testcase.view', 'run.view', 'feedback.view'))`,
   `ALTER TABLE ai_knowledge_sources DROP CONSTRAINT IF EXISTS ai_knowledge_sources_extraction_status_check`,
   `ALTER TABLE ai_knowledge_sources ADD CONSTRAINT ai_knowledge_sources_extraction_status_check CHECK(extraction_status IN ('pending', 'processing', 'ready', 'needs_extraction', 'failed', 'archived'))`,
   `CREATE INDEX IF NOT EXISTS idx_ai_knowledge_sources_project ON ai_knowledge_sources (project_id, extraction_status, updated_at DESC)`,
@@ -1024,6 +1019,14 @@ const statements = [
   `ALTER TABLE execution_schedules ADD COLUMN IF NOT EXISTS app_type_id TEXT`,
   `ALTER TABLE execution_schedules ADD COLUMN IF NOT EXISTS name TEXT`,
   `ALTER TABLE execution_schedules ADD COLUMN IF NOT EXISTS cadence TEXT NOT NULL DEFAULT 'once'`,
+  `DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'execution_schedules'::regclass AND conname = 'execution_schedules_cadence_v2_check') THEN
+      ALTER TABLE execution_schedules DROP CONSTRAINT IF EXISTS execution_schedules_cadence_check;
+      ALTER TABLE execution_schedules ADD CONSTRAINT execution_schedules_cadence_v2_check
+      CHECK (cadence IN ('once', 'daily', 'weekly', 'monthly')
+        OR cadence ~ '^every:([1-9][0-9]{0,2}|1[0-3][0-9]{2}|14[0-3][0-9]|1440):minutes$') NOT VALID;
+    END IF;
+  END $$`,
   `ALTER TABLE execution_schedules ADD COLUMN IF NOT EXISTS next_run_at TIMESTAMPTZ`,
   `ALTER TABLE execution_schedules ADD COLUMN IF NOT EXISTS last_run_at TIMESTAMPTZ`,
   `ALTER TABLE execution_schedules ADD COLUMN IF NOT EXISTS suite_ids JSONB NOT NULL DEFAULT '[]'::jsonb`,
@@ -2551,6 +2554,7 @@ const statements = [
   ...require('@hellotest/knowledge/backend/graphSchema').statements,
   ...require('@hellotest/knowledge/backend/contextTracePayloadSchema'),
   ...require('@hellotest/knowledge/backend/nativeOutboxSchema'),
+  require('@hellotest/knowledge/backend/services/knowledgeOntology').sourceConstraintMigrationStatement(),
   ...require('@hellotest/knowledge/backend/vectorProjectionSchema'),
   ...require('@hellotest/knowledge/backend/retrievalSchema'),
   ...require('@hellotest/knowledge/backend/semanticWorkSchema'),

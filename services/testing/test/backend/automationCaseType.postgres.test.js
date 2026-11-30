@@ -79,6 +79,24 @@ test('automation platform and parameter edits persist independently through vers
     assert.equal(current.automation_case_type,'api','Version restore returns the reviewed platform together with its symbolic instructions.');
     assert.deepEqual(current.parameter_values,{name:'changed'});
     assert.equal((await steps.getTestSteps({test_case_id:created.id}))[0].api_request.body,'{"name":"@t.name"}');
+
+    const web = await cases.createTestCase({ app_type_id: app, title: 'Step mutation readiness', created_by: actor,
+      automated: 'yes', automation_case_type: 'web', automation_start_url: 'https://fixture.test/form',
+      steps: [{ step_type: 'web', action: 'Open the form' }] });
+    const [webStep] = await steps.getTestSteps({ test_case_id: web.id });
+    const savedWebStep = await steps.updateTestStep(webStep.id, { automation_code: 'await page.getByRole("button", { name: "Continue" }).click();' });
+    assert.ok(savedWebStep.saved_step.automation_code.includes('Continue'));
+    assert.equal(savedWebStep.automation_status, 'ready');
+    assert.equal((await cases.getTestCase(web.id)).revision, savedWebStep.case_revision);
+    const invalid = await steps.updateTestStep(webStep.id, { automation_code: 'await page.locator(' });
+    assert.equal(invalid.automation_status, 'incomplete');
+    await cases.updateTestCase(web.id, { parameter_values: { name: 'saved' }, expected_revision: invalid.case_revision, updated_by: actor });
+    assert.equal((await cases.getTestCase(web.id)).automation_status, 'incomplete');
+    await steps.updateTestStep(webStep.id, { automation_code: savedWebStep.saved_step.automation_code });
+    const inserted = await steps.createTestStep({ test_case_id: web.id, step_order: 2, action: 'Pending instructions' });
+    assert.equal(inserted.automation_status, 'incomplete');
+    assert.equal((await steps.deleteTestStep(inserted.id)).automation_status, 'ready');
+    assert.equal((await steps.deleteTestStep(webStep.id)).automation_status, 'incomplete');
   } finally {
     await db.close();
     await obs.close();

@@ -4,6 +4,8 @@ const lifecycle = require("@hellotest/ai/services/generationLifecycle");
 const requirementService = require("./requirement.service");
 const excerpt = value => String(value || "").slice(0, 1000);
 const activeGenerationControllers = new Map();
+const caseLibraryJobProfiles = Object.freeze({ "case-library-design": "case-design", "case-library-authoring": "case-authoring" });
+const isCaseLibraryJob = kind => Object.hasOwn(caseLibraryJobProfiles, kind);
 
 const STORY_GENERATION_LEASE_SECONDS = Math.max(30, Math.min(15 * 60, Number.parseInt(process.env.STORY_GENERATION_LEASE_SECONDS || "180", 10) || 180));
 const STORY_GENERATION_QUEUE_LIMIT = Math.max(1, Math.min(10, Number.parseInt(process.env.STORY_GENERATION_QUEUE_LIMIT || "1", 10) || 1));
@@ -158,7 +160,7 @@ const runClaimedGenerationJob = async ({ job, workerId, leaseSeconds }) => {
   const controller = new AbortController();
   activeGenerationControllers.set(job.id, controller);
   let stage = "intake";
-  const profile = job.job_kind || "story";
+  const profile = isCaseLibraryJob(job.job_kind) ? caseLibraryJobProfiles[job.job_kind] : job.job_kind || "story";
   const checkpoint = { ...parseGenerationJobPayload(job.result_payload) };
   const onProgress = async (nextStage, detail, extra = {}) => {
     stage = nextStage;
@@ -193,13 +195,31 @@ const runClaimedGenerationJob = async ({ job, workerId, leaseSeconds }) => {
     const storedInput = parseGenerationJobPayload(job.input_payload);
     // A dead worker may have dispatched paid generation. Do not blindly replay
     // that uncertain call; preserve its checkpoints for review and explicit retry.
-    if (Number(job.attempts) > 1 && checkpoint.processing?.active_stage_id === "specialist") throw Object.assign(new Error("The previous worker stopped during a provider request. Saved proposals remain available; start a new request after reviewing them."), { code: "AI_JOB_INTERRUPTED", retryable: false });
+    const providerStage = isCaseLibraryJob(job.job_kind) ? ["guardrails", "specialist", "outcome", "evaluation", "review"] : ["specialist"];
+    if (Number(job.attempts) > 1 && providerStage.includes(checkpoint.processing?.active_stage_id)) throw Object.assign(new Error("The previous worker stopped during a provider request. Saved proposals remain available; start a new request after reviewing them."), { code: "AI_JOB_INTERRUPTED", retryable: false });
     await onProgress("intake", "The saved request has been loaded by its worker.");
     const project = await require("@hellotest/platform/backend/public/projectAccess").getProject(job.project_id, job.created_by);
-    const access = await require("@hellotest/platform/backend/services/optionalEvidenceAccess.service").getOptionalEvidenceAccess({ id: job.created_by }, job.project_id, ["requirement.ai"]);
-    if (!access["requirement.ai"]) throw Object.assign(new Error("Story AI permission is no longer available."), { code: "AI_PERMISSION_REVOKED", statusCode: 403 });
+    const libraryCase = isCaseLibraryJob(job.job_kind);
+    const permission = libraryCase ? "testcase.ai" : "requirement.ai";
+    const storyIds = libraryCase ? storedInput.requirement_ids || [] : [];
+    const permissions = storyIds.length ? [permission, "requirement.view"] : [permission];
+    const access = await require("@hellotest/platform/backend/services/optionalEvidenceAccess.service").getOptionalEvidenceAccess({ id: job.created_by }, job.project_id, permissions);
+    if (permissions.some(code => !access[code])) throw Object.assign(new Error("The permissions for this AI authoring proposal are no longer available."), { code: "AI_PERMISSION_REVOKED", statusCode: 403 });
     let result;
-    if (profile === "grooming") {
+    if (libraryCase) {
+      const appType = await require("@hellotest/platform/backend/public/applicationAccess").getAppType(storedInput.app_type_id);
+      if (appType.project_id !== job.project_id) throw Object.assign(new Error("Application does not belong to this project."), { statusCode: 403 });
+      const requirements = await Promise.all(storyIds.map(id => requirementService.getRequirement(id, { includeLinkedRecords: false, projectId: job.project_id })));
+      if (requirements.some(story => story.project_id !== job.project_id)) throw Object.assign(new Error("A linked Story does not belong to this project."), { statusCode: 403 });
+      const args = { ...storedInput, appType, user_id: job.created_by, onProgress, signal: controller.signal };
+      result = profile === "case-authoring"
+        ? await require("@hellotest/ai/services/aiCaseAuthoring").previewCaseAuthoring({ ...args, requirement: requirements[0] })
+        : await require("./requirementDesign.service").previewRequirementsTestCases({ ...args, requirements });
+      const attachmentIds = require("@hellotest/platform/backend/services/aiAttachmentAccess.service").contextReferenceIds(storedInput.additional_context);
+      const withAttachments = candidate => ({ ...candidate, reference_attachment_ids: [...new Set([...(candidate.reference_attachment_ids || []), ...attachmentIds])] });
+      if (result.case) result.case = withAttachments(result.case);
+      if (Array.isArray(result.cases)) result.cases = result.cases.map(withAttachments);
+    } else if (profile === "grooming") {
       const requirement = await requirementService.getRequirement(storedInput.requirement_id, { includeLinkedRecords: false, projectId: job.project_id });
       result = await require("./requirementWorkspace.service").previewGrooming({ requirement, project, userId: job.created_by, user: { id: job.created_by },
         integrationId: storedInput.integration_id, promptGuidance: storedInput.prompt_guidance, additionalContext: storedInput.additional_context,
@@ -269,11 +289,17 @@ const scheduleGenerationJob = (task) => {
   });
 };
 
-exports.createGenerationJob = async ({ input, userId, kind = "story", schedule = scheduleGenerationJob }) => {
+const submitGenerationJob = async ({ input, userId, kind = "story", schedule = scheduleGenerationJob, requestId }) => {
   if (kind === "story") lifecycle.assertStoryBrief(input);
-  const id = uuid();
-  const queuedPayload = storyGenerationJobPayload("queued", null, "intake", kind);
-  const row = await db.prepare(`INSERT INTO ai_requirement_generation_jobs (id, project_id, status, input_payload, result_payload, created_by, job_kind) VALUES (?, ?, 'queued', ?, ?, ?, ?) RETURNING *`).get(id, input.project_id, input, queuedPayload, userId, kind);
+  const id = requestId || uuid();
+  const queuedPayload = storyGenerationJobPayload("queued", null, "intake", caseLibraryJobProfiles[kind] || kind);
+  let row = await db.prepare(`INSERT INTO ai_requirement_generation_jobs (id, project_id, status, input_payload, result_payload, created_by, job_kind) VALUES (?, ?, 'queued', ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING *`).get(id, input.project_id, input, queuedPayload, userId, kind);
+  if (!row && requestId) {
+    row = await db.prepare(`SELECT * FROM ai_requirement_generation_jobs WHERE id = ? AND project_id = ? AND created_by = ? AND job_kind = ? AND input_payload = ?::jsonb`).get(id, input.project_id, userId, kind, input);
+    if (!row) throw Object.assign(new Error("This proposal request is already in use. Reconnect to the existing proposal or start a new generation."), {
+      statusCode: 409, code: kind === "story" ? "AI_STORY_REQUEST_CHANGED" : "AI_CASE_REQUEST_CHANGED"
+    });
+  }
   // This trigger only lowers latency. The recurring worker is the durable path,
   // and always reloads the input and creator from PostgreSQL.
   try {
@@ -282,6 +308,23 @@ exports.createGenerationJob = async ({ input, userId, kind = "story", schedule =
     // The row is already durable; the recurring background worker will claim it.
   }
   return shapeJob(row);
+};
+exports.createGenerationJob = submitGenerationJob;
+
+function caseLibraryJobView(job) {
+  const { id, status, result_payload, processing, last_error, error_code, failure } = job;
+  return { id, status, result_payload, processing, last_error, error_code, failure };
+}
+exports.createCaseLibraryGenerationJob = async options => caseLibraryJobView(await submitGenerationJob(options));
+exports.getCaseLibraryGenerationJob = async ({ id, projectId, appTypeId, userId }) => {
+  const row = await db.prepare(`SELECT * FROM ai_requirement_generation_jobs WHERE id = ? AND project_id = ? AND created_by = ?
+    AND job_kind IN ('case-library-design','case-library-authoring') AND input_payload->>'app_type_id' = ?`).get(id, projectId, userId, appTypeId);
+  if (!row) throw Object.assign(new Error("Case proposal request not found."), { statusCode: 404, code: "AI_CASE_REQUEST_NOT_FOUND" });
+  if (parseGenerationJobPayload(row.input_payload).requirement_ids?.length) {
+    const access = await require("@hellotest/platform/backend/services/optionalEvidenceAccess.service").getOptionalEvidenceAccess({ id: userId }, projectId, ["requirement.view"]);
+    if (!access["requirement.view"]) throw Object.assign(new Error("Story access is required to review this Case proposal."), { statusCode: 403 });
+  }
+  return caseLibraryJobView(shapeJob(row));
 };
 
 exports.cancelGenerationJob = async (id, projectId) => {
@@ -295,15 +338,15 @@ exports.cancelGenerationJob = async (id, projectId) => {
 
 exports.getGenerationJob = async (id, projectId) => {
   const row = await db.prepare(`SELECT * FROM ai_requirement_generation_jobs WHERE id = ? AND project_id = ?`).get(id, projectId);
-  if (!row) throw Object.assign(new Error("Story generation job not found"), { statusCode: 404 });
+  if (!row || isCaseLibraryJob(row.job_kind)) throw Object.assign(new Error("Story generation job not found"), { statusCode: 404 });
   return shapeJob(row);
 };
 
 exports.listGenerationJobs = async (projectId, status, limit = 10) => {
   const parsedLimit = Math.max(1, Math.min(50, Number.parseInt(String(limit), 10) || 10));
   const rows = status
-    ? await db.prepare(`SELECT * FROM ai_requirement_generation_jobs WHERE project_id = ? AND status = ? ORDER BY created_at DESC LIMIT ?`).all(projectId, status, parsedLimit)
-    : await db.prepare(`SELECT * FROM ai_requirement_generation_jobs WHERE project_id = ? ORDER BY created_at DESC LIMIT ?`).all(projectId, parsedLimit);
+    ? await db.prepare(`SELECT * FROM ai_requirement_generation_jobs WHERE project_id = ? AND status = ? AND job_kind NOT IN ('case-library-design','case-library-authoring') ORDER BY created_at DESC LIMIT ?`).all(projectId, status, parsedLimit)
+    : await db.prepare(`SELECT * FROM ai_requirement_generation_jobs WHERE project_id = ? AND job_kind NOT IN ('case-library-design','case-library-authoring') ORDER BY created_at DESC LIMIT ?`).all(projectId, parsedLimit);
   return rows.map(shapeJob);
 };
 

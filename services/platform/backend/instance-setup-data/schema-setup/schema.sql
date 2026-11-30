@@ -1543,8 +1543,9 @@ WHERE assigned_to_ids IS NULL OR assigned_to_ids = '[]'::jsonb;
 
 ALTER TABLE execution_schedules DROP CONSTRAINT IF EXISTS execution_schedules_cadence_check;
 ALTER TABLE execution_schedules
-  ADD CONSTRAINT execution_schedules_cadence_check
-  CHECK (cadence IN ('once', 'daily', 'weekly', 'monthly'));
+  ADD CONSTRAINT execution_schedules_cadence_v2_check
+  CHECK (cadence IN ('once', 'daily', 'weekly', 'monthly')
+    OR cadence ~ '^every:([1-9][0-9]{0,2}|1[0-3][0-9]{2}|14[0-3][0-9]|1440):minutes$');
 
 CREATE INDEX IF NOT EXISTS idx_execution_schedules_project_next_run
   ON execution_schedules (project_id, next_run_at ASC);
@@ -2398,11 +2399,18 @@ ALTER TABLE executions ADD COLUMN IF NOT EXISTS repair_validation JSONB;
 
 -- Independent automation identities and read-only linked execution coverage.
 ALTER TABLE test_cases ADD COLUMN IF NOT EXISTS legacy_display_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE test_cases ADD COLUMN IF NOT EXISTS source_request_fingerprint TEXT;
 CREATE TABLE IF NOT EXISTS record_display_sequences(kind TEXT PRIMARY KEY, value BIGINT NOT NULL);
-WITH existing AS (SELECT COALESCE(MAX(SUBSTRING(display_id FROM '^AT_([0-9]+)$')::bigint),0) AS maximum FROM test_cases),
+INSERT INTO record_display_sequences(kind,value)
+    SELECT kind,COALESCE(MAX(SUBSTRING(reference FROM pattern)::bigint),0)
+    FROM (VALUES ('test_case','^TC_([0-9]{1,18})$'),('automation_case','^AT_([0-9]{1,18})$')) AS kinds(kind,pattern)
+    LEFT JOIN (SELECT display_id AS reference FROM test_cases UNION ALL SELECT jsonb_array_elements_text(legacy_display_ids) FROM test_cases) AS refs ON reference ~ pattern
+    GROUP BY kind ON CONFLICT(kind) DO UPDATE SET value=GREATEST(record_display_sequences.value,EXCLUDED.value);
+WITH existing AS (SELECT value AS maximum FROM record_display_sequences WHERE kind='automation_case'),
     numbered AS (SELECT id,display_id,ROW_NUMBER() OVER(ORDER BY created_at NULLS LAST,id) AS number FROM test_cases WHERE automated='yes' AND (display_id IS NULL OR display_id !~ '^AT_[0-9]+$'))
     UPDATE test_cases tc SET legacy_display_ids=CASE WHEN numbered.display_id IS NULL THEN tc.legacy_display_ids ELSE tc.legacy_display_ids || jsonb_build_array(numbered.display_id) END,
       display_id='AT_' || (existing.maximum+numbered.number) FROM numbered,existing WHERE tc.id=numbered.id;
+UPDATE record_display_sequences SET value=GREATEST(value,(SELECT COALESCE(MAX(SUBSTRING(display_id FROM '^AT_([0-9]{1,18})$')::bigint),0) FROM test_cases)) WHERE kind='automation_case';
 CREATE OR REPLACE FUNCTION preserve_test_case_identity() RETURNS trigger LANGUAGE plpgsql AS $$
     DECLARE assigned bigint; previous_reference text;
     BEGIN
@@ -2417,18 +2425,30 @@ CREATE OR REPLACE FUNCTION preserve_test_case_identity() RETURNS trigger LANGUAG
         IF TG_OP='UPDATE' AND OLD.display_id ~ '^AT_[0-9]+$' THEN NEW.display_id=OLD.display_id;
         ELSE
           INSERT INTO record_display_sequences(kind,value)
-          SELECT 'automation_case',COALESCE(MAX(SUBSTRING(display_id FROM '^AT_([0-9]+)$')::bigint),0)+1 FROM test_cases
-          ON CONFLICT(kind) DO UPDATE SET value=GREATEST(record_display_sequences.value+1,EXCLUDED.value) RETURNING value INTO assigned;
+          VALUES ('automation_case',1)
+          ON CONFLICT(kind) DO UPDATE SET value=record_display_sequences.value+1 RETURNING value INTO assigned;
           NEW.display_id='AT_'||assigned;
         END IF;
         IF previous_reference IS NOT NULL AND NOT COALESCE(NEW.legacy_display_ids,'[]'::jsonb) @> jsonb_build_array(previous_reference) THEN
           NEW.legacy_display_ids=COALESCE(NEW.legacy_display_ids,'[]'::jsonb)||jsonb_build_array(previous_reference);
         END IF;
       END IF;
+      -- Explicit canonical IDs and historical aliases may arrive via import.
+      -- Advance each counter only when this record introduces a higher value.
+      INSERT INTO record_display_sequences(kind,value)
+        SELECT kind,MAX(number) FROM (
+          SELECT kind,SUBSTRING(reference FROM pattern)::bigint AS number
+          FROM (VALUES ('test_case','^TC_([0-9]{1,18})$'),('automation_case','^AT_([0-9]{1,18})$')) AS kinds(kind,pattern)
+          CROSS JOIN (SELECT NEW.display_id AS reference UNION ALL SELECT jsonb_array_elements_text(COALESCE(NEW.legacy_display_ids,'[]'::jsonb))) AS refs
+          WHERE reference ~ pattern
+        ) AS reservations
+        GROUP BY kind HAVING MAX(number) > COALESCE((SELECT value FROM record_display_sequences WHERE record_display_sequences.kind=reservations.kind),0)
+        ORDER BY kind
+        ON CONFLICT(kind) DO UPDATE SET value=GREATEST(record_display_sequences.value, EXCLUDED.value);
       RETURN NEW;
     END $$;
 DROP TRIGGER IF EXISTS test_case_identity_preserved ON test_cases;
-CREATE TRIGGER test_case_identity_preserved BEFORE INSERT OR UPDATE OF automated,display_id,app_type_id ON test_cases FOR EACH ROW EXECUTE FUNCTION preserve_test_case_identity();
+CREATE TRIGGER test_case_identity_preserved BEFORE INSERT OR UPDATE OF automated,display_id,app_type_id,legacy_display_ids ON test_cases FOR EACH ROW EXECUTE FUNCTION preserve_test_case_identity();
 ALTER TABLE execution_results ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
 UPDATE execution_results SET updated_at=COALESCE(ended_at,started_at,created_at,CURRENT_TIMESTAMP) WHERE updated_at IS NULL;
 ALTER TABLE execution_results ALTER COLUMN updated_at SET DEFAULT CURRENT_TIMESTAMP;

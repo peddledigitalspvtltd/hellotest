@@ -71,3 +71,27 @@ test('sanitized query/hash routes remain separate from each other and curated ge
  const poisoned=project(input.map(value=>value.id==='field-a'?{...value,metadata:{...value.metadata,merged_into_entry_id:'field-b'}}:value));
  assert.equal(poisoned.byId.get('field-a').metadata.merged_into_entry_id,undefined,'route A cannot redirect to route B');
 });
+test('recording binds repository objects to the observed route and runtime and exports those same objects', async () => {
+  const { createRepositoryModel } = require('../../backend/services/builder/repositoryModel');
+  const { createHash } = require('node:crypto');
+  const digest = url => createHash('sha256').update(url).digest('hex');
+  const host = 'https://fixture.test/portal';
+  const row = (id, screen, platform, route) => ({ id, page_url: host, locator: 'locator("#next")', page_key: screen, locator_intent: 'Next',
+    metadata: { platform, screen_name: screen, object_name: 'Next', observed_route_sha256: digest(route) } });
+  const stored = [row('login', 'Sign in', 'web', `${host}#/login`), row('settings', 'Settings', 'web', `${host}#/settings`),
+    row('native', 'Sign in', 'ios', `${host}#/login`)];
+  const model = createRepositoryModel({ exports: {}, normalizeText: value => typeof value === 'string' ? value.trim() || null : null,
+    normalizeObject: value => value || {}, normalizeCapturedActions: rows => rows, normalizeLearningCacheRow: value => value,
+    listAllLearningCacheRows: async scope => { assert.deepEqual(scope, { appTypeId: 'app', projectId: 'project' }); return stored; },
+    getRepositoryObjectName: entry => entry.metadata.object_name, inferLocatorStrategy: () => 'css', isRepositoryScreenRecord: () => false });
+  const captured = ['#/login', '#/settings', '?preview=private-fixture'].map((route, index) => ({ index: index + 1, type: 'click', locator: '#next', url: host + route }));
+  const result = await model.buildRecorderRepositoryModel({ testCase: { app_type_id: 'app', project_id: 'project' }, capturedActions: captured, allowAiNaming: false });
+  assert.equal(result.byActionIndex.get(1).reference, 'Sign in.Next');
+  assert.equal(result.byActionIndex.get(2).reference, 'Settings.Next');
+  assert.equal(result.byActionIndex.get(3).persisted, undefined);
+  assert.equal(result.byActionIndex.get(3).page_url, host);
+  assert.equal(result.byActionIndex.get(3).observed_route_sha256, digest(host + '?preview=private-fixture'));
+  assert.deepEqual(result.boundRows.map(item => item.id), ['login', 'settings']);
+  const names = new Set();
+  assert.notEqual(model.uniqueRepositoryName('x'.repeat(80), names), model.uniqueRepositoryName('x'.repeat(81), names));
+});

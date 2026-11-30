@@ -57,6 +57,7 @@
 .studio-input-help p { line-height: 1.7; }
 .studio-run-progress { padding: 0 22px 14px; display: flex; align-items: center; gap: 12px; color: var(--studio-muted); font-size: 11px; }
 .studio-run-progress progress { width: min(340px, 55%); height: 5px; accent-color: var(--studio-accent); }
+.studio-run-progress span { min-width: 0; overflow-wrap: anywhere; }
 .studio-export-notice { padding: 10px 22px; margin: 0; color: var(--success, var(--ui-green-text)); font-size: 12px; background: color-mix(in srgb, var(--success, var(--ui-green-strong)) 5%, var(--studio-paper)); }
 .studio-status[data-status="running"], .studio-status[data-status="queued"] { color: var(--studio-accent); border-color: color-mix(in srgb, var(--studio-accent) 30%, var(--border)); background: color-mix(in srgb, var(--studio-accent) 6%, var(--studio-paper)); }
 .studio-status[data-status="failed"], .studio-status[data-status="interrupted"] { color: var(--danger, var(--ui-red-text)); }

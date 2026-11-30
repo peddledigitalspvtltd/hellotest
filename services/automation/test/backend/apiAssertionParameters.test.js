@@ -3,11 +3,20 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const { validateGeneratedApiRequest } = require('../../../platform/backend/src/utils/testStepAutomation');
 const { executeApiRequestStep } = require('../../backend/services/apiRequestExecution.service');
-const { validateJsonSchema } = require("../../backend/lib/build/automationApiAssertions");
+const { compare, validateJsonSchema } = require("../../backend/lib/build/automationApiAssertions");
 const { createPortableAutomationArtifact } = require("../../backend/lib/build/automationPortableArtifact");
 
 const validations = () => [{kind:'status',expected:'@t.expected_status'},{kind:'response_time',expected:'@s.[Maximum response ms]'},{kind:'json_schema',expected:'@r.response_schema'}];
 const values = () => ({'t.expected_status':'200','s.maximum response ms':'5000','r.response_schema':'{"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}}'});
+
+test('JSON path comparisons preserve value and array order without depending on object key order', () => {
+  const actual = { item: { id: 1, tags: ['a', 'b'] }, found: true };
+  const expected = { found: true, item: { tags: ['a', 'b'], id: 1 } };
+  assert.equal(compare(actual, expected), true);
+  assert.equal(compare(actual, expected, 'ne'), false);
+  assert.equal(compare([actual], expected, 'contains'), true);
+  assert.equal(compare(actual, { ...expected, item: { id: 1, tags: ['b', 'a'] } }), false);
+});
 
 test('draft API contracts retain exact scoped assertion references and reject invalid concrete formats', () => {
   const input = {method:'GET',url:'https://fixture.test/data',validations:validations()};

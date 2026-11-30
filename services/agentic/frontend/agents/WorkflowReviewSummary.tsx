@@ -8,8 +8,9 @@ const stateLabels: Record<string, string> = {
   failed: "Failed", cancelled: "Stopped", interrupted: "Interrupted", skipped: "Not reached"
 };
 
-export function WorkflowReviewSummary({ run, canStop, stopping, onStop, onOpenReview, onSelectStep }: {
+export function WorkflowReviewSummary({ run, storyProgress, canStop, stopping, onStop, onOpenReview, onSelectStep }: {
   run: AgenticWorkflowRun; canStop: boolean; stopping: boolean; onStop: () => void;
+  storyProgress?: { total: number; processed: number; message: string };
   onOpenReview: (agentId: string, sessionId: string) => void; onSelectStep: (id: string) => void;
 }) {
   const completed = run.node_results.filter(step => step.status === "completed").length;
@@ -26,9 +27,9 @@ export function WorkflowReviewSummary({ run, canStop, stopping, onStop, onOpenRe
       <div><span className="workflow-review-kicker"><IconShieldCheck size={17} /> Evidence review</span><h2>{stateLabels[run.status] || run.status}</h2><p role="status">{summary}</p></div>
       {run.status === "running" && canStop && <button className="ghost-button" type="button" onClick={onStop} disabled={stopping}><IconPlayerStop size={16} />{stopping ? "Stopping…" : "Stop review"}</button>}
     </div>
-    <div className="workflow-review-progress"><span>{completed} of {total} steps completed</span><span><IconClock size={15} /> {limitLabel}</span></div>
-    <progress max={Math.max(total, 1)} value={completed} aria-label="Completed review steps" />
-    <ol className="workflow-review-steps">{run.node_results.map(step => <li key={String(step.node_id)} data-status={String(step.status)}>
+    <div className="workflow-review-progress"><span>{storyProgress?.message ?? `${completed} of ${total} steps completed`}</span><span><IconClock size={15} /> {limitLabel}</span></div>
+    <progress max={Math.max(storyProgress?.total ?? total, 1)} value={storyProgress?.processed ?? completed} aria-label={storyProgress ? "Processed Sprint Stories" : "Completed review steps"} aria-valuetext={storyProgress?.message} />
+    <ol className="workflow-review-steps" aria-label={storyProgress ? "Latest step statuses" : undefined}>{run.node_results.map(step => <li key={String(step.node_id)} data-status={String(step.status)}>
       <button type="button" onClick={() => onSelectStep(String(step.node_id))}>
         <span className="workflow-review-step-icon">{step.status === "completed" ? <IconCheck size={18} /> : step.status === "running" ? <LoadingState label={`Running ${String(step.node_name)}`} /> : <IconClock size={18} />}</span>
         <span><strong>{String(step.node_name)}</strong><small>{stateLabels[String(step.status)] || String(step.status)}{Number(step.attempts) > 1 ? ` · ${step.attempts} attempts` : ""}</small></span>

@@ -1,3 +1,7 @@
+const { createHash } = require('node:crypto');
+const { recordedLocatorIdentity } = require('../../lib/build/automationLocatorIdentity');
+const { canonicalPageUrl } = require('../../lib/build/repositoryScreenIdentity');
+
 // repositoryModel: cohesive builder implementation; dependencies are explicit lazy ports.
 function createRepositoryModel(ports) {
 const exports = ports.exports;
@@ -183,7 +187,7 @@ const normalizeRepositoryNameKey = (value) =>
 
 const uniqueRepositoryName = (base, usedNames, fallbackBase = "Field") => {
   const normalizedBase = toObjectSegment(base, "") || fallbackBase;
-  let candidate = normalizedBase;
+  let candidate = normalizedBase.slice(0, 64).trimEnd();
   let suffix = 2;
 
   if (fallbackBase === "Screen" && !toObjectSegment(base, "")) {
@@ -191,23 +195,27 @@ const uniqueRepositoryName = (base, usedNames, fallbackBase = "Field") => {
   }
 
   while (usedNames.has(normalizeRepositoryNameKey(candidate))) {
-    candidate = `${normalizedBase} ${suffix}`;
-    suffix += 1;
+    const ending = ` ${suffix++}`;
+    candidate = `${normalizedBase.slice(0, 64 - ending.length).trimEnd()}${ending}`;
   }
 
   usedNames.add(normalizeRepositoryNameKey(candidate));
-  return candidate.slice(0, 64);
+  return candidate;
 };
 
 
+function recorderRepositoryAddress(value, recordedDigest) {
+  const canonical = canonicalPageUrl(value);
+  if (!canonical) return { url: null, digest: null, identity: null };
+  const parsed = new URL(canonical, 'http://hellotest.local');
+  const address = canonical.startsWith('/') ? parsed.pathname : parsed.origin + parsed.pathname;
+  const digest = recordedDigest || (parsed.search || parsed.hash ? createHash('sha256').update(canonical).digest('hex') : null);
+  return { url: address, digest, identity: digest ? `${address}#${digest}` : address };
+}
+
 const recorderPageIdentity = (action) => {
-  const pageKey = normalizeUrlKey(action?.url);
-
-  if (pageKey && pageKey !== "unknown-page") {
-    return pageKey;
-  }
-
-  return ports.normalizeText(action?.page_id) || ports.normalizeText(action?.page_title) || "unknown-page";
+  return recorderRepositoryAddress(action?.url).identity
+    || ports.normalizeText(action?.page_id) || ports.normalizeText(action?.page_title) || "unknown-page";
 };
 
 
@@ -288,7 +296,7 @@ const platformSource = (platform, fallback) =>
 
 const loadRepositoryRowsForNaming = async (testCase) => {
   if (testCase.app_type_id) {
-    return (await ports.listAllLearningCacheRows({ appTypeId: testCase.app_type_id }))
+    return (await ports.listAllLearningCacheRows({ appTypeId: testCase.app_type_id, projectId: testCase.project_id }))
       .map(ports.normalizeLearningCacheRow)
       .filter(Boolean);
   }
@@ -450,7 +458,12 @@ const buildAiRecorderRepositoryNameSuggestions = async ({
 };
 
 
-const buildExistingRepositoryNameIndex = (rows = []) => {
+const putUnique = (map, key, value, identity = item => item) => {
+  if (!map.has(key)) map.set(key, value);
+  else if (map.get(key) && identity(map.get(key)) !== identity(value)) map.set(key, null);
+};
+const locatorKey = (locator, platform) => platform === 'web' ? recordedLocatorIdentity(locator) || locator : locator;
+const buildExistingRepositoryNameIndex = (rows = [], platform = 'web') => {
   const screenNames = new Set();
   const fieldNamesByScreen = new Map();
   const screenByPageIdentity = new Map();
@@ -465,24 +478,28 @@ const buildExistingRepositoryNameIndex = (rows = []) => {
     }
 
     screenNames.add(normalizeRepositoryNameKey(screenName));
-    [row.page_key, normalizeUrlKey(row.page_url), row.page_url].map(ports.normalizeText).filter(Boolean).forEach((key) => {
-      screenByPageIdentity.set(key, screenName);
-    });
+    const address = recorderRepositoryAddress(row.page_url, metadata.observed_route_sha256);
+    if (address.identity) {
+      putUnique(screenByPageIdentity, address.identity, screenName);
+      if (!address.digest) putUnique(screenByPageIdentity, normalizeUrlKey(address.url), screenName);
+    } else if (metadata.page_identity && !metadata.observed_route_sha256) putUnique(screenByPageIdentity, metadata.page_identity, screenName);
 
     const fieldNames = fieldNamesByScreen.get(screenName) || new Set();
     const objectName = ports.getRepositoryObjectName(row, screenName);
 
     if (objectName && !ports.isRepositoryScreenRecord(row)) {
       fieldNames.add(normalizeRepositoryNameKey(objectName));
-      if (row.locator) {
-        fieldByLocator.set(`${screenName}|${row.locator}`, {
+      const memberPlatform = String(metadata.platform || (row.source?.startsWith('android_') ? 'android' : 'web')).toLowerCase();
+      if (row.locator && memberPlatform === platform) {
+        putUnique(fieldByLocator, `${screenName}|${locatorKey(row.locator, platform)}`, {
           persisted: true,
+          entry_id: row.id,
           screen_name: screenName,
           field_name: objectName,
           reference: `${screenName}.${objectName}`,
           locator: row.locator,
           locator_kind: row.locator_kind || ports.inferLocatorStrategy(row.locator, "css")
-        });
+        }, item => item.entry_id);
       }
     }
 
@@ -512,7 +529,7 @@ const buildRecorderRepositoryModel = async ({
   let existingRows = [], repositoryWarning = null;
   try { existingRows = await loadRepositoryRowsForNaming(testCase); }
   catch { repositoryWarning = 'The object repository was unavailable. Recorded instructions use their observed locators; repository learning can be retried later.'; }
-  const index = buildExistingRepositoryNameIndex(existingRows);
+  const index = buildExistingRepositoryNameIndex(existingRows, platform);
   const aiSuggestions = allowAiNaming ? await buildAiRecorderRepositoryNameSuggestions({
     testCase,
     actions,
@@ -529,9 +546,9 @@ const buildRecorderRepositoryModel = async ({
 
   const resolveScreen = (action) => {
     const pageKey = recorderPageIdentity(action);
+    const address = recorderRepositoryAddress(action.url);
     const existingScreen = index.screenByPageIdentity.get(pageKey)
-      || index.screenByPageIdentity.get(normalizeUrlKey(action.url))
-      || index.screenByPageIdentity.get(action.url);
+      || (!index.screenByPageIdentity.has(pageKey) && address.url && !address.digest ? index.screenByPageIdentity.get(normalizeUrlKey(address.url)) : null);
 
     if (existingScreen) {
       screenByPageKey.set(pageKey, existingScreen);
@@ -555,21 +572,24 @@ const buildRecorderRepositoryModel = async ({
 
   actions.forEach((action) => {
     const locator = ports.normalizeText(action.locator);
+    const address = recorderRepositoryAddress(action.url);
     const screenName = resolveScreen(action);
     const pageKey = recorderPageIdentity(action);
     const fieldKey = repositoryActionKey(action);
-    const existingField = index.fieldByLocator.get(`${screenName}|${locator}`);
+    const memberKey = `${screenName}|${locatorKey(locator, platform)}`;
+    const existingField = index.fieldByLocator.get(memberKey);
 
     if (!screens.has(screenName)) {
       screens.set(screenName, {
         screen_name: screenName,
         page_key: screenName,
         page_identity: pageKey,
-        page_url: ports.normalizeText(action.url),
+        page_url: address.url,
+        observed_route_sha256: address.digest,
         page_title: ports.normalizeText(action.page_title),
         platform,
-        url_pattern_type: ports.normalizeText(action.url) ? "endsWith" : "contains",
-        url_pattern_value: ports.normalizeText(action.url) ? normalizeUrlKey(action.url) : pageKey
+        url_pattern_type: address.url ? "endsWith" : "contains",
+        url_pattern_value: address.url ? normalizeUrlKey(address.url) : pageKey
       });
     }
 
@@ -581,20 +601,21 @@ const buildRecorderRepositoryModel = async ({
         action,
         keyword: inferRecorderKeywordForPlatform(action, platform),
         parameter_hint: ['field','file'].includes(inferObjectRole(action)) ? ports.recorderParameterHint(action) : null,
-        page_url: ports.normalizeText(action.url),
+        page_url: address.url,
+        observed_route_sha256: address.digest,
         page_key: screenName,
         page_identity: pageKey,
         page_title: ports.normalizeText(action.page_title),
         platform,
         source_action_indexes: [Number(action.index)].filter(Number.isFinite)
       };
-      fields.set(`${screenName}|${locator}`, field);
+      fields.set(memberKey, field);
       byActionIndex.set(Number(action.index), field);
       return;
     }
 
-    if (fields.has(`${screenName}|${locator}`)) {
-      const field = fields.get(`${screenName}|${locator}`);
+    if (fields.has(memberKey)) {
+      const field = fields.get(memberKey);
       const actionIndex = Number(action.index);
       if (Number.isFinite(actionIndex) && !field.source_action_indexes.includes(actionIndex)) {
         field.source_action_indexes.push(actionIndex);
@@ -622,7 +643,8 @@ const buildRecorderRepositoryModel = async ({
       object_label: inferObjectLabel(action),
       keyword: inferRecorderKeywordForPlatform(action, platform),
       parameter_hint: role === "field" || role === "file" ? ports.recorderParameterHint(action) : null,
-      page_url: ports.normalizeText(action.url),
+      page_url: address.url,
+      observed_route_sha256: address.digest,
       page_key: screenName,
       page_identity: pageKey,
       page_title: ports.normalizeText(action.page_title),
@@ -631,7 +653,7 @@ const buildRecorderRepositoryModel = async ({
       action
     };
 
-    fields.set(`${screenName}|${locator}`, field);
+    fields.set(memberKey, field);
     byActionIndex.set(Number(action.index), field);
   });
 
@@ -646,10 +668,12 @@ const buildRecorderRepositoryModel = async ({
     }).catch(() => null);
   }
 
+  const boundIds = new Set([...byActionIndex.values()].filter(field => field.persisted).map(field => field.entry_id));
   return {
     screens,
     fields,
     byActionIndex,
+    boundRows: existingRows.filter(row => boundIds.has(row.id)),
     ai_used: aiSuggestions.ai_used,
     ai_fallback_reason: aiSuggestions.fallback_reason,
     repository_warning: repositoryWarning

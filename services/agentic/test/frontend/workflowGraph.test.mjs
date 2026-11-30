@@ -39,12 +39,17 @@ test('Sprint template snapshots the correct editable intent for each native task
   assert.equal(draft.settings.library_publication_mode, 'automatic');
   assert.equal(tasks.find(node => node.data.artifactTask === 'automation-engineer').data.readinessPolicy, 'verify-inputs');
   assert.equal(draft.settings.requires_human_review, false);
+  const storyReader = draft.nodes.find(node => node.id === 'sprint-stories').data;
+  assert.equal(storyReader.apiResource, 'workspaceSprintStories');
+  assert.equal(storyReader.apiMethod, 'GET');
+  assert.ok(!storyReader.connectionId && !storyReader.apiUrl, 'The workspace reader needs no connection');
   const storyLoop = draft.nodes.find(node => node.id === 'each-story'), caseLoop = draft.nodes.find(node => node.id === 'each-test-case');
   assert.equal(storyLoop.data.loopAction, 'workflow'); assert.equal(caseLoop.data.loopAction, 'workflow');
+  assert.equal(storyLoop.data.loopSourceKey, 'input.items');
   assert.equal(Number(storyLoop.data.loopBatchSize), 1); assert.equal(Number(caseLoop.data.loopBatchSize), 1);
   assert.equal(Number(storyLoop.data.loopMaxIterations), 100); assert.equal(Number(caseLoop.data.loopMaxIterations), 10);
   assert.equal(caseLoop.data.loopSourceKey, 'input.0.cases');
-  assert.equal(draft.settings.template_version, 5);
+  assert.equal(draft.settings.template_version, 6);
   assert.ok(draft.edges.some(edge => edge.source === storyLoop.id && edge.sourceHandle === 'loop' && edge.target === 'story-assurance'));
   assert.ok(draft.edges.some(edge => edge.source === caseLoop.id && edge.sourceHandle === 'loop' && edge.target === 'test-case-assurance'));
   assert.ok(draft.edges.some(edge => edge.source === 'test-case-assurance' && edge.target === 'test-data-generator'));
@@ -284,7 +289,7 @@ test('SpecToScript joins parallel evidence and uses bounded Story and case bodie
 
 test('registry exposes each current kind once, retains legacy aliases and enforces authoring caps',()=>{
  const kinds=JSON.parse(readFileSync(new URL('../../shared/workflowNodeKinds.json',import.meta.url),'utf8')).kinds;
- const legacy=['apiAgent','llmAgent'];
+ const legacy=['apiAgent','llmAgent','webAgent'];
  assert.deepEqual(graph.nodePaletteGroups.flatMap(group=>group.kinds).sort(),Object.keys(kinds).filter(kind=>!legacy.includes(kind)).sort());
  for(const kind of legacy){assert.equal(graph.executableNodeKinds.has(kind),true);assert.equal(graph.nodeKindLabels[kind],kinds[kind].label);}
  const four=Array.from({length:4},(_,index)=>({id:`agent-${index}`,data:{kind:'agent'}}));

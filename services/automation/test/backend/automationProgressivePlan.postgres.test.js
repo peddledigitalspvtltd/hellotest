@@ -51,7 +51,7 @@ test('validated Plan sections and generated defaults persist progressively witho
           { action: 'Enter @t.email', expected_result: 'Email entered', step_type: 'web' },
           { action: 'Read verification email', expected_result: 'Code is available', step_type: 'web' }
         ] });
-      const targetCase = await cases.getTestCase(automation.id);
+      const targetCase = await db.prepare('SELECT * FROM test_cases WHERE id=?').get(automation.id);
       const steps = await readSteps(automation.id);
       const manualContext = await context.loadAutomationManualContext({ caseId: automation.id, projectId: project, userId: author });
       const parameters = await context.loadAutomationParameterContext({ testCase: targetCase, projectId: project, userId: author });
@@ -60,7 +60,7 @@ test('validated Plan sections and generated defaults persist progressively witho
       const guards = { project_id: project, app_type_id: app, case_start_url: targetCase.automation_start_url,
         manual_context: manualContext, manual_link_ids: [manual.id], parameter_context_key: parameters.source_key, data_snapshot: snapshot };
       const updates = steps.map((step, index) => ({ step, step_type: 'web', api_request: null,
-        automation_code: index ? 'await expect(page.getByText("Verification code")).toBeVisible();' : 'await page.getByLabel("Email").fill(params["t.email"]);' }));
+        automation_code: index ? 'await expect(page.getByText("Verification code")).toBeVisible();' : 'await page.getByLabel("Email").fill(params["t.email"]); await expect(page.getByLabel("Email")).toHaveValue(params["t.email"]);' }));
       return { manual, automation, state, guards, updates, steps, manualContext };
     }
 

@@ -350,7 +350,7 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
         processing_mode: 'parallel', max_parallel_nodes: 3, source_evidence_nodes: { objects: 'repository-objects', api: 'repository-api', curator: 'repository-curator' } },
       nodes: [
         ...connectedWorkflow.nodes.map(step => step.id === 'sprint-stories'
-          ? { ...step, data: { ...step.data, apiResource: 'workspaceSprintStories', connectionId: '' } }
+          ? { ...step, data: { ...step.data, kind: 'apiTool', apiResource: 'workspaceSprintStories', connectionId: '', apiUrl: '' } }
           : step.id === 'each-story' ? { ...step, data: { ...step.data, loopSourceKey: 'input.0.items' } } : step),
         node('repository-objects', 'repositoryAgent', { repositoryAgentType: 'object_repository', repositoryOptional: true }),
         node('repository-api', 'repositoryAgent', { repositoryAgentType: 'api_tests', repositoryOptional: true }),
@@ -369,8 +369,8 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
     };
     const workers = require('../../../../agentic/backend/agents/repositoryAgents.service');
     const assistant = require('../../../../agentic/backend/services/agenticAssistant.service');
-    const sprints = require('../../../../manual/backend/services/requirementIteration.service');
-    const original = { createRun: workers.createRun, getRun: workers.getRun, respond: assistant.respond, sprint: sprints.getIterationSummary };
+    const stories = require('../../../../manual/backend/services/requirement.service');
+    const original = { createRun: workers.createRun, getRun: workers.getRun, respond: assistant.respond, page: stories.getRequirementsPage };
     const scans = [];
     const entered = new Set();
     let releaseSources;
@@ -382,9 +382,9 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
       await Promise.race([allSourcesStarted, new Promise((_, reject) => timeout.addEventListener('abort',
         () => reject(new Error('The Sprint read and both source branches must start together.')), { once: true }))]);
     };
-    sprints.getIterationSummary = async id => {
+    stories.getRequirementsPage = async options => {
       await startSource('sprint');
-      return original.sprint(id);
+      return original.page(options);
     };
     workers.createRun = async ({agent_type}, _user, {requestKey}) => {
       scans.push({ type: agent_type, requestKey });
@@ -428,7 +428,7 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
       workers.createRun = original.createRun;
       workers.getRun = original.getRun;
       assistant.respond = original.respond;
-      sprints.getIterationSummary = original.sprint;
+      stories.getRequirementsPage = original.page;
     }
     // Exercise the reported failure through the real node, gateway, provider,
     // connected loop and persisted output, rather than mocking native assurance.

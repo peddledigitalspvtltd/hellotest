@@ -31,6 +31,7 @@ test('automation studio preserves section drafts, precondition order, AI scope a
     api.testCases.startRecorderSession=async(id,input)=>{window.calls.push({kind:'record-start',id,input});return {id:'record-session',status:'running',recorder_mode:input.recorder_mode,actions:[{index:1,type:'fill',text:'Customer name',value:'Alice',url:'https://checkout.test/'+('long-path/').repeat(12),locator:'[data-testid="'+('customer-account-').repeat(10)+'"]'},{index:2,type:'fill',text:'Password',value:'fixture-only-password',locator:'input[type="password"]'},{index:3,type:'fill',text:'Region',locator:'#region',value:'West'}],network:[{index:1,method:'POST',status:200,url:'https://checkout.test/api/'+('checkout/').repeat(12)+'?access_token=recorder-query-private',content_type:'application/json; charset=utf-8'}]};};
     api.testCases.finishRecorderSession=async(id,sessionId,input)=>{window.calls.push({kind:'record-finish',id,sessionId,input});if(window.failRecording)throw new Error('Recording save temporarily unavailable');return {test_case_id:id,generated_step_count:0,learned_locator_count:0,idempotent_replay:true};};
     api.executions.createLocalRun=async input=>{window.calls.push({kind:'local',input});if(window.failRun)throw new Error('Local Test Engine unavailable');return {id:'local-run',started:true,automated_case_count:1,local_run_count:1,execution_mode:'local'};};
+    api.executions.planRevisions=async input=>({case_revisions:await Promise.all(input.test_case_ids.map(async test_case_id=>({test_case_id,revision:(await api.testCases.get(test_case_id)).revision,content_hash:'a'.repeat(64)})))});
     api.executions.create=async input=>{window.calls.push({kind:'remote',input});return {id:'remote-run',started:true,automated_case_count:1,queued_for_engine_count:1,execution_mode:'remote'};};
     api.executions.start=async()=>{throw new Error('Duplicate start must never be called');};api.executions.get=async id=>({id,project_id:'p',app_type_id:'a',status:'running'});
     const client=new QueryClient`);
@@ -189,7 +190,16 @@ test('automation studio preserves section drafts, precondition order, AI scope a
     assert.deepEqual(recorded.input.parameter_bindings,[{source_action_index:1,parameter_reference:'@t.user'},{source_action_index:2,parameter_reference:'@t.password'},{source_action_index:3,parameter_reference:'@s.recorded_region'}]);
     assert.ok(await page.evaluate(()=>window.updates.some(input=>input.parameter_values?.['t.password']==='fixture-only-password')),'new recording parameters persist before finish');
     assert.ok(await page.evaluate(()=>window.calls.some(call=>call.kind==='suite-update'&&call.input.parameter_values?.['s.recorded_region']==='West')),'new suite recording defaults persist');
-    await expect(page.getByText('This recording was already saved. The saved plan is available in Instructions.',{exact:true})).toBeVisible();
+    await expect(page.getByRole('tab',{name:/^Plan/})).toHaveAttribute('aria-selected','true');
+    await expect(page.getByRole('button',{name:'Save recording to plan',exact:true})).toHaveCount(0);
+    phase='saved data settings';
+    await page.getByRole('tab',{name:'Test Data',exact:true}).click();
+    await page.getByText('Data set link and overrides',{exact:true}).click();
+    await page.getByRole('checkbox',{name:'Override Shared Sections Test Data',exact:true}).uncheck();
+    await page.getByRole('button',{name:'Run remote',exact:true}).click();
+    await expect(page.getByRole('dialog',{name:'Ready to execute?',exact:true})).toHaveCount(0);
+    await page.getByRole('button',{name:'Save data settings',exact:true}).click();
+    await page.waitForFunction(()=>window.updates.some(patch=>patch.test_data_options?.override_shared_sections===false));
     // Use a fresh saved plan to exercise both dispatch paths independently.
     for(const mode of ['local','remote']) {
       phase=`${mode} run`;
@@ -214,6 +224,9 @@ test('automation studio preserves section drafts, precondition order, AI scope a
       assert.equal(calls.length,mode==='local'?2:1);assert.deepEqual(calls.at(-1).input.test_case_ids,['case1']);
       assert.equal('engine_base_url' in calls.at(-1).input,false);
       assert.equal(calls.at(-1).input.test_environment_id,'qa');assert.equal(calls.at(-1).input.test_configuration_id,'chrome');
+      assert.equal(calls.at(-1).input.suite_context_id,'suite1');
+      assert.equal(calls.at(-1).input.test_data_set_id,undefined,'a saved Case data set must keep its original scope');
+      assert.deepEqual(calls.at(-1).input.expected_case_revisions.map(({test_case_id,content_hash})=>({test_case_id,content_hash})),[{test_case_id:'case1',content_hash:'a'.repeat(64)}]);
       if(mode==='remote')assert.equal(calls[0].input.execution_mode,'remote');
       await page.setViewportSize({width:1440,height:1000});
     }

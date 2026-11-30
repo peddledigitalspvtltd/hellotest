@@ -95,6 +95,8 @@ const readJpegSize = (data) => {
 
 /** Render only the recorded model; formatting ports are shared with report email. */
 const renderExecutionReportPdf = (report, { formatDate, formatDuration, reportCaseTitle, getStatusMeta, buildAiAnalysisLines }) => {
+  const caseReport = report.scope === 'case';
+  const reportTitle = caseReport ? 'HelloTest Test Case Report' : 'HelloTest Run Report';
   const font = require("./reportPdfFont").createReportPdfFont();
   const redact = require("./executionReportHtml").redact;
   const clean = value => String(redact(String(value ?? ""))).replace(/\r\n?/g, "\n");
@@ -146,7 +148,7 @@ const renderExecutionReportPdf = (report, { formatDate, formatDuration, reportCa
     const lines = lineSpecs(identity, usableWidth - 20, 7, { leading: 10, color: "#5b6472" });
     const height = 31 + lines.length * 10;
     rect(margin, margin, usableWidth, height, "#edf3f8", "#edf3f8");
-    text("HelloTest Run Report - continued", margin + 10, margin + 16, 9, { bold: true, color: "#122033" });
+    text(`${reportTitle} - continued`, margin + 10, margin + 16, 9, { bold: true, color: "#122033" });
     lines.forEach((line, index) => text(line.value, margin + 10, margin + 29 + index * 10, line.size, line));
     cursorY = margin + height + 12;
   };
@@ -202,19 +204,20 @@ const renderExecutionReportPdf = (report, { formatDate, formatDuration, reportCa
 
   addPage();
   const runIntent = clean(report.execution.run_mode || "not recorded");
-  const transport = clean(report.execution.execution_mode || "not recorded");
+  const transport = require('./executionReportModel').executionReportTransport(report.execution);
   const titleCase = value => value.charAt(0).toUpperCase() + value.slice(1);
   flowBox([
-    ...lineSpecs("HelloTest Run Report", usableWidth - 36, 11, { bold: true, color: "#9fb5cf", leading: 19 }),
+    ...lineSpecs(reportTitle, usableWidth - 36, 11, { bold: true, color: "#9fb5cf", leading: 19 }),
     ...lineSpecs(report.execution.name || "Execution run report", usableWidth - 36, 20, { bold: true, color: "#ffffff", leading: 29 }),
     ...lineSpecs(`Generated ${formatDate(report.generated_at)}`, usableWidth - 36, 8, { color: "#d7e2ef", leading: 13 }),
-    ...lineSpecs(`Started ${formatDate(report.execution.started_at)} | Ended ${formatDate(report.execution.ended_at)}`, usableWidth - 36, 8, { color: "#d7e2ef", leading: 13 }),
-    ...lineSpecs(`Run intent: ${titleCase(runIntent)} | Execution transport: ${titleCase(transport)}`, usableWidth - 36, 8, { color: "#d7e2ef", leading: 13 })
+    ...lineSpecs(`Run started ${formatDate(report.execution.started_at)} | Run ended ${formatDate(report.execution.ended_at)}`, usableWidth - 36, 8, { color: "#d7e2ef", leading: 13 }),
+    ...lineSpecs(`Run intent: ${titleCase(runIntent)}${transport ? ` | Execution transport: ${titleCase(transport)}` : ''}`, usableWidth - 36, 8, { color: "#d7e2ef", leading: 13 }),
+    ...(caseReport ? lineSpecs(`Parent run: ${report.parent_run.display_id || report.parent_run.id} · ${report.parent_run.name || 'Recorded run'}`, usableWidth - 36, 8, { color: '#d7e2ef', leading: 13 }) : [])
   ], { textX: margin + 18, padding: 18, fill: "#122033", stroke: "#122033", gap: 18 });
 
   const cardGap = 8, cardWidth = (usableWidth - cardGap * 4) / 5;
   ensure(70);
-  [["Pass rate", `${report.summary.pass_rate}%`, "#28a66d"], ["Total cases", report.summary.total, "#5271d8"],
+  [["Pass / all instances", report.summary.total ? `${report.summary.pass_rate}%` : "—", "#28a66d"], ["Total instances", report.summary.total, "#5271d8"],
     ["Passed", report.summary.passed, "#28a66d"], ["Failed", report.summary.failed, "#d94b6a"],
     ["Duration", formatDuration(report.summary.duration_ms), "#5b6472"]].forEach(([label, value, color], index) => {
     const x = margin + index * (cardWidth + cardGap);
@@ -226,6 +229,10 @@ const renderExecutionReportPdf = (report, { formatDate, formatDuration, reportCa
     text(label, x + 10, cursorY + 41, 8, { color: "#647084" });
   });
   cursorY += 73;
+  const { passed, conclusive_total: conclusiveTotal, conclusive_pass_rate: conclusivePassRate } = report.summary;
+  paragraph(conclusiveTotal
+    ? `Conclusive pass rate ${conclusivePassRate}% (${passed} of ${conclusiveTotal} passed or failed instances)`
+    : 'Conclusive pass rate unavailable (no passed or failed instances)', 8, { color: '#475569' });
   if (report.ai_analysis) {
     sectionTitle("AI execution analysis");
     buildAiAnalysisLines(report.ai_analysis).filter(Boolean).slice(1).forEach((line, index) => paragraph(line, index === 0 ? 10 : 8, {
@@ -236,7 +243,7 @@ const renderExecutionReportPdf = (report, { formatDate, formatDuration, reportCa
   sectionTitle(`Linked defects (${report.summary.defect_count === null ? "unavailable" : report.summary.defect_count || 0})`);
   for (const defect of report.execution.linked_defects || []) paragraph(`${defect.display_id || defect.id}: ${defect.title} [${defect.status}]`);
   cursorY += 8;
-  sectionTitle("Run and suite outcomes");
+  sectionTitle(caseReport ? 'Case outcomes by suite' : 'Run and suite outcomes');
   const columns = [["Scope", 42], ["Name", 196], ["Cases", 42], ["Passed", 46], ["Failed", 44], ["Blocked", 50], ["Running", 50], ["Duration", 70]];
   const tableHeader = () => {
     ensure(50); rect(margin, cursorY, usableWidth, 24, "#f6f9fc", "#dfe7f1");
@@ -246,7 +253,7 @@ const renderExecutionReportPdf = (report, { formatDate, formatDuration, reportCa
   };
   tableHeader();
   const tableRows = [
-    ["Run", report.execution.name || report.execution.id, report.summary.total, report.summary.passed, report.summary.failed, report.summary.blocked, report.summary.running, formatDuration(report.summary.duration_ms)],
+    [caseReport ? 'Case' : 'Run', report.execution.name || report.execution.id, report.summary.total, report.summary.passed, report.summary.failed, report.summary.blocked, report.summary.running, formatDuration(report.summary.duration_ms)],
     ...report.suites.map(suite => ["Suite", suite.name, suite.total, suite.passed, suite.failed, suite.blocked, suite.running, formatDuration(suite.duration_ms)])
   ];
   tableRows.forEach((row, rowIndex) => {
@@ -280,8 +287,18 @@ const renderExecutionReportPdf = (report, { formatDate, formatDuration, reportCa
       const title = lineSpecs(reportCaseTitle(testCase), usableWidth - 130, 11, { bold: true, color: "#111827", leading: 15 });
       const duration = lineSpecs(formatDuration(testCase.duration_ms), usableWidth - 130, 8, { color: "#647084", leading: 12 });
       if ((title.length * 15 + 32) < bottomLimit - 110) ensure(title.length * 15 + 72);
-      flowBox([...title, ...duration], { textX: margin + 12, padding: 12, minimum: 44,
+      const latestAttempt = testCase.attempts[0];
+      const timing = latestAttempt ? lineSpecs(`Latest attempt started ${formatDate(latestAttempt.started_at)} | Ended ${formatDate(latestAttempt.ended_at)}`,
+        usableWidth - 130, 8, { color: '#647084', leading: 12 }) : [];
+      flowBox([...title, ...duration, ...timing], { textX: margin + 12, padding: 12, minimum: 44,
         onChunk: ({ top }) => statusPill(testCase.status, pageWidth - margin - 76, top + 19) });
+      if (testCase.data_set_row && typeof testCase.data_set_row === 'object') {
+        const rowLabel = [testCase.test_data_set_name || 'Frozen test data', testCase.data_set_iteration_index !== null ? `Row ${testCase.data_set_iteration_index + 1}` : testCase.data_set_iteration_key, testCase.test_data_set_id].filter(Boolean).join(' · ');
+        paragraph(rowLabel, 8, { bold: true });
+        const values = Object.entries(redact(testCase.data_set_row));
+        for (const [key, value] of values.slice(0, 20)) paragraph(`${key} = ${typeof value === 'string' ? value : JSON.stringify(value)}`, 8);
+        if (values.length > 20) paragraph('Additional frozen values are available in the detailed HTML report.', 8);
+      }
       if (testCase.error) flowBox(lineSpecs(`Error: ${testCase.error}`, usableWidth - 36, 8, { color: "#a32647", leading: 12 }), {
         x: margin + 8, width: usableWidth - 16, textX: margin + 18, padding: 10, fill: "#fff5f7", stroke: "#ffd4de"
       });

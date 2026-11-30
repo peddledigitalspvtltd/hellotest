@@ -1,16 +1,9 @@
-import { useQuery } from '@tanstack/react-query';
-import { agenticApi } from '../../api.client';
 import { QUALITY_AGENT_EXPERIENCES, QUALITY_AGENT_KINDS } from '../../lib/qualityAgentExperience';
 import type { WorkflowOperationEditorProps } from './operationEditorTypes';
+import { useWorkflowTestEnvironments } from './shared/useWorkflowTestEnvironments';
 
 export function QualityAgentFields({ data, projectId, appTypeId, onChange }: WorkflowOperationEditorProps) {
-  const environments = useQuery({
-    queryKey: ['workflow-test-environments', projectId, appTypeId],
-    queryFn: ({ signal }) => agenticApi.workflowTestEnvironments.list({ project_id: projectId, ...(appTypeId ? { app_type_id: appTypeId } : {}) }, { signal }),
-    enabled: Boolean(projectId && appTypeId),
-    staleTime: 30_000,
-    retry: false
-  });
+  const environments = useWorkflowTestEnvironments(projectId, appTypeId);
   return <>
     <label><span>Browser Quality Agent</span><select value={String(data.qualityAgentKind || 'web')} onChange={event => onChange({ qualityAgentKind: event.target.value })}>
       {QUALITY_AGENT_KINDS.map(kind => <option key={kind} value={kind}>{QUALITY_AGENT_EXPERIENCES[kind].name}</option>)}

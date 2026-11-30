@@ -31,7 +31,7 @@ const elementBlock = (selector, lines) => ["{", `  const element = await driver.
 
 function resolveTarget(action, repositoryReferences) {
   const member = repositoryReferences?.get(Number(action.index));
-  if (text(member?.reference) && !text(member.locator).startsWith("point:")) return member.reference;
+  if (member?.persisted && text(member.reference) && !text(member.locator).startsWith("point:")) return member.reference;
   if (text(action.locator)) return action.locator;
   if (action.x != null && action.y != null) return `point:${action.x},${action.y}`;
   throw invalid("A recorded tap is missing its locator or coordinates. Record the action again.");

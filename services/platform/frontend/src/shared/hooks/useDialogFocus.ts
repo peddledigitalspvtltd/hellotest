@@ -93,6 +93,9 @@ export function useDialogFocus<T extends HTMLElement>({
         return;
       }
 
+      const activeDisclosure = document.activeElement?.closest("details[data-dialog-escape-disclosure][open]");
+      if (event.key === "Escape" && activeDisclosure && dialog.contains(activeDisclosure)) return;
+
       if (event.key === "Escape" && onCloseRef.current && !closeDisabledRef.current) {
         event.preventDefault();
         event.stopPropagation();

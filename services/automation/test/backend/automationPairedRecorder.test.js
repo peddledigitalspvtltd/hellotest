@@ -36,6 +36,8 @@ test('a stale paired recording can be discarded after the authenticated browser 
   assert.throws(() => validatePairedRecording({ ...input, discard: true, userId: 'another-user' }), { code: 'AUTOMATION_RECORDER_SCOPE_MISMATCH' });
   input.capture.status = 'running';
   assert.throws(() => validatePairedRecording({ ...input, discard: true }), { code: 'AUTOMATION_RECORDER_SCOPE_MISMATCH' });
+  input.capture.status = 'failed';
+  assert.equal(validatePairedRecording({ ...input, discard: true }).status, 'failed');
 });
 test('actual paired recorder preparation authorizes and freezes context without resolving or contacting a server-local runner', async () => {
   const fs=require('node:fs');const source=fs.readFileSync(require.resolve('../../backend/services/builder/recorderImport'),'utf8');
@@ -46,4 +48,26 @@ test('actual paired recorder preparation authorizes and freezes context without 
   new Function("ports",...Object.keys(deps),body)(deps,...Object.values(deps));
   const result=await deps.exports.startRecorderSession({test_case_id:'case',start_url:'https://private.test/login',recorder_mode:'local',recorder_target:'web',local_transport:'paired-agent',created_by:'user'});
   assert.equal(result.transaction_id,'transaction');assert.equal(result.paired_recording_id,'prepare');assert.equal(result.paired_session_payload.start_url,'https://private.test/login');assert.equal(transactionInput.metadata.recorder_case_revision,4);assert.equal(transactionInput.metadata.local_transport,'paired-agent');
+  assert.equal(transactionInput.metadata.current_phase, 'recorder.paired.prepared');
+});
+
+test('a paired start rejection releases only the matching owned reservation and can be acknowledged twice', async () => {
+  const ports = { exports: {}, appendEvent: async () => { events++; } };
+  let activity = { status: 'running', phase: 'recorder.paired.prepared' }, events = 0;
+  ports.obsDb = { transaction: callback => callback, prepare: sql => ({
+    get: async (...keys) => {
+      assert.match(sql, /FOR UPDATE/);
+      return keys.join('/') === 'receipt/project/app/user/case/recording' ? activity : null;
+    },
+    run: async () => {
+      assert.match(sql, /status = 'cancelled'/);
+      activity = { status: 'cancelled', phase: 'recorder.paired.start_rejected' };
+    }
+  }) };
+  require('../../backend/services/builder/recorderImport').createRecorderImport(ports);
+  const input = { testCase: { id: 'case', app_type_id: 'app', project_id: 'project' }, transactionId: 'receipt', recordingId: 'recording', userId: 'user' };
+  await assert.rejects(ports.exports.releaseRejectedPairedRecorderStart({ ...input, userId: 'other' }), { statusCode: 404 });
+  assert.deepEqual(await ports.exports.releaseRejectedPairedRecorderStart(input), { released: true });
+  assert.deepEqual(await ports.exports.releaseRejectedPairedRecorderStart(input), { released: true });
+  assert.equal(events, 1);
 });

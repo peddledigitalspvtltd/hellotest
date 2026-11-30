@@ -10,7 +10,7 @@ const frontend=new URL('../../../platform/frontend/',import.meta.url);
 const fixture=`
 import React from 'react';
 import {createRoot} from 'react-dom/client';
-import {MemoryRouter} from 'react-router-dom';
+import {MemoryRouter,useNavigate} from 'react-router-dom';
 import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
 import {AuthProvider} from '/src/auth/AuthContext';
 import {LocalizationProvider} from '/src/context/LocalizationContext';
@@ -30,15 +30,17 @@ api.metadata.workspaceScopes=async()=>({projects:[{id:'project',name:'Project'}]
 api.projects.list=async()=>[{id:'project',name:'Project'}];
 api.appTypes.list=async()=>[{id:'app',project_id:'project',name:'Web',type:'web'}];
 const suite={id:'suite',display_id:'SUITE-41',app_type_id:'app',name:'OrangeHRM Login · 2026.11.1',test_case_ids:['auto','manual'],test_case_count:2,total_step_count:10,revision:1};
+const secondSuite={...suite,id:'other-suite',display_id:'SUITE-42',name:'Second suite',test_case_ids:[],test_case_count:0,total_step_count:0};
 const cases=[{id:'auto',display_id:'AT-65',title:'Unbuilt login automation',automated:'yes',automation_status:'ready'},
  {id:'manual',display_id:'TC-65',title:'Manual login expectations',automated:'no'}].map(item=>({...item,app_type_id:'app',status:'active',suite_ids:['suite'],step_count:5,requirement_id:'story',requirement_ids:['story']}));
-api.testSuites.list=async()=>[suite];
+api.testSuites.list=async()=>[suite,secondSuite];
 api.testCases.listPage=async()=>({items:cases,next_cursor:null,is_last:true});
 api.requirements.list=async()=>[{id:'story',title:'Login story'}];
 api.suiteTestCases.list=async()=>cases.map((item,index)=>({id:'mapping'+index,suite_id:'suite',test_case_id:item.id,sort_order:index+1}));
 api.testSteps.list=async()=>cases.flatMap(item=>Array.from({length:5},(_,index)=>({id:item.id+'-'+index,test_case_id:item.id,step_order:index+1,step_type:'web',action:'Manual login instruction',expected_result:'Expected behavior',automation_code:null})));
 const client=new QueryClient({defaultOptions:{queries:{retry:false}}});
-createRoot(document.getElementById('root')).render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/design?suite=suite']}><AuthProvider><LocalizationProvider userId='reader'><DesignPage/></LocalizationProvider></AuthProvider></MemoryRouter></QueryClientProvider>);
+function Controls(){window.navigateSuite=useNavigate();return null}
+createRoot(document.getElementById('root')).render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/design?suite=suite']}><AuthProvider><LocalizationProvider userId='reader'><Controls/><DesignPage/></LocalizationProvider></AuthProvider></MemoryRouter></QueryClientProvider>);
 `;
 
 test('focused suite exposes its identity and an unbuilt automation case does not claim executable readiness',{timeout:90_000},async()=>{
@@ -57,7 +59,7 @@ test('focused suite exposes its identity and an unbuilt automation case does not
     await page.getByRole('button',{name:'Expand Unassigned module',exact:true}).click();
     const card=page.locator('.suite-case-workspace-card').filter({hasText:'Unbuilt login automation'});
     await expect(card).toBeVisible();
-    await expect(card.getByText('Case Type',{exact:true})).toBeVisible();
+    await expect(card.getByTitle(/Case classification only/)).toBeVisible();
     await expect(card.getByText('Automation',{exact:true})).toBeVisible();
     await expect(card.getByText('No runs',{exact:true})).toBeVisible();
     await expect(card).toContainText('No run evidence yet. Build or review the saved instructions, then execute this case.');
@@ -69,6 +71,11 @@ test('focused suite exposes its identity and an unbuilt automation case does not
       await expect(page.getByRole('heading',{level:1,name:'OrangeHRM Login · 2026.11.1',exact:true})).toBeVisible();
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'No document overflow at '+width);
     }
+    const caseSearch=page.getByLabel('Search suite cases',{exact:true});
+    await caseSearch.fill('unbuilt');
+    await page.evaluate(()=>window.navigateSuite('/design?suite=other-suite'));
+    await expect(page.getByRole('heading',{level:1,name:'Second suite',exact:true})).toBeVisible();
+    await expect(caseSearch).toHaveValue('');
     await page.getByRole('button',{name:'Back to suite tiles',exact:true}).click();
     await expect(page.getByRole('heading',{level:1,name:'Test Suites',exact:true})).toBeVisible();
     assert.deepEqual(errors,[]);

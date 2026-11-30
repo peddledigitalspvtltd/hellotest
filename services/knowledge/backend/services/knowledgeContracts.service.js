@@ -2,6 +2,8 @@ const { aiInstructionBlock } = require('@hellotest/platform/backend/src/utils/ai
 const { createHash, randomUUID: uuid } = require("crypto");
 const { VERSION, PRESENTATIONS, STAGES, JSON_SCHEMAS, MODEL_ANSWER_SCHEMA, validateContract, validateNode, contractError } = require("./knowledgeContractSchemas.service");
 const { validateGroundedClaims, validatePresentation, normalizeClaimText } = require("./knowledgeGrounding.service");
+const { computedPresentation, isComputedSource, readComputedFact } = require("./knowledgeChartGrounding");
+const { groupParagraphs, renderParagraph, renderAnswerBody } = require("./knowledgeAnswerBody");
 const {validContentScope,witnessVisible} = require('./knowledgeGraphEvidence');
 const CONTRACTS = Object.freeze({
   knowledge_object: "KnowledgeObject.v1",
@@ -82,12 +84,12 @@ const classifyQuery = (query, { hasMedia = false } = {}) => {
   const text = compactText(query, 8000);
   if (hasMedia || /\b(?:image|screenshot|diagram|video|audio|recording|visual|ocr)\b/i.test(text))
     return QUERY_CLASSES.MULTIMODAL;
-  if (/\b[A-Z][A-Z0-9_]{1,30}-[0-9]+\b/i.test(text) || /\b(?:AT[_-][0-9]+|(?:BUG|TC|TS|STORY|RUN|REQ)-?[A-Z0-9_-]+)\b/i.test(text) || /\b(?:id|key)\s*[:=#]\s*[A-Z0-9_-]+\b/i.test(text))
-    return QUERY_CLASSES.LOOKUP;
   if (/\b(?:root cause|why did|why is|investigate|correlat|timeline|regression|failure chain|what changed|contribut)\b/i.test(text))
     return QUERY_CLASSES.INVESTIGATIVE;
-  if (/\b(?:compare|trend|coverage|readiness|risk|summari[sz]e|aggregate|count|how many|across|distribution|breakdown)\b/i.test(text))
+  if (/\b(?:compare|trend|coverage|readiness|risk|summari[sz]e|aggregate|average|avg|mean|count|how many|across|distribution|breakdown|chart)\b/i.test(text))
     return QUERY_CLASSES.ANALYTICAL;
+  if (/\b[A-Z][A-Z0-9_]{1,30}-[0-9]+\b/i.test(text) || /\b(?:AT[-_]?\d+|(?:BUG|TC|TS|STORY|RUN|REQ)[-_]?\d+(?:[-_][A-Z0-9]+)*)\b/i.test(text) || /\b(?:id|key)\s*[:=#]\s*[A-Z0-9_-]+\b/i.test(text))
+    return QUERY_CLASSES.LOOKUP;
   return QUERY_CLASSES.SEARCH;
 };
 const buildRetrievalRequest = ({ projectId, tenantId, query, filters, smartContext, conversation, budgets, queryClass, traceId, queryId, requestId } = {}) => {
@@ -273,7 +275,12 @@ const buildContextPacket = ({ retrievalRequest, interpretedRequest, evidence, re
   const maxTokens = Math.min(limits.max_context_tokens, budget?.remaining?.().context_tokens ?? limits.max_context_tokens);
   const selected = [], seen = new Set();
   let tokenCount = 0, truncated = false, tokenTruncated = false, denied = 0;
-  const candidates = asArray(evidence).slice(0, candidateLimit);
+  const computed = [], passages = [];
+  for (const hit of asArray(evidence)) {
+    (isComputedSource(hit, request.project_id) ? computed : passages).push(hit);
+  }
+  // Exact aggregates must fit whole. Give them room before excerptable passages.
+  const candidates = computed.concat(passages).slice(0, candidateLimit);
   for (const raw of candidates) {
     if (selected.length >= limits.max_evidence_items) {
       truncated = true;
@@ -342,10 +349,17 @@ const buildContextPacket = ({ retrievalRequest, interpretedRequest, evidence, re
       uri: compactText(hit.uri || citation.uri || location.uri || location.url, 2000) || null,
       media_type: compactText(hit.media_type || citation.media_type, 100) || null
     };
+    const computedSource = isComputedSource(item, request.project_id);
+    if (computedSource && !readComputedFact(item, request.project_id)) {
+      if (item.visibility.state === "PARTIAL") denied += 1;
+      else truncated = true;
+      continue;
+    }
     let itemTokens = estimateTokens(JSON.stringify(item));
     if (tokenCount + itemTokens > maxTokens) {
       truncated = true;
       tokenTruncated = true;
+      if (computedSource) continue;
       const contentPoints=excerptScope?Array.from(content):null;
       const nativeJson = item.authoritative_live && !excerptScope;
       const cut=length=>nativeJson ? require('@hellotest/platform/backend/src/utils/llmContextFallback').compactEvidenceText(content,length)
@@ -514,7 +528,8 @@ const buildAnswerContract = ({ outcome, contextPacket, terminationReason, claimV
   // Provider outages still have useful retrieved passages. Only the server's
   // extractive fallback may retain claims under this status, and those claims
   // must pass the same evidence/citation validation as every other answer.
-  const claims = requestedStatus === "answered" || (requestedStatus === "provider_unavailable" && result.safety?.extractive_grounded_fallback === true)
+  const trustedComputed = trustDeterministic && result.safety?.computed_fact === true;
+  const claims = requestedStatus === "answered" || (requestedStatus === "provider_unavailable" && (result.safety?.extractive_grounded_fallback === true || trustedComputed))
     ? validated.claims : [];
   const status = requestedStatus === "answered" && !claims.length ? "insufficient_context" : requestedStatus;
   const fallback = {
@@ -524,7 +539,8 @@ const buildAnswerContract = ({ outcome, contextPacket, terminationReason, claimV
     error: "The answer could not be completed. Please try again."
   };
   const rendered = claims.map(claim => `${claim.classification === "INTERPRETATION" ? "Interpretation: " : ""}${claim.statement} ${claim.evidence_ids.map(id => `[${id}]`).join(" ")}`);
-  const summary = rendered.length ? rendered.slice(0, 2).join("\n\n") : fallback[status] || fallback.insufficient_context;
+  const paragraphs = groupParagraphs(claims);
+  const summary = paragraphs.length ? renderParagraph(paragraphs[0]) : fallback[status] || fallback.insufficient_context;
   const approved = new Set(claims.map(claim => normalizeClaimText(claim.statement)));
   const originalSections = [structure.summary || result.content, ...asArray(structure.findings), ...asArray(structure.recommendations)].filter(value => typeof value === "string" && value.trim());
   const rejectedSections = originalSections.filter(value => !approved.has(normalizeClaimText(value))).length;
@@ -560,7 +576,14 @@ const buildAnswerContract = ({ outcome, contextPacket, terminationReason, claimV
     gaps.push(`${validated.rejected} claim${validated.rejected === 1 ? " was" : "s were"} removed during grounding validation.`);
   if (claims.some(claim => claim.verification?.status === "unverified"))
     gaps.push("Some claims are cited but not independently verified: their sources exist, but no check confirmed the sources support them.");
-  const presentation = validatePresentation(structure.presentation || result.presentation, packet, claims);
+  const displayQuestion = packet.query?.original || packet.query?.text || "";
+  const plainTextRequested = /\b(?:as|in) (?:plain )?(?:text|prose)\b/i.test(displayQuestion);
+  const presentation = validatePresentation(plainTextRequested ? undefined : structure.presentation || result.presentation, packet, claims);
+  const isProviderFallback = status === "provider_unavailable" && (result.safety?.deterministic_live_answer === true || trustedComputed);
+  const computed = status === "answered" || isProviderFallback ? computedPresentation(packet, claims, presentation.presentation.recommended_type) : null;
+  const requestedBullets = !plainTextRequested && /\b(?:bullet(?:ed)? (?:list|points|summary)|in bullets)\b/i.test(displayQuestion);
+  const bullets = requestedBullets && presentation.presentation.recommended_type !== "BULLET_LIST" && claims.length && claims.every(claim => claim.statement.length <= 2000)
+    ? { recommended_type: "BULLET_LIST", structured_payload: { items: claims.map(claim => ({ text: claim.statement, evidence_ids: claim.evidence_ids })) } } : null;
   const answer = {
     ...contractFields("AnswerContract"),
     answer_id: uuid(),
@@ -570,9 +593,10 @@ const buildAnswerContract = ({ outcome, contextPacket, terminationReason, claimV
     context_packet_id: packet.context_packet_id || packet.packet_id || null,
     status,
     answer: {
-      summary
+      summary,
+      ...(paragraphs.length ? { paragraphs } : {})
     },
-    presentation: presentation.presentation,
+    presentation: bullets || computed || presentation.presentation,
     summary,
     findings: rendered,
     recommendations: [],
@@ -630,7 +654,7 @@ const applyAnswerContract = (outcome, answerContract, contextPacket) => {
   });
   return {
     status: answerContract.status,
-    content: [answerContract.summary, ...answerContract.findings.slice(2), ...answerContract.evidence_gaps.map(gap => `Limitation: ${gap}`)].filter(Boolean).join("\n\n"),
+    content: [renderAnswerBody(answerContract), ...answerContract.evidence_gaps.map(gap => `Limitation: ${gap}`)].filter(Boolean).join("\n\n"),
     citations,
     answer_structure: {
       summary: answerContract.summary,

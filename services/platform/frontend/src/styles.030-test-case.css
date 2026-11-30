@@ -604,6 +604,21 @@
   line-height: 1.45;
 }
 
+.delete-confirmation-modal.is-primary,
+.delete-confirmation-modal.is-primary .delete-confirmation-body {
+  border-color: var(--border-color);
+  box-shadow: none;
+}
+
+.delete-confirmation-modal.is-primary .delete-confirmation-body {
+  background: transparent;
+}
+
+.delete-confirmation-modal.is-primary .delete-confirmation-body p {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
 .delete-confirmation-actions {
   display: grid;
   grid-template-columns: 1fr 1fr;

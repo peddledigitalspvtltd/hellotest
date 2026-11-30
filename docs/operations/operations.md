@@ -6,7 +6,7 @@ The canonical definition is `docker-compose.ops.yml`. The platform Compose file 
 
 ```sh
 # Application + all eight ops services (local stack)
-TESTENGINE_WEB_REPLICAS=1 ./hellotest.sh up --build --stack local --no-cache
+TESTENGINE_WEB_REPLICAS=1 ./hellotest.sh up --build --stack local
 
 # Monitoring only / repair network attachments
 sh scripts/ops/stack.sh up
@@ -17,6 +17,8 @@ node scripts/ops/verify.mjs
 ```
 
 Docker startup and monitoring management do not require host Node.js/npm. Existing `npm run ops:up`, `npm run ops:status` and `npm run ops:down` commands delegate to the same shell launcher when npm is available.
+
+Use the cached build above for routine updates. The local API waits for the migration job to finish successfully before starting. If startup reports a schema failure, run `./hellotest.sh logs --stack local schema-migrate` to see the failing phase. [Local build and startup guide](../../local-run/README.md#source-build-vs-image-run)
 
 ### VPS reports `node: not found`
 

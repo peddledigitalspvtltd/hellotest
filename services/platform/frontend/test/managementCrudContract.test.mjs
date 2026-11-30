@@ -404,8 +404,9 @@ test("project traceability toolbar keeps compact app scope and embedded search c
   assert.match(traceability, /type="search"/);
   assert.match(traceability, /className="project-traceability-sprints"/);
   assert.match(traceability, /Backlog \/ No sprint/);
-  assert.match(traceability, /Module links are derived from the Story’s linked cases/);
-  assert.match(traceability, /Defects include direct Story, module, and test-case references/);
+  assert.match(traceability, /Direct Story link/);
+  assert.match(traceability, /Via linked Test Case/);
+  assert.match(traceability, /A complete coverage path links the Story to a Test Case in a Module/);
   assert.match(page, /traceabilitySprintsQuery/);
   assert.match(page, /sprints=\{\(traceabilitySprintsQuery\.data \|\| \[\]\)/);
   assert.match(styles, /\.project-traceability-search > svg[\s\S]*position: absolute/);

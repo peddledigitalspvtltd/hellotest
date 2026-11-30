@@ -1,5 +1,6 @@
 import { getAiFailureProcessing } from "@hellotest/ai/frontend/components/AiFailureNotice";
 import { ImpactCheckboxPicker, type ImpactPickerOption } from "../components/DefectImpactPicker";
+import { defectEvidenceColumns } from "../lib/defectEvidenceColumns";
 import { CatalogCardDescription } from "@hellotest/platform/frontend/src/shared/components/CatalogCardDescription";
 import { truncateAtWordBoundary } from "@hellotest/platform/frontend/src/shared/lib/catalogDescriptionSummary";
 import { takeAgentProposal } from "@hellotest/platform/frontend/src/lib/agentProposalDraft";
@@ -1125,6 +1126,7 @@ export function IssuesPage() {
       minWidth: 200,
       render: (item) => <span className="data-table-description-clamp">{richTextToPlainText(item.message)}</span>
     },
+    ...defectEvidenceColumns,
     {
       key: "status",
       label: "Status",
@@ -1201,6 +1203,14 @@ export function IssuesPage() {
       minWidth: 150,
       sortValue: (item) => item.user_name || item.user_email || item.user_id || "",
       render: (item) => item.user_name || item.user_email || item.user_id || "Unknown"
+    },
+    {
+      key: "user_id",
+      label: "User ID",
+      defaultVisible: false,
+      width: 260,
+      sortValue: item => item.user_id || "",
+      render: item => <span className="data-table-discovered-value" title={item.user_id || undefined}>{item.user_id || "—"}</span>
     },
   ], [
     areAllFilteredIssuesSelected,
@@ -2147,11 +2157,13 @@ export function IssuesPage() {
                       <div className="ai-bug-proposal-pair">
                         <FormField label="Severity">
                           <select onChange={(event) => updateAiBugDraftField("severity", event.target.value as AiBugDraftPreview["draft"]["severity"])} value={aiDraftPreview.draft.severity}>
+                            <option value="">Unclassified</option>
                             {['critical', 'high', 'medium', 'low'].map((value) => <option key={value} value={value}>{value}</option>)}
                           </select>
                         </FormField>
                         <FormField label="Priority">
                           <select onChange={(event) => updateAiBugDraftField("priority", event.target.value as AiBugDraftPreview["draft"]["priority"])} value={aiDraftPreview.draft.priority}>
+                            <option value="">Unclassified</option>
                             {['Highest', 'High', 'Medium', 'Low', 'Lowest'].map((value) => <option key={value} value={value}>{value}</option>)}
                           </select>
                         </FormField>
@@ -2408,7 +2420,7 @@ export function IssuesPage() {
 
       {issueMetricsQuery.isError && !isCreating && !selectedIssueId ? <p className="inline-error" role="alert">Defect metrics could not be loaded. <button className="ghost-button" type="button" onClick={() => void issueMetricsQuery.refetch()}>Retry metrics</button></p> : null}
       {projectMembers.isError ? <p className="inline-error" role="alert">Project users could not be loaded. <button className="ghost-button" type="button" onClick={() => void projectMembers.refetch()}>Retry users</button></p> : null}
-      {message && !isCreating ? <p className={messageTone === "error" ? "inline-message error-message" : "inline-message success-message"}>{message}</p> : null}
+      {message && !isCreating && !selectedItem ? <p role={messageTone === "error" ? "alert" : "status"} className={messageTone === "error" ? "inline-message error-message" : "inline-message success-message"}>{message}</p> : null}
 
       <WorkspaceMasterDetail
         browseView={(
@@ -2704,7 +2716,7 @@ export function IssuesPage() {
             isCreating={isCreating}
             onClose={closeIssueWorkspace}
             subtitle="Describe the failure, capture evidence and connect the affected work."
-            title={isCreating ? "Report defect" : selectedItem ? "Defect details" : "Defect editor"}
+            title={isCreating ? "Report defect" : selectedItem?.title || "Defect details"}
           >
             {!isCreating && selectedIssueId && selectedIssueQuery.isLoading ? <LoadingState label="Loading defect details" /> : null}
             {!isCreating && selectedIssueId && selectedIssueQuery.isError ? <div role="alert" className="inline-error"><p>Defect details could not be loaded.</p><button type="button" className="ghost-button" onClick={() => void selectedIssueQuery.refetch()}>Retry</button></div> : null}
@@ -2732,38 +2744,6 @@ export function IssuesPage() {
                       value={selectedItem.display_id || selectedItem.jira_bug_key || selectedItem.id}
                     />
                   </div>
-                ) : null}
-                {!isCreating && selectedItem ? (
-                  <QualityMetricStrip
-                    ariaLabel="Selected defect quality metrics"
-                    className="issue-detail-metric-strip"
-                    metrics={[
-                      {
-                        label: "Impact scope",
-                        value: selectedBugMetrics.impactScope,
-                        detail: `${draft.linked_test_case_ids.length} cases · ${draft.linked_requirement_ids.length} stories`
-                      },
-                      {
-                        label: "Evidence completeness",
-                        criteriaKey: "metric.defect.authored_field_completeness", population: "selected_defect_authored_fields", unit: "percent",
-                        value: `${selectedBugMetrics.evidencePercent}%`,
-                        detail: `${selectedBugMetrics.completedEvidenceFields} of 4 core fields`,
-                        progress: selectedBugMetrics.evidencePercent,
-                        tone: "neutral"
-                      },
-                      {
-                        label: "Linked test cases",
-                        value: draft.linked_test_case_ids.length,
-                        detail: draft.linked_test_run_id ? "Run context linked" : "No linked run"
-                      },
-                      {
-                        label: "Linked stories",
-                        value: draft.linked_requirement_ids.length,
-                        detail: draft.linked_requirement_ids.length ? "Traceable requirements" : "No linked stories",
-                        tone: draft.linked_requirement_ids.length ? "success" : "danger"
-                      }
-                    ]}
-                  />
                 ) : null}
                 <section className="issue-form-section issue-form-section--summary">
                   <div className="issue-form-section-head">
@@ -2817,6 +2797,38 @@ export function IssuesPage() {
 
                 </section>
 
+                {!isCreating && selectedItem ? (
+                  <QualityMetricStrip
+                    ariaLabel="Selected defect quality metrics"
+                    className="issue-detail-metric-strip"
+                    metrics={[
+                      {
+                        label: "Impact scope",
+                        value: selectedBugMetrics.impactScope,
+                        detail: `${draft.linked_test_case_ids.length} cases · ${draft.linked_requirement_ids.length} stories`
+                      },
+                      {
+                        label: "Core evidence fields",
+                        criteriaKey: "metric.defect.authored_field_completeness", population: "selected_defect_authored_fields", unit: "percent",
+                        value: `${selectedBugMetrics.evidencePercent}%`,
+                        detail: `${selectedBugMetrics.completedEvidenceFields} of 4 · description, reproduction, expected, actual`,
+                        progress: selectedBugMetrics.evidencePercent,
+                        tone: "neutral"
+                      },
+                      {
+                        label: "Linked test cases",
+                        value: draft.linked_test_case_ids.length,
+                        detail: draft.linked_test_run_id ? "Run context linked" : "No linked run"
+                      },
+                      {
+                        label: "Linked stories",
+                        value: draft.linked_requirement_ids.length,
+                        detail: draft.linked_requirement_ids.length ? "Traceable requirements" : "No linked stories",
+                        tone: draft.linked_requirement_ids.length ? "success" : "danger"
+                      }
+                    ]}
+                  />
+                ) : null}
                 <AuthoringContextMenu disabled={isSavingIssue || isUploadingAttachments || !canEditBugFields} sections={[
                   { id: "defect-reproduction", label: "Reproduction & results", icon: <IconChecklist size={16} /> },
                   { id: "defect-environment", label: "Environment & run", icon: <IconWorld size={16} /> },

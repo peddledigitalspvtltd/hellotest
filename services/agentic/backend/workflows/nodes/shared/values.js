@@ -25,6 +25,8 @@ function parseRequestBody(value) {
   try { return JSON.parse(value); }
   catch { throw connections.fail("Request body must be valid JSON."); }
 }
+const safePath = value => typeof value === 'string' && /^[\w-]+(?:\.[\w-]+){0,11}$/.test(value)
+  && !value.split('.').some(key => ['__proto__', 'constructor', 'prototype'].includes(key));
 function readPath(root, path) {
   const parts = String(path || "")
     .replace(/^\$/, "")
@@ -216,4 +218,4 @@ function condition(data, context) {
   }
 }
 
-module.exports={object,httpMethod,parseObject,parseRequestBody,readPath,mapValues,inputValue,appendInputs,mergeInputs,mergeExecutionContext,contextFor,interpolate,condition};
+module.exports={object,httpMethod,parseObject,parseRequestBody,safePath,readPath,mapValues,inputValue,appendInputs,mergeInputs,mergeExecutionContext,contextFor,interpolate,condition};

@@ -15,12 +15,12 @@ export function LlmTraces({ projectId }: { projectId: string }) {
   const [cursors, setCursors] = useState<string[]>(['']);
   const [since, setSince] = useState(() => new Date(Date.now() - 86400000).toISOString());
   const selected = params.get('llm_trace') || '';
-  const runId = params.get('run_id') || '', sessionId = params.get('session_id') || '';
+  const runId = params.get('run_id') || '', sessionId = params.get('session_id') || '', requestId = params.get('request_id') || '';
   useEffect(() => { const timer = setTimeout(() => setFilter(search), 300); return () => clearTimeout(timer); }, [search]);
-  useEffect(() => { setCursors(['']); setSince(new Date(Date.now() - hours * 3600000).toISOString()); }, [projectId, filter, status, hours, runId, sessionId]);
+  useEffect(() => { setCursors(['']); setSince(new Date(Date.now() - hours * 3600000).toISOString()); }, [projectId, filter, status, hours, runId, sessionId, requestId]);
   const query = useQuery({
-    queryKey: ['llm-traces', projectId, filter, status, since, cursors.at(-1), runId, sessionId],
-    queryFn: ({ signal }) => traceApi.llmTraces.list({ project_id: projectId, search: filter, status, since, cursor: cursors.at(-1), run_id: runId, session_id: sessionId }, signal),
+    queryKey: ['llm-traces', projectId, filter, status, since, cursors.at(-1), runId, sessionId, requestId],
+    queryFn: ({ signal }) => traceApi.llmTraces.list({ project_id: projectId, search: filter, status, since, cursor: cursors.at(-1), run_id: runId, session_id: sessionId, request_id: requestId }, signal),
     enabled: Boolean(projectId), retry: false, staleTime: 10000, refetchInterval: 15000, refetchIntervalInBackground: false
   });
   const select = (id: string) => setParams(current => { const next = new URLSearchParams(current); if (id) next.set('llm_trace', id); else next.delete('llm_trace'); return next; }, { replace: true });
@@ -32,7 +32,7 @@ export function LlmTraces({ projectId }: { projectId: string }) {
       <label>Period<select value={hours} onChange={event => setHours(Number(event.target.value))}><option value={24}>Last 24 hours</option><option value={168}>Last 7 days</option><option value={336}>Last 14 days</option></select></label>
       <button className="ghost-button" type="button" disabled={query.isFetching} onClick={() => void query.refetch()}>{query.isFetching ? 'Refreshing…' : 'Refresh calls'}</button>
     </div>
-    {(runId || sessionId) && <p>Filtered to {runId ? `workflow run ${runId}` : `agent session ${sessionId}`}. <button className="ghost-button compact" type="button" onClick={() => setParams(current => { const next = new URLSearchParams(current); next.delete('run_id'); next.delete('session_id'); return next; })}>Show all calls</button></p>}
+    {(runId || sessionId || requestId) && <p>Filtered to {runId ? `workflow run ${runId}` : sessionId ? `agent session ${sessionId}` : `authoring request ${requestId}`}. <button className="ghost-button compact" type="button" onClick={() => setParams(current => { const next = new URLSearchParams(current); next.delete('run_id'); next.delete('session_id'); next.delete('request_id'); return next; })}>Show all calls</button></p>}
     {summary && <div className="llm-traces-metrics" aria-label="AI performance for selected filters">
       <article><span>Model calls</span><strong>{summary.calls}</strong></article><article><span>Failed / invalid</span><strong>{summary.failures}</strong></article>
       <article><span>Average latency</span><strong>{duration(summary.average_ms)}</strong></article><article><span>p95 latency</span><strong>{duration(summary.p95_ms)}</strong></article>

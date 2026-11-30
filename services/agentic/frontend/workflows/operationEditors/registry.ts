@@ -19,6 +19,7 @@ import {TransformFields} from './TransformFields';
 import {ErrorHandlerFields} from './ErrorHandlerFields';
 import {LogFields} from './LogFields';
 import {QualityAgentFields} from './QualityAgentFields';
+import {ResultFields} from './ResultFields';
 export type WorkflowOperationEditorKind=keyof typeof nodeKinds.kinds;
 type EditorDefinition={Fields:ComponentType<WorkflowOperationEditorProps>|null;owner:'operation'|'inspector'};
 /** Concrete kind owners. Shared field/transport primitives do not dispatch kinds. */
@@ -46,7 +47,7 @@ customAI:{Fields:null,owner:'inspector'},
 repositoryAgent:{Fields:null,owner:'inspector'},
 qualityAgent:{Fields:QualityAgentFields,owner:'operation'},
 trigger:{Fields:null,owner:'inspector'},
-output:{Fields:null,owner:'inspector'}
+output:{Fields:ResultFields,owner:'operation'}
 } satisfies Record<WorkflowOperationEditorKind,EditorDefinition>;
 export const workflowOperationEditors=Object.freeze(Object.fromEntries(Object.entries(editors).map(([kind,editor])=>[kind,{...editor,descriptor:nodeKinds.kinds[kind as WorkflowOperationEditorKind]}])) as Record<WorkflowOperationEditorKind,EditorDefinition&{descriptor:typeof nodeKinds.kinds[WorkflowOperationEditorKind]}>);
 export function workflowOperationEditor(kind:string){return Object.prototype.hasOwnProperty.call(workflowOperationEditors,kind)?workflowOperationEditors[kind as WorkflowOperationEditorKind]:undefined;}

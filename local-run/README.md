@@ -55,15 +55,19 @@ For a new local database with unchanged API runtime defaults, administration boo
 
 ## Optional monitoring
 
-The root command `./hellotest.sh up --build --stack local --no-cache` starts all eight monitoring services automatically, without requiring host Node.js or npm. Use `HELLOTEST_OPS_ENABLED=false` to opt out. When using `bin/start.sh` or Docker Compose directly, run `sh scripts/ops/stack.sh up` from the repository root after starting or recreating the application. This attaches the API and frontend to the independently managed monitoring network. With Node.js installed, the existing `npm run ops:up` command also works; `npm run ops:verify` checks data flow. See [the ops runbook](../docs/operations/operations.md) for resource limits and recovery. The source-build bundle's previous standalone Jaeger is opt-in through `--profile legacy-tracing`; use the consolidated stack for Test Ops monitoring.
+The root command `./hellotest.sh up --build --stack local` starts all eight monitoring services automatically, without requiring host Node.js or npm. Use `HELLOTEST_OPS_ENABLED=false` to opt out. When using `bin/start.sh` or Docker Compose directly, run `sh scripts/ops/stack.sh up` from the repository root after starting or recreating the application. This attaches the API and frontend to the independently managed monitoring network. With Node.js installed, the existing `npm run ops:up` command also works and `npm run ops:verify` checks data flow. See the runbook for resource limits and recovery. [Operations runbook](../docs/operations/operations.md)
+
+The source-build bundle's standalone Jaeger is opt-in through `--profile legacy-tracing`. Use the consolidated stack for Test Ops monitoring.
 
 ## Source Build vs Image Run
 
 From the repository root, build and start with:
 
 ```bash
-TESTENGINE_WEB_REPLICAS=1 ./hellotest.sh up --build --stack local --no-cache
+TESTENGINE_WEB_REPLICAS=1 ./hellotest.sh up --build --stack local
 ```
+
+Keep the build cache for day-to-day changes. The first build prepares the toolchains and browser runtimes. Later builds reuse those layers while their inputs match. Test Engine worker roles share one source build. Use `./hellotest.sh up --stack local` to start existing images when the code has not changed. To scope a source build, append a service such as `api` or `frontend`. Compose also brings up that service's dependencies. Reserve `--no-cache` for a deliberately clean rebuild.
 
 The root operator prepares runtime images before building application images;
 `bin/start.sh` also prepares the default MinIO image automatically.
@@ -87,10 +91,17 @@ If MinIO reports `unauthorized` and parallel pulls are `Canceled`, fix the image
 selection/build first and rerun. Logging into a registry does not restore a
 withdrawn public image, and deleting volumes cannot fix the download.
 
-The API allows up to three minutes for database initialization before startup
-fails. It logs each initialization phase and stays unready until setup completes.
-Set `API_STARTUP_TIMEOUT_MS` (10000–600000) to adjust this deadline; Compose uses
-the same duration as its healthcheck startup grace period.
+The local source stack waits for PostgreSQL and runs `schema-migrate` using the API image. The job applies the version's schema changes and exits. A successful job allows the API to start and verify the schema before serving traffic. Use `HELLOTEST_SCHEMA_MODE=verify` when a separate deployment job already owns schema updates.
+
+The launcher saves the selected schema mode in the resolved local environment file, `.hellotest/local.env` by default. If startup logs report `SCHEMA_MIGRATION_REQUIRED` in verify mode and the local stack owns schema updates, apply them using the existing API image.
+
+```sh
+HELLOTEST_SCHEMA_MODE=migrate ./hellotest.sh up --stack local
+```
+
+The launcher saves `migrate` for future starts. If you set the mode in a `--config` file, update that setting in the file too.
+
+If migration fails, review its exit reason with `./hellotest.sh logs --stack local schema-migrate`. Correct the reported problem and rerun the same `up` command. Existing data volumes stay attached. If migration passed and the API remains unready, check `./hellotest.sh logs --stack local api` and `curl --fail http://localhost:3000/health/ready`. The API uses `API_STARTUP_TIMEOUT_MS` for initialization and Compose uses the same setting for its startup healthcheck grace period.
 
 Default source build:
 
@@ -225,20 +236,20 @@ For visible host recording, the recommended local recorder values are:
 
 Local runs post directly to the configured Playwright runner and return signed step results through the HelloTest gateway. Passing and failing web steps capture screenshots; unexecuted steps after a failure are blocked. Test Runs refreshes once more when the run finishes so the final evidence is visible.
 
-For Automation Engineer's container-based Playwright MCP browser, a localhost
-application must be reachable from the worker. To automate this stack at its
-default frontend port, set this exact mapping in the local environment file:
+The local Compose web worker routes `http://localhost:<FRONTEND_PORT>` and
+`http://127.0.0.1:<FRONTEND_PORT>` to this stack's frontend. The browser and
+generated scripts keep the original URL. The route applies to both Automation
+Build Agent and Sprint workflow browser steps, including isolated verification.
+If you need different exact routes, set an explicit map in the local environment:
 
 ```dotenv
 RECORDER_TARGET_ORIGIN_ALIASES={"http://localhost:8080":"http://frontend","http://127.0.0.1:8080":"http://frontend"}
 ```
 
-Recreate `testengine-web-worker` after changing it. The browser and generated
-script retain `http://localhost:8080`; only the inspection proxy's connection
-endpoint changes. Use canonical HTTP(S) origins without paths or credentials,
-with the same protocol on both sides. Configure the actual frontend port if it
-differs. Other ports and private addresses retain their usual access checks.
-The model and visited pages cannot add routes to this administrator setting.
+Recreate `testengine-web-worker` after changing the map. Use canonical HTTP(S)
+origins without paths or credentials, with the same protocol on both sides.
+Other ports and private addresses still require an approved route or paired
+browser.
 
 `HELLOTEST_LOCAL_RUN_ENGINE_URL` is the runner address **reachable from the API**. `HELLOTEST_LOCAL_CALLBACK_BASE_URL` is the HelloTest gateway address **reachable from the runner**. For a native runner on the same computer, the callback defaults to `http://localhost:8080`; `host.docker.internal` is a container-side hostname and may not resolve in a native process. The callback base may already end in `/api`; that prefix is added only once. Both public gateway and legacy direct API callback routes are supported.
 

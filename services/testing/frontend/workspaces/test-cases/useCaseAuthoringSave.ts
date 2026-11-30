@@ -5,8 +5,9 @@ import type { SessionPayload } from '@hellotest/platform/frontend/src/types';
 import { buildCaseStepsFromGherkin, calculateTestCaseAiQualityScore, normalizeSuiteParameterValues, areSuiteParameterValuesEqual, clearStoredTestCaseParameterDraft, clearStoredSuiteParameterDraft, normalizeDraftSteps, stripAutomationStepFields } from "./testCaseWorkspaceUtils";
 import { type TestCaseDraft, type StepDraft, type DraftTestStep, type StepInsertionGroupContext, type TestCaseEditorSectionKey } from "./testCaseWorkspaceTypes";
 import type { TestDataOptions } from "@hellotest/platform/frontend/src/types";
-import { FormEvent } from "react";
+import { FormEvent, useEffect, useRef } from "react";
 import { sanitizeGherkinDocumentText, setGherkinFeatureTitle } from "./../../lib/gherkin";
+import { getReviewControlledCaseStatus } from "../../lib/testCaseReview";
 import { caseParameterSaveOptions } from "@hellotest/platform/frontend/src/shared/lib/parameterPrivacy";
 import { buildDataSetPayload, type DataSetDraft } from "./../../pages/TestEnvironmentPage";
 import { api } from "@hellotest/platform/frontend/src/lib/api";
@@ -14,6 +15,18 @@ import { type BugToTestCaseDraft } from "./../../lib/bugToTestCaseConversion";
 import { parseReferenceList } from "@hellotest/platform/frontend/src/shared/lib/externalReferences";
 import { normalizeApiRequest, normalizeAutomationCode, normalizeStepType, stepHasAutomation } from "@hellotest/automation/frontend/lib/stepAutomation";
 import type { TestCase, TestStep, TestSuite } from "@hellotest/platform/frontend/src/types";
+
+function pendingCaseRequest(key: string, next?: string | null, expected?: string) {
+  if (!key) return null;
+  try {
+    const current = window.localStorage.getItem(key);
+    if (next === null && current === expected) window.localStorage.removeItem(key);
+    if (typeof next === "string") window.localStorage.setItem(key, next);
+    return current && /^[A-Za-z0-9_-]{8,128}$/.test(current) ? current : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface useCaseAuthoringSaveInputs {
   queryClient: QueryClient;
@@ -62,7 +75,7 @@ export interface useCaseAuthoringSaveInputs {
   setActiveBugConversion: React.Dispatch<React.SetStateAction<BugToTestCaseDraft | null>>;
   pendingDraftEvidenceRef: React.MutableRefObject<string[]>;
   retainAiEvidence: (caseId: string, ids: string[], scopeProject?: string) => Promise<boolean>;
-  createTestCase: UseMutationResult<{ id: string; }, Error, { ai_generation_source?: "interactive"; app_type_id?: string; source_issue_id?: string; suite_id?: string; suite_ids?: string[]; title: string; description?: string; external_references?: string[]; labels?: string[]; parameter_values?: Record<string, string>; automated?: "yes" | "no"; automation_status?: "not_automated" | "ready" | "incomplete"; automation_case_type?: TestCase["automation_case_type"]; automation_start_url?: string | null; manual_test_case_id?: string | null; manual_test_case_ids?: string[]; execution_hooks?: TestCase["execution_hooks"]; authoring_mode?: "structured" | "gherkin"; test_case_type?: TestCase["test_case_type"]; gherkin_document?: string | null; test_data_set_ids?: string[]; test_data_options?: TestDataOptions; priority?: number; status?: string; requirement_id?: string; requirement_ids?: string[]; author_id?: string; reviewer_id?: string | null; review_status?: TestCase["review_status"]; ai_quality_score?: number | null; steps?: Array<{ step_order?: number; action?: string; expected_result?: string; step_type?: TestStep["step_type"]; automation_code?: string; api_request?: TestStep["api_request"]; group_id?: string; group_name?: string; group_kind?: "local" | "reusable"; reusable_group_id?: string; }>; }, unknown>;
+  createTestCase: UseMutationResult<{ id: string; }, Error, Parameters<typeof api.testCases.create>[0], unknown>;
   createTestDataSet: UseMutationResult<{ id: string; }, Error, { project_id: string; app_type_id?: string; name: string; description?: string; mode: TestDataSetMode; columns?: string[]; rows?: Array<Record<string, string>>; }, unknown>;
   assignCasesToModule: UseMutationResult<{ updated: boolean; assigned: number; }, Error, { id: string; testCaseIds: string[]; append?: boolean; }, unknown>;
   removeCasesFromModule: UseMutationResult<{ updated: boolean; removed: number; retained_test_case_ids?: string[]; message?: string; }, Error, { id: string; testCaseIds: string[]; }, unknown>;
@@ -92,6 +105,13 @@ export interface useCaseAuthoringSaveInputs {
 }
 
 export function useCaseAuthoringSave({ queryClient, projectId, appTypeId, can, canCreateTestCases, canUpdateTestCases, canViewRequirements, canViewTestData, canViewAutomationCode, canEditAutomationCode, reviewUserId, setSelectedTestCaseId, isCreating, setIsCreating, setCaseDeliveryRelease, setCaseDeliverySprint, setExpandedSections, setMessage, setMessageTone, lastCaseSaveNoticeRef, emptyDataSetDraft, caseDraft, setCaseDraft, stepInsertIndex, setStepInsertIndex, setStepInsertGroupContext, draftSteps, setDraftSteps, setSelectedStepIds, setHasParameterScopeDraft, linkedDataSetDraftIds, setLinkedDataSetDraftIds, overrideSharedGroupData, setIsDataSetCreatorOpen, newDataSetDraft, setNewDataSetDraft, testCaseParameterValues, caseParameterOverrideDraftRef, suiteParameterValues, stepDrafts, createSuiteContextId, setCreateSuiteContextId, activeBugConversion, setActiveBugConversion, pendingDraftEvidenceRef, retainAiEvidence, createTestCase, createTestDataSet, assignCasesToModule, removeCasesFromModule, updateSuite, updateTestCase, linkedRequirementTitle, displaySteps, showSuccess, showError, syncTestCaseSearchParams, selectedTestCase, canCreateAndLinkTestData, caseParameterPrivacyScope, linkedDataSetSensitiveParameterNames, isSelectedTestCaseDetailPending, selectedCaseModuleId, selectedParameterSuite, createCaseParameterDraftScopeKey, selectedCaseParameterDraftScopeKey, selectedSuiteParameterDraftScopeKey, visibleTestCaseParameterValues, syncCachedTestCaseParameterValues, syncCachedSuiteParameterValues, refreshCases, refreshSharedGroups, clearStepSelectionIfClipboardActive }: useCaseAuthoringSaveInputs) {
+  const createRequestId = useRef<string | null>(null);
+  const receiptKey = projectId && appTypeId && reviewUserId
+    ? `hellotest:case-create-request:${projectId}:${appTypeId}:${reviewUserId}` : "";
+  useEffect(() => {
+    createRequestId.current = null;
+  }, [isCreating, projectId, appTypeId]);
+
 const persistSelectedSuiteParameterValues = async () => {
     if (!selectedParameterSuite) {
       return;
@@ -154,6 +174,7 @@ const handleSaveCaseDirect = async (announce = true, stepOverrides: Record<strin
 
 	    try {
 	      await persistSelectedSuiteParameterValues();
+      const status = getReviewControlledCaseStatus(isCreating ? null : selectedTestCase, caseDraft.reviewer_id, Boolean(caseDraft.ai_generation_source)) || caseDraft.status;
       const labels = parseReferenceList(caseDraft.labelsText);
       const sanitizedGherkinDocument = sanitizeGherkinDocumentText(caseDraft.gherkin_document);
       const persistedGherkinDocument = linkedRequirementTitle
@@ -197,18 +218,35 @@ const handleSaveCaseDirect = async (announce = true, stepOverrides: Record<strin
           ...(caseDraft.requirement_id ? [caseDraft.requirement_id] : []),
           ...(activeBugConversion?.requirementIds || [])
         ])] : [];
-        const moduleIds = [...new Set([
-          ...(caseDraft.module_id ? [caseDraft.module_id] : []),
-          ...(activeBugConversion?.moduleIds || [])
-        ])];
+        const moduleId = caseDraft.module_id || activeBugConversion?.moduleIds?.[0];
         const suiteIds = can("suite.view") ? [...new Set([
           ...(createSuiteContextId ? [createSuiteContextId] : []),
           ...(activeBugConversion?.suiteIds || [])
         ])] : [];
+        const previousRequestId = createRequestId.current || pendingCaseRequest(receiptKey);
+        if (previousRequestId) {
+          const { receipt } = await api.testCases.getCreateReceipt(previousRequestId, appTypeId);
+          if (receipt) {
+            clearStoredTestCaseParameterDraft(createCaseParameterDraftScopeKey);
+            pendingCaseRequest(receiptKey, null, previousRequestId);
+            setActiveBugConversion(null);
+            setCreateSuiteContextId("");
+            setSelectedTestCaseId(receipt.id);
+            setIsCreating(false);
+            syncTestCaseSearchParams(receipt.id);
+            showSuccess(receipt.display_id ? `Recovered saved Case ${receipt.display_id}.` : "Recovered the saved Test Case.");
+            await refreshCases();
+            return true;
+          }
+        }
+        const requestId = createRequestId.current = previousRequestId || crypto.randomUUID();
+        pendingCaseRequest(receiptKey, requestId);
         const response = await createTestCase.mutateAsync({
+          request_id: requestId,
           app_type_id: appTypeId,
           source_issue_id: activeBugConversion?.bugId,
           suite_ids: suiteIds,
+          module_id: moduleId,
           title: caseDraft.title,
           description: caseDraft.description || undefined,
           external_references: parseReferenceList(caseDraft.externalReferencesText),
@@ -220,7 +258,7 @@ const handleSaveCaseDirect = async (announce = true, stepOverrides: Record<strin
           gherkin_document: persistedGherkinDocument || null,
           ...(canViewTestData ? { test_data_set_ids: linkedDataSetDraftIds.slice(0, 1), test_data_options: { ...caseParameterSaveOptions(undefined, testCaseParameterValues, {}, linkedDataSetSensitiveParameterNames, caseParameterOverrideDraftRef.current.scope === caseParameterPrivacyScope ? caseParameterOverrideDraftRef.current.names : []), override_shared_steps: overrideSharedGroupData } } : {}),
           priority: Number(caseDraft.priority),
-          status: caseDraft.status,
+          status,
           requirement_ids: requirementIds,
           author_id: caseDraft.author_id,
           reviewer_id: caseDraft.reviewer_id || (caseDraft.ai_generation_source ? reviewUserId : null),
@@ -230,21 +268,22 @@ const handleSaveCaseDirect = async (announce = true, stepOverrides: Record<strin
           steps: (caseDraft.authoring_mode === "gherkin" ? normalizeDraftSteps(authoredSteps) : normalizeDraftSteps(draftSteps)).map((step) => (
             canEditAutomationCode ? step : stripAutomationStepFields(step)
           ))
+        }).catch((error: Error & { status?: number; code?: string }) => {
+          // A lost response does not prove the write rolled back. Keep this
+          // draft's identity until its original save has been reconciled.
+          if (typeof error.status === "number" && error.status >= 400 && error.status < 500
+            && ![408, 409, 425, 429].includes(error.status)) {
+            createRequestId.current = null;
+            pendingCaseRequest(receiptKey, null, requestId);
+          }
+          if (error.status === undefined || error.status >= 500 || error.status === 408) {
+            throw new Error("The save could not be confirmed. Save again to recover this request without creating another Case.");
+          }
+          throw error;
         });
 
         await retainAiEvidence(response.id,pendingDraftEvidenceRef.current);
         pendingDraftEvidenceRef.current=[];
-        if (moduleIds.length) {
-          const moduleAssignments = await Promise.allSettled(moduleIds.map((moduleId) => assignCasesToModule.mutateAsync({
-            id: moduleId,
-            testCaseIds: [response.id],
-            append: true
-          })));
-          const failedModuleCount = moduleAssignments.filter((result) => result.status === "rejected").length;
-          if (failedModuleCount) {
-            lastCaseSaveNoticeRef.current = `Test Case created, but ${failedModuleCount} imported Module link${failedModuleCount === 1 ? "" : "s"} could not be saved.`;
-          }
-        }
 
         if (activeBugConversion?.bugId) {
           // Creation records conversion origin even if the editable back-link
@@ -273,6 +312,7 @@ const handleSaveCaseDirect = async (announce = true, stepOverrides: Record<strin
         }
 
         clearStoredTestCaseParameterDraft(createCaseParameterDraftScopeKey);
+        pendingCaseRequest(receiptKey, null, requestId);
         syncTestCaseSearchParams(response.id);
         setCreateSuiteContextId("");
         setActiveBugConversion(null);
@@ -311,7 +351,7 @@ const handleSaveCaseDirect = async (announce = true, stepOverrides: Record<strin
               ? selectedTestCase.automated === "yes" ? existingAutomationStatus : hasMappedAutomation ? "ready" : "incomplete"
               : "not_automated",
             priority: Number(caseDraft.priority),
-            status: caseDraft.status,
+            status,
             ...(canViewRequirements ? { requirement_ids: caseDraft.requirement_id ? [caseDraft.requirement_id] : [] } : {}),
             author_id: caseDraft.author_id,
             reviewer_id: caseDraft.reviewer_id || null,

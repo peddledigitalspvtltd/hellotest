@@ -95,7 +95,8 @@ exports.run = async ({ db, workflow, user }) => {
     const branches = ['a', 'b', 'c', 'd'];
     const parallel = { ...workflow, settings: { processing_mode: 'parallel', max_parallel_nodes: 3 }, nodes: [node('input', 'trigger'),
       ...branches.map(label => node(`branch-${label}`, 'transform', { transformMapping: JSON.stringify({ branch: label, request: '$request.message' }) })),
-      node('merge', 'aggregator', { mergeMode: 'waitAllAppend' }), node('output', 'output')],
+      node('merge', 'aggregator', { mergeMode: 'waitAllAppend', mergeMissingInput: 'fail' }),
+      node('output', 'output', { resultTitle: 'Branch summary', resultFields: 'branch' })],
       edges: [...branches.map(label => edge('input', `branch-${label}`)),
         ...['d', 'b', 'a', 'c'].map((label, index) => edge(`branch-${label}`, 'merge', { targetHandle: `input-${index + 1}` })), edge('merge', 'output')] };
     const parallelRun = await start(parallel, { message: 'Parallel scope' });
@@ -104,9 +105,27 @@ exports.run = async ({ db, workflow, user }) => {
     assert.equal(maximumBranches, 3, 'Independent native activities must overlap up to the configured cap.');
     assert.deepEqual(parallelFinal.node_results.find(result => result.node_id === 'merge').output.data, ['d', 'b', 'a', 'c'].map(branch => ({ branch, request: 'Parallel scope' })));
     assert.ok(parallelFinal.node_results.every(result => result.status === 'completed'));
+    assert.equal(parallelFinal.output_payload.results[0].output.title, 'Branch summary');
+    assert.deepEqual(parallelFinal.output_payload.results[0].output.data, ['d', 'b', 'a', 'c'].map(branch => ({ branch })));
     for (const label of branches) assert.equal(dispatches.filter(item => item.run_id === parallelRun.id && item.node_id === `branch-${label}`).length, 1);
     const mergeDispatch = dispatches.findIndex(item => item.run_id === parallelRun.id && item.node_id === 'merge');
     assert.ok(branches.every(label => dispatches.findIndex(item => item.run_id === parallelRun.id && item.node_id === `branch-${label}`) < mergeDispatch));
+
+    const blockedMerge = { ...workflow, settings: {}, nodes: [
+      node('input', 'trigger'), node('stop', 'stop', { stopMessage: 'Branch rejected.', onError: 'errorOutput' }),
+      node('handler', 'errorHandler'), node('receipt', 'output'),
+      node('blocked', 'transform', { transformMapping: '{}' }), node('merge', 'aggregator', { mergeMissingInput: 'fail' }),
+      node('output', 'output')
+    ], edges: [
+      edge('input', 'stop'), edge('stop', 'handler'), edge('handler', 'receipt'), edge('stop', 'blocked'),
+      edge('stop', 'merge', { targetHandle: 'input-1' }), edge('blocked', 'merge', { targetHandle: 'input-2' }), edge('merge', 'output')
+    ] };
+    const blockedRun = await start(blockedMerge, {});
+    const blockedFinal = await finish(blockedRun);
+    assert.equal(blockedFinal.status, 'failed');
+    assert.deepEqual(blockedFinal.node_results.find(item => item.node_id === 'merge').input.merge_inputs.map(source => source.input_state), ['failed', 'blocked']);
+    assert.equal(blockedFinal.node_results.find(item => item.node_id === 'merge').error_details.code, 'WORKFLOW_MERGE_INVALID');
+    assert.equal(dispatches.filter(item => item.run_id === blockedRun.id && item.node_id === 'output').length, 0);
 
     const loop = { ...workflow, settings: { processing_mode: 'parallel', max_parallel_nodes: 3 }, nodes: [node('input', 'trigger'),
       node('loop', 'loop', { loopAction: 'workflow', loopSourceKey: 'input.items', loopMaxIterations: 10, loopBatchSize: 2 }),

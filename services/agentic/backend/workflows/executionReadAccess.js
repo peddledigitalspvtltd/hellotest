@@ -1,5 +1,6 @@
 const evidenceAccess = require('@hellotest/platform/backend/services/optionalEvidenceAccess.service');
 const agentInvocation = require('../agents/agentInvocation');
+const { hasCommittedLibraryReceipt } = require('./sprintPipeline');
 const requiredPermissions = ['automation.view', 'automation.code.view'];
 const hidden = () => ({ automation_source_hidden: true, required_permissions: requiredPermissions,
   message: 'Automation output requires permission to view automation and generated code.' });
@@ -37,7 +38,7 @@ function withoutPrivateState(value) {
   while (pending.length) {
     const [source, target] = pending.pop();
     for (const [key, item] of Object.entries(source)) {
-      if (key === 'execution_context' || key === 'automation_checkpoint') continue;
+      if (key === 'execution_context' || key === 'automation_checkpoint' || key === 'sprint_loop_checkpoint') continue;
       if (!item || typeof item !== 'object') { put(target, key, item); continue; }
       if (!seen.has(item)) { seen.set(item, copy(item)); pending.push([item, seen.get(item)]); }
       put(target, key, seen.get(item));
@@ -47,7 +48,21 @@ function withoutPrivateState(value) {
 }
 
 const lifecycleEvents = new Set(['node_started', 'node_completed', 'node_failed', 'node_failure_observed',
-  'node_cancelled', 'node_interrupted', 'node_skipped', 'error_routed', 'library_publication_completed']);
+  'node_cancelled', 'node_interrupted', 'node_skipped', 'error_routed', 'library_publication_completed', 'library_publication_skipped']);
+
+function reconcileLegacyPublication(result) {
+  for (const snapshot of [result, ...(Array.isArray(result.iterations) ? result.iterations : [])]) {
+    const publication = snapshot?.output?.library_publication;
+    if (publication?.mode !== 'automatic' || publication.status !== 'saved'
+      || !Array.isArray(publication.receipts) || hasCommittedLibraryReceipt(publication)) continue;
+    publication.status = 'skipped';
+    publication.manual_cases_saved = 0;
+    publication.automation_cases_saved = 0;
+    if (Array.isArray(snapshot.logs)) snapshot.logs = snapshot.logs.map(log => log?.event === 'library_publication_completed'
+      ? { ...log, event: 'library_publication_skipped', message: '0 cases saved. Review the node results for details.' }
+      : log);
+  }
+}
 function omitAgentProgress(result, definitions) {
   const data = definitions.get(result.node_id)?.data;
   const kind = result.node_type || data?.kind || (data?.artifactTask ? 'artifactTask' : undefined);
@@ -88,7 +103,10 @@ async function publicRun(run, user, accessCache = new Map(), { includeManualAuto
     || hasAutomationSource(visibleRun.output_payload);
   // Existing runs can still carry the old live payload. Strip it after source
   // classification and only from the response copy, never from replay state.
-  nodes.forEach(result => omitAgentProgress(result, definitions));
+  nodes.forEach(result => {
+    reconcileLegacyPublication(result);
+    omitAgentProgress(result, definitions);
+  });
   if (!needsAccess) return visibleRun;
   if (!accessCache.has(run.project_id)) accessCache.set(run.project_id,
     evidenceAccess.getOptionalEvidenceAccess(user, run.project_id, requiredPermissions));

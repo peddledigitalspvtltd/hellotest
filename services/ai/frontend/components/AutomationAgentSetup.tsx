@@ -1,11 +1,11 @@
 import "./AutomationAgentSetup.css";
 import { AgenticCommandComposer, HELLOTEST_AGENT_CATALOG } from "@hellotest/ai/agent-experience";
 import { AgentEvidenceScope } from "@hellotest/ai/evidence-scope";
-import type { SmartContextSelection } from "./SmartContextWorkbench";
 import type { ReactNode } from "react";
 import type { TestStepType } from "@hellotest/platform/frontend/src/types";
-export type AutomationAgentSelection = { scopes: string[]; inputs: Record<string,string>; smart: SmartContextSelection | null; integrationId: string };
-export const automationAgentSelection = (): AutomationAgentSelection => ({scopes:["automation","test-cases","stories","runs","knowledge"],inputs:{},smart:null,integrationId:""});
+import type { AutomationAgentSelection } from "../lib/automationAgentContext";
+
+export { automationAgentRequest, automationAgentSelection, type AutomationAgentSelection } from "../lib/automationAgentContext";
 export function AutomationAgentSetup({agentId,projectId,appTypeId,testCaseId,prompt,onPromptChange,value,onChange,onSubmit,disabled,submitDisabled,running,submitLabel,options,secondaryAction,caseBuildRuntimes,integrations=[]}: {
  agentId:"automation-engineer"|"automation-repair";projectId:string;appTypeId?:string;testCaseId?:string;prompt:string;onPromptChange:(value:string)=>void;
  value:AutomationAgentSelection;onChange:(value:AutomationAgentSelection)=>void;onSubmit:()=>void;disabled?:boolean;submitDisabled?:boolean;running?:boolean;submitLabel:string;options?:ReactNode;secondaryAction?:ReactNode;
@@ -29,7 +29,4 @@ export function AutomationAgentSetup({agentId,projectId,appTypeId,testCaseId,pro
   identityDescription={identityDescription} allowEmptyPrompt submitLabel={submitLabel} onSubmit={onSubmit} disabled={disabled} submitDisabled={submitDisabled} running={running} optionsContent={options} secondaryAction={secondaryAction} showReviewCue={!caseBuildRuntimes}/>
   {!caseBuildRuntimes ? <p className="muted">{agentId==="automation-engineer"?"Linked manual tests and saved steps are included automatically. Describe a new flow or add only missing setup and constraints.":"The case and saved sections are included. Select the failed run in Evidence scope and add repair priorities."} Context sources add accessible evidence. Playwright MCP grounds web automation in live observations. Run the saved case to verify it.</p> : null}
  </div>;
-}
-export function automationAgentRequest(value:AutomationAgentSelection) {
- return {context_scopes:value.scopes,inputs:value.inputs,smart_context:value.smart?{query:value.smart.query,source_ids:value.smart.sourceIds,source_kinds:value.smart.sourceKinds,reviewed_context:value.smart.contextText}:undefined};
 }

@@ -148,3 +148,21 @@ test('administrator origin routes preserve exact scheme and port scope without g
   process.env.RECORDER_TARGET_ORIGIN_ALIASES=JSON.stringify(map);await assert.rejects(resolveRemoteInspectionEndpoint('http://localhost:8080',dns),error=>error.code==='INSPECTION_URL_INVALID'&&!error.message.includes('secret'));
  }
 });
+
+test('local Compose maps only its own HTTP frontend port and custom routes take precedence', async t => {
+  const keys = ['RECORDER_TARGET_ORIGIN_ALIASES', 'HELLOTEST_LOCAL_FRONTEND_PORT'];
+  const original = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  t.after(() => keys.forEach(key => { if (original[key] === undefined) delete process.env[key]; else process.env[key] = original[key]; }));
+  delete process.env.RECORDER_TARGET_ORIGIN_ALIASES;
+  process.env.HELLOTEST_LOCAL_FRONTEND_PORT = '8123';
+  const { resolveRemoteInspectionEndpoint } = await import('../dist/lib/inspectionSecurity.js');
+  const dns = async host => { assert.equal(host, 'frontend'); return [{ address: '172.18.0.7' }]; };
+  for (const host of ['localhost', '127.0.0.1']) {
+    assert.deepEqual(await resolveRemoteInspectionEndpoint(`http://${host}:8123/login`, dns), { address: '172.18.0.7', port: 80 });
+  }
+  for (const target of ['http://localhost:8124/login', 'https://localhost:8123', 'http://127.0.0.2:8123']) {
+    await assert.rejects(resolveRemoteInspectionEndpoint(target, dns), { code: 'INSPECTION_PRIVATE_TARGET' });
+  }
+  process.env.RECORDER_TARGET_ORIGIN_ALIASES = '{}';
+  await assert.rejects(resolveRemoteInspectionEndpoint('http://localhost:8123', dns), { code: 'INSPECTION_PRIVATE_TARGET' });
+});

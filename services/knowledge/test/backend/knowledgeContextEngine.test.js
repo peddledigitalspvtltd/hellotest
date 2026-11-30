@@ -343,6 +343,46 @@ test('a missing selected live fact releases its single candidate slot for permit
   assert.equal(result.retrieval.candidate_count, 1);
 });
 
+test('a declined exact aggregate leaves its candidate slot for authorized indexed evidence', async () => {
+  const question = 'How many open defects are there?';
+  const request = contracts.buildRetrievalRequest({ projectId: 'project-1', query: question,
+    filters: { app_type_id: 'app-selected' }, budgets: { max_candidates: 1, max_rounds: 1 } });
+  let computed = 0;
+  let indexed = 0;
+  const result = await execution.run({}, () => engine.retrieve({ request, user: { id: 'user-1' }, dependencies: fixtures({
+    planContext: () => ({ indexed_source_kinds: ['text'], live_scopes: ['bugs'], query_category: 'project_knowledge', scope_widened: true }),
+    aggregates: async ({ question: originalQuestion, filters }) => {
+      computed++;
+      assert.equal(originalQuestion, question);
+      assert.equal(filters.app_type_id, 'app-selected');
+      return [];
+    },
+    search: async ({ queries, maxCandidates }) => {
+      indexed++;
+      assert.equal(maxCandidates, 1);
+      return { results: [{ query: queries[0], result: { results: [hit('defect-policy', 'Open defects must be triaged daily.')] } }], errors: [] };
+    }
+  }) }));
+  assert.equal(computed, 1);
+  assert.equal(indexed, 1);
+  assert.deepEqual(result.packet.evidence.map(item => item.evidence_id), ['K-defect-policy']);
+});
+
+test('an authorized exact calculation keeps the first evidence slot ahead of indexed background context', async () => {
+  const question = 'How many open defects are there?';
+  const request = contracts.buildRetrievalRequest({ projectId: 'project-1', query: question,
+    budgets: { max_evidence_items: 1, max_candidates: 2, max_rounds: 1 } });
+  const calculation = { ...hit('defect-count', '{"computed_fact":true,"metric":"count","value":12}'),
+    source_kind: 'live_project', source_id: 'live-project-project-1-aggregate-bugs', source_ref_id: 'project-1', computed_fact: true };
+  const result = await execution.run({}, () => engine.retrieve({ request, user: { id: 'user-1' }, dependencies: fixtures({
+    planContext: () => ({ indexed_source_kinds: ['text'], live_scopes: ['bugs'] }),
+    aggregates: async () => [calculation],
+    search: async ({ queries }) => ({ results: [{ query: queries[0], result: { results: [hit('defect-policy')] } }], errors: [] }),
+    liveEvidence: async () => assert.fail('The native computation does not depend on a snapshot lookup')
+  }) }));
+  assert.deepEqual(result.packet.evidence.map(item => item.evidence_id), ['K-defect-count']);
+});
+
 test('selected evidence scope survives every search round and prevents relationship expansion outside it', async () => {
   const calls = [];
   let expansions = 0;

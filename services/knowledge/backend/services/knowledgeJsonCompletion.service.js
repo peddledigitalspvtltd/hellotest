@@ -34,7 +34,7 @@ const rememberCompatibility = (key, settings) => {
   while (compatibility.size > COMPATIBILITY_LIMIT) compatibility.delete(compatibility.keys().next().value);
 };
 
-const openAiJsonCompletion = async ({ integration, messages, operation, signal, timeoutMs = 45_000, maxOutputTokens = 4096, outputSchema, outputSchemaName = 'hellotest_knowledge_answer', recordUsage = () => {}, reserveCompatibilityAttempt = () => {}, reservePreparedRequest = () => {} }) => {
+const openAiJsonCompletion = async ({ integration, messages, operation, signal, timeoutMs = 45_000, maxOutputTokens = 4096, outputSchema, outputSchemaName = 'hellotest_knowledge_answer', contextFallback = true, recordUsage = () => {}, reserveCompatibilityAttempt = () => {}, reservePreparedRequest = () => {} }) => {
   const endpoint = resolveChatCompletionsUrl(integration.base_url);
   validateModelEndpoint(endpoint);
   const headers = { "Content-Type": "application/json" };
@@ -64,6 +64,7 @@ const openAiJsonCompletion = async ({ integration, messages, operation, signal, 
     integration,
     sampling: includeTemperature,
     compatibility: false,
+    contextFallback,
     outputSchema,
     outputSchemaName,
     structuredOutput,

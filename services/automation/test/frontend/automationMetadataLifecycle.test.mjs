@@ -18,7 +18,7 @@ const effectScript = transpile(`const effect = ${metadataEffect.getText(metadata
 function metadataFixture() {
   const state = {};
   const lastAutomationCaseDraftSeedRef = { current: null };
-  const setters = Object.fromEntries(["CaseDraft", "TestCaseParameterValues", "SuiteLinkDraftIds", "CaseRequirementIds", "CaseModuleIds", "CaseDataSetId", "AutomationManualLinkDraftIds", "SelectedExecutionDataSetId", "SelectedExecutionEnvironmentId", "OverrideSharedSteps", "ExecutionHookDraft"].map((key) => [`set${key}`, (value) => { state[key] = typeof value === "function" ? value(state[key]) : value; }]));
+  const setters = Object.fromEntries(["CaseDraft", "TestCaseParameterValues", "SuiteLinkDraftIds", "CaseRequirementIds", "CaseModuleIds", "CaseDataSetId", "AutomationManualLinkDraftIds", "SelectedExecutionDataSetId", "SelectedExecutionConfigurationId", "SelectedExecutionEnvironmentId", "OverrideSharedSteps", "ExecutionHookDraft"].map((key) => [`set${key}`, (value) => { state[key] = typeof value === "function" ? value(state[key]) : value; }]));
   const refresh = (activeCase) => {
     const context = { resolveAutomationCaseType, automatedSteps: [], selectedRuntimeType: "web", mapExecutionHooksToRunHooks, activeCase, selectedCaseId: activeCase?.id || "", projectId: "project", lastAutomationCaseDraftSeedRef, ...setters, ...helpers, normalizeAutomationParameterValues: (value) => value || {}, formatParameterText: (value) => JSON.stringify(value || {}) };
     new Function(...Object.keys(context), `${effectScript}\neffect();`)(...Object.values(context));
@@ -138,10 +138,11 @@ test("metadata-only save without Test Data access preserves every saved paramete
   for (const key of ["parameter_values","test_data_options","test_data_set_ids"]) assert.equal(Object.hasOwn(saved,key),false,key+" must be omitted without access");
 });
 
-function recorderFixture(flush) {
+function recorderFixture(flush, dataSettingsChanged = false) {
   const script = transpile(`const mutation = ${automationMutationProperty('startRecorder','mutationFn','workspaces/case/useAutomationCaseRecorderActions.tsx')};`);
   const calls = [];
   const context = {
+    input: { dataSettingsChanged },
     canUseRecorder:true, activeCase:{id:"case"}, recorderSession:null, canRecordCurrentPlan:true,
     startUrl:"https://fixture.example.test", automationStartUrlRequired:true,
     reviewedAutomationStartUrl: value=>value,
@@ -172,4 +173,10 @@ test("recorder never launches or replaces its origin if saving edited parameters
   const fixture=recorderFixture(async()=>{throw new Error("Parameter revision conflict");});
   await assert.rejects(fixture.mutation({recorder_mode:"local",recorder_target:"web"}),/Parameter revision conflict/);
   assert.deepEqual(fixture.calls,[["flush",["case"]]]);
+});
+
+test("recorder waits for saved Case data settings before starting", async () => {
+  const fixture = recorderFixture(async () => {}, true);
+  await assert.rejects(fixture.mutation({ recorder_mode: "local", recorder_target: "web" }), /Save the Case data settings/);
+  assert.deepEqual(fixture.calls, []);
 });

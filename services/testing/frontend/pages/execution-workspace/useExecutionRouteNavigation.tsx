@@ -279,7 +279,7 @@ useEffect(() => {
       return;
     }
 
-    if (searchParams.get("execution") && selectedExecutionQuery.data?.id === selectedExecutionId) {
+    if (searchParams.get("execution") === selectedExecutionId) {
       return;
     }
 

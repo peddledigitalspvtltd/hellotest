@@ -5,6 +5,7 @@ const string = { type: 'string' };
 const parameters = { type: 'object', maxProperties: 100, additionalProperties: string };
 const step = { type: 'object', required: ['action', 'expected_result'], properties: {
   step_order: { type: 'integer', minimum: 1 }, step_type: { enum: ['web', 'api', 'android', 'ios'] },
+  phase: { enum: ['precondition', 'action'], description: 'Use precondition for required session, fixture, or initial-state checks. Use action for behavior under test.' },
   action: { type: 'string', minLength: 1 }, expected_result: { type: 'string', minLength: 1 }
 } };
 function caseOutputSchema(mode = 'structured', { count, refs, testCaseTypes } = {}) {
@@ -151,7 +152,8 @@ function validateNativeArtifactOutput(id, parsed, { testCaseTypes } = {}) {
     if (!isObject(item)) { missing(path, 'object'); continue; }
     for (const field of contract.required) if (!Object.hasOwn(item, field)) missing(path, field);
     for (const field of contract.required.filter(field => !['priority', 'acceptance_criteria', 'parameter_values', 'category_evidence_refs', 'evidence_refs'].includes(field))) {
-      if (typeof item[field] !== 'string' || (!['steps_to_reproduce', 'expected_result', 'actual_result', 'message'].includes(field) && !item[field].trim())) missing(path, field);
+      const canBeEmpty = ['steps_to_reproduce', 'expected_result', 'actual_result', 'message'].includes(field) || id === 'ai.bug.draft' && field === 'severity';
+      if (typeof item[field] !== 'string' || (!canBeEmpty && !item[field].trim())) missing(path, field);
     }
     if ('title' in item && (typeof item.title !== 'string' || item.title.trim().length > 255)) missing(path, 'title');
     if ('acceptance_criteria' in item && (!Array.isArray(item.acceptance_criteria) || !item.acceptance_criteria.length || item.acceptance_criteria.some(value => typeof value !== 'string' || !value.trim()))) missing(path, 'acceptance_criteria');
@@ -162,12 +164,12 @@ function validateNativeArtifactOutput(id, parsed, { testCaseTypes } = {}) {
       if (item.authoring_mode != null && !['structured', 'gherkin'].includes(item.authoring_mode)) missing(path, 'authoring_mode');
       if (item.authoring_mode === 'gherkin' || (item.authoring_mode == null && item.gherkin_document)) {
         if (!validGherkinCase(item.gherkin_document)) missing(path, 'gherkin_document');
-      } else if (!Array.isArray(item.steps) || !item.steps.length || item.steps.length > 30 || item.steps.some(row => !isObject(row) || typeof row.action !== 'string' || !row.action.trim() || typeof row.expected_result !== 'string' || !row.expected_result.trim() || (row.step_type != null && !['web', 'api', 'android', 'ios'].includes(row.step_type)))) missing(path, 'steps');
+      } else if (!Array.isArray(item.steps) || !item.steps.length || item.steps.length > 30 || item.steps.every(row => row?.phase === 'precondition') || item.steps.some(row => !isObject(row) || typeof row.action !== 'string' || !row.action.trim() || typeof row.expected_result !== 'string' || !row.expected_result.trim() || (row.step_type != null && !['web', 'api', 'android', 'ios'].includes(row.step_type)) || (row.phase != null && !['precondition', 'action'].includes(row.phase)))) missing(path, 'steps');
     }
     if (id === 'ai.bug.draft') {
-      if (!['critical', 'high', 'medium', 'low'].includes(item.severity)) missing(path, 'severity');
-      if (!['Highest', 'High', 'Medium', 'Low', 'Lowest'].includes(item.priority)) missing(path, 'priority');
-      for (const field of ['message', 'steps_to_reproduce', 'expected_result', 'actual_result']) if (!String(item[field] || '').trim() && !(Array.isArray(parsed.gaps) && parsed.gaps.some(gap => gap?.field === field && typeof gap.reason === 'string' && gap.reason.trim()))) missing(path, field);
+      if (!['', 'critical', 'high', 'medium', 'low'].includes(item.severity)) missing(path, 'severity');
+      if (!['', 'Highest', 'High', 'Medium', 'Low', 'Lowest'].includes(item.priority)) missing(path, 'priority');
+      for (const field of ['message', 'steps_to_reproduce', 'expected_result', 'actual_result', 'severity', 'priority']) if (!String(item[field] || '').trim() && !(Array.isArray(parsed.gaps) && parsed.gaps.some(gap => gap?.field === field && typeof gap.reason === 'string' && gap.reason.trim()))) missing(path, field);
     }
     for (const field of ['category_evidence_refs', 'evidence_refs'].filter(field => contract.required.includes(field))) if (!Array.isArray(item[field]) || !item[field].length || item[field].some(value => typeof value !== 'string' || !value.trim())) missing(path, field);
   }

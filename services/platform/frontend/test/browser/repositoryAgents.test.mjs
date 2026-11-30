@@ -253,8 +253,23 @@ test('repository agents retain source/review choices, bound results, and avoid s
     await page.waitForTimeout(2200);
     assert.equal(await page.evaluate(() => window.agentCalls.get.length), callsWhileHidden, 'hidden screens stop polling');
     await page.evaluate(() => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' }); document.dispatchEvent(new Event('visibilitychange')); });
+    await page.evaluate(() => {
+      window.agentRuns['new-api_tests'].status = 'running';
+      window.agentRuns['new-api_tests'].stages = [
+        { id: 'source', label: 'Fetch source', status: 'completed' },
+        { id: 'review', label: 'Review API contracts', status: 'running' }
+      ];
+    });
+    await page.getByRole('button', { name: 'Refresh status', exact: true }).click();
+    const workflow = page.locator('.repository-agent-stages');
+    await workflow.getByText('Review API contracts', { exact: true }).waitFor();
+    assert.equal(await workflow.locator('.repository-agent-stage-marker.is-running').count(), 1);
     await page.getByRole('button', { name: 'Cancel analysis', exact: true }).click();
     await page.getByText('This analysis was cancelled. Retry when you are ready.', { exact: true }).waitFor();
+    if (!await workflow.getByText('Review API contracts', { exact: true }).isVisible()) await workflow.locator('summary').click();
+    await workflow.getByText('Cancelled', { exact: true }).waitFor();
+    assert.equal(await workflow.locator('.repository-agent-stage-marker.is-running').count(), 0);
+    assert.equal(await workflow.getByText('Complete', { exact: true }).count(), 1);
     await page.getByRole('button', { name: 'Retry analysis', exact: true }).click();
     await page.getByRole('button', { name: 'Cancel analysis', exact: true }).waitFor();
     assert.deepEqual(await page.evaluate(() => window.agentCalls.retry), ['new-api_tests']);

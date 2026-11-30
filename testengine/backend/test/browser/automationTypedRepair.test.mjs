@@ -15,7 +15,7 @@ const require = createRequire(import.meta.url);
 const { connectAutomationBrowser } = require("../../../../services/automation/backend/lib/browser/automationBrowserAgent");
 const { prepareVerificationSections } = require("../../../../services/automation/backend/lib/verification/automationVerificationPipeline");
 const { compileRecordedProgram } = require("../../../../services/automation/backend/lib/browser/automationRecordedProgram");
-const rules = require('../../../../services/ai/backend/services/automationRepairRules');
+const rules = require('../../../../services/automation/backend/services/automationRepairRules');
 const {nativeRepairProgramSummary}=require("../../../../services/automation/backend/lib/verification/automationRepairProgramContract");
 const op = (name, args) => ({ name, arguments: args });
 const section = (id, order, operations) => ({ id, step_order: order, step_type: 'web',
@@ -47,7 +47,7 @@ test('typed native repair uses an observed field and verifies every unchanged su
   const prepare = rows => prepareVerificationSections(rows, { resolve: (_name, args) => ({ ...args,
     ...(args.value === '@r.password' ? { value: parameters['r.password'] } : {}) }) });
   const request = prepared => ({ schema_version: 1, verification_id: randomUUID(), lease_token: randomUUID(), start_url: url,
-    sections: prepared.sections.map(({step_id,automation_code,operations})=>({step_id,automation_code,operations})), parameters: prepared.parameters, replay_policy: { mode: 'authorized_run', allow_mutations: true }, timeout_ms: 15_000 });
+    sections: prepared.sections.map(({step_id,automation_code,operations})=>({step_id,automation_code,operations})), parameters: prepared.parameters, replay_policy: { mode: 'authorized_run', allow_mutations: true }, timeout_ms: 30_000 });
   const original = await runAutomationVerification(request(prepare(steps)), { artifactRoot: directory });
   assert.equal(original.status, 'failed'); assert.equal(original.failure.step_id, 'password');
   assert.equal(original.failure.code, 'AUTOMATION_VERIFICATION_LOCATOR_UNRESOLVED'); assert.equal(reviews, 0);

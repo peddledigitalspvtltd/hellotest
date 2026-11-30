@@ -8,10 +8,11 @@ async function inspect(id,nodeId,user){
  await execution._internals.requireRunAccess(user,source.project_id);
  const records=await db.prepare('SELECT * FROM workflow_node_receipts WHERE run_id=? AND project_id=? ORDER BY node_id FOR SHARE').all(id,source.project_id);
  const operations=await db.prepare('SELECT id,node_id,state,request_hash FROM workflow_operation_receipts WHERE run_id=? AND project_id=? ORDER BY id FOR SHARE').all(id,source.project_id);
- const plan=planner.plan(source,nodeId,records,operations);
+ const publications=await db.prepare('SELECT node_id,story_id,request_hash,receipt FROM workflow_draft_acceptances WHERE run_id=? AND project_id=? ORDER BY node_id,story_id,case_index,kind FOR SHARE').all(id,source.project_id);
+ const plan=planner.plan(source,nodeId,records,operations,publications);
  return {source,plan};
 }
-async function preview(id,nodeId,user){const {plan}=await inspect(id,nodeId,user);const {seeds,...safe}=plan;return safe;}
+async function preview(id,nodeId,user){const {plan}=await inspect(id,nodeId,user);const {seeds,reused_publication_ids,...safe}=plan;return safe;}
 async function resume(id,input,user){
  if(!require('../workflows/temporal/control').enabled())throw fail('A durable worker is required to resume.',503);
  if(typeof input.node_id!=='string'||!input.node_id||input.node_id.length>160||! /^[a-f0-9]{64}$/.test(input.source_hash||'')||input.reconciliations!==undefined&&(!Array.isArray(input.reconciliations)||input.reconciliations.length>100||input.reconciliations.some(item=>!item||typeof item!=='object'||Array.isArray(item))))throw fail('Supply a bounded source step, receipt hash and reconciliation list.',400);
@@ -30,7 +31,8 @@ async function resume(id,input,user){
   const graph=structuredClone(source.workflow_snapshot);delete graph.runtime_contract;delete graph.execution_order;delete graph.snapped_at;delete graph.execution_mode;
   // Frozen source definition and input are reused; current credentials/access
   // are still checked by normal start/readiness and every dispatched activity.
-  return execution.startResumed(graph,{request_id:input.request_id,input_payload:source.input_payload},user,{source_run_id:id,node_id:input.node_id,source_hash:plan.source_hash,seeds:plan.seeds,reconciliations});
+  return execution.startResumed(graph,{request_id:input.request_id,input_payload:source.input_payload},user,{source_run_id:id,node_id:input.node_id,source_hash:plan.source_hash,seeds:plan.seeds,reconciliations,
+   sprint_loop_receipt:plan.sprint_loop_receipt,reused_publication_ids:plan.reused_publication_ids});
  })();
 }
 module.exports={preview,resume};

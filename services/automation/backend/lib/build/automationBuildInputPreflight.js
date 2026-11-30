@@ -7,10 +7,11 @@ function protectedEnvironmentParameters(environment) {
 
 /** Check authored static test/suite inputs, not legacy generated code or run
  * captures that an earlier section may produce. Never generate missing values. */
-function missingBuildInputs(steps,resolver,{environment,configuration}={}){
+function missingBuildInputs(steps,resolver,{environment,configuration,requireInteractiveSetup=false}={}){
   const protectedRuntime = new Set([...protectedEnvironmentParameters(environment), ...protectedEnvironmentParameters(configuration)]);
   const empty = new Set(resolver.emptyParameterNames || []);
   const earlierCaptures = new Set();
+  let earlierSignIn = false;
   return (Array.isArray(steps)?steps:[]).map(step=>{
     if (step.step_type === 'api') {
       for (const key of apiCaptureNames(normalizeApiRequest(step.api_request))) earlierCaptures.add(key);
@@ -21,17 +22,28 @@ function missingBuildInputs(steps,resolver,{environment,configuration}={}){
     const privateNames = new Set(data.private_parameter_references || []);
     const defaulted = new Set(data.defaulted_parameter_references || []);
     const referenced = resolver.referencedParameterNames?.(source) || [];
+    const isPrecondition = step.phase === 'precondition' || step.group_kind === 'local' && /^preconditions?$/i.test(step.group_name || '');
+    const action = String(step.action || '').replace(/<[^>]*>/g, ' ');
+    const signsIn = /^\s*(?:(?:Given|When|And)\s+)?(?:(?:I|you|the user|the administrator)\s+)?(?:sign|log)s?\s+in(?:\s+(?:as|using|with|to|successfully)\b|\s*[.!]?\s*$)/i.test(action);
+    const requiresExistingSession = requireInteractiveSetup && isPrecondition && !earlierSignIn && !signsIn
+      && /\b(?:already\s+(?:authenticated|signed[ -]in|logged[ -]in)|(?:a|an|the)\s+(?:signed[ -]in|logged[ -]in|authenticated)\s+\w+|authenticated\s+session\s+(?:is\s+)?(?:active|required))\b/i.test(action);
+    earlierSignIn ||= signsIn;
     const missing=[...new Set([
-      ...(data.missing_parameter_references||[]).filter(key=>/^[ts]\./i.test(key) || protectedRuntime.has(key)),
+      ...(data.missing_parameter_references||[]).filter(key=>/^[ts]\./i.test(key) || protectedRuntime.has(key) || requireInteractiveSetup && isPrecondition),
       ...referenced.filter(key=>defaulted.has(key)&&privateNames.has(key) || protectedRuntime.has(key)&&empty.has(key))
     ])].filter(key => !earlierCaptures.has(key));
+    if (requiresExistingSession) return {step_id:step.id,dependency_type:'runtime_fixture',
+      reason:'This precondition requires an existing signed-in session. The build starts with a fresh browser.',
+      required_context:['Add an explicit sign-in precondition with an approved account and its scoped test inputs.'],required_parameters:missing};
     return missing.length?{step_id:step.id,dependency_type:'parameter',reason:'Configure the referenced test inputs before starting browser interaction.',required_context:[],required_parameters:missing}:null;
   }).filter(Boolean);
 }
 function assertBuildInputs(steps,resolver,context){
   const blocked=missingBuildInputs(steps,resolver,context);
   if(!blocked.length)return;
-  throw Object.assign(new Error('Automation needs configured test inputs before opening the browser. Review the named parameters under Test Data or the linked manual case.'),{
+  throw Object.assign(new Error(blocked.some(step=>step.dependency_type==='runtime_fixture')
+    ? 'Automation needs authorized setup before opening the browser. Review the required preconditions and scoped inputs.'
+    : 'Automation needs configured test inputs before opening the browser. Review the named parameters under Test Data or the linked manual case.'),{
     code:'AUTOMATION_DEPENDENCY_MISSING',statusCode:422,nonRetryable:true,blocked_steps:blocked,active_step_id:blocked[0].step_id,
     failure_stage:'context',automation_stage:'context',generation_provider_requests:0,browser_actions:0
   });

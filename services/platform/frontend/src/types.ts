@@ -1040,8 +1040,8 @@ export type AiBugDraftPreview = {
     steps_to_reproduce: string;
     expected_result: string;
     actual_result: string;
-    severity: "critical" | "high" | "medium" | "low";
-    priority: "Highest" | "High" | "Medium" | "Low" | "Lowest";
+    severity: "" | "critical" | "high" | "medium" | "low";
+    priority: "" | "Highest" | "High" | "Medium" | "Low" | "Lowest";
     environment: string;
     build: string;
     labels: string[];
@@ -1598,6 +1598,7 @@ export type AiArtifactAssuranceReview = {
   dimensions?: Array<Pick<AiArtifactAssuranceDimension, "id"> & Partial<Pick<AiArtifactAssuranceDimension, "explanation" | "evidence" | "recommendation">>>;
   insights?: AiArtifactAssuranceInsight[];
   limitations?: string[];
+  story_step_references?: Array<{ ref: string; scenario_ref: string; scenario_index: number; document_index: number; scenario_title: string; line: number; keyword: string; phase: string; text: string }>;
   automation_readiness?: {
     status: "ready" | "needs_input" | "unknown" | "not_applicable";
     summary: string;
@@ -1805,6 +1806,7 @@ export type AiDesignedTestCaseCandidate = {
   requirement_titles: string[];
   steps: Array<{
     step_order: number;
+    phase?: "precondition" | "action";
     step_type?: "web" | "api" | "android" | "ios" | null;
     action: string | null;
     expected_result: string | null;
@@ -1826,6 +1828,7 @@ export type AiAuthoredTestCasePreview = {
   parameter_values: Record<string, string>;
   steps: Array<{
     step_order: number;
+    phase?: "precondition" | "action";
     step_type?: "web" | "api" | "android" | "ios" | null;
     action: string | null;
     expected_result: string | null;
@@ -2785,6 +2788,8 @@ export type ExecutionSchedule = {
   last_run_at?: string | null;
   suite_ids: string[];
   test_case_ids: string[];
+  suite_case_count?: number;
+  total_case_count?: number;
   test_environment_id?: string | null;
   test_configuration_id?: string | null;
   test_data_set_id?: string | null;
@@ -2875,6 +2880,7 @@ export type AgenticWorkflow = {
 export type AgenticWorkflowFailureResolution = { cause: string; action: string; owner: string; retry: string };
 export type AgenticWorkflowFailureDetails = {
   code?: string;
+  dependency?: string;
   provider_failure_code?: string;
   category?: string;
   failure_category?: string;
@@ -2928,6 +2934,7 @@ export type AgenticWorkflowReadiness = {
   execution_mode: "review";
   blockers: Array<{ node_id: string | null; node_name: string | null; message: string; code?: string; resolution?: AgenticWorkflowFailureResolution }>;
   warnings: string[];
+  recovery?: { durable: boolean; message: string };
   limits: { max_steps: number; max_specialists: number; timeout_ms: number; input_limit_bytes: number; max_loop_batches?: number; max_loop_node_executions?: number };
   steps: Array<{ node_id: string; name: string; kind: string; specialist_id: string | null }>;
 };
@@ -3407,9 +3414,9 @@ export type KnowledgeAnswerContract = {
   contract_version: "AnswerContract.v1" | string;
   schema_id?: string;
   status: string;
-  presentation: string | { recommended_type: "TEXT" | "TABLE" | "TIMELINE" | "COMPARISON" | "RELATIONSHIP_GRAPH" | "METRIC" | "DOCUMENT_RESULTS" | "IMAGE_RESULTS"; structured_payload?: Record<string, unknown> };
+  presentation: string | { recommended_type: "TEXT" | "BULLET_LIST" | "TABLE" | "TIMELINE" | "COMPARISON" | "RELATIONSHIP_GRAPH" | "METRIC" | "BAR_CHART" | "LINE_CHART" | "PIE_CHART" | "DOCUMENT_RESULTS" | "IMAGE_RESULTS"; structured_payload?: Record<string, unknown> };
   summary: string;
-  answer?: { summary?: string };
+  answer?: { summary?: string; paragraphs?: Array<{ text: string; evidence_ids: string[]; claim_ids?: string[]; classification?: string }> };
   claims: Array<{ claim_id?: string; statement: string; text?: string; classification?: string; evidence_ids: string[] }>;
   citation_ids: string[];
   evidence_gaps: string[];
@@ -3724,6 +3731,7 @@ export type ExecutionCaseSnapshot = {
   expected_iterations?: number;
   execution_id: string;
   test_case_id: string;
+  test_case_display_id?: string | null;
   test_case_title: string;
   test_case_description: string | null;
   external_references?: string[];
@@ -3842,6 +3850,7 @@ export type TraceabilityRunHistoryItem = {
   source_result_id?: string;
   source_test_case_id?: string;
   source_display_id?: string | null;
+  source_duration_ms?: number | null;
   execution_id: string;
   execution_display_id?: string | null;
   execution_name: string;

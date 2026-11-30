@@ -44,10 +44,10 @@ api.opsTelemetry.monitoring = async (_project, section) => {
   return { ...base, alerts: [{ id: '1', name: 'ServiceDown', severity: 'warning', state: 'active', summary: 'Worker is offline', description: 'Other services remain available', starts_at: new Date().toISOString() }] };
 };
 const aiCall = { id:'call-1',project_id:'project-1',operation:'agentic-assistant.respond',feature:'Story assurance',requested_model:'Project model',effective_model:'Effective model',status:'succeeded',started_at:new Date().toISOString(),duration_ms:1250,http_status:200,usage:{total_tokens:120,prompt_tokens:80,completion_tokens:40},run_id:'run-1',node_id:'review',session_id:'session-1',request_id:'request-1',attempt:1,capture:{redacted:true} };
-api.llmTraces.list = async query => ({items:query.search && !('Story assurance Effective model'.toLowerCase().includes(query.search.toLowerCase()))?[]:[aiCall],summary:{calls:1,failures:0,average_ms:1250,p95_ms:1250,total_tokens:'120',usage_unknown:0},next_cursor:null,retention_days:14});
+api.llmTraces.list = async query => ({items:(query.request_id && query.request_id!==aiCall.request_id) || (query.search && !('Story assurance Effective model'.toLowerCase().includes(query.search.toLowerCase())))?[]:[aiCall],summary:{calls:1,failures:0,average_ms:1250,p95_ms:1250,total_tokens:'120',usage_unknown:0},next_cursor:null,retention_days:14});
 api.llmTraces.detail = async () => ({...aiCall,content_access:role==='admin',...(role==='admin'?{request_payload:{messages:[{role:'user',content:'Review the checkout criteria'}]},response_payload:new URLSearchParams(location.search).has('no_response')?null:{choices:[{message:{content:'Missing a boundary test'}}]}}:{})});
 api.opsTelemetry.platform = async () => ({ state: 'available', enabled: true, checked_at: new Date().toISOString(), components: [{id:'prometheus',purpose:'Metrics',state:'available',memory_limit_mib:256}], policy: {} });
-ReactDOM.createRoot(document.getElementById('root')).render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><AuthProvider><MemoryRouter><OpsMonitoringWorkspace projectId="project-1"/></MemoryRouter></AuthProvider></QueryClientProvider>);
+ReactDOM.createRoot(document.getElementById('root')).render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><AuthProvider><MemoryRouter initialEntries={[location.pathname+location.search]}><OpsMonitoringWorkspace projectId="project-1"/></MemoryRouter></AuthProvider></QueryClientProvider>);
 `;
   try {
     await writeFile(new URL(`${name}.tsx`, root), fixture);
@@ -151,6 +151,11 @@ ReactDOM.createRoot(document.getElementById('root')).render(<QueryClientProvider
     assert.equal(await page.getByRole('tab',{name:'Dashboard',exact:true}).count(),0);
     await page.getByRole('tab', { name: 'Service health', exact: true }).click();
     await page.getByText('prometheus', { exact: true }).waitFor();
+    await page.goto(`${url}?monitoring=ai&request_id=request-missing`);
+    await page.getByText(/Filtered to authoring request request-missing/).waitFor();
+    await page.getByText(/No model calls match this scope/).waitFor();
+    await page.getByRole('button',{name:'Show all calls',exact:true}).click();
+    await page.getByRole('button',{name:'Story assurance',exact:true}).waitFor();
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();

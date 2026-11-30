@@ -7,8 +7,7 @@ const {field}=workflowFieldInputs(data,onChange);
 return (<>
           {field("knowledgeQuery", "Search question", true)}
           <p className="studio-caption">
-            Retrieves current permitted project evidence. Results include source
-            IDs and evidence limits.
+            Searches indexed repository evidence in this project. Results include source IDs and retrieval limits.
           </p>
           
         </>);

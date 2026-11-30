@@ -139,17 +139,18 @@ test('generate-only native builds do not evaluate verification permissions or re
   assert.equal(f.calls.access.length, 0); assert.equal(f.calls.models.length, 0); assert.equal(f.calls.runs.length, 0);
 });
 
-test('both actual builder branches wire shared hooks and the upstream repair adapter bounds and traces its provider call', async () => {
+test('both actual builder branches use the same replay adapter and upstream repair traces its bounded provider call', async () => {
   const file = require.resolve('../../backend/services/builder/programGeneration'), source = readFileSync(file, 'utf8');
-  const factories = [], completions = [];
+  const adapters = [], verificationCalls = [], completions = [];
   const walk = node => {
     if (!node || typeof node !== 'object') return;
-    if (node.type === 'CallExpression' && node.callee?.property?.name === 'createSavedBuildVerificationHooks') factories.push(node);
+    if (node.type === 'VariableDeclarator' && node.id.name === 'verifyGeneratedBuild') adapters.push(node.init);
+    if (node.type === 'CallExpression' && node.callee?.name === 'verifyGeneratedBuild') verificationCalls.push(node);
     if (node.type === 'FunctionDeclaration' && node.id?.name === 'browserModelCompletion') completions.push(node);
     for (const value of Object.values(node)) if (Array.isArray(value)) value.forEach(walk); else if (value && typeof value === 'object') walk(value);
   };
   walk(parse(source, {ecmaVersion: 'latest'}));
-  assert.equal(factories.length, 2); assert.equal(completions.length, 1);
+  assert.equal(adapters.length, 1); assert.equal(verificationCalls.length, 2); assert.equal(completions.length, 1);
   const trace = [], requests = [], access = [];
   const adapterPorts = {requestChatCompletion: async request => {requests.push(request); await request.beforeDispatch(); return '{}';}};
   const adapterRequire = name => name.endsWith('llmTraceContext')
@@ -164,18 +165,36 @@ test('both actual builder branches wire shared hooks and the upstream repair ada
   assert.equal(requests[0].prompt, '[redacted]'); assert.deepEqual(access, ['build', 'verification']);
   assert.equal(requests[0].nativeTools, undefined); assert.equal(requests[0].browserActor, false);
 
-  // Execute the real upstream factory/commit closure, rather than duplicating
-  // its wiring in the test. applyBuild remains the domain persistence boundary.
+  // Use the actual shared adapter and upstream commit closure with fixture ports.
   const f = fixture(), applied = [], state = f.input.state;
   const identity = {manual_context: f.input.manualContext, manual_link_ids: f.input.manualLinkIds,
     parameter_context_key: 'parameters', input_context: state.input_context, data_snapshot: {id: 'frozen-data'}};
   const guard = {signal: new AbortController().signal};
-  const factoryContext = {require: createRequire(file), assertAccess: f.hookOptions.assertBuildAccess,
+  const actualRequire = createRequire(file), engine = {id: 'fixture-engine'};
+  const factoryContext = {
+    require: name => {
+      if (name.endsWith('/automationBrowserParameters')) return {loadBrowserParameterResolver: async input => {
+        assert.equal(input.materialize, false); assert.equal(input.test_data_set_id, 'dataset');
+        assert.equal(input.projectId, 'project'); assert.equal(input.userId, 'actor');
+        return f.ports.readInputs();
+      }};
+      if (name.endsWith('/automationVerificationClient')) return {verifyRecordedAutomation: ({integration, request, signal}) => {
+        assert.equal(integration, engine); assert.equal(signal, guard.signal);
+        return f.ports.run(request);
+      }};
+      return actualRequire(name);
+    },
+    assertAccess: f.hookOptions.assertBuildAccess, engine,
     created_by: 'actor', testCase: f.input.testCase, browserParameters: f.input.parameterResolver,
     ai_feature: 'feature', execution_guard: guard,
+    pipelineOptions: f.input.options, transaction_id: 'build', startUrl: f.input.startUrl,
+    manualLinkIds: f.input.manualLinkIds, readManualLinkIds: f.ports.readManualLinkIds, progress: async () => {},
     complete: ({prompt, phase, step, ...request}) => f.hookOptions.completeRepair({...request, prompt, generationScope: phase, sectionId: step.id}),
     result: f.build(), buildIdentity: identity, progressiveState: state,
     ports: {
+      selectCaseWithScope: {get: f.ports.readCase}, selectStepsForCase: {all: f.ports.readSteps},
+      loadAutomationManualContext: f.ports.readManualContext, manualContextKey: f.ports.manualContextKey,
+      loadAutomationParameterContext: f.ports.readParameters,
       getOptionalEvidenceAccess: async (principal, projectId, keys) => {
         assert.deepEqual(principal, {id: 'actor'}); assert.equal(projectId, 'project');
         return f.hookOptions.getVerificationAccess(keys);
@@ -188,8 +207,10 @@ test('both actual builder branches wire shared hooks and the upstream repair ada
         return committed.steps;
       }
     }};
-  const actual = new Function(...Object.keys(factoryContext), `let stepUpdates; const hooks = ${source.slice(factories[0].start, factories[0].end)}; return {hooks, result:()=>result, updates:()=>stepUpdates};`)(...Object.values(factoryContext));
-  const verification = await verifySavedBuild(f.input, {...f.ports, ...actual.hooks});
+  const adapter = source.slice(adapters[0].start, adapters[0].end);
+  const verifyCall = source.slice(verificationCalls[0].start, verificationCalls[0].end);
+  const actual = new Function(...Object.keys(factoryContext), `let stepUpdates; const verifyGeneratedBuild = ${adapter}; return {verification: ${verifyCall}, result:()=>result, updates:()=>stepUpdates};`)(...Object.values(factoryContext));
+  const verification = await actual.verification;
   assert.equal(verification.status, 'passed'); assert.equal(applied.length, 1);
   assert.equal(applied[0].executionGuard, guard); assert.equal(applied[0].createdBy, 'actor');
   assert.equal(applied[0].progressiveState, state); assert.equal(applied[0].build.data_snapshot, identity.data_snapshot);

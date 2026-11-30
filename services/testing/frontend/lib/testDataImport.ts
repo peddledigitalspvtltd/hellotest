@@ -1,5 +1,6 @@
 import { readSheet } from "read-excel-file/browser";
 import { parseCsvGrid } from "@hellotest/platform/frontend/src/shared/lib/csvGrid";
+import type { TestDataSetMode, TestDataSetRow } from "@hellotest/platform/frontend/src/types";
 
 export type ParsedTestDataFile = {
   columns: string[];
@@ -264,4 +265,33 @@ export function toKeyValueRows(columns: string[], rows: Array<Record<string, str
       value: sanitizeCellValue(row[valueColumn] ?? "")
     }))
     .filter((row) => row.key);
+}
+
+export function convertTestDataFormat(
+  draft: { mode: TestDataSetMode; columns: string[]; rows: TestDataSetRow[] },
+  mode: TestDataSetMode
+) {
+  if (mode === draft.mode) return draft;
+
+  if (mode === "key_value" && draft.rows.length > 1) {
+    throw new Error("Key/value represents one data row. Keep the spreadsheet format to preserve all rows.");
+  }
+
+  if (mode === "table" && draft.rows.some(row => String(row.is_secret ?? "").trim().toLowerCase() === "true")) {
+    throw new Error("Keep secret values in key/value format to preserve their protection.");
+  }
+
+  const pairs = mode === "key_value"
+    ? draft.columns.map(column => ({ key: column, value: draft.rows[0]?.[column] ?? "" }))
+    : draft.rows.filter(row => String(row.key ?? "").trim() || String(row.value ?? ""));
+  const columns = pairs.map(row => sanitizeCellValue(row.key).trim());
+  if (columns.some(column => !column) || new Set(columns.map(column => column.toLowerCase())).size !== columns.length) {
+    throw new Error("Enter a unique name for each value before changing the data format.");
+  }
+
+  if (mode === "key_value") {
+    return { mode, columns: ["key", "value"], rows: pairs.map((row, index) => ({ key: columns[index], value: row.value ?? "" })) };
+  }
+
+  return { mode, columns, rows: columns.length ? [Object.fromEntries(pairs.map((row, index) => [columns[index], row.value ?? ""]))] : [] };
 }

@@ -17,20 +17,22 @@ module.exports = async function repositoryAgentsRoutes(fastify) {
     await fastify.requirePermission('agentic_workflow.view', { projectId: req.query.project_id })(req);
     return service.listRuns(req.query, req.user);
   });
-  fastify.post('/repository-agents/runs', { bodyLimit: LIMITS.max_archive_bytes + 1024 * 1024 }, async (req, reply) => {
+  fastify.post('/repository-agents/runs', { bodyLimit: LIMITS.max_upload_bytes + 1024 * 1024 }, async (req, reply) => {
     await fastify.authenticate(req);
     let input = req.body || {}, file;
     try {
     if (req.isMultipart()) {
       input = {};
-      for await (const part of req.parts({ limits: { files: 1, fields: 4, fileSize: LIMITS.max_archive_bytes, fieldSize: 24000 } })) {
+      for await (const part of req.parts({ limits: { files: 1, fields: 4, fileSize: LIMITS.max_upload_bytes + 1, fieldSize: 24000 } })) {
         if (part.type === 'file') {
           if (part.fieldname !== 'file') throw error('Choose a source ZIP archive.');
           if (!input.project_id) throw error('Send project and application scope before the source file.');
           await fastify.requirePermission('agentic_workflow.run', { projectId: input.project_id })(req);
           await service.requireScope(input.project_id, input.app_type_id || null, req.user, 'agentic_workflow.run');
           file = await require('../agents/archiveTransfer').spoolArchive(part.file, { filename: part.filename });
-          file.truncated = Boolean(part.file.truncated);
+          if (part.file.truncated || file.size > LIMITS.max_upload_bytes) {
+            throw error(`The repository ZIP exceeds the ${LIMITS.max_upload_bytes} byte upload limit.`, 413, 'REPOSITORY_UPLOAD_TOO_LARGE');
+          }
         } else if (part.fieldname === 'context') { let context; try { context = JSON.parse(part.value); } catch { throw error('The repository context selection is invalid.'); } const selected = require('../services/qualityAgentContracts').contextSelection(context); Object.assign(input, selected, { goal: typeof context.goal === 'string' ? context.goal.trim().slice(0,2000) : '' }); } else if (['project_id','app_type_id','agent_type'].includes(part.fieldname)) input[part.fieldname] = part.value;
       }
       if (!file) throw error('Choose a source ZIP archive.');

@@ -1,5 +1,6 @@
 const db = require("@hellotest/platform/backend/src/db");
 const { getOptionalEvidenceAccess } = require("@hellotest/platform/backend/services/optionalEvidenceAccess.service");
+const { normalizeDataOptions } = require('@hellotest/platform/backend/src/utils/scopedTestData');
 
 async function loadAutomationStoryContext({ caseId, projectId, userId }) {
   if (!userId || !projectId || !(await getOptionalEvidenceAccess({ id: userId }, projectId, ["requirement.view"]))["requirement.view"]) return { stories: [], related_stories: [] };
@@ -43,8 +44,13 @@ async function loadAutomationManualContext({caseId, projectId, userId,lock=false
     JOIN test_cases tc ON tc.id = link.manual_test_case_id AND tc.app_type_id=target.app_type_id AND COALESCE(tc.automated,'no')='no'
     JOIN app_types app ON app.id = tc.app_type_id
     WHERE link.automation_test_case_id = ? AND app.project_id = ? ORDER BY tc.id${lock?' FOR SHARE OF tc, link, app':''}`).all(caseId, projectId);
-  return Promise.all(cases.map(async (item) => ({...item, steps: await db.prepare(`SELECT id, step_order, step_type, action, expected_result, group_id, group_name, group_kind
-    FROM test_steps WHERE test_case_id = ? ORDER BY step_order, id${lock?' FOR SHARE':''}`).all(item.id)})));
+  if (!cases.length) return [];
+  const steps = await db.prepare(`SELECT test_case_id, id, step_order, step_type, action, expected_result, group_id, group_name, group_kind
+    FROM test_steps WHERE test_case_id IN (SELECT jsonb_array_elements_text(?::jsonb))
+    ORDER BY test_case_id, step_order, id${lock?' FOR SHARE':''}`).all(JSON.stringify(cases.map(item => item.id)));
+  const stepsByCase = new Map(cases.map(item => [item.id, []]));
+  for (const { test_case_id, ...step } of steps) stepsByCase.get(test_case_id).push(step);
+  return cases.map(item => ({ ...item, steps: stepsByCase.get(item.id) }));
 }
 function manualContextKey(cases=[]){return JSON.stringify(cases.map(item=>({...item,steps:[...(item.steps||[])].sort((a,b)=>Number(a.step_order)-Number(b.step_order)||String(a.id).localeCompare(String(b.id)))})).sort((a,b)=>String(a.id).localeCompare(String(b.id))));}
 function automationPromptParameters(values, canView,privateNames=[]) {
@@ -57,8 +63,10 @@ async function loadAutomationParameterContext({testCase,projectId,userId,lock=fa
  if(!userId||!projectId)return {parameter_values:{},runtime_parameter_values:{},source_key:null};
  const access=await getOptionalEvidenceAccess({id:userId},projectId,['data.view','testcase.view']);
  if(!access['data.view'])return {parameter_values:{},runtime_parameter_values:{},source_key:null};
+ const parameterCase = { ...testCase,
+   test_data_options: normalizeDataOptions(testCase.test_data_options || {}, testCase.automated === 'yes' ? 'sections' : 'steps') };
  const linked=require('@hellotest/testing/backend/services/linkedManualParameters.service');
- const resolved=access['testcase.view']?await linked.resolveForCase(testCase,{projectId,lock}):require('@hellotest/platform/backend/src/utils/linkedManualParameters').resolveLinkedManualParameters(testCase);
+ const resolved=access['testcase.view']?await linked.resolveForCase(parameterCase,{projectId,lock}):require('@hellotest/platform/backend/src/utils/linkedManualParameters').resolveLinkedManualParameters(parameterCase);
  return {parameter_values:automationPromptParameters(resolved.effective_parameter_values,true,resolved.private_parameter_names),runtime_parameter_values:resolved.effective_parameter_values,parameter_overrides:resolved.effective_parameter_overrides||[],private_parameter_names:resolved.private_parameter_names||[],source_key:resolved.source_key};
 }
 /** Only explicit navigation is an application entry point; story/reference links are not. */

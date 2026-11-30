@@ -1,9 +1,11 @@
 const db = require("../src/db");
 const { randomUUID: uuid } = require("crypto");
 const { APP_TYPE_VALUES } = require("../src/domain/catalog");
+const { validatedName, assertUniqueApplicationName } = require("./catalogNames");
 
 // Create
 exports.createAppType = async ({ project_id, name, type, is_unified }) => {
+  const normalizedName = validatedName(name, "Application name", "APPLICATION_NAME_INVALID");
 
   if (!APP_TYPE_VALUES.includes(type)) {
     throw new Error("Invalid app type");
@@ -17,10 +19,13 @@ exports.createAppType = async ({ project_id, name, type, is_unified }) => {
 
   const id = uuid();
 
-  await db.prepare(`
-    INSERT INTO app_types (id, project_id, name, type, is_unified)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(id, project_id, name, type, Boolean(is_unified));
+  await db.transaction(async () => {
+    await assertUniqueApplicationName(project_id, normalizedName);
+    await db.prepare(`
+      INSERT INTO app_types (id, project_id, name, type, is_unified)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(id, project_id, normalizedName, type, Boolean(is_unified));
+  })();
 
   return { id };
 };
@@ -51,11 +56,15 @@ exports.getAppType = async (id) => {
 
 
 // Update
-exports.updateAppType = async (id, data) => {
-  const existing = await exports.getAppType(id);
+exports.updateAppType = (id, data) => db.transaction(async () => {
+  const existing = await db.prepare("SELECT * FROM app_types WHERE id = ? FOR UPDATE").get(id);
+  if (!existing) throw Object.assign(new Error("App type not found"), { statusCode: 404 });
 
-  const name = data.name ?? existing.name;
+  const name = data.name === undefined || data.name === existing.name
+    ? existing.name : validatedName(data.name, "Application name", "APPLICATION_NAME_INVALID");
   const is_unified = data.is_unified ?? existing.is_unified;
+
+  if (name !== existing.name) await assertUniqueApplicationName(existing.project_id, name, id);
 
   await db.prepare(`
     UPDATE app_types 
@@ -64,7 +73,7 @@ exports.updateAppType = async (id, data) => {
   `).run(name, Boolean(is_unified), id);
 
   return { updated: true };
-};
+})();
 
 
 // Delete (with safety)

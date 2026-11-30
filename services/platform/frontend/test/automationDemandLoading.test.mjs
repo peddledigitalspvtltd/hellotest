@@ -86,15 +86,25 @@ test("TestOps traces avoid batch queries and final transaction records stop poll
 
 test("Automation keeps catalog and history evidence compact, and fetches history only on Runs", async () => {
   const calls = [];
-  const api = { executionResults: { list: async (query, options) => { calls.push({ query, options }); return []; } } };
+  const api = {
+    testCases: {
+      listPage: async (query, options) => { calls.push({ query, options }); return { items: [] }; },
+      metrics: async query => { calls.push({ query }); return { catalog: {} }; }
+    },
+    executionResults: { list: async (query, options) => { calls.push({ query, options }); return []; } }
+  };
   const signal = new AbortController().signal;
-  await queryOptions("Cases", "executionResultsQuery", { api }).queryFn({ signal });
+  await queryOptions("Cases", "testCasesQuery", { api, filters: {}, normalizePagedResult: value => value }).queryFn({ signal });
+  await queryOptions("Cases", "automationMetricsQuery", { api }).queryFn();
   await queryOptions("Detail", "selectedCaseHistoryQuery", { api, selectedAutomationCaseDetail: { id: "case" } }).queryFn({ signal });
   assert.equal(calls[0].query.projection, "summary");
-  assert.equal(calls[1].query.test_case_id, "case");
-  assert.equal(calls[1].query.projection, "summary");
+  assert.equal(calls[0].query.page_size, 40);
+  assert.equal(calls[1].query.automated, "yes");
+  assert.equal(calls[1].query.include_execution, true);
+  assert.equal(calls[2].query.test_case_id, "case");
+  assert.equal(calls[2].query.projection, "summary");
   assert.equal(queryOptions("Detail", "selectedCaseHistoryQuery", {selectedAutomationCaseDetail: {id: "case"}, activeAutomationWorkspaceTab: "build"}).enabled, false);
   assert.equal(queryOptions("Detail", "selectedCaseHistoryQuery", {selectedAutomationCaseDetail: {id: "case"}, activeAutomationWorkspaceTab: "runs"}).enabled, true);
   assert.equal(calls[0].options.signal, signal);
-  assert.equal(calls[1].options.signal, signal);
+  assert.equal(calls[2].options.signal, signal);
 });

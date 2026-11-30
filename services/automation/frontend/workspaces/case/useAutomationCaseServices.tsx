@@ -1,9 +1,9 @@
+import { invalidateAutomationWorkspace } from "../../lib/automationQueryKeys";
 import { parseAutomationStepDraft } from "../../lib/automationStepDraft";
 import { parseAutomationStepOptions } from "../../lib/automationStepOptions";
 import { type AutomationAgentActivityRecord } from "../../components/AutomationAgentActivity";
 import { caseParameterSaveOptions } from "@hellotest/platform/frontend/src/shared/lib/parameterPrivacy";
 import { useCallback } from "react";
-import { automationCaseMappingStatus } from "../../lib/automationStepPersistence";
 import { automationSavedPlanReceipt, mergeRefreshedAutomationDrafts } from "../../lib/automationBuildTracking";
 import { api } from "@hellotest/platform/frontend/src/lib/api";
 import { hasPermission } from "@hellotest/platform/frontend/src/platform/lib/permissions";
@@ -15,7 +15,7 @@ import type { AutomationCaseScope } from './useAutomationCaseScope';
 import type { AutomationCaseState } from './useAutomationCaseState';
 import type { AutomationCaseModel } from './useAutomationCaseModel';
 export function useAutomationCaseServices(input: AutomationCaseScope & AutomationCaseState & AutomationCaseModel) {
-    const {projectId, appTypeId, selectedCaseId, setSearchParams, activeCase, startUrl, automatedCases, setBatchStartUrl, setBatchBuildTargetIds, setIsBatchAgentOpen, queryClient, closingCaseRouteRef, setIsParameterDialogOpen, setActiveAutomationWorkspaceTab, setSelectedCaseId, automationBuildDraftBaselineRef, automationDraftStore, automatedSteps, currentAutomationSelectionRef, reviewBuildSource, setStepDrafts, setStepOptionDrafts, setStepCodeDrafts, agentBuildTracking, agentBuildStatus, latestAgentActivityRef, reviewBuildActivity, authoring, handledAgentActivityRef, refreshingAgentActivityRef, navigate, canUpdateAutomationCase, session, selectedParameterSuite, activeCaseSuiteIds, setSuiteParameterValues, visiblePrivateNames, setPrivateCaseParameterDraft, caseParameterPrivacyScope, caseParameterOverrideDraftRef, setTestCaseParameterValues, searchParams, setAutomationStudioStep, setExpandedCaseSections, caseSelection, setMessageTone, setMessage, lastAutomationCaseDraftSeedRef, testCaseParameterValues, privateCaseParameterDraft, canViewTestData, suiteParameterValues, canEditAutomationSuiteLinks, setSuiteLinkDraftIds, setApiSourceDrafts, unsavedAutomationStepIds, setSectionClipboard} = input;
+    const {projectId, appTypeId, selectedCaseId, setSearchParams, activeCase, startUrl, automatedCases, setBatchStartUrl, setBatchBuildTargetIds, setIsBatchAgentOpen, queryClient, closingCaseRouteRef, setIsParameterDialogOpen, setActiveAutomationWorkspaceTab, setSelectedCaseId, automationBuildDraftBaselineRef, automationDraftStore, automatedSteps, currentAutomationSelectionRef, setAgentPlanRefreshError, setStepDrafts, setStepOptionDrafts, setStepCodeDrafts, agentBuildTracking, agentBuildStatus, latestAgentActivityRef, reviewBuildActivity, authoring, handledAgentActivityRef, refreshingAgentActivityRef, navigate, canUpdateAutomationCase, session, selectedParameterSuite, activeCaseSuiteIds, setSuiteParameterValues, visiblePrivateNames, setPrivateCaseParameterDraft, caseParameterPrivacyScope, caseParameterOverrideDraftRef, setTestCaseParameterValues, searchParams, setAutomationStudioStep, setExpandedCaseSections, caseSelection, setMessageTone, setMessage, lastAutomationCaseDraftSeedRef, testCaseParameterValues, privateCaseParameterDraft, canViewTestData, suiteParameterValues, canEditAutomationSuiteLinks, setSuiteLinkDraftIds, setApiSourceDrafts, unsavedAutomationStepIds, setSectionClipboard} = input;
     const agentBriefScope = `${projectId}:${appTypeId}:${selectedCaseId}`;
     const selectBuildMethod = (method: "agent" | "record") => setSearchParams(current => { const next = new URLSearchParams(current); next.set("build_method", method); return next; }, { replace: true });
     const openAutomationBuild = (ids: string[]) => {
@@ -24,14 +24,7 @@ export function useAutomationCaseServices(input: AutomationCaseScope & Automatio
         setBatchBuildTargetIds(ids);
         setIsBatchAgentOpen(true);
     };
-    const invalidateAutomationData = () => {
-        for (const key of ["test-cases", "test-case-detail", "global-test-cases", "global-test-case-results", "test-case-metrics",
-            "test-case-picker", "test-case-picker-selected", "design-test-cases", "design-run-scope-cases", "test-steps",
-            "automation-learning-cache", "automation-repository-context", "workspace-transactions", "test-case-suites",
-            "test-case-modules", "test-suites", "execution-results", "execution-history"]) {
-            void queryClient.invalidateQueries({ queryKey: [key] });
-        }
-    };
+    const invalidateAutomationData = () => invalidateAutomationWorkspace(queryClient);
     const selectAutomationCase = useCallback((testCaseId: string) => {
         closingCaseRouteRef.current = "";
         const targetCase = automatedCases.find((testCase) => testCase.id === testCaseId) || null;
@@ -47,15 +40,14 @@ export function useAutomationCaseServices(input: AutomationCaseScope & Automatio
         }, { replace: true });
     }, [automatedCases, setSearchParams]);
     const rememberAutomationBuildDrafts = () => {
-        automationBuildDraftBaselineRef.current = { projectId, caseId: selectedCaseId, steps: automationDraftStore.read("steps"), options: automationDraftStore.read("options"), code: automationDraftStore.read("code"), evidence: Object.fromEntries(automatedSteps.map(step => [step.id, step.step_type === "api" ? JSON.stringify(step.api_request || {}, null, 2) : step.automation_code || ""])) };
+        automationBuildDraftBaselineRef.current = { projectId, caseId: selectedCaseId, steps: automationDraftStore.read("steps"), options: automationDraftStore.read("options"), code: automationDraftStore.read("code") };
     };
     const openGeneratedAutomationPlan = async (outputCaseId: string, outputProjectId = projectId, sourceCaseIds = [selectedCaseId], focusPlan = true) => {
         const previous = automationBuildDraftBaselineRef.current;
         const baseline = previous.projectId === outputProjectId && previous.caseId === outputCaseId ? previous : {
             steps: Object.fromEntries(automatedSteps.map(step => [step.id, parseAutomationStepDraft(step)])),
             options: Object.fromEntries(automatedSteps.map(step => [step.id, parseAutomationStepOptions(step)])),
-            code: Object.fromEntries(automatedSteps.map(step => [step.id, step.automation_code || ""])),
-            evidence: Object.fromEntries(automatedSteps.map(step => [step.id, step.step_type === "api" ? JSON.stringify(step.api_request || {}, null, 2) : step.automation_code || ""]))
+            code: Object.fromEntries(automatedSteps.map(step => [step.id, step.automation_code || ""]))
         };
         const [detail, freshSteps] = await Promise.all([
             api.testCases.get(outputCaseId, { project_id: outputProjectId }),
@@ -66,19 +58,15 @@ export function useAutomationCaseServices(input: AutomationCaseScope & Automatio
         if (currentAutomationSelectionRef.current.projectId !== outputProjectId
             || ![outputCaseId, ...sourceCaseIds].includes(currentAutomationSelectionRef.current.selectedCaseId))
             return;
+        setAgentPlanRefreshError("");
         const outputChanged = currentAutomationSelectionRef.current.selectedCaseId !== outputCaseId;
         const refreshedSteps = Object.fromEntries(freshSteps.map((step) => [step.id, parseAutomationStepDraft(step)]));
         const refreshedOptions = Object.fromEntries(freshSteps.map((step) => [step.id, parseAutomationStepOptions(step)]));
         const refreshedCode = Object.fromEntries(freshSteps.map((step) => [step.id, step.automation_code || ""]));
-        reviewBuildSource({ changes: freshSteps.flatMap(step => {
-                const before = baseline.evidence[step.id];
-                const after = step.step_type === "api" ? JSON.stringify(step.api_request || {}, null, 2) : step.automation_code || "";
-                return before !== undefined && before !== after ? [{ id: step.id, title: step.action || `Step ${step.step_order}`, before, after }] : [];
-            }) });
         setStepDrafts((current) => outputChanged ? refreshedSteps : mergeRefreshedAutomationDrafts(current, baseline.steps, refreshedSteps));
         setStepOptionDrafts((current) => outputChanged ? refreshedOptions : mergeRefreshedAutomationDrafts(current, baseline.options, refreshedOptions));
         setStepCodeDrafts((current) => outputChanged ? refreshedCode : mergeRefreshedAutomationDrafts(current, baseline.code, refreshedCode));
-        automationBuildDraftBaselineRef.current = { projectId: outputProjectId, caseId: outputCaseId, steps: refreshedSteps, options: refreshedOptions, code: refreshedCode, evidence: Object.fromEntries(freshSteps.map(step => [step.id, step.step_type === "api" ? JSON.stringify(step.api_request || {}, null, 2) : step.automation_code || ""])) };
+        automationBuildDraftBaselineRef.current = { projectId: outputProjectId, caseId: outputCaseId, steps: refreshedSteps, options: refreshedOptions, code: refreshedCode };
         if (!outputChanged && !["build", "steps"].includes(currentAutomationSelectionRef.current.workspaceTab))
             return;
         if (focusPlan) {
@@ -98,8 +86,7 @@ export function useAutomationCaseServices(input: AutomationCaseScope & Automatio
         const caseIds = [...new Set([...inputs, ...outputs])];
         const completed = transaction.status === 'completed', cancelled = transaction.metadata.cancelled === true, failed = ['failed', 'cancelled', 'canceled'].includes(transaction.status);
         const status = cancelled ? 'cancelled' : failed || transaction.metadata.outcome_status === 'incomplete' ? 'failed' : transaction.metadata.outcome_status === 'partial' ? 'paused' : completed ? 'completed' : transaction.status === 'running' ? 'running' : 'queued';
-        const unfinished = Array.isArray(transaction.metadata.retry_test_case_ids) ? transaction.metadata.retry_test_case_ids.filter((id): id is string => typeof id === 'string') : failed ? inputs.filter(id => !outputs.includes(id)) : [];
-        reviewBuildActivity({ tracking: { transactionId: transaction.id, projectId, caseIds, scheduledAt: typeof transaction.metadata.scheduled_at === 'string' ? transaction.metadata.scheduled_at : null, startedAt: tracking?.transactionId === transaction.id ? tracking.startedAt : Date.now() }, status, receipt: typeof transaction.metadata.phase_message === 'string' ? transaction.metadata.phase_message : transaction.description || 'Agent activity recorded.', outputIds: outputs, retryIds: cancelled ? [] : unfinished });
+        reviewBuildActivity({ transactionId: transaction.id, projectId, caseIds }, status);
         authoring.buildUpdated(transaction.id, status);
         const saved = automationSavedPlanReceipt(transaction.metadata, selectedCaseId);
         const receipt = `${transaction.id}:${saved.signature}`;
@@ -108,12 +95,11 @@ export function useAutomationCaseServices(input: AutomationCaseScope & Automatio
             try {
                 await openGeneratedAutomationPlan(saved.caseId, projectId, caseIds, false);
                 handledAgentActivityRef.current.add(receipt);
-                reviewBuildSource({ error: "" });
                 invalidateAutomationData();
             }
             catch {
                 if (currentAutomationSelectionRef.current.projectId === projectId && currentAutomationSelectionRef.current.selectedCaseId === saved.caseId)
-                    reviewBuildSource({ error: "Saved instructions could not be loaded into Plan. Your drafts are retained." });
+                    setAgentPlanRefreshError("Saved instructions could not be loaded into Plan. Your drafts are retained.");
             }
             finally {
                 refreshingAgentActivityRef.current.delete(receipt);
@@ -187,26 +173,36 @@ export function useAutomationCaseServices(input: AutomationCaseScope & Automatio
         setMessageTone("error");
         setMessage(error instanceof Error ? error.message : fallback);
     };
-    const flushAutomationBuildParameters = async (caseIds: string[]) => {
-        if (!activeCase || !caseIds.includes(activeCase.id))
-            return;
-        if (lastAutomationCaseDraftSeedRef.current?.caseKey !== `case:${projectId}:${activeCase.id}`)
-            throw new Error("Wait for this case's Test Params to finish loading.");
+    const parameterChanges = (() => {
+        if (!activeCase) return null;
         const same = (left: Record<string, string>, right: Record<string, string>) => JSON.stringify(Object.entries(left).sort()) === JSON.stringify(Object.entries(right).sort());
         const ownValues = normalizeAutomationParameterValues(testCaseParameterValues, "t");
         const options = caseParameterSaveOptions(activeCase.test_data_options, ownValues, activeCase.parameter_values, visiblePrivateNames, caseParameterOverrideDraftRef.current.scope === caseParameterPrivacyScope ? caseParameterOverrideDraftRef.current.names : [], privateCaseParameterDraft.scope === caseParameterPrivacyScope ? privateCaseParameterDraft.names : []);
         const priorityChanged = (options.parameter_overrides || []).join("\0") !== [...(activeCase.test_data_options?.parameter_overrides || [])].sort().join("\0");
         const privacyChanged = (options.private_parameter_names || []).join("\0") !== [...(activeCase.test_data_options?.private_parameter_names || [])].sort().join("\0");
-        if (!same(ownValues, normalizeAutomationParameterValues(activeCase.parameter_values, "t")) || priorityChanged || privacyChanged) {
+        const suiteValues = normalizeAutomationParameterValues(suiteParameterValues, "s");
+        const suite = selectedParameterSuite && activeCaseSuiteIds.includes(selectedParameterSuite.id)
+            && !same(suiteValues, normalizeAutomationParameterValues(selectedParameterSuite.parameter_values, "s"))
+            ? { id: selectedParameterSuite.id, values: suiteValues } : null;
+        return { options, ownValues, suite,
+            caseChanged: !same(ownValues, normalizeAutomationParameterValues(activeCase.parameter_values, "t")) || priorityChanged || privacyChanged };
+    })();
+    const hasUnsavedAutomationParameters = Boolean(parameterChanges?.caseChanged || parameterChanges?.suite);
+    const flushAutomationBuildParameters = async (caseIds: string[]) => {
+        if (!activeCase || !caseIds.includes(activeCase.id) || !parameterChanges) return;
+        if (lastAutomationCaseDraftSeedRef.current?.caseKey !== `case:${projectId}:${activeCase.id}`)
+            throw new Error("Wait for this case's Test Params to finish loading.");
+        const { ownValues, options, suite, caseChanged } = parameterChanges;
+        if (caseChanged) {
             if (!canUpdateAutomationCase || !canViewTestData)
                 throw new Error("Case update and Test Data access are required to use edited Test Params.");
             const response = await api.testCases.update(activeCase.id, { parameter_values: ownValues, test_data_options: options, expected_revision: activeCase.revision });
             queryClient.setQueriesData<TestCase>({ queryKey: automationCaseDetailQueryKey(projectId, activeCase.id) }, current => current ? { ...current, parameter_values: ownValues, test_data_options: options, ...(response.revision ? { revision: response.revision } : {}) } : current);
         }
-        if (selectedParameterSuite && activeCaseSuiteIds.includes(selectedParameterSuite.id) && !same(normalizeAutomationParameterValues(suiteParameterValues, "s"), normalizeAutomationParameterValues(selectedParameterSuite.parameter_values, "s"))) {
+        if (suite) {
             if (!hasPermission(session, "suite.update", projectId))
                 throw new Error("Suite update access is required to use edited Suite Params.");
-            await api.testSuites.update(selectedParameterSuite.id, { parameter_values: normalizeAutomationParameterValues(suiteParameterValues, "s") });
+            await api.testSuites.update(suite.id, { parameter_values: suite.values });
             await queryClient.invalidateQueries({ queryKey: ["test-case-suites"] });
         }
     };
@@ -226,21 +222,27 @@ export function useAutomationCaseServices(input: AutomationCaseScope & Automatio
         setApiSourceDrafts((current) => { const next = { ...current }; delete next[step.id]; return next; });
         setStepOptionDrafts((current) => ({ ...current, [step.id]: parseAutomationStepOptions(step) }));
     };
-    const refreshAutomationStepAfterSave = async (caseId: string, stepId: string) => {
-        const steps = await api.testSteps.list({ test_case_id: caseId });
-        queryClient.setQueryData(["test-steps", "automation-workspace", caseId], steps);
-        const saved = steps.find((candidate) => candidate.id === stepId);
-        if (!saved)
-            throw new Error("The step was saved but could not be reloaded. Refresh the case to continue.");
+    const reconcileAutomationPlanSave = (caseId: string, receipt?: { case_revision?: number; automation_status?: TestCase["automation_status"] }) => {
         const detailKey = automationCaseDetailQueryKey(projectId, caseId);
-        const current = queryClient.getQueryData<TestCase>(detailKey);
-        const status = automationCaseMappingStatus(steps);
-        if (canUpdateAutomationCase && current?.automation_status !== status) {
-            const response = await api.testCases.update(caseId, { automation_status: status, expected_revision: current?.revision });
-            queryClient.setQueryData<TestCase>(detailKey, latest => latest ? {
-                ...latest, automation_status: status, revision: response.revision ?? latest.revision
-            } : latest);
+        const revision = receipt?.case_revision;
+        if (revision !== undefined) queryClient.setQueryData<TestCase>(detailKey, latest => latest && (latest.revision || 0) <= revision ? {
+            ...latest, automation_status: receipt?.automation_status ?? latest.automation_status, revision
+        } : latest);
+        void queryClient.invalidateQueries({ queryKey: detailKey, exact: true });
+    };
+    const refreshAutomationStepAfterSave = async (caseId: string, stepId: string, receipt?: Awaited<ReturnType<typeof api.testSteps.update>>) => {
+        const stepsKey = ["test-steps", "automation-workspace", caseId];
+        reconcileAutomationPlanSave(caseId, receipt);
+        if (receipt?.saved_step?.id === stepId && receipt.saved_step.test_case_id === caseId) {
+            const saved = receipt.saved_step;
+            queryClient.setQueryData<TestStep[]>(stepsKey, current => current?.map(step => step.id === saved.id ? saved : step));
+            void queryClient.invalidateQueries({ queryKey: stepsKey, exact: true });
+            return saved;
         }
+        const steps = await api.testSteps.list({ test_case_id: caseId }).catch(() => null);
+        const saved = steps?.find((candidate) => candidate.id === stepId);
+        if (!steps || !saved) throw new Error("The step save completed. Refresh the case to load its latest instructions.");
+        queryClient.setQueryData(stepsKey, steps);
         return saved;
     };
     const copyAutomationSections = (ids: string[], standalone = false) => {
@@ -253,6 +255,6 @@ export function useAutomationCaseServices(input: AutomationCaseScope & Automatio
         setSectionClipboard({ projectId, caseId: activeCase.id, appTypeId, ids, standalone });
         showSuccess("Sections copied. Choose Paste sections or Paste after group.");
     };
-    return { agentBriefScope, selectBuildMethod, openAutomationBuild, invalidateAutomationData, selectAutomationCase, rememberAutomationBuildDrafts, openGeneratedAutomationPlan, handleAutomationAgentActivity, openLinkedManualCase, resolveParameterInputState, handleParameterValueChange, closeAutomationCaseWorkspace, selectAutomationWorkspaceTab, toggleAutomationStep, showSuccess, showError, flushAutomationBuildParameters, saveAutomationSuiteLinks, syncAutomationStepDrafts, refreshAutomationStepAfterSave, copyAutomationSections };
+    return { agentBriefScope, selectBuildMethod, openAutomationBuild, invalidateAutomationData, selectAutomationCase, rememberAutomationBuildDrafts, openGeneratedAutomationPlan, handleAutomationAgentActivity, openLinkedManualCase, resolveParameterInputState, handleParameterValueChange, closeAutomationCaseWorkspace, selectAutomationWorkspaceTab, toggleAutomationStep, showSuccess, showError, hasUnsavedAutomationParameters, flushAutomationBuildParameters, saveAutomationSuiteLinks, syncAutomationStepDrafts, reconcileAutomationPlanSave, refreshAutomationStepAfterSave, copyAutomationSections };
 }
 export type AutomationCaseServices = ReturnType<typeof useAutomationCaseServices>;

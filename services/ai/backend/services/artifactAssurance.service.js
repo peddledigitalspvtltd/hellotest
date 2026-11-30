@@ -5,6 +5,7 @@ const selection = require("@hellotest/integration/backend/services/aiLlmSelectio
 const { fetchLlmWithRetry } = require("@hellotest/platform/backend/src/utils/llmHttpClient");
 const { createLlmProviderError } = require("@hellotest/platform/backend/src/utils/upstreamLlmError");
 const { sanitizeAiText } = require('@hellotest/platform/backend/src/security/aiTextPolicy');
+const { projectStoryScenarios, groundStoryReview } = require("./storyAssuranceEvidence");
 
 const DIMENSIONS = {
   story: ["industry-standards", "usefulness", "design-maturity", "market-patterns"],
@@ -250,6 +251,15 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
   const draft = { ...savedArtifact, ...object(proposedChange), id: savedArtifact.id,
     additional_fields: { ...object(savedArtifact.additional_fields), ...object(proposedChange?.additional_fields) } };
   const snapshot = artifactType === "story" ? storyAiSnapshot(draft) : testCaseAiSnapshot(draft);
+  const storyScenarios = artifactType === "story" ? projectStoryScenarios(draft) : null;
+  if (storyScenarios) {
+    snapshot.gherkin_scenarios = storyScenarios.scenarios;
+    const truncatedFields = snapshot.context_limits?.truncated_fields?.filter(field => field !== "gherkin_scenarios") || [];
+    const { gherkin_scenarios: _oldOmissions, ...otherOmissions } = snapshot.context_limits?.omitted_items || {};
+    const omittedItems = storyScenarios.omitted ? { ...otherOmissions, gherkin_scenarios: storyScenarios.omitted } : otherOmissions;
+    snapshot.context_limits = { ...snapshot.context_limits, truncated_fields: truncatedFields, omitted_items: omittedItems,
+      scenario_content_scope: storyScenarios.omitted ? "partial_complete_blocks_only" : "all_recorded_blocks" };
+  }
   const draftRef = `draft:${artifactType}:${savedArtifact.id}`;
   const linkedLimit = artifactType === 'test-case' && reviewPurpose !== 'change-impact' && !evidenceBoundary ? 6 : 20;
   const sources = [{ ref: draftRef, type: artifactType, content: snapshot }, ...linkedEvidence.slice(0, linkedLimit).map(item => {
@@ -276,7 +286,7 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
   if (reviewedContext) sources.push({ ref: "review:context", type: "reviewed-context", content: reviewedContext });
   const readinessRequested = artifactType === 'test-case' && assessAutomationReadiness === true;
   const stepReferences = artifactType === 'test-case' ? snapshot.steps.map((step, index) => ({ ref: `step:${index + 1}`, step_order: step.step_order,
-    ...(text(draft.steps?.[index]?.id, 255) ? { step_id: text(draft.steps[index].id, 255) } : {}) })) : [];
+    ...(text(draft.steps?.[index]?.id, 255) ? { step_id: text(draft.steps[index].id, 255) } : {}) })) : storyScenarios.references.map(({ text, ...location }) => location);
   const stepRefs = [...new Set(stepReferences.map(step => step.ref))];
   // Only linked Story snapshots currently carry an independent product
   // contract. Reviewed context includes prior AI prose and user guidance;
@@ -285,6 +295,7 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
   const fieldNames = REVIEW_FIELDS[artifactType];
   const normalization = { assessAutomationReadiness: readinessRequested, stepRefs, productRefs, fieldNames };
   const sourceRefs = sources.map(source => source.ref);
+  const storyReviewRule = storyScenarios ? "Use the complete supplied Scenario blocks and step references to check every proposed missing assertion, including And or But steps that follow Then. Preserve an existing assertion. Treat any omitted evidence as unknown and cite the exact step for findings about recorded behavior." : null;
   const outputContract = reviewContract(dimensionIds, sourceRefs, fieldNames, stepRefs);
   const outputSchema = reviewOutputSchema(dimensionIds, sourceRefs, fieldNames, stepRefs, readinessRequested);
   // Readiness is advisory and independently normalized to unknown when absent
@@ -311,6 +322,7 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
     [aiInstructionBlock(featureKey, "artifactAssurance.service.prompt.segment.6"),String(JSON.stringify(lockedScores)),""].join(''),
     [aiInstructionBlock(featureKey, "artifactAssurance.service.prompt.segment.7"),String(JSON.stringify(sources)),""].join(''),
     aiInstructionBlock(featureKey, 'artifactAssurance.reviewFocus'),
+    ...(storyReviewRule ? [storyReviewRule] : []),
     JSON.stringify({ review_contract: outputContract, step_references: stepReferences,
       evidence_boundary: { linked_records_available: linkedEvidence.length, linked_records_included: Math.min(linkedEvidence.length, linkedLimit),
         omitted_linked_records: Math.max(0, linkedEvidence.length - linkedLimit), content_scope: 'bounded_supplied_only',
@@ -371,6 +383,7 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
         [aiInstructionBlock(featureKey, "artifactAssurance.service.repairPrompt.segment.12"),JSON.stringify(sources),""].join(''),
         aiInstructionBlock(featureKey, "artifactAssurance.repairPrompt.12"),
         aiInstructionBlock(featureKey, 'artifactAssurance.reviewFocus'),
+        ...(storyReviewRule ? [storyReviewRule] : []),
         aiInstructionBlock(featureKey, 'artifactAssurance.validationFeedback'),
         JSON.stringify({ review_validation_error: { code: error.code || 'AI_INVALID_JSON', message: text(error.message, 500) },
           review_contract: outputContract, step_references: stepReferences, validation_errors:error.validation_errors || [] }),
@@ -385,10 +398,11 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
       review = normalizeReview(repairedResult.parsed, dimensionIds, allowedRefs, normalization);
       repaired = true;
     }
+    if (storyScenarios) review = groundStoryReview(review, storyScenarios);
     return { assurance_review: review, generation_mode: "hybrid", fallback_used: false, fallback_reason: null,
       response_repaired: repaired,
       execution_status: "completed", publication_status: "proposal",
-      verification: { status: "passed", verifier_version: "artifact-assurance/2", checks: ["output_shape", "evidence_references"], limitations: ["Citation matching does not verify factual correctness or readiness."] },
+      verification: { status: "passed", verifier_version: "artifact-assurance/2", checks: ["output_shape", "evidence_references", ...(storyScenarios ? ["recorded_assertion_contradictions"] : [])], limitations: ["Citation matching does not verify factual correctness or readiness."] },
       model_execution: { model_calls: modelCalls, max_model_calls: maxModelCalls, deadline_ms: timeoutMs, format_repair_attempted: repairAttempted },
       integration: { id: integration.id, name: integration.name, type: integration.type, model: integration.model, generation_mode: "hybrid", direct_model_invocation: true } };
   } catch (error) {

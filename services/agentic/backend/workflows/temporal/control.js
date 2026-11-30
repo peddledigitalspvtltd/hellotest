@@ -27,6 +27,10 @@ async function enqueue(run, insert) {
       }), edges: graph.edges.map(({ source, target, sourceHandle, targetHandle }) => ({ source, target, sourceHandle, targetHandle })) };
     for (const row of run.resume_seeds || []) await db.prepare(`INSERT INTO workflow_node_receipts(run_id,node_id,project_id,request_hash,state,result,result_hash,completed_at)
       VALUES(?,?,?,?,'recorded',?,?,CURRENT_TIMESTAMP)`).run(run.id,row.node_id,run.project_id,'resume:'+row.result_hash,row.result,row.result_hash);
+    if (run.resume_sprint_publications?.length) await db.prepare(`INSERT INTO workflow_draft_acceptances(run_id,node_id,story_id,case_index,kind,project_id,actor_id,request_hash,receipt)
+      SELECT ?,node_id,story_id,case_index,kind,project_id,actor_id,request_hash,receipt FROM workflow_draft_acceptances
+      WHERE run_id=? AND project_id=? AND receipt->>'id' IN (SELECT jsonb_array_elements_text(?::jsonb))`)
+      .run(run.id,graph.runtime_contract.resume.source_run_id,run.project_id,JSON.stringify(run.resume_sprint_publications));
     await db.prepare(`INSERT INTO workflow_delivery_outbox(id,project_id,run_id,command,payload) VALUES(?,?,?,'start',?) ON CONFLICT(id) DO NOTHING`)
       .run(`start:${run.id}`, run.project_id, run.id, payload);
     return true;

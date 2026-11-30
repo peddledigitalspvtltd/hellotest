@@ -68,7 +68,8 @@ High-value overrides:
   HELLOTEST_MOBILE_ENGINE_IMAGE  Mobile Engine image ref.
   MINIO_IMAGE                   MinIO image ref.
   API_STARTUP_TIMEOUT_MS        API initialization deadline. Default: 180000.
-  HELLOTEST_SCHEMA_MODE         migrate or verify existing schema receipts. Default: migrate.
+  HELLOTEST_SCHEMA_MODE         migrate applies updates. verify checks an already migrated database.
+                             The launcher saves the selected mode per stack. Default: migrate.
   HELLOTEST_INSTANCE_SETUP_MODULES Optional sample modules: all or comma-separated keys.
   HELLOTEST_OPS_ENABLED         Start local monitoring automatically. Default: true.
 
@@ -499,11 +500,25 @@ compose() {
   fi
 }
 
+compose_service_names() {
+  # Compose's --services shorthand can include unrelated services. The
+  # normalized model applies the selected services and their dependencies.
+  resolved_model=$(compose config --format yaml "$@") || return
+  printf '%s\n' "$resolved_model" | awk '
+    /^services:$/ { in_services = 1; next }
+    in_services && /^[^[:space:]]/ { exit }
+    in_services && /^  [a-zA-Z0-9_.-]+:$/ {
+      sub(/:$/, "", $1)
+      print $1
+    }
+  '
+}
+
 prepare_object_storage_image() {
   [ "$MINIO_IMAGE" = "hellotest/minio:RELEASE.2025-10-15T17-29-55Z" ] || return 0
   # Compose expands service dependencies, so scoped Redis/worker starts do not
   # compile storage while API/frontend starts prepare their required MinIO.
-  required_services=$(compose config --services "$@") || die "Could not resolve the requested Compose services."
+  required_services=$(compose_service_names "$@") || die "Could not resolve the requested Compose services."
   printf '%s\n' "$required_services" | grep -Fx minio >/dev/null || return 0
   if [ "$SKIP_IMAGE_PULL" = "1" ]; then
     MINIO_IMAGE="$MINIO_IMAGE" sh "$ROOT_DIR/scripts/build/minio.sh" --offline
@@ -518,9 +533,46 @@ prepare_runtime_images() {
   info "Checking runtime images before building"
   # Resolve image-only dependencies first so a failed pull does not waste a
   # full source build. Keep cached images and the caller's service scope.
-  if ! compose pull --ignore-buildable --include-deps --policy missing "$@"; then
+  if [ "$STACK" = "local" ]; then
+    runtime_targets=$(compose_service_names "$@") || die "Could not resolve the requested Compose services."
+    # The migration service consumes the locally built API image. Compose's
+    # --policy missing overrides its pull_policy and must never target it.
+    runtime_targets=$(printf '%s\n' "$runtime_targets" | awk 'NF && $0 != "schema-migrate"')
+    [ -n "$runtime_targets" ] || return 0
+    # Compose emits one validated, whitespace-free service name per line.
+    # shellcheck disable=SC2086
+    set -- $runtime_targets
+  else
+    set -- --include-deps "$@"
+  fi
+  if ! compose pull --ignore-buildable --policy missing "$@"; then
     die "Runtime images could not be prepared. Resolve the pull error above and rerun; no application build or startup was attempted."
   fi
+}
+
+build_compose_without_cache() {
+  if [ "$STACK" = "local" ] && [ "$#" -gt 0 ]; then
+    compose build --no-cache --with-dependencies "$@"
+  else
+    compose build --no-cache "$@"
+  fi
+}
+
+start_compose() {
+  if compose up "$@"; then
+    return 0
+  else
+    startup_status=$?
+  fi
+  if [ "$STACK" = "local" ]; then
+    printf '%s\n' 'Local startup failed. Inspect the startup and migration logs with: ./hellotest.sh logs --stack local schema-migrate api' >&2
+    if [ "$HELLOTEST_SCHEMA_MODE" = "verify" ]; then
+      printf '%s\n' \
+        'This startup uses HELLOTEST_SCHEMA_MODE=verify. If the migration logs report SCHEMA_MIGRATION_REQUIRED and this stack owns schema updates, apply them with the existing API image.' \
+        '  HELLOTEST_SCHEMA_MODE=migrate ./hellotest.sh up --stack local' >&2
+    fi
+  fi
+  return "$startup_status"
 }
 
 build_images() {
@@ -602,17 +654,17 @@ run_up() {
   if [ "$BUILD_COMPOSE" = "1" ]; then
     prepare_runtime_images "$@"
     if [ "$NO_CACHE" = "1" ]; then
-      compose build --no-cache "$@"
-      compose up -d "$@"
+      build_compose_without_cache "$@"
+      start_compose -d "$@"
     else
-      compose up -d --build "$@"
+      start_compose -d --build "$@"
     fi
   else
     if [ "$SKIP_IMAGE_PULL" = "0" ] && [ "$STACK" != "local" ]; then
       compose pull "$@"
     fi
 
-    compose up -d "$@"
+    start_compose -d "$@"
   fi
 
   info
@@ -632,16 +684,16 @@ run_deploy() {
   if [ "$BUILD_COMPOSE" = "1" ]; then
     prepare_runtime_images "$@"
     if [ "$NO_CACHE" = "1" ]; then
-      compose build --no-cache "$@"
-      compose up -d --force-recreate "$@"
+      build_compose_without_cache "$@"
+      start_compose -d --force-recreate "$@"
     else
-      compose up -d --build --force-recreate "$@"
+      start_compose -d --build --force-recreate "$@"
     fi
   else
     if [ "$SKIP_IMAGE_PULL" = "0" ] && [ "$STACK" != "local" ]; then
       compose pull "$@"
     fi
-    compose up -d --force-recreate "$@"
+    start_compose -d --force-recreate "$@"
   fi
 
   run_local_ops up

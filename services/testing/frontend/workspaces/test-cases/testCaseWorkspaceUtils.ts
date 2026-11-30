@@ -603,15 +603,16 @@ export const buildDraftStepsFromAiAuthoringPreview = (preview: AiAuthoredTestCas
     step_type: normalizeStepType(step.step_type),
     automation_code: "",
     api_request: null,
-    group_id: null,
-    group_name: null,
-    group_kind: null,
+    group_id: step.phase === "precondition" ? "ai-preconditions" : null,
+    group_name: step.phase === "precondition" ? "Preconditions" : null,
+    group_kind: step.phase === "precondition" ? "local" : null,
     reusable_group_id: null
   }));
 
 export const buildPersistedStepsFromAiAuthoringPreview = (preview: AiAuthoredTestCasePreview) =>
   preview.steps.map((step, index) => ({
     step_order: index + 1,
+    ...(step.phase === "precondition" ? { group_id: "ai-preconditions", group_name: "Preconditions", group_kind: "local" as const } : {}),
     step_type: normalizeStepType(step.step_type),
     action: step.action || undefined,
     expected_result: step.expected_result || undefined

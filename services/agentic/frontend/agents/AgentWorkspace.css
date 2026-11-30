@@ -291,6 +291,8 @@
 .agent-structured-output .ai-artifact-detail > footer > div { display: flex; gap: 8px; flex-wrap: wrap; }
 :is(.agent-structured-output, .repository-agent-finding-detail) .ai-test-generator-step-table { min-width: 0; }
 :is(.agent-structured-output, .repository-agent-finding-detail) :is(.ai-test-generator-step-table__head, .ai-test-generator-step-row) { min-width: 0; grid-template-columns: 28px minmax(0, 1fr) minmax(0, .9fr) 24px; gap: 10px; }
+:is(.agent-structured-output, .repository-agent-finding-detail) .ai-test-case-step-editor.is-editing :is(.ai-test-generator-step-table__head, .ai-test-generator-step-row) { grid-template-columns: 28px minmax(0, 1fr) minmax(0, .9fr) 104px; }
+:is(.agent-structured-output, .repository-agent-finding-detail) .ai-test-case-step-editor.is-editing .ai-test-generator-step-table__head > :last-child { white-space: nowrap; }
 :is(.agent-structured-output, .repository-agent-finding-detail) .ai-test-generator-step-row { border-color: var(--app-border); }
 :is(.agent-structured-output, .repository-agent-finding-detail) .ai-test-generator-step-row p { color: var(--app-text); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
 @media (max-width: 720px) {
@@ -303,4 +305,8 @@
   :is(.agent-structured-output, .repository-agent-finding-detail) .ai-test-generator-step-row > p::before { display: block; color: var(--app-text-muted); font-size: 10px; font-weight: 650; }
   :is(.agent-structured-output, .repository-agent-finding-detail) .ai-test-generator-step-row > p:nth-child(2)::before { content: "Action"; }
   :is(.agent-structured-output, .repository-agent-finding-detail) .ai-test-generator-step-row > p:nth-child(3)::before { content: "Expected"; }
+  :is(.agent-structured-output, .repository-agent-finding-detail) .ai-test-case-step-editor.is-editing .ai-test-generator-step-row { grid-template-columns: 24px minmax(0, 1fr); }
+  :is(.agent-structured-output, .repository-agent-finding-detail) .ai-test-case-step-editor.is-editing .ai-test-generator-step-row > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+  :is(.agent-structured-output, .repository-agent-finding-detail) .ai-test-case-step-editor.is-editing .ai-test-generator-step-row > :nth-child(3) { grid-column: 1 / -1; grid-row: 3; }
+  :is(.agent-structured-output, .repository-agent-finding-detail) .ai-test-case-step-editor.is-editing .ai-test-case-step-actions { grid-column: 2; grid-row: 1; }
 }

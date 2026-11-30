@@ -30,7 +30,7 @@ import { api } from "@hellotest/platform/frontend/src/lib/api";
 import { asArray } from "@hellotest/platform/frontend/src/shared/lib/collectionGuards";
 import { areFeatureFlagsEnabled } from "@hellotest/platform/frontend/src/platform/lib/featureFlags";
 import { hasPermission } from "@hellotest/platform/frontend/src/platform/lib/permissions";
-import { parseTestDataFile, toKeyValueRows } from "../lib/testDataImport";
+import { convertTestDataFormat, parseTestDataFile, toKeyValueRows } from "../lib/testDataImport";
 import { countGeneratedTestDataFields, evaluateTestDataTemplate, hasTestDataGeneratorTemplate, materializeTestDataRows, TEST_DATA_GENERATOR_TEMPLATES } from "../lib/testDataGenerators";
 import { readDefaultCatalogViewMode } from "@hellotest/platform/frontend/src/shared/lib/viewPreferences";
 import type { AiTestDataGenerationPreviewResponse, KeyValueEntry, TestConfiguration, TestConfigurationTarget, TestDataSet, TestDataSetMode, TestDataSetRow, TestEnvironment } from "@hellotest/platform/frontend/src/types";
@@ -348,48 +348,6 @@ const buildDataUtilityOptions = (draft: DataSetDraft, dataSets: TestDataSet[] = 
   });
 
   return [...DEFAULT_TEST_DATA_UTILS, ...savedOptions];
-};
-
-const convertDraftToKeyValueRows = (draft: DataSetDraft) => {
-  if (draft.mode === "key_value") {
-    return draft.rows.map((row) => ({
-      key: String(row.key ?? ""),
-      value: String(row.value ?? "")
-    }));
-  }
-
-  return toKeyValueRows(draft.columns, draft.rows);
-};
-
-const switchDataSetDraftMode = (draft: DataSetDraft, nextMode: TestDataSetMode): DataSetDraft => {
-  if (nextMode === draft.mode) {
-    return draft;
-  }
-
-  if (nextMode === "key_value") {
-    return {
-      ...draft,
-      mode: "key_value",
-      columns: ["key", "value"],
-      rows: convertDraftToKeyValueRows(draft)
-    };
-  }
-
-  const nextRows = draft.mode === "key_value"
-    ? draft.rows
-        .map((row) => ({
-          key: String(row.key ?? ""),
-          value: String(row.value ?? "")
-        }))
-        .filter((row) => row.key || row.value)
-    : draft.rows;
-
-  return {
-    ...draft,
-    mode: "table",
-    columns: nextRows.length ? ["key", "value"] : [],
-    rows: nextRows
-  };
 };
 
 const moveArrayItem = <T,>(items: T[], fromIndex: number, toIndex: number) => {
@@ -2213,29 +2171,13 @@ export function DataSetForm({
               value={draft.mode}
               onChange={(event) => {
                 const mode = event.target.value as TestDataSetMode;
-                if (maxRows === 1 && mode === "table" && draft.mode === "key_value") {
-                  const entries = draft.rows.filter((row) => String(row.key ?? "").trim());
-                  const columns = entries.map((row) => String(row.key).trim());
-                  if (new Set(columns.map((column) => column.toLowerCase())).size !== columns.length) {
-                    setImportFeedbackTone("error");
-                    setImportFeedback("Use unique parameter names before switching to a one-row table.");
-                    return;
-                  }
-                  if (entries.some((row) => String(row.is_secret) === "true")) {
-                    setImportFeedbackTone("error");
-                    setImportFeedback("Keep secret values in the key/value format to preserve their protection.");
-                    return;
-                  }
-                  onChange({ ...draft, mode, columns, rows: entries.length ? [Object.fromEntries(entries.map((row) => [String(row.key).trim(), String(row.value ?? "")]))] : [] });
+                try {
+                  onChange({ ...draft, ...convertTestDataFormat(draft, mode) });
                   setImportFeedback("");
-                  return;
+                } catch (error) {
+                  setImportFeedbackTone("error");
+                  setImportFeedback(error instanceof Error ? error.message : "Unable to change the data format.");
                 }
-                if (maxRows === 1 && mode === "key_value" && draft.mode === "table") {
-                  onChange({ ...draft, mode, columns: ["key", "value"], rows: draft.columns.map((key) => ({ key, value: String(draft.rows[0]?.[key] ?? "") })) });
-                  setImportFeedback("");
-                  return;
-                }
-                onChange(switchDataSetDraftMode(draft, mode));
               }}
             >
               {dataSetModeOptions.map((option) => (

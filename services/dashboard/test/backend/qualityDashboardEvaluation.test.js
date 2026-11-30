@@ -114,6 +114,7 @@ test('defect, story, run and suite tables use the actual metric evidence', () =>
     assert.equal(result.drilldown_target,target);
   }
   assert.equal(evaluate('openDefects').rows.length,1);
+  assert.equal(evaluate('failedRuns').rows[0].key, 'Failed checkout');
   assert.equal(evaluate('completedRuns30d').value,1);
   assert.equal(evaluate('executionCycleHours').value,2);
 });

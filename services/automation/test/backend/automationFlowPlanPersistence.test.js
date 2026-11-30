@@ -23,7 +23,7 @@ function fixture(){
  const testSteps={createTestSteps:async input=>{
   assert.equal(active,true);assert.equal(sourceChecked,true,'Source guards must run after locks and before draft writes.');
   events.push('create');created.push(structuredClone(input));
-  state.steps.push(...input.steps.map((row,index)=>({...row,id:`saved-${index+1}`,test_case_id:input.test_case_id})));
+  state.steps.push(...input.steps.map((row,index)=>({...row,id:`saved-${input.insertion_index+index+1}`,test_case_id:input.test_case_id})));
   await settings.afterCreate();
  }};
  const module={exports:{}};
@@ -46,6 +46,19 @@ test('flow persistence locks the reviewed empty case and atomically stores order
  assert.ok(f.created[0].steps.every(row=>!Object.hasOwn(row,'id')&&!Object.hasOwn(row,'automation_code')&&!Object.hasOwn(row,'api_request')));
  assert.ok(f.events.indexOf('sources')>f.events.indexOf('lock-steps'));assert.ok(f.events.indexOf('create')>f.events.indexOf('sources'));
  assert.equal(f.events.at(-1),'commit');assert.equal(JSON.stringify(flow),before);
+});
+
+test('linked authored rows preserve repeats across storage batches and roll back if a later batch fails', async () => {
+ const steps = Array.from({ length: 101 }, () => ({ ...flow[0] }));
+ const f = fixture(), saved = await f.save({ steps, flowSource: 'linked_manual' });
+ assert.deepEqual(f.created.map(input => [input.insertion_index, input.steps.length]), [[0, 100], [100, 1]]);
+ assert.deepEqual(saved.map(step => step.step_order), Array.from({ length: 101 }, (_, index) => index + 1));
+
+ const failure = fixture();
+ failure.settings.afterCreate = async () => { if (failure.created.length === 2) throw new Error('Later batch rejected'); };
+ await assert.rejects(failure.save({ steps, flowSource: 'linked_manual' }), /Later batch rejected/);
+ assert.equal(failure.state.steps.length, 0);
+ assert.equal(failure.state.current.automation_status, 'ready');
 });
 
 test('changed identity, application, revision, URL or new user-authored steps abort before any draft insert',async()=>{

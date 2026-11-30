@@ -678,6 +678,8 @@ const buildGroomingPrompt = ({ requirement, project, sources, promptGuidance = "
   [aiInstructionBlock("ai.requirement.grooming", "requirementWorkspace.service.buildGroomingPrompt.segment.5"),String(JSON.stringify(groomingStoryMetadata(requirement))),""].join(''),
   [aiInstructionBlock("ai.requirement.grooming", "requirementWorkspace.service.buildGroomingPrompt.segment.6"),String(JSON.stringify(sources.filter(isFactualEvidenceSource).map((item) => item.ref))),""].join(''),
   [aiInstructionBlock("ai.requirement.grooming", "requirementWorkspace.service.buildGroomingPrompt.segment.7"),String(JSON.stringify(sources.filter((item) => !isFactualEvidenceSource(item)).map((item) => item.ref))),""].join(''),
+  "The linked_test_case_refs list is authoritative for the coverage check. With an empty list, explain the evidence gap and report partial or missing coverage.",
+  JSON.stringify({ linked_test_case_refs: sources.filter(item => item.type === "related-project-record").map(item => item.ref) }),
   aiInstructionBlock("ai.requirement.grooming", "requirementWorkspace.buildGroomingPrompt.42"),
   JSON.stringify(groomingSourceSnapshot(sources), null, 2)
 ].join("\n");
@@ -689,6 +691,27 @@ const extractJson = (value) => {
   if (start < 0 || end < start) throw new Error("Grooming response did not contain JSON");
   return JSON.parse(text.slice(start, end + 1));
 };
+
+function groomingRepairFields(candidate, errors) {
+  if (!candidate || errors.some(error => error.path === "grooming")) return [];
+  const paths = errors.map(({ path }) => {
+    const [section, subsection] = String(path).split(".");
+    return section === "walkthrough" && subsection ? `walkthrough.${subsection}` : section;
+  });
+  const unique = [...new Set(paths)].filter(path => /^(?:walkthrough(?:\.[a-z_]+)?|layman|business|technical|scope|readiness|assumptions|open_questions|risks|review_evidence_refs)$/.test(path));
+  return unique.filter(path => !path.startsWith("walkthrough.") || !unique.includes("walkthrough"));
+}
+
+function applyGroomingRepair(candidate, repair, fields) {
+  if (!candidate || !fields.length) return repair;
+  const result = { ...candidate };
+  for (const field of fields) {
+    const [, subsection] = field.split(".");
+    if (subsection) result.walkthrough = { ...result.walkthrough, [subsection]: repair?.walkthrough?.[subsection] };
+    else result[field] = repair?.[field];
+  }
+  return result;
+}
 
 const requestGrooming = async ({ integration, prompt, correction, timeoutMs, signal }) => {
   const baseUrl = String(integration.base_url || "https://api.openai.com/v1").replace(/\/+$/, "");
@@ -819,7 +842,7 @@ exports.previewGrooming = lifecycle.withLifecycle("grooming", async ({ requireme
   const prompt = buildGroomingPrompt({ requirement: boundedRequirement, project, sources,
     promptGuidance: normalizedPromptGuidance, unavailableSources: restrictedSources });
   const deadline = Date.now() + (durable ? GROOMING_JOB_BUDGET_MS : 60000);
-  let grooming, correction, validationErrors = [], modelCalls = 0;
+  let grooming, correction, firstCandidate, validationErrors = [], modelCalls = 0;
   for (; modelCalls < 2; modelCalls++) {
     const remaining = deadline - Date.now();
     if (remaining < 1000) break;
@@ -828,15 +851,19 @@ exports.previewGrooming = lifecycle.withLifecycle("grooming", async ({ requireme
       await onProgress?.("specialist", correction ? "Correcting the returned review once against the evidence contract." : "The configured model is preparing the grounded review.");
       content = await requestGrooming({ integration, prompt, correction, timeoutMs: remaining, signal });
       await onProgress?.("outcome", "Validating the returned review and its evidence references.");
-      const normalized = normalizeGroomingCandidate(extractJson(content), measured, sources);
+      const parsed = extractJson(content);
+      const candidate = parsed?.grooming || parsed;
+      if (!correction) firstCandidate = candidate;
+      const normalized = normalizeGroomingCandidate(applyGroomingRepair(firstCandidate, candidate, correction?.repair_fields || []), measured, sources);
       grooming = normalized.grooming;
       modelCalls++;
       break;
     } catch (error) {
       if (error instanceof SyntaxError || ["AI_GROOMING_OUTPUT_INVALID","AI_INVALID_JSON","AI_OUTPUT_SCHEMA_VIOLATION","AI_MANAGED_SCHEMA_INVALID"].includes(error?.code) || /Grooming response did not contain JSON/.test(error?.message || "")) {
         validationErrors = error.validation_errors || [{ path: "grooming", issue: "invalid_json_object" }];
-        correction = { validation_errors: validationErrors,
-          previous_response: typeof (content || error.model_candidate) === "string" ? (content || error.model_candidate).slice(0, 24000) : null };
+        correction = { validation_errors: validationErrors, repair_fields: groomingRepairFields(firstCandidate, validationErrors),
+          linked_test_case_refs: sources.filter(item => item.type === "related-project-record").map(item => item.ref),
+          instruction: "Correct the listed fields using the same evidence. If repair_fields is nonempty, return the replacements at those paths. Preserve the required shape within each replacement. With no linked Test Case references, a coverage check can be partial or missing." };
         continue;
       }
       if (typeof error?.publicMessage === "string" && error.publicMessage.trim()) throw error;
@@ -845,7 +872,7 @@ exports.previewGrooming = lifecycle.withLifecycle("grooming", async ({ requireme
     }
   }
   if (!grooming) {
-    const message = `AI Grooming did not return a complete, evidence-backed review ${modelCalls > 1 ? "after one correction" : "within the review time budget"}. No fallback review was generated. Retry with a smaller Story or another configured model.`;
+    const message = `AI Grooming returned a review with unresolved validation issues ${modelCalls > 1 ? "after one correction" : "within the review time budget"}. Review the affected sections and add any missing evidence before retrying.`;
     throw Object.assign(new Error(message), { code: "AI_GROOMING_OUTPUT_INVALID", statusCode: 502,
       publicMessage: message, validation_errors: validationErrors, model_calls: modelCalls });
   }

@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
 import Fastify from 'fastify';
 import {parse} from 'acorn';
-import {compileRecordedProgram as compile} from '../dist/lib/automationVerificationProgram.js';
+import {compileRecordedProgram as compile, recordedRoleNameParameter} from '../dist/lib/automationVerificationProgram.js';
 import {validateAutomationVerificationRequest,registerAutomationVerification} from '../dist/lib/automationVerification.js';
 const require=createRequire(import.meta.url),{compileRecordedProgram:hostCompile}=require("../../../services/automation/backend/lib/browser/automationRecordedProgram.js");
 const op=(name,args)=>({name,arguments:args});
@@ -40,6 +40,38 @@ test('frozen navigation references validate their current URL and origin before 
   const bad=structuredClone(request);if(value===undefined)delete bad.parameters['t.base_url'];else bad.parameters['t.base_url']=value;
   assert.throws(()=>validateAutomationVerificationRequest(bad));
  }
+});
+
+test('closed verification accepts an exact frozen role name while preserving its original source and frame', () => {
+ const locator = 'getByRole("heading", {name: params["r.heading"], exact: true})';
+ assert.deepEqual(recordedRoleNameParameter(locator), {role:'heading',key:'r.heading'});
+ assert.deepEqual(recordedRoleNameParameter('page.getByRole("link", {exact: true, name: params["s.link label"]})'), {role:'link',key:'s.link label'});
+ const rows = [op('browser_assert', {assertion:'visible',locator,frame:['#inner']})];
+ const rendered = compile(rows).source;
+ assert.equal(rendered, 'await expect(page.frameLocator("#inner").getByRole("heading", { name: params["r.heading"], exact: true })).toBeVisible();');
+ assert.equal(hostCompile(rows).source, rendered);
+ const original = 'await expect(page.frameLocator("#inner").getByRole("heading", {exact: true, name: params["r.heading"]})).toBeVisible();';
+ const request = input(); request.parameters['r.heading'] = 'Reviewed heading';
+ request.sections[0] = {step_id:'one',automation_code:original,operations:rows};
+ assert.equal(validateAutomationVerificationRequest(request).sections[0].automation_code, original);
+ for (const value of [undefined, '', '   ', 'a'.repeat(2_001)]) {
+  const bad = structuredClone(request);
+  if(value === undefined) delete bad.parameters['r.heading']; else bad.parameters['r.heading'] = value;
+  assert.throws(() => validateAutomationVerificationRequest(bad), {code:'AUTOMATION_VERIFICATION_CONTRACT_INVALID'});
+ }
+ for (const invalidLocator of [locator+'.first()', locator+'.nth(0)', locator+';', locator.replace('exact: true','exact: false'),
+  locator.replace(', exact: true',''), locator.replace('exact: true','exact: true, includeHidden: true'), locator.replace('name: params','["name"]: params'),
+  locator.replace('params["r.heading"]','params["r.heading"] + " suffix"'), locator.replace('params["r.heading"]','params[key]'),
+  locator.replace('params["r.heading"]','params["heading"]'), locator.replace('params["r.heading"]','params?.["r.heading"]'),
+  locator.replace('params["r.heading"]','lookup("r.heading")'), locator.replace('"heading",','params["r.role"],'),
+  locator.replace('"heading"','`heading`'), locator.replace('"r.heading"','`r.heading`')]) {
+  assert.equal(recordedRoleNameParameter(invalidLocator), null, invalidLocator);
+  const invalidOperations = [op('browser_assert', {assertion:'visible',locator:invalidLocator})];
+  assert.equal(compile(invalidOperations), null, invalidLocator);
+  assert.equal(hostCompile(invalidOperations), null, invalidLocator);
+ }
+ const changed = structuredClone(request); changed.sections[0].automation_code = original.replace('r.heading','r.name');
+ assert.throws(() => validateAutomationVerificationRequest(changed), {code:'AUTOMATION_VERIFICATION_CONTRACT_INVALID'});
 });
 test('shared readers and locators match the independently packaged compiler and both shipped source layouts verify exactly',()=>{
  const rows=['#name','#email'].flatMap(locator=>[op('browser_fill',{locator,value:'@r.name'}),op('browser_assert',{assertion:'value',locator,value:'@r.name'}),op('browser_assert',{assertion:'field_valid',locator})]);

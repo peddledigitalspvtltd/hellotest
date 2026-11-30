@@ -7,7 +7,7 @@ import { existsSync } from "node:fs";
 import { createConnection } from "@playwright/mcp";
 import type { FastifyInstance, preHandlerHookHandler } from "fastify";
 import { createInspectionProxy } from "./inspectionProxy.js";
-import { resolveRemoteInspectionEndpoint } from "./inspectionSecurity.js";
+import { InspectionTargetError, resolveRemoteInspectionEndpoint } from "./inspectionSecurity.js";
 import { normalizeAutomationAssertionTimeoutMs, validAutomationAssertionTimeoutMs } from "./automationAssertionPolicy.js";
 import { normalizeAutomationNavigationTimeoutMs, validAutomationNavigationTimeoutMs } from "./automationNavigationPolicy.js";
 import { installAutomationNavigationGuard, reserveAutomationDebuggingPort } from "./automationNavigationGuard.js";
@@ -91,7 +91,9 @@ type Session = {
     initial_storage_empty: boolean; storage_state_loaded: false; created_before_navigation: true };
 };
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
-const rpcError = (id: Rpc["id"], code: number, message: string) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
+const rpcError = (id: Rpc["id"], code: number, message: string, entryCode?: string) => ({
+  jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(entryCode ? { data: { entry_code: entryCode } } : {}) }
+});
 
 /** One masked capture for UI previews and explicitly requested model images.
  * Pixel privacy fails closed; raw upstream screenshots are never substituted. */
@@ -194,16 +196,22 @@ export async function registerAutomationPlaywrightMcp(app: FastifyInstance, guar
       let proxy: Session["proxy"] | undefined;
       let outputDir: string | undefined;
       try {
+        const rejectSettings = (description: string, code = "PLAYWRIGHT_INITIALIZATION_INPUT_INVALID") =>
+          reply.code(400).send(rpcError(message.id, -32602, description, code));
         const meta = record(message.params?._meta) ? message.params?._meta : {};
         const context = record(meta.hellotest) ? meta.hellotest : {};
-        if (typeof context.start_url !== "string") throw new Error("A valid HTTP(S) start URL is required");
-        if (context.assertion_timeout_ms !== undefined && !validAutomationAssertionTimeoutMs(context.assertion_timeout_ms)) throw new Error("Invalid assertion timeout");
-        if (context.navigation_timeout_ms !== undefined && !validAutomationNavigationTimeoutMs(context.navigation_timeout_ms)) throw new Error("Invalid navigation timeout");
-        if (context.capture_preview !== undefined && typeof context.capture_preview !== "boolean") throw new Error("Invalid browser preview configuration");
-        if (context.capture_model_images !== undefined && typeof context.capture_model_images !== "boolean") throw new Error("Invalid browser model image configuration");
+        if (typeof context.start_url !== "string") return rejectSettings("A valid HTTP(S) start URL is required", "INSPECTION_URL_INVALID");
+        if (context.assertion_timeout_ms !== undefined && !validAutomationAssertionTimeoutMs(context.assertion_timeout_ms)) return rejectSettings("Invalid assertion timeout");
+        if (context.navigation_timeout_ms !== undefined && !validAutomationNavigationTimeoutMs(context.navigation_timeout_ms)) return rejectSettings("Invalid navigation timeout");
+        if (context.capture_preview !== undefined && typeof context.capture_preview !== "boolean") return rejectSettings("Invalid browser preview configuration");
+        if (context.capture_model_images !== undefined && typeof context.capture_model_images !== "boolean") return rejectSettings("Invalid browser model image configuration");
         if (context.secrets !== undefined && (!record(context.secrets) || Object.keys(context.secrets).length > 256
-          || Object.entries(context.secrets).some(([key, value]) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || typeof value !== "string" || value.length > 16_384))) throw new Error("Invalid native secret configuration");
-        const pairedPrivateOrigin = dependencies.pairedLocal || process.env.HELLOTEST_INSPECTOR_TOKEN ? new URL(context.start_url).origin : undefined;
+          || Object.entries(context.secrets).some(([key, value]) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || typeof value !== "string" || value.length > 16_384))) return rejectSettings("Invalid native secret configuration");
+        let pairedPrivateOrigin: string | undefined;
+        if (dependencies.pairedLocal || process.env.HELLOTEST_INSPECTOR_TOKEN) {
+          try { pairedPrivateOrigin = new URL(context.start_url).origin; }
+          catch { return rejectSettings("A valid HTTP(S) start URL is required", "INSPECTION_URL_INVALID"); }
+        }
         await (dependencies.validateTarget ?? resolveRemoteInspectionEndpoint)(context.start_url, undefined, pairedPrivateOrigin);
         proxy = await (dependencies.createProxy ?? createInspectionProxy)({ pairedPrivateOrigin });
         outputDir = await mkdtemp(join(tmpdir(), "hellotest-playwright-mcp-"));
@@ -215,7 +223,7 @@ export async function registerAutomationPlaywrightMcp(app: FastifyInstance, guar
         // Never drive Run's older/custom executable with the upstream client.
         // Docker and paired setup install this exact package's browser revision.
         const executablePath = upstreamPlaywright.chromium.executablePath();
-        if (!existsSync(executablePath)) throw new Error(`The pinned Playwright ${AUTOMATION_PLAYWRIGHT_VERSION} Chromium is not installed. Run the TestEngine browser setup before building automation.`);
+        if (!existsSync(executablePath)) throw Object.assign(new Error("The pinned Playwright Chromium is unavailable."), { code: "PLAYWRIGHT_BROWSER_MISSING" });
         const launchOptions: NonNullable<NativeConfig["browser"]>["launchOptions"] = {
           headless: dependencies.headless ?? process.env.RECORDER_HEADLESS !== "false", timeout: 30_000, proxy: { server: proxy.server, bypass: "<-loopback>" },
           executablePath
@@ -343,7 +351,17 @@ export async function registerAutomationPlaywrightMcp(app: FastifyInstance, guar
           await proxy?.close().catch(() => undefined);
           if (outputDir) await rm(outputDir, { recursive: true, force: true }).catch(() => undefined);
         }
-        return rpcError(message.id, -32602, cause instanceof Error ? cause.message : "Unable to initialize Playwright MCP");
+        if (cause instanceof InspectionTargetError) {
+          const code = cause.retryable ? "INSPECTION_DNS_UNAVAILABLE" : cause.code;
+          return reply.code(cause.statusCode).send(rpcError(message.id, -32602, cause.message, code));
+        }
+        if ((cause as NodeJS.ErrnoException)?.code === "PLAYWRIGHT_BROWSER_MISSING") {
+          return reply.code(503).send(rpcError(message.id, -32000, "The pinned Chromium browser is missing from TestEngine.", "PLAYWRIGHT_BROWSER_MISSING"));
+        }
+        const causeCode = (cause as NodeJS.ErrnoException)?.code;
+        request.log.warn({ code: /^[A-Z][A-Z0-9_]{1,60}$/.test(causeCode || "") ? causeCode : "PLAYWRIGHT_INITIALIZATION_FAILED" },
+          "TestEngine could not initialize its Playwright MCP session");
+        return reply.code(503).send(rpcError(message.id, -32000, "TestEngine could not initialize its Playwright MCP session.", "PLAYWRIGHT_INITIALIZATION_FAILED"));
       } finally { initializing--; }
     }
     const session = sessions.get(id);

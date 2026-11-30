@@ -16,5 +16,10 @@
 .cache
 delete
 local-run/artifacts
+local-run/.playwright-browsers
+output
+tmp
+**/__pycache__
+**/.pytest_cache
 services/platform/backend/data
 testengine/backend/artifacts

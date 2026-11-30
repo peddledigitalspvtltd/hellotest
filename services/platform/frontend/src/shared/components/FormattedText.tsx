@@ -43,7 +43,7 @@ function KnowledgeCodeBlock({ code, language }: { code: string; language: string
   </div>;
 }
 
-export function FormattedText({ text, className = "" }: { text: string; className?: string }) {
+export function FormattedText({ text, className = "", softWrap = false }: { text: string; className?: string; softWrap?: boolean }) {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let index = 0;
@@ -85,7 +85,8 @@ export function FormattedText({ text, className = "" }: { text: string; classNam
     }
     const paragraph: string[] = [lines[index++]];
     while (index < lines.length && lines[index].trim() && !/^\s*(?:#{1,6}\s|```)/.test(lines[index]) && !listItem(lines[index]) && !(index + 1 < lines.length && tableSeparator(lines[index + 1]))) paragraph.push(lines[index++]);
-    blocks.push(<p key={key}>{paragraph.map((part, partIndex) => <span key={partIndex}>{partIndex > 0 ? <br /> : null}{knowledgeInlineText(part)}</span>)}</p>);
+    blocks.push(<p key={key}>{softWrap ? knowledgeInlineText(paragraph.map(part => part.trim()).join(" "))
+      : paragraph.map((part, partIndex) => <span key={partIndex}>{partIndex > 0 ? <br /> : null}{knowledgeInlineText(part)}</span>)}</p>);
   }
   return <div className={`knowledge-formatted-text ${className}`.trim()}>{blocks}</div>;
 }

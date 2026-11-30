@@ -6,7 +6,7 @@ import type { AutomationCaseScope } from './useAutomationCaseScope';
 import type { AutomationCaseState } from './useAutomationCaseState';
 import type { AutomationCaseModel } from './useAutomationCaseModel';
 import type { AutomationCaseServices } from './useAutomationCaseServices';
-export function useAutomationCaseRecorderActions(input: AutomationCaseScope & AutomationCaseState & AutomationCaseModel & AutomationCaseServices) {
+export function useAutomationCaseRecorderActions(input: AutomationCaseScope & AutomationCaseState & AutomationCaseModel & AutomationCaseServices & { dataSettingsChanged: boolean }) {
     const {canUseRecorder, activeCase, recorderSession, canRecordCurrentPlan, startUrl, automationStartUrlRequired, flushAutomationBuildParameters, authoring, projectId, appTypeId, recordingTargetStepId, selectedExecutionEnvironmentId, selectedExecutionConfigurationId, selectedExecutionDataSetId, selectedParameterSuiteId, mergedParameterValues, visiblePrivateNames, testCaseParameterValues, suiteParameterValues, privateCaseParameterDraft, caseParameterPrivacyScope, caseParameterOverrideDraftRef, rememberAutomationBuildDrafts, showSuccess, invalidateAutomationData, showError, builderContext, setRecordingTargetStepId, openGeneratedAutomationPlan, setActiveAutomationWorkspaceTab} = input;
     const startRecorder = useMutation({
         mutationFn: async (options: RecorderStartOptions) => {
@@ -18,6 +18,8 @@ export function useAutomationCaseRecorderActions(input: AutomationCaseScope & Au
                 throw new Error('Finish the current recording before starting another.');
             if (!canRecordCurrentPlan)
                 throw new Error('Recording is unavailable for this runtime or your permissions.');
+            if (input.dataSettingsChanged)
+                throw new Error('Save the Case data settings before starting a recording.');
             const requestedStartUrl = reviewedAutomationStartUrl(startUrl, automationStartUrlRequired);
             await flushAutomationBuildParameters([activeCase.id]);
             await authoring.syncAuthoringState(activeCase.id);
@@ -75,7 +77,11 @@ export function useAutomationCaseRecorderActions(input: AutomationCaseScope & Au
         onSuccess: async ({ response, origin, sessionId, discarded }) => {
             authoring.recordingSaved(origin.caseId, sessionId);
             setRecordingTargetStepId('');
-            showSuccess((discarded ? 'Recording discarded. The saved plan is available in Instructions.' : response.idempotent_replay ? 'This recording was already saved. The saved plan is available in Instructions.' : response.generated_step_count ? `Captured ${response.learned_locator_count} repository objects and updated ${response.generated_step_count} automation steps.` : 'Recorder stopped. No supported interactions were captured.') + (response.warnings?.length ? ' ' + response.warnings.join(' ') : ''));
+            const summary = discarded ? 'Recording discarded. The saved plan is available in Instructions.'
+                : response.idempotent_replay ? 'This recording was already saved. Open Instructions to review the plan.'
+                : response.generated_step_count ? `Saved ${response.generated_step_count} recorded ${response.generated_step_count === 1 ? 'step' : 'steps'} to Instructions.`
+                : 'Recorder stopped. The capture contained no supported interactions.';
+            showSuccess(summary + (response.warnings?.length ? ' ' + response.warnings.join(' ') : ''));
             invalidateAutomationData();
             if (response.generated_step_count && response.test_case_id) {
                 try {

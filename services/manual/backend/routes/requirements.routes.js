@@ -129,7 +129,11 @@ module.exports = async function (fastify) {
     }, req.body || {});
     await projectService.getProject(req.body.project_id, req.user.id);
     await fastify.requirePermission("requirement.ai", { projectId: req.body.project_id })(req);
-    const job = await requirementWorkspaceService.createGenerationJob({ input: req.body, userId: req.user.id });
+    const requestId = req.headers["idempotency-key"];
+    if (requestId !== undefined && (typeof requestId !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(requestId))) {
+      throw Object.assign(new Error("Use a request ID of 8–128 letters, digits, underscores or hyphens."), { statusCode: 400 });
+    }
+    const job = await requirementWorkspaceService.createGenerationJob({ input: req.body, userId: req.user.id, requestId });
     reply.code(202);
     reply.header("Location", `/requirements/ai-create-jobs/${encodeURIComponent(job.id)}?project_id=${encodeURIComponent(job.project_id)}`);
     reply.header("Retry-After", "2");
@@ -354,7 +358,7 @@ module.exports = async function (fastify) {
 
   fastify.get("/requirements/:id", async (req) => {
     await fastify.authenticate(req);
-    fastify.validate({ project_id: { required:false, type:"string", minLength:1, maxLength:255 } }, req.query);
+    fastify.validate({ project_id: { required:false, type:"string", minLength:1, maxLength:255 }, include_linked_test_cases: { required:false, enum:["true", "false"] } }, req.query);
     const projectId = normalizeScopeId(req.query.project_id);
     if (req.query.project_id !== undefined && !projectId) throw Object.assign(new Error('Supply a valid Story project.'), { statusCode:400 });
     if (projectId) {
@@ -368,7 +372,12 @@ module.exports = async function (fastify) {
       await fastify.requirePermission("run.view", { projectId: requirement.project_id })(req);
       await fastify.requirePermission("result.view", { projectId: requirement.project_id })(req);
     }
-    const [detailed] = await require("../services/requirementCatalog.service").withCatalogMetrics([requirement], req.query);
+    const catalog = require("../services/requirementCatalog.service");
+    const [detailed] = await catalog.withCatalogMetrics([requirement], req.query);
+    if (req.query.include_linked_test_cases === "true") {
+      await fastify.requirePermission("testcase.view", { projectId: requirement.project_id })(req);
+      return { ...detailed, linked_test_cases: await catalog.getLinkedTestCaseSummaries(requirement) };
+    }
     return detailed;
   });
 

@@ -7,6 +7,15 @@ const mobileFeatureService = require("@hellotest/platform/backend/services/mobil
 const { placeholdersFor } = require("@hellotest/platform/backend/src/utils/batchHydration");
 
 const scheduleError = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
+const CALENDAR_CADENCES = new Set(["once", "daily", "weekly", "monthly"]);
+
+function normalizeCadence(value) {
+  const cadence = normalizeText(value) || "once";
+  if (CALENDAR_CADENCES.has(cadence)) return cadence;
+  const minutes = Number(cadence.match(/^every:([1-9]\d{0,3}):minutes$/)?.[1]);
+  if (minutes >= 1 && minutes <= 1440) return cadence;
+  throw scheduleError("Choose a supported cadence or enter a run interval from 1 to 1440 minutes.");
+}
 
 const SCHEDULE_LEASE_MS = Math.max(60_000, Number(process.env.EXECUTION_SCHEDULE_LEASE_MS || 10 * 60 * 1000));
 const SCHEDULE_BATCH_LIMIT = Math.max(1, Math.min(100, Number(process.env.EXECUTION_SCHEDULE_BATCH_LIMIT || 25)));
@@ -230,8 +239,7 @@ function addCadence(dateValue, cadence) {
 
   const intervalMatch = String(cadence || "").match(/^every:(\d+):minutes$/);
   if (intervalMatch) {
-    baseDate.setMinutes(baseDate.getMinutes() + Math.max(1, Number(intervalMatch[1]) || 5));
-    return baseDate.toISOString();
+    return new Date(baseDate.getTime() + (Number(intervalMatch[1]) || 5) * 60_000).toISOString();
   }
 
   return null;
@@ -397,7 +405,7 @@ exports.createExecutionSchedule = async (input = {}) => {
   const suiteIds = normalizeTextList(input.suite_ids);
   const testCaseIds = normalizeTextList(input.test_case_ids);
   const assignedToIds = normalizeTextList(input.assigned_to_ids?.length ? input.assigned_to_ids : input.assigned_to ? [input.assigned_to] : []);
-  const cadence = normalizeText(input.cadence) || "once";
+  const cadence = normalizeCadence(input.cadence);
   const nextRunAt = normalizeText(input.next_run_at);
 
   await validateSchedulePayload({
@@ -440,6 +448,7 @@ exports.createExecutionSchedule = async (input = {}) => {
 
 exports.updateExecutionSchedule = async (id, input = {}, actorId = null) => {
   const existing = await exports.getExecutionSchedule(id);
+  const cadence = normalizeCadence(Object.prototype.hasOwnProperty.call(input, "cadence") ? input.cadence : existing.cadence);
   const dataOptions = normalizeDataOptions(input.test_data_options ?? existing.test_data_options);
   const payload = {
     project_id: Object.prototype.hasOwnProperty.call(input, "project_id") ? normalizeText(input.project_id) : existing.project_id,
@@ -469,7 +478,7 @@ exports.updateExecutionSchedule = async (id, input = {}, actorId = null) => {
       payload.project_id,
       payload.app_type_id,
       Object.prototype.hasOwnProperty.call(input, "name") ? normalizeText(input.name) || "Scheduled Execution" : normalizeText(existing.name) || "Scheduled Execution",
-      Object.prototype.hasOwnProperty.call(input, "cadence") ? normalizeText(input.cadence) || "once" : normalizeText(existing.cadence) || "once",
+      cadence,
       Object.prototype.hasOwnProperty.call(input, "next_run_at") ? normalizeText(input.next_run_at) : existing.next_run_at,
       suiteIds,
       testCaseIds,
@@ -489,7 +498,7 @@ exports.updateExecutionSchedule = async (id, input = {}, actorId = null) => {
   })();
 };
 
-exports.getExecutionSchedules = async ({ project_id, app_type_id, is_active } = {}) => {
+exports.getExecutionSchedules = async ({ project_id, app_type_id, is_active, include_case_counts = false } = {}) => {
   let query = `
     SELECT *
     FROM execution_schedules
@@ -515,6 +524,27 @@ exports.getExecutionSchedules = async ({ project_id, app_type_id, is_active } = 
   query += ` ORDER BY next_run_at ASC NULLS LAST, created_at DESC`;
 
   const rows = await db.prepare(query).all(...params);
+  if (include_case_counts && project_id && rows.length) {
+    const counts = await db.prepare(`
+      SELECT schedule.id, COUNT(DISTINCT cases.id)::integer AS total_case_count,
+        COUNT(DISTINCT cases.id) FILTER (WHERE scope.from_suite)::integer AS suite_case_count
+      FROM execution_schedules schedule
+      LEFT JOIN LATERAL (
+        SELECT member.test_case_id, TRUE AS from_suite
+        FROM jsonb_array_elements_text(schedule.suite_ids) selected(id)
+        JOIN test_suites suite ON suite.id = selected.id AND suite.app_type_id = schedule.app_type_id
+        JOIN suite_effective_test_cases member ON member.suite_id = suite.id
+        UNION ALL
+        SELECT direct.id, FALSE FROM jsonb_array_elements_text(schedule.test_case_ids) direct(id)
+      ) scope ON TRUE
+      LEFT JOIN test_cases cases ON cases.id = scope.test_case_id AND cases.app_type_id = schedule.app_type_id
+      WHERE schedule.project_id = ? AND schedule.app_type_id IS NOT NULL
+        AND schedule.id IN (SELECT jsonb_array_elements_text(?::jsonb))
+      GROUP BY schedule.id
+    `).all(project_id, rows.map(row => row.id));
+    const countById = new Map(counts.map(({ id, ...count }) => [id, count]));
+    return hydrateSchedules(rows.map(row => ({ ...row, ...countById.get(row.id) })));
+  }
   return hydrateSchedules(rows);
 };
 

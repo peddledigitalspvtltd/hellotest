@@ -7,7 +7,7 @@ const entities={
  requirements:{table:'requirements',permission:'requirement.view',scope:'t.project_id = ?',fields:['id','title','description','status','priority','updated_at']},
  test_cases:{table:'test_cases',permission:'testcase.view',scope:'EXISTS (SELECT 1 FROM app_types a WHERE a.id=t.app_type_id AND a.project_id=?)',fields:['id','app_type_id','title','status','priority','automation_status','revision','updated_at']},
  test_suites:{table:'test_suites',permission:'suite.view',scope:'EXISTS (SELECT 1 FROM app_types a WHERE a.id=t.app_type_id AND a.project_id=?)',fields:['id','app_type_id','name','description','updated_at']},
- executions:{table:'executions',permission:'run.view',scope:'t.project_id = ?',fields:['id','name','status','execution_mode','created_at','started_at','ended_at','revision']},
+ executions:{table:'executions',permission:'run.view',scope:'t.project_id = ?',fields:['id','app_type_id','name','status','execution_mode','created_at','started_at','ended_at','revision']},
  defects:{table:'feedback',permission:'feedback.view',scope:'t.project_id = ?',fields:['id','title','description','status','priority','created_at','updated_at']},
  environments:{table:'test_environments',permission:'environment.view',scope:'t.project_id = ?',fields:['id','name','app_type_id','created_at','updated_at']},
  configurations:{table:'test_configurations',permission:'configuration.view',scope:'t.project_id = ?',fields:['id','name','app_type_id','created_at','updated_at']},

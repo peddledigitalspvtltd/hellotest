@@ -88,6 +88,8 @@ const normalizeObjectRepositoryEntry = (row) => {
   return {
     id: row.id,
     test_case_id: ports.normalizeText(row.test_case_id),
+    source_case_ids: [...new Set((Array.isArray(metadata.source_owners) ? metadata.source_owners : [])
+      .map(owner => ports.normalizeText(owner?.test_case_id)).filter(Boolean))],
     page_url: ports.normalizeText(row.page_url),
     page_key: ports.normalizeText(row.page_key) || "screen",
     locator_intent: ports.normalizeText(row.locator_intent) || "object",
@@ -275,6 +277,7 @@ const normalizeEngineHookStep = (step, index, fallbackType = "api") => {
   const stepType = resolveEngineStepType(step.step_type, fallbackType);
   return {
     id: ports.normalizeText(step.id) || `hook-step-${index + 1}`,
+    source_case_id: ports.normalizeText(step.source_case_id || step.test_case_id),
     order: Math.max(1, normalizeInteger(step.order ?? step.step_order, index + 1) ?? index + 1),
     step_type: stepType,
     engine_class: resolveStepEngineClass(step, fallbackType),
@@ -331,6 +334,7 @@ const buildHookStepFromSnapshot = (stepSnapshot, index, appTypeKind = "web") => 
 
   return {
     id: stepSnapshot.snapshot_step_id || stepSnapshot.id || `hook-step-${index + 1}`,
+    source_case_id: ports.normalizeText(stepSnapshot.test_case_id),
     order: index + 1,
     step_type: stepType,
     engine_class: resolveStepEngineClass({ step_type: stepType }, appTypeKind),

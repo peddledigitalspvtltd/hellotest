@@ -82,6 +82,37 @@ test('a corrected decision cannot dispatch the same confirmed action again',asyn
   native_check_success_after_last_action_count:1,expected_result_evidence:'native_check_observed'}]);
 });
 
+test('an intervening same-page action does not allow a confirmed submission to repeat',async()=>{
+ const save='await page.getByRole("button",{name:"Save",exact:true}).click();';
+ const open='await page.getByRole("button",{name:"Details",exact:true}).click();';
+ const click=ref=>({tool:{name:'browser_click',arguments:{ref}}});
+ const f=fixture({steps:[{id:'current',step_order:1,step_type:'web',action:'Click Save and open Details',expected_result:'Saved is visible'}],
+  actor:(request,count)=>{
+   if(count<=3)return click(count===2?'e17':'e16');
+   if(count===4){
+    assert.equal(JSON.parse(request.prompt).host_feedback.code,'AUTOMATION_UPSTREAM_ACTION_ALREADY_CONFIRMED');
+    return {tool:{name:'browser_verify_text_visible',arguments:{text:'Saved'}}};
+   }
+   return {done:true};
+  },call:async(name,args)=>native(name==='browser_click'?(args.ref==='e16'?save:open):verify),source:[goto,save,open,verify].join('\n')});
+ await f.run();
+ assert.deepEqual(f.calls.filter(item=>item.name==='browser_click').map(item=>item.args.ref),['e16','e17']);
+});
+
+test('a confirmed page transition allows a different control using the same native ref',async()=>{
+ const open='await page.getByRole("button",{name:"Open",exact:true}).click();';
+ const save='await page.getByRole("button",{name:"Save",exact:true}).click();';
+ const f=fixture({steps:[{id:'current',step_order:1,step_type:'web',action:'Click Open and Save the detail form',expected_result:'Saved is visible'}],
+  actor:(_request,count)=>count<=2?{tool:{name:'browser_click',arguments:{ref:'e16'}}}:{done:true},
+  call:async(_name,_args,calls)=>{
+   const receipt=native(calls.length===2?open:save);
+   receipt.content[0].text+='\n### Page\n- Page URL: https://app.test/details';
+   return receipt;
+  },source:[goto,open,save,verify].join('\n')});
+ await f.run();
+ assert.deepEqual(f.calls.filter(item=>item.name==='browser_click').map(item=>item.args.ref),['e16','e16']);
+});
+
 test('an authored repeat still runs the confirmed action at its requested occurrence',async()=>{
  const click='await page.getByRole("button",{name:"Next",exact:true}).click();';
  const f=fixture({steps:[{id:'current',step_order:1,step_type:'web',action:'Click Next twice',expected_result:'Saved is visible'}],

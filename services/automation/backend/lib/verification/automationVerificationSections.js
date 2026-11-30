@@ -1,7 +1,7 @@
 const { isDeepStrictEqual } = require('node:util');
 const { parse } = require('acorn');
 const { deriveProgramTools } = require("../build/automationProgramTools");
-const { compileRecordedProgram } = require("../browser/automationRecordedProgram");
+const { compileRecordedProgram, recordedRoleNameParameter } = require("../browser/automationRecordedProgram");
 const { referenceKey,parameterReference } = require("../parameters/automationBrowserParameters");
 const {parameterTemplateParts}=require("../parameters/automationParameterTemplates");
 const { normalizeLegacyFieldValidationSyntax } = require("../build/automationFieldValidity");
@@ -24,11 +24,12 @@ function locatorOptions(node) {
     for (const property of options?.properties || []) {
         const key = property.key?.name ?? property.key?.value;
         if (property.type !== 'Property' || property.kind !== 'init' || property.computed || property.method || property.shorthand
-            || property.value?.type !== 'Literal' || seen.has(key)) return null;
+            || seen.has(key)) return null;
         seen.add(key);
         const value = property.value.value;
-        if (key === 'exact' && typeof value === 'boolean') exact = value;
-        else if (key === 'name' && method === 'getByRole' && typeof value === 'string') name = value;
+        if (key === 'exact' && property.value.type === 'Literal' && typeof value === 'boolean') exact = value;
+        else if (key === 'name' && method === 'getByRole' && property.value.type === 'Literal' && typeof value === 'string') name = value;
+        else if (key === 'name' && method === 'getByRole' && property.value.type === 'MemberExpression') name = property.value;
         else return null;
     }
     return [node.arguments[0], { type: 'VerificationLocatorOptions', exact, name }];
@@ -102,16 +103,15 @@ function prepareVerificationSections(steps, resolver, { allowLegacyFieldValidati
         // Retained-contract inspection proves syntax only, without reading or
         // materializing data. Execution callers always use the strict default.
         if (!sourceOnly) for (const operation of operations) {
-            const optionBinding = selectionLocatorNameBinding(operation.arguments.locator);
-            if (optionBinding) {
-                // The exact option name is a public selection input, not a
-                // value field or a selector template. Secret/deferred/missing
-                // inputs cannot acquire locator authority through replay.
+            const nameBinding = selectionLocatorNameBinding(operation.arguments.locator) || recordedRoleNameParameter(operation.arguments.locator);
+            if (nameBinding) {
+                // Exact accessible names are public inputs. Secret, deferred or
+                // missing values never become selector authority during replay.
                 const publicValues = resolver.publicParameterValues;
-                const resolved = publicValues && Object.hasOwn(publicValues, optionBinding.key) ? publicValues[optionBinding.key] : undefined;
+                const resolved = publicValues && Object.hasOwn(publicValues, nameBinding.key) ? publicValues[nameBinding.key] : undefined;
                 if (typeof resolved !== 'string' || !resolved.trim() || resolved.length > 2_000)
-                    throw fail('AUTOMATION_VERIFICATION_DATA_MISSING', 'A fixed public option selection input is unavailable.');
-                parameters[optionBinding.key] = resolved;
+                    throw fail('AUTOMATION_VERIFICATION_DATA_MISSING', 'A fixed public accessible-name input is unavailable.');
+                parameters[nameBinding.key] = resolved;
             }
             const field = operation.name === 'browser_navigate' ? 'url' : operation.name === 'browser_press_key' ? 'key' : 'value', value = operation.arguments[field], key = referenceKey(value);
             if (key) {

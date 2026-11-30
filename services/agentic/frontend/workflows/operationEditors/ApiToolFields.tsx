@@ -8,8 +8,20 @@ return <><ManagedConnectionFields data={props.data} protocol="http" connections=
 }
 
 export function ApiToolFields(props:WorkflowOperationEditorProps){
-  if (props.data.apiResource === "workspaceSprintStories") return <p className="studio-caption">
-    Reads all Stories for the selected Sprint in this project using the workflow actor's current access.
-  </p>;
-  return <HttpApiToolFields {...props}/>;
+  const resource = typeof props.data.apiResource === "string" ? props.data.apiResource : "";
+  return <>
+    <label><span>Source</span><select aria-label="API source" value={resource} onChange={event => {
+      const apiResource = event.target.value;
+      props.onChange(apiResource === "workspaceSprintStories"
+        ? { apiResource, apiMethod: "GET", apiUrl: "", apiBody: "", apiAuth: "", connectionId: "", credentialId: "", retryCount: "0" }
+        : apiResource === "sprintStories" ? { apiResource, apiMethod: "GET", apiBody: "" } : { apiResource });
+    }}>
+      <option value="">HTTP endpoint</option>
+      <option value="workspaceSprintStories">Workspace Sprint Stories</option>
+      <option value="sprintStories">Sprint Stories via managed HTTP</option>
+    </select></label>
+    {resource === "workspaceSprintStories" ? <p className="studio-caption">
+      Reads all Stories for the selected Sprint in this project using the workflow actor's current access.
+    </p> : <HttpApiToolFields {...props}/>}
+  </>;
 }

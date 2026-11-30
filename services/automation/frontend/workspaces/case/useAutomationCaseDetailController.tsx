@@ -1,9 +1,8 @@
 
-import { automationAgentSelection } from "@hellotest/ai/frontend/components/AutomationAgentSetup";
+import { automationAgentSelection } from "@hellotest/ai/frontend/lib/automationAgentContext";
 import { resolveAutomationCaseType } from "../../lib/automationRuntime";
 import { mapExecutionHooksToRunHooks } from "@hellotest/testing/frontend/lib/runHooks";
 import { useEffect } from "react";
-import { useDialogFocus } from "@hellotest/platform/frontend/src/shared/hooks/useDialogFocus";
 import { mergeAutomationMetadataFields, mergeAutomationMetadataValue } from "../../lib/automationMetadataDraft";
 import { findByRoutableId } from "@hellotest/platform/frontend/src/shared/lib/urlSelection";
 import type { TestCase } from "@hellotest/platform/frontend/src/types";
@@ -15,7 +14,7 @@ import { useAutomationCaseServices } from './useAutomationCaseServices';
 import { useAutomationCaseBuildActions } from './useAutomationCaseBuildActions';
 import { useAutomationCasePlanActions } from './useAutomationCasePlanActions';
 import { useAutomationCaseDataActions } from './useAutomationCaseDataActions';
-import { useAutomationCaseRunActions } from './useAutomationCaseRunActions';
+import { useAutomationRunMutations } from '../../hooks/useAutomationRunMutations';
 import { useAutomationCaseRecorderActions } from './useAutomationCaseRecorderActions';
 export function useAutomationCaseDetailController(defaultTab?: Parameters<typeof useAutomationCaseState>[1]) {
     const scope = useAutomationCaseScope();
@@ -23,12 +22,12 @@ export function useAutomationCaseDetailController(defaultTab?: Parameters<typeof
     const model = useAutomationCaseModel({ ...scope, ...state });
     const services = useAutomationCaseServices({ ...scope, ...state, ...model });
     const base = { ...scope, ...state, ...model, ...services };
-    const buildActions = useAutomationCaseBuildActions(base);
     const planActions = useAutomationCasePlanActions(base);
     const dataActions = useAutomationCaseDataActions(base);
-    const runActions = useAutomationCaseRunActions(base);
-    const recorderActions = useAutomationCaseRecorderActions(base);
-    const {setBuildAgentSelection, projectId, appTypeId, selectedCaseId, currentAutomationSelectionRef, activeAutomationWorkspaceTab, setRunReviewRequest, setPendingRemoteRun, setRunReviewError, resetBuildReview, setIsBatchAgentOpen, setBatchBuildTargetIds, session, reviewBuildSource, latestAgentActivityRef, startUrlCaseScopeRef, setStartUrl, activeCase, setPrivateCaseParameterDraft, caseParameterPrivacyScope, canUseAutomationAi, canRecordCurrentPlan, canViewObjectRepository, setActiveAutomationWorkspaceTab, featureFlagsQuery, appTypesQuery, appTypes, setAppTypeId, setSelectedCaseId, setIsParameterDialogOpen, searchParams, closingCaseRouteRef, automatedCases, testCasesQuery, lastAutomationRouteRef, lastAutomationCaseDraftSeedRef, setTestCaseParameterValues, setSuiteLinkDraftIds, setCaseRequirementIds, setCaseModuleIds, setCaseDataSetId, setAutomationManualLinkDraftIds, setExecutionHookDraft, setSelectedExecutionDataSetId, setSelectedExecutionEnvironmentId, automatedSteps, selectedRuntimeType, setCaseDraft, setOverrideSharedSteps, activeCaseSuiteIds, setSelectedParameterSuiteId, setSuiteParameterValues, selectedParameterSuiteId, selectedParameterSuite, lastAutomationSuiteParameterSeedRef, canViewAutomationCode, automationStepView, setAutomationStepView, setStepCodeDrafts, selectBuildMethod, setSectionGroupDialog, caseSelection, setAutomationGroupName, setSaveAutomationGroupAsShared, groupAutomationSteps, ungroupAutomationSteps, recorderSession, startRecorder, finishRecorder, showError, executionHookDraft, authoring, recording, recordingRestoreRef, setSelectedExecutionConfigurationId, setRecordingTargetStepId, automatedStepsQuery, testCaseParameterValues, suiteParameterValues, privateCaseParameterDraft, caseParameterOverrideDraftRef, recordingDraftRestoreRef, isBatchAgentOpen, scheduleAiAutomation, agentBuildTracking, agentBuildStatus} = { ...base, ...buildActions, ...planActions, ...dataActions, ...runActions, ...recorderActions };
+    const buildActions = useAutomationCaseBuildActions({ ...base, dataSettingsChanged: dataActions.dataSettingsChanged, hookSettingsChanged: dataActions.hookSettingsChanged });
+    const runActions = useAutomationRunMutations({ ...base, userId: base.session?.user.id, clearSelection: () => base.caseSelection.selectCases([]) });
+    const recorderActions = useAutomationCaseRecorderActions({ ...base, dataSettingsChanged: dataActions.dataSettingsChanged });
+    const {setBuildAgentSelection, projectId, appTypeId, selectedCaseId, currentAutomationSelectionRef, activeAutomationWorkspaceTab, setRunReviewRequest, setPendingRemoteRun, setRunReviewError, resetBuildReview, setIsBatchAgentOpen, setBatchBuildTargetIds, session, setAgentPlanRefreshError, latestAgentActivityRef, startUrlCaseScopeRef, setStartUrl, activeCase, setPrivateCaseParameterDraft, caseParameterPrivacyScope, canUseAutomationAi, canRecordCurrentPlan, canViewObjectRepository, setActiveAutomationWorkspaceTab, featureFlagsQuery, appTypesQuery, appTypes, setAppTypeId, setSelectedCaseId, setIsParameterDialogOpen, searchParams, closingCaseRouteRef, automatedCases, testCasesQuery, lastAutomationRouteRef, lastAutomationCaseDraftSeedRef, setTestCaseParameterValues, setSuiteLinkDraftIds, setCaseRequirementIds, setCaseModuleIds, setCaseDataSetId, setAutomationManualLinkDraftIds, setExecutionHookDraft, setSelectedExecutionDataSetId, setSelectedExecutionEnvironmentId, automatedSteps, selectedRuntimeType, setCaseDraft, setOverrideSharedSteps, activeCaseSuiteIds, setSelectedParameterSuiteId, setSuiteParameterValues, selectedParameterSuiteId, selectedParameterSuite, lastAutomationSuiteParameterSeedRef, canViewAutomationCode, automationStepView, setAutomationStepView, setStepCodeDrafts, selectBuildMethod, setSectionGroupDialog, caseSelection, setAutomationGroupName, setSaveAutomationGroupAsShared, groupAutomationSteps, ungroupAutomationSteps, recorderSession, startRecorder, finishRecorder, showError, executionHookDraft, authoring, recording, recordingRestoreRef, setSelectedExecutionConfigurationId, setRecordingTargetStepId, automatedStepsQuery, testCaseParameterValues, suiteParameterValues, privateCaseParameterDraft, caseParameterOverrideDraftRef, recordingDraftRestoreRef, agentBuildTracking, agentBuildStatus} = { ...base, ...buildActions, ...planActions, ...dataActions, ...runActions, ...recorderActions };
     useEffect(() => setBuildAgentSelection(automationAgentSelection()), [projectId, appTypeId, selectedCaseId]);
     currentAutomationSelectionRef.current = { projectId, selectedCaseId, workspaceTab: activeAutomationWorkspaceTab };
     useEffect(() => {
@@ -39,7 +38,7 @@ export function useAutomationCaseDetailController(defaultTab?: Parameters<typeof
         setIsBatchAgentOpen(false);
         setBatchBuildTargetIds([]);
     }, [projectId, appTypeId, session?.user.id]);
-    useEffect(() => { reviewBuildSource({ error: "" }); latestAgentActivityRef.current = null; }, [projectId, appTypeId, selectedCaseId]);
+    useEffect(() => { setAgentPlanRefreshError(""); latestAgentActivityRef.current = null; }, [projectId, appTypeId, selectedCaseId]);
     useEffect(() => {
         const scope = `${projectId}:${appTypeId}:${selectedCaseId}`;
         if (startUrlCaseScopeRef.current === scope)
@@ -146,7 +145,10 @@ export function useAutomationCaseDetailController(defaultTab?: Parameters<typeof
         setCaseDataSetId((current) => previous ? mergeAutomationMetadataValue(current, previous.test_data_set_ids?.[0] || "", nextDataSetId) : nextDataSetId);
         setExecutionHookDraft(current => previous ? mergeAutomationMetadataValue(current, mapExecutionHooksToRunHooks(previous.execution_hooks), mapExecutionHooksToRunHooks(activeCase.execution_hooks)) : mapExecutionHooksToRunHooks(activeCase.execution_hooks));
         setAutomationManualLinkDraftIds((current) => previous ? mergeAutomationMetadataValue(current, manualCasesFromCase(previous), manualCasesFromCase(activeCase)) : manualCasesFromCase(activeCase));
-        setSelectedExecutionDataSetId((current) => previous ? mergeAutomationMetadataValue(current, previous.test_data_set_ids?.[0] || "", nextDataSetId) : nextDataSetId);
+        if (!previous) {
+            setSelectedExecutionDataSetId("");
+            setSelectedExecutionConfigurationId("");
+        }
         setSelectedExecutionEnvironmentId(current => previous ? mergeAutomationMetadataValue(current, previous.test_data_options?.test_environment_id || "", activeCase.test_data_options?.test_environment_id || "") : activeCase.test_data_options?.test_environment_id || "");
         lastAutomationCaseDraftSeedRef.current = { caseKey, detail: activeCase };
     }, [activeCase, projectId, selectedCaseId]);
@@ -203,9 +205,16 @@ export function useAutomationCaseDetailController(defaultTab?: Parameters<typeof
             showError(new Error("Finish the recording before running the saved plan."), "Recording in progress.");
             return;
         }
-        if (activeCase && caseIds.includes(activeCase.id) && JSON.stringify(executionHookDraft) !== JSON.stringify(mapExecutionHooksToRunHooks(activeCase.execution_hooks))) {
-            showError(new Error("Save the changed Before / After cases before starting a run."), "Unsaved Before / After cases");
-            return;
+        if (activeCase && caseIds.includes(activeCase.id)) {
+            if (dataActions.saveAutomationDataSettings.isPending || dataActions.saveAutomationHooks.isPending || dataActions.saveAutomationParameters.isPending || dataActions.updateAutomationCase.isPending) {
+                showError(new Error("Wait for the case save to finish before reviewing a run."), "Case save in progress");
+                return;
+            }
+            if (dataActions.dataSettingsChanged || services.hasUnsavedAutomationParameters || dataActions.hookSettingsChanged) {
+                services.selectAutomationWorkspaceTab(dataActions.hookSettingsChanged ? "hooks" : "data");
+                showError(new Error(dataActions.hookSettingsChanged ? "Save Before / After cases before running." : "Save the changed data settings and Test Params before running."), "Unsaved case settings");
+                return;
+            }
         }
         const targets = [...new Set(caseIds)].filter(id => automatedCases.some(testCase => testCase.id === id));
         if (!targets.length) {
@@ -214,7 +223,12 @@ export function useAutomationCaseDetailController(defaultTab?: Parameters<typeof
         }
         setPendingRemoteRun(null);
         setRunReviewError("");
-        setRunReviewRequest({ mode, caseIds: targets, projectId, appTypeId, requestId: crypto.randomUUID() });
+        const onSelectedCase = targets.length === 1 && targets[0] === activeCase?.id;
+        const suites = onSelectedCase ? model.suites.filter(suite => activeCaseSuiteIds.includes(suite.id)).map(({ id, name }) => ({ id, name })) : [];
+        setRunReviewRequest({ mode, caseIds: targets, projectId, appTypeId, requestId: crypto.randomUUID(), suites,
+            initialProfile: onSelectedCase ? { environmentId: state.selectedExecutionEnvironmentId,
+                configurationId: state.selectedExecutionConfigurationId,
+                suiteContextId: suites.some(suite => suite.id === selectedParameterSuiteId) ? selectedParameterSuiteId : "" } : undefined });
     };
     useEffect(()=>{
         if(selectedCaseId){const controller=new AbortController();void authoring.syncAuthoringState(selectedCaseId,controller.signal).catch(()=>{});return()=>controller.abort();}
@@ -250,7 +264,6 @@ export function useAutomationCaseDetailController(defaultTab?: Parameters<typeof
             catch(error){showError(error,'This parameter draft could not be retained across navigation.');}
         }
     },[recording?.operationId,recording?.parameterDraft,activeCase?.id,selectedParameterSuiteId,testCaseParameterValues,suiteParameterValues,privateCaseParameterDraft,caseParameterPrivacyScope]);
-    const batchAgentDialogRef = useDialogFocus<HTMLDivElement>({ active: isBatchAgentOpen, closeDisabled: scheduleAiAutomation.isPending, onClose: () => setIsBatchAgentOpen(false) });
     const currentAuthoringState=authoring.caseState(selectedCaseId);
 const activeAgentBuildStatus=currentAuthoringState.phase==="building"?(currentAuthoringState.build.status==="submitting"?"queued":currentAuthoringState.build.status):agentBuildTracking?.projectId===projectId&&agentBuildTracking.caseIds.includes(selectedCaseId)?agentBuildStatus:"idle";
 const authoringNotice=currentAuthoringState.phase==="conflict"?currentAuthoringState.message:currentAuthoringState.phase==="record_starting"?"The recorder is starting. Wait for its receipt before starting another operation.":currentAuthoringState.phase==="record_saving"?"The recording is being saved.":currentAuthoringState.phase==="recording"?"Finish this recording before building another plan.":currentAuthoringState.phase==="building"?"This case has an active build. Review or stop that activity before recording.":"";
@@ -261,6 +274,6 @@ const canStartRecording=canRecordCurrentPlan && currentAuthoringState.phase==="i
         title: "Automation",
         description: "From behavior to executable evidence."
     };
-    return { authoringNotice,currentAuthoringState,canStartRecording,canBuildCurrentPlan,...base, ...buildActions, ...planActions, ...dataActions, ...runActions, ...recorderActions, openSectionGroupDialog, requestAutomationRun, batchAgentDialogRef, activeAgentBuildStatus, automationPageHeader };
+    return { authoringNotice,currentAuthoringState,canStartRecording,canBuildCurrentPlan,...base, ...buildActions, ...planActions, ...dataActions, ...runActions, ...recorderActions, openSectionGroupDialog, requestAutomationRun, activeAgentBuildStatus, automationPageHeader };
 }
 export type AutomationCaseDetailController = ReturnType<typeof useAutomationCaseDetailController>;

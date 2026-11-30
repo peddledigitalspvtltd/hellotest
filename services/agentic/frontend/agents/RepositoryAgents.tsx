@@ -72,7 +72,8 @@ const displayDate = (value?: string) => {
   if (!value || Number.isNaN(new Date(value).getTime())) return "Date unavailable";
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
 };
-const formatBytes = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(bytes < 1024 * 1024 ? 1 : 0)} MB`;
+const formatBytes = (bytes: number) => bytes < 1024 * 1024
+  ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1).replace(/\.0$/, "")} MB`;
 const safeInternalUrl = (url?: string) => url && /^\/(?!\/)[^\\\s]*$/.test(url) ? url : null;
 
 function usePageVisibility() {
@@ -267,14 +268,19 @@ export function RepositoryAgents({ projectId, appTypeId, scopeLabel, agentType, 
   const selectablePageRows = pageRows.filter((item) => !published.has(item.id));
   const allPageSelected = selectablePageRows.length > 0 && selectablePageRows.every((item) => selected.has(item.id));
   const warnings = asArray(run?.warnings?.length ? run.warnings : run?.result?.warnings);
-  const stages = asArray(run?.stages?.length ? run.stages : run?.result?.stages);
+  const stages = asArray(run?.stages?.length ? run.stages : run?.result?.stages).map((stage) => {
+    // Historic runs may still have an in-progress stage after their terminal update.
+    if (!run || active || stage.status !== "running") return stage;
+    return { ...stage, status: run.status === "cancelled" ? "cancelled" : run.status === "failed" ? "failed" : "skipped", detail: "" };
+  });
   const summary = run?.result?.summary || run?.summary || {};
   const metrics = ([
     ["files_scanned", "Files analyzed"],
     [agentType === "api_tests" ? "contracts_discovered" : agentType === "component_tests" ? "component_count" : agentType === "repository_knowledge" ? "knowledge_count" : "object_count", agentType === "api_tests" ? "API contracts" : agentType === "component_tests" ? "Components" : agentType === "repository_knowledge" ? "Knowledge documents" : "Screens & objects"],
     ["files_skipped", "Files excluded"]
   ] as const).filter(([key]) => typeof summary[key] === "number");
-  const maxBytes = catalog.data?.limits.max_archive_bytes || 1024 * 1024 * 1024;
+  const maxBytes = catalog.data?.limits.max_upload_bytes
+    ?? Math.min(catalog.data?.limits.max_archive_bytes ?? Infinity, 127 * 1024 * 1024);
   const requiresApplication = agentType !== "repository_knowledge";
   const canStart = canRun && Boolean(projectId) && (!requiresApplication || Boolean(appTypeId)) && catalog.data?.runtime?.available === true && catalog.data?.capabilities?.repository_analysis !== false;
 
@@ -292,11 +298,25 @@ export function RepositoryAgents({ projectId, appTypeId, scopeLabel, agentType, 
     mutationFn: () => sourceType === "zip"
       ? agenticApi.repositoryAgents.upload({ ...contextInput, project_id: projectId, app_type_id: appTypeId || undefined, agent_type: agentType, file: file! }, { signal: mutationController.current.signal, idempotencyKey: launchKey.current.id })
       : agenticApi.repositoryAgents.create({ ...contextInput, project_id: projectId, app_type_id: appTypeId || undefined, agent_type: agentType, source: { type: "github", repository_url: repositoryUrl.trim(), ref: ref.trim() || undefined, integration_id: integrationId || undefined } }, { signal: mutationController.current.signal, idempotencyKey: launchKey.current.id }),
-    onSuccess: (next) => { if (!mounted.current) return; setMessage(""); refreshRuns(); onOpen(next.agent_type, next.id); }, onError: (error) => reportError(error)
+    onSuccess: (next) => { if (!mounted.current) return; setMessage(""); refreshRuns(); onOpen(next.agent_type, next.id); },
+    onError: (error) => {
+      if (sourceType !== "zip" || !(error instanceof Error) || !("status" in error) || error.status !== 413) {
+        reportError(error);
+        return;
+      }
+      reportError(new Error(`The server rejected this ZIP because of its upload size. Try a smaller archive. If a file under ${formatBytes(maxBytes)} still fails, check the deployment's proxy limit. ${error.message}`));
+    }
   });
   const cancel = useMutation({
     mutationFn: () => agenticApi.repositoryAgents.cancel(runId, { signal: mutationController.current.signal }),
-    onSuccess: (next) => { if (!mounted.current) return; client.setQueryData(["repository-agent-run", projectId, appTypeId, runId], next); refreshRuns(); }, onError: (error) => reportError(error)
+    onSuccess: async (next) => {
+      const queryKey = ["repository-agent-run", projectId, appTypeId, next.id];
+      await client.cancelQueries({ queryKey, exact: true });
+      if (!mounted.current) return;
+      client.setQueryData(queryKey, next);
+      refreshRuns();
+    },
+    onError: (error) => reportError(error)
   });
   const retry = useMutation({
     mutationFn: () => agenticApi.repositoryAgents.retry(runId, { signal: mutationController.current.signal }),

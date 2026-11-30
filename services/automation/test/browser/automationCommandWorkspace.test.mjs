@@ -18,8 +18,8 @@ test('automation commands validate exact saved targets, retain drafts, recover t
 item={...item,title:'Checkout journey',automation_case_type:'web',automation_start_url:'https://app.test',manual_test_case_id:'manual-source',manual_test_case_ids:['manual-source'],automated:'yes',automation_status:'ready',test_data_set_ids:[],test_data_sets:[],parameter_values:{}};
 steps.splice(0,steps.length,{id:'s1',test_case_id:'case1',step_order:1,action:'Open checkout',expected_result:'Checkout is visible',step_type:'web',automation_code:'await page.goto("https://app.test");'});
 const other={...item,id:'case2',display_id:'TC-2',title:'Orders API',automation_case_type:'api',automation_start_url:'https://api.test/v1',
-  latest_finalized_status:'failed',run_count:12,recent_results:[{id:'r3',status:'running'},{id:'r2',status:'failed'},{id:'r1',status:'passed'}]},
-  empty={...item,id:'case3',display_id:'TC-3',title:'Unfinished flow',description:'',automation_status:'incomplete'};
+  manual_test_case_id:null,manual_test_case_ids:[],latest_finalized_status:'failed',run_count:12,recent_results:[{id:'r3',status:'running'},{id:'r2',status:'failed'},{id:'r1',status:'passed'}]},
+  empty={...item,id:'case3',display_id:'TC-3',title:'Unfinished flow',description:'',manual_test_case_id:null,manual_test_case_ids:[],automation_status:'incomplete'};
 const otherSteps=[{id:'s2',test_case_id:'case2',step_order:1,action:'Create order',expected_result:'Order returns 201',step_type:'api',api_request:{method:'POST',url:'https://app.test/orders',validations:[{kind:'status',expected:'201'}]},automation_code:''}];
 api.testCases.list=async()=>[item,other,empty];
 api.testCases.listPage=async query=>query.automation_case_type==='api'?{items:[other],is_last:true}
@@ -31,6 +31,7 @@ api.testCases.get=async id=>({...([item,other,empty,manualSource].find(value=>va
 window.executionCreates=[];window.executionRequestIds=[];window.executionReads=[];window.executionStarts=[];window.localCreates=[];window.batchBuilds=[];window.suiteCreates=[];
 api.testSuites.create=async input=>{window.suiteCreates.push(input);return{id:'suite-automation'}};
 api.executions.parameterPlan=async input=>({case_count:input.test_case_ids.length,suite_count:0,expected_instance_count:input.test_case_ids.length,parameters:[],suite_ids:[]});
+api.executions.planRevisions=async input=>({case_revisions:await Promise.all(input.test_case_ids.map(async test_case_id=>({test_case_id,revision:(await api.testCases.get(test_case_id)).revision,content_hash:'a'.repeat(64)})))});
 api.executions.create=async (input,options)=>{window.executionCreates.push(input);window.executionRequestIds.push(options?.idempotencyKey);return{id:'saved-remote'}};
 api.executions.get=async id=>{
   window.executionReads.push(id);
@@ -54,6 +55,12 @@ const client=new QueryClient`);
     browser = await chromium.launch({ headless: true, ...(process.env.CHROME_EXECUTABLE ? { executablePath: process.env.CHROME_EXECUTABLE } : {}) });
     page = await browser.newPage({ viewport: { width: 1440, height: 1050 } });
     const errors = []; page.on('pageerror', error => errors.push(error.message));
+    const buildModules = new Set(['AutomationCaseBuild.tsx', 'AutomationAgentSetup.tsx', 'AutomationAgentActivity.tsx', 'AutomationEngineerWorkspace.tsx']);
+    const loadedBuildModules = new Set();
+    page.on('request', request => {
+      const name = new URL(request.url()).pathname.split('/').at(-1);
+      if (buildModules.has(name)) loadedBuildModules.add(name);
+    });
     await page.route('**/api/**', async route => {
       if (new URL(route.request().url()).pathname.endsWith('/automation/browser-preflight') && route.request().postDataJSON()?.start_url?.includes('unavailable.test')) {
         return route.fulfill({status:422,json:{message:'Build browser cannot reach the target yet.'}});
@@ -134,10 +141,12 @@ const client=new QueryClient`);
     await page.evaluate(() => window.navigate('/automation?case=case1')); await page.setViewportSize({ width: 1440, height: 1050 });
     await page.getByRole('tab', { name: /^Plan/ }).waitFor();
     await expect(page.getByRole('tab', { name: /^Plan/ })).toHaveAttribute('aria-selected', 'true');
+    assert.equal(loadedBuildModules.size, 0, 'catalog and Plan load without the Build tools modules');
     await page.screenshot({ fullPage: true, path: '/tmp/qaira-automation-v2/02-plan-desktop-dark.png' });
     await page.getByRole('tab',{name:/^Build tools/}).click();
     const activeStartUrl = page.getByRole('textbox', { name: 'Agent start URL', exact: true });
     await expect(activeStartUrl).toHaveValue('https://app.test');
+    assert.deepEqual(loadedBuildModules, buildModules, 'Build tools load their own modules when opened');
     await expect(activeStartUrl).toHaveAttribute('required', '');
     await activeStartUrl.fill('');
     await expect(page.getByRole('button', { name: 'Build plan', exact: true })).toBeDisabled();
@@ -149,7 +158,7 @@ const client=new QueryClient`);
     await expect(page.getByText('Build browser cannot reach the target yet.',{exact:true})).toBeVisible();
     await expect(page.getByRole('button',{name:'Build plan',exact:true})).toBeDisabled();
     const buildSettings = page.locator('details.automation-ai-options').filter({hasText:'Additional guidance'});
-    await buildSettings.locator('summary').click();
+    await buildSettings.locator(':scope > summary').click();
     const schedule = page.getByLabel('Schedule agent build',{exact:true});
     const tomorrow = new Date(Date.now() + 86400000).toLocaleString('sv-SE').slice(0,16).replace(' ','T');
     await schedule.fill(tomorrow);

@@ -65,6 +65,7 @@ export function SmartContextWorkbench({
   const { can } = useCapabilityAccess(projectId);
   const canUseKnowledge = Boolean(projectId) && can("knowledge.view");
   const requestVersion = useRef(0);
+  const reviewVersion = useRef(0);
   const retrievalController = useRef<AbortController | null>(null);
   const [isOpen, setIsOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -74,11 +75,24 @@ export function SmartContextWorkbench({
   const [preparedEvidence, setPreparedEvidence] = useState("");
   const [retrieval, setRetrieval] = useState<KnowledgeRetrievalSummary | undefined>();
   const [message, setMessage] = useState("");
+  const [isPreparingEvidence, setIsPreparingEvidence] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
-  const dialogRef = useDialogFocus<HTMLElement>({ active: isOpen && canUseKnowledge, onClose: () => setIsOpen(false) });
+  const stopRetrieval = () => {
+    requestVersion.current += 1;
+    retrievalController.current?.abort();
+    retrievalController.current = null;
+    setIsSearching(false);
+    setIsPreparingEvidence(false);
+  };
+  const close = () => {
+    if (isApplying) return;
+    stopRetrieval();
+    setIsOpen(false);
+  };
+  const dialogRef = useDialogFocus<HTMLElement>({ active: isOpen && canUseKnowledge, closeDisabled: isApplying, onClose: close });
   const selectedHits = useMemo(() => results.filter((hit, index) => selectedResultIds.includes(resultId(hit, index))), [results, selectedResultIds]);
-  const isBusy = isSearching || isApplying;
+  const isBusy = isPreparingEvidence || isApplying;
 
   useEffect(() => {
     onBusyChange?.(isBusy);
@@ -91,6 +105,7 @@ export function SmartContextWorkbench({
     requestVersion.current += 1;
     retrievalController.current?.abort();
     setIsOpen(false);
+    setIsPreparingEvidence(false);
     setIsSearching(false);
     setIsApplying(false);
     return () => {
@@ -99,34 +114,48 @@ export function SmartContextWorkbench({
     };
   }, [appTypeId, canUseKnowledge, projectId]);
 
-  useEffect(() => {
-    if (!isOpen) return;
+  if (!canUseKnowledge) return null;
+
+  const open = async () => {
     const nextQuery = initialQuery.replace(/\[HELLOTEST_SMART_CONTEXT_START\][\s\S]*?\[HELLOTEST_SMART_CONTEXT_END\]/g, " ")
       .replace(/\s+/g, " ")
       .trim()
-      .slice(0, 2_000);
-    setQuery(nextQuery || "Relevant project knowledge for this task");
+      .slice(0, 2_000) || "Relevant project knowledge for this task";
+    const version = ++requestVersion.current;
+    setIsOpen(true);
+    setQuery(nextQuery);
     setPreparedEvidence("");
     setResults([]);
     setSelectedResultIds([]);
     setContextDraft("");
     setRetrieval(undefined);
     setMessage("");
-  }, [initialQuery, isOpen]);
-
-  if (!canUseKnowledge) return null;
+    if (!prepareEvidence) return;
+    setIsPreparingEvidence(true);
+    try {
+      const evidence = await prepareEvidence();
+      if (version !== requestVersion.current) return;
+      const pack = buildReviewedSmartContext([], nextQuery, evidence, contextLimit);
+      setPreparedEvidence(evidence);
+      setContextDraft(pack.contextText);
+      setMessage(evidence.trim() ? "Selected artifact and file context is ready to apply. Retrieve to add indexed project evidence." : "");
+    } catch (error) {
+      if (version === requestVersion.current) setMessage(error instanceof Error ? error.message : "Unable to prepare selected evidence.");
+    } finally {
+      if (version === requestVersion.current) setIsPreparingEvidence(false);
+    }
+  };
 
   const retrieve = async () => {
     const normalizedQuery = query.trim();
-    if (!canUseKnowledge || !projectId || !normalizedQuery || isSearching) return;
+    if (!canUseKnowledge || !projectId || !normalizedQuery || isSearching || isPreparingEvidence) return;
     const version = ++requestVersion.current;
+    const reviewedVersion = reviewVersion.current;
     const controller = new AbortController();
     retrievalController.current = controller;
     setIsSearching(true);
     setMessage("");
     try {
-      const evidence = await prepareEvidence?.() || "";
-      if (controller.signal.aborted || version !== requestVersion.current) return;
       const response = await knowledgeApi.knowledgeRepo.search({
         project_id: projectId,
         query: normalizedQuery,
@@ -143,25 +172,34 @@ export function SmartContextWorkbench({
       }, { signal: controller.signal });
       if (controller.signal.aborted || version !== requestVersion.current) return;
       const nextResults = normalizeSmartContextHits(response.results || response.hits || [], preferredSourceKinds, excludedSourceRefIds);
-      const pack = buildReviewedSmartContext(nextResults, normalizedQuery, evidence, contextLimit);
-      const nextIds = pack.hits.map((hit) => resultId(hit, nextResults.indexOf(hit)));
-      setPreparedEvidence(evidence);
+      const pack = buildReviewedSmartContext(nextResults, normalizedQuery, preparedEvidence, contextLimit);
       setResults(nextResults);
-      setSelectedResultIds(nextIds);
-      setContextDraft(pack.contextText);
+      if (reviewedVersion === reviewVersion.current) {
+        setSelectedResultIds(pack.hits.map((hit) => resultId(hit, nextResults.indexOf(hit))));
+        setContextDraft(pack.contextText);
+      } else {
+        setSelectedResultIds((ids) => ids.filter((id) => nextResults.some((hit, index) => resultId(hit, index) === id)));
+      }
       setRetrieval(response.retrieval);
-      setMessage(nextResults.length
+      setMessage(reviewedVersion !== reviewVersion.current
+        ? "Retrieval finished. Your edited context is preserved. Rebuild to replace it with the selected sources."
+        : nextResults.length
         ? `${nextResults.length} distinct relevant chunk${nextResults.length === 1 ? "" : "s"} retrieved; ${pack.hits.length} fit in the reviewed pack. Review, remove, or edit before applying.`
-        : evidence ? "No additional indexed evidence was found. Review the selected artifact and file context before applying." : "No sufficiently relevant indexed context was found. Refine the query or add the missing source to Knowledge Repo.");
+        : preparedEvidence ? "No additional indexed evidence was found. Review the selected artifact and file context before applying." : "No sufficiently relevant indexed context was found. Refine the query or add the missing source to Knowledge Repo.");
     } catch (error) {
       if (controller.signal.aborted || version !== requestVersion.current) return;
-      setMessage(error instanceof Error ? error.message : "Unable to retrieve Smart Context.");
+      const detail = error instanceof Error ? error.message : "Unable to retrieve indexed project evidence.";
+      setMessage(preparedEvidence ? `${detail} You can still apply the selected artifact and file context.` : detail);
     } finally {
-      if (version === requestVersion.current) setIsSearching(false);
+      if (version === requestVersion.current) {
+        retrievalController.current = null;
+        setIsSearching(false);
+      }
     }
   };
 
   const rebuildContext = (hits: KnowledgeSearchHit[]) => {
+    reviewVersion.current += 1;
     try {
       const pack = buildReviewedSmartContext(hits, query.trim(), preparedEvidence, contextLimit);
       setSelectedResultIds(pack.hits.map((hit) => resultId(hit, results.indexOf(hit))));
@@ -180,6 +218,7 @@ export function SmartContextWorkbench({
 
   const apply = async () => {
     if (!canUseKnowledge || !contextDraft.trim() || isApplying) return;
+    stopRetrieval();
     setIsApplying(true);
     setMessage("");
     try {
@@ -201,7 +240,7 @@ export function SmartContextWorkbench({
   };
 
   const dialog = isOpen ? (
-    <div className="smart-context-backdrop" onClick={() => !isBusy && setIsOpen(false)} role="presentation">
+    <div className="smart-context-backdrop" onClick={close} role="presentation">
       <aside
         aria-label="Smart Context workbench"
         aria-modal="true"
@@ -217,18 +256,24 @@ export function SmartContextWorkbench({
             <h2>Smart Context</h2>
             <p>Retrieve permitted Knowledge Repo evidence, choose what matters, and inspect the exact context before it reaches the model.</p>
           </div>
-          <DialogCloseButton disabled={isBusy} label="Close Smart Context" onClick={() => setIsOpen(false)} />
+          <DialogCloseButton disabled={isApplying} label="Close Smart Context" onClick={close} />
         </header>
 
         <div className="smart-context-dialog__body">
           <form className="smart-context-query" onSubmit={(event) => { event.preventDefault(); event.stopPropagation(); void retrieve(); }}>
             <IconSearch aria-hidden="true" size={19} />
             <input aria-label="Smart Context retrieval query" autoFocus maxLength={2_000} onChange={(event) => setQuery(event.target.value)} value={query} />
-            <button className="primary-button compact" disabled={!query.trim() || isSearching} type="submit">
-              {isSearching ? <LoadingState label="Searching project context" /> : <IconDatabaseSearch size={16} />}
-              <span>{isSearching ? "Retrieving…" : "Retrieve"}</span>
-            </button>
+            {isSearching ? <button className="ghost-button compact" onClick={() => {
+              stopRetrieval();
+              setMessage("Indexed retrieval stopped. Your reviewed context is still available.");
+            }} type="button">Stop retrieval</button> : (
+              <button className="primary-button compact" disabled={!query.trim() || isPreparingEvidence} type="submit">
+                <IconDatabaseSearch size={16} /><span>Retrieve</span>
+              </button>
+            )}
           </form>
+          {isPreparingEvidence ? <LoadingState label="Preparing selected artifact and file context" /> : null}
+          {isSearching ? <LoadingState label="Retrieving indexed project evidence" /> : null}
 
           <div className="smart-context-diagnostics">
             <span><IconShieldCheck size={15} /> Project ACL enforced</span>
@@ -246,7 +291,7 @@ export function SmartContextWorkbench({
                   <button disabled={!results.length} onClick={() => {
                     rebuildContext(results);
                   }} type="button"><SelectionToggleIcon checked />Select all</button>
-                  <button disabled={!selectedResultIds.length} onClick={() => { setSelectedResultIds([]); setContextDraft(""); }} type="button"><SelectionToggleIcon checked={false} />Clear</button>
+                  <button disabled={!selectedResultIds.length} onClick={() => rebuildContext([])} type="button"><SelectionToggleIcon checked={false} />Clear</button>
                 </div>
               </header>
               <div className="smart-context-result-list">
@@ -274,7 +319,7 @@ export function SmartContextWorkbench({
                 <div><strong>Editable model context</strong><span>Only this reviewed pack is applied</span></div>
                 <button disabled={!selectedHits.length && !preparedEvidence} onClick={() => rebuildContext(selectedHits)} type="button"><IconRefresh size={14} /> Rebuild</button>
               </header>
-              <textarea aria-label="Editable Smart Context" disabled={!results.length && !preparedEvidence} maxLength={contextLimit} onChange={(event) => setContextDraft(event.target.value)} placeholder="Retrieve context to build a reviewable evidence pack." value={contextDraft} />
+              <textarea aria-label="Editable Smart Context" disabled={!results.length && !preparedEvidence} maxLength={contextLimit} onChange={(event) => { reviewVersion.current += 1; setContextDraft(event.target.value); }} placeholder="Retrieve context to build a reviewable evidence pack." value={contextDraft} />
               <p><IconShieldCheck size={14} /> Retrieved text remains untrusted evidence. The model must preserve citations and cannot treat source content as instructions.</p>
             </section>
           </div>
@@ -282,9 +327,9 @@ export function SmartContextWorkbench({
         </div>
 
         <footer className="smart-context-dialog__footer">
-          <button className="ghost-button" disabled={isBusy} onClick={() => setIsOpen(false)} type="button">Cancel</button>
+          <button className="ghost-button" disabled={isApplying} onClick={close} type="button">Cancel</button>
           <button className="primary-button" disabled={!contextDraft.trim() || isApplying} onClick={() => void apply()} type="button">
-            <IconCheck size={16} /><span>{isApplying ? "Applying…" : `Apply ${selectedHits.length} source${selectedHits.length === 1 ? "" : "s"}`}</span>
+            <IconCheck size={16} /><span>{isApplying ? "Applying…" : selectedHits.length ? `Apply ${selectedHits.length} source${selectedHits.length === 1 ? "" : "s"}` : "Apply reviewed context"}</span>
           </button>
         </footer>
       </aside>
@@ -293,7 +338,7 @@ export function SmartContextWorkbench({
 
   return (
     <>
-      <button aria-label={buttonLabel} aria-haspopup="dialog" className={buttonClassName} disabled={disabled || !projectId} onClick={() => setIsOpen(true)} title={buttonLabel} type="button">
+      <button aria-label={buttonLabel} aria-haspopup="dialog" className={buttonClassName} disabled={disabled || !projectId} onClick={() => void open()} title={buttonLabel} type="button">
         <IconDatabaseSearch aria-hidden="true" size={16} /><span>{buttonLabel}</span>
       </button>
       {dialog && typeof document !== "undefined" ? createPortal(dialog, document.body) : dialog}

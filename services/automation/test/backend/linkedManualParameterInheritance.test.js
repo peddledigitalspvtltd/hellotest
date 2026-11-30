@@ -50,7 +50,12 @@ test('default loader pins manual and automation identity, same application and p
 });
 test('AI context uses inherited defaults but masks secrets and never queries them without data/case access',async()=>{
  let allowed=true,caseAccess=true,reads=0;const module={exports:{}};
- new Function('require','module',fs.readFileSync(require.resolve("../../backend/lib/build/automationBuildContext"),'utf8'))(id=>id.endsWith('/db')?{}:id.endsWith('optionalEvidenceAccess.service')?{getOptionalEvidenceAccess:async()=>({'data.view':allowed,'testcase.view':caseAccess})}:id.endsWith('linkedManualParameters.service')?{resolveForCase:async()=>{reads++;return pure.resolveLinkedManualParameters(target,sources);}}:pure,module);
+ new Function('require','module',fs.readFileSync(require.resolve("../../backend/lib/build/automationBuildContext"),'utf8'))(id=>{
+  if (id.endsWith('/db')) return {};
+  if (id.endsWith('optionalEvidenceAccess.service')) return {getOptionalEvidenceAccess:async()=>({'data.view':allowed,'testcase.view':caseAccess})};
+  if (id.endsWith('linkedManualParameters.service')) return {resolveForCase:async testCase=>{reads++;return pure.resolveLinkedManualParameters(testCase,sources);}};
+  return require(id);
+ },module);
  const input={testCase:target,projectId:'project',userId:'author'};
  const value=await module.exports.loadAutomationParameterContext(input);assert.equal(value.parameter_values['t.email'],'automation@example.test');assert.equal(value.parameter_values['t.password'],'[private parameter reference]');assert.equal(value.runtime_parameter_values['t.password'],'primary-secret');assert.doesNotMatch(JSON.stringify(value.parameter_values),/primary-secret/);
  allowed=false;assert.deepEqual((await module.exports.loadAutomationParameterContext(input)).parameter_values,{});assert.equal(reads,1);allowed=true;caseAccess=false;assert.equal((await module.exports.loadAutomationParameterContext(input)).parameter_values['t.password'],undefined);assert.equal(reads,1);

@@ -1,5 +1,5 @@
 import { caseParameterSaveOptions } from "@hellotest/platform/frontend/src/shared/lib/parameterPrivacy";
-import { mapCaseHooksToExecutionHooks } from "@hellotest/testing/frontend/lib/runHooks";
+import { mapCaseHooksToExecutionHooks, mapExecutionHooksToRunHooks } from "@hellotest/testing/frontend/lib/runHooks";
 import { useMutation } from "@tanstack/react-query";
 import { api } from "@hellotest/platform/frontend/src/lib/api";
 import { hasPermission } from "@hellotest/platform/frontend/src/platform/lib/permissions";
@@ -15,6 +15,7 @@ export function useAutomationCaseDataActions(input: AutomationCaseScope & Automa
         caseDataSetId !== (activeCase.test_data_set_ids?.[0] || "") ||
         overrideSharedSteps !== ((activeCase.test_data_options?.override_shared_sections ?? activeCase.test_data_options?.override_shared_steps) !== false)
     ));
+    const hookSettingsChanged = Boolean(activeCase && JSON.stringify(executionHookDraft) !== JSON.stringify(mapExecutionHooksToRunHooks(activeCase.execution_hooks)));
     const suiteParameterDraftChanged = Boolean(selectedParameterSuite && JSON.stringify(Object.entries(
         normalizeAutomationParameterValues(suiteParameterValues, "s")).sort()) !== JSON.stringify(Object.entries(
         normalizeAutomationParameterValues(selectedParameterSuite.parameter_values, "s")).sort()));
@@ -29,7 +30,10 @@ export function useAutomationCaseDataActions(input: AutomationCaseScope & Automa
             queryClient.setQueryData<TestCase>(automationCaseDetailQueryKey(projectId, caseId), current => current ? {
                 ...current, test_data_set_ids, test_data_options, revision: response.revision ?? current.revision
             } : current);
-            void queryClient.invalidateQueries({ queryKey: ["test-cases"] });
+            await Promise.all([
+                queryClient.invalidateQueries({ queryKey: automationCaseDetailQueryKey(projectId, caseId), exact: true }),
+                queryClient.invalidateQueries({ queryKey: ["test-cases"] })
+            ]);
         },
         onSuccess: () => showSuccess("Data settings saved."),
         onError: error => showError(error, "Unable to save data settings.")
@@ -138,7 +142,11 @@ export function useAutomationCaseDataActions(input: AutomationCaseScope & Automa
             if (!activeCase || !isAutomationCaseDetailReady || !canUpdateAutomationCase)
                 throw new Error("Wait for editable automation case details.");
             const caseId = activeCase.id;
-            await api.testCases.update(caseId, { execution_hooks: mapCaseHooksToExecutionHooks(executionHookDraft), expected_revision: activeCase.revision });
+            const execution_hooks = mapCaseHooksToExecutionHooks(executionHookDraft);
+            const response = await api.testCases.update(caseId, { execution_hooks, expected_revision: activeCase.revision });
+            queryClient.setQueryData<TestCase>(automationCaseDetailQueryKey(projectId, caseId), current => current ? {
+                ...current, execution_hooks, revision: response.revision ?? current.revision
+            } : current);
             return caseId;
         },
         onSuccess: async (caseId) => { await queryClient.invalidateQueries({ queryKey: automationCaseDetailQueryKey(projectId, caseId), exact: true }); showSuccess("Before / After cases saved."); },
@@ -164,6 +172,6 @@ export function useAutomationCaseDataActions(input: AutomationCaseScope & Automa
         },
         onError: (error) => showError(error, "Unable to delete automation case.")
     });
-    return { updateAutomationCase, saveAutomationHooks, deleteAutomationCase, dataSettingsChanged, saveAutomationDataSettings, saveAutomationParameters, suiteParameterDraftChanged };
+    return { updateAutomationCase, saveAutomationHooks, deleteAutomationCase, dataSettingsChanged, hookSettingsChanged, saveAutomationDataSettings, saveAutomationParameters, suiteParameterDraftChanged };
 }
 export type AutomationCaseDataActions = ReturnType<typeof useAutomationCaseDataActions>;

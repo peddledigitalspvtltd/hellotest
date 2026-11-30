@@ -79,7 +79,8 @@ test('flow controls author actual loop, merge and item-operation contracts with 
     await page.getByLabel('Data operation', { exact: true }).selectOption('filter');
     await page.getByLabel('Value path', { exact: true }).fill('item.rank');
     await page.getByLabel('Comparison', { exact: true }).selectOption('greater');
-    await page.getByLabel('Compare with JSON', { exact: true }).fill('1');
+    await page.getByLabel('Value type', { exact: true }).selectOption('number');
+    await page.getByLabel('Compare with number', { exact: true }).fill('1');
     result = await operations.execute({ run:{input_payload:{}}, node:{data:await state()}, sources:[{node_id:'previous',output:{data:[{rank:1},{rank:3}]}}] });
     assert.deepEqual(result.data, [{rank:3}]);
     await page.getByLabel('Data operation', { exact: true }).selectOption('switch');

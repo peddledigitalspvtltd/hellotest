@@ -131,6 +131,7 @@ export function createPlaywrightCodeBindings(page: Page, options: {
   afterNavigation?: () => Promise<void>;
   onNavigationWait?: (wait: PlaywrightNavigationWait) => void;
   parameterExpressions?: boolean;
+  literalRoleName?: boolean;
 }) {
   const click = <T>(action: () => Promise<T>, actionOptions: unknown) => options.navigationTimeout === undefined ? action()
     : runPlaywrightClick(page, action, { navigationTimeout: options.navigationTimeout, actionOptions,
@@ -309,7 +310,7 @@ export function createPlaywrightCodeBindings(page: Page, options: {
         if (typeof value !== "function" || key === "constructor") return value;
         return (...input: unknown[]) => {
           const name = String(key);
-          const args = input.map((arg) => transform(arg, interpolateMethods.has(name)));
+          const args = input.map((arg) => transform(arg, interpolateMethods.has(name) && !(name === "getByRole" && options.literalRoleName)));
           const navigationOptions = name === "goto" ? args[1] : args[0];
           const defaultNavigationWait = native === page && ["goto", "reload", "goBack", "goForward"].includes(name)
             && (!navigationOptions || typeof navigationOptions !== "object" || (navigationOptions as { waitUntil?: string }).waitUntil === undefined);

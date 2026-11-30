@@ -24,9 +24,13 @@ const evidence=[{id:'e1',evidence_id:'e1',source_id:'checkout',document_id:'chec
 {id:'e2',evidence_id:'e2',source_id:'refund',document_id:'refund-revision-1',source_kind:'requirement',title:'Refund contract',visibility:{state:'FULL'},freshness:{current:true}}];
 const context_packet={contract_version:'1.0',packet_id:'packet',evidence,relationships:[{source:'checkout',target:'refund',type:'DEPENDS_ON',provenance_type:'SOURCE_EXPLICIT',evidence_ids:['e1']}],retrieval:{status:'COMPLETE',context_graph:{status:'recorded',trace_id:'trace:checkout-review'}}};
 const answer_contract={contract_type:'AnswerContract',contract_version:'1.0',status:'answered',summary:'Checkout depends on the refund contract.',claims:[{statement:'Checkout depends on the supplied refund contract.',classification:'SUPPORTED',evidence_ids:['e1','e2']}],citation_ids:['e1','e2'],evidence_gaps:[],presentation:{recommended_type:'TEXT',structured_payload:{}}};
+const chart_contract={...answer_contract,summary:'Refund and checkout counts.',claims:[{statement:'The retrieved scope contains four linked checks.',classification:'SUPPORTED',evidence_ids:['e1','e2']}],presentation:{recommended_type:'PIE_CHART',structured_payload:{title:'Checks by contract',unit:'checks',items:[{label:'Checkout',value:3,evidence_ids:['e1']},{label:'Refund',value:1,evidence_ids:['e2']}]}}};
+const line_contract={...chart_contract,presentation:{recommended_type:'LINE_CHART',structured_payload:{title:'Weekly checks',items:[{label:'Week 1',value:1,evidence_ids:['e1']},{label:'Week 2',value:3,evidence_ids:['e2']}]}}};
 chatbotApi.assistant.getSession=async()=>({id:'history',project_id:'project',title:'Checkout context review',status:'active',messages:[
 {id:'question',role:'user',content:'Which contract does checkout depend on?',status:'answered',citations:[]},
-{id:'answer',role:'assistant',content:answer_contract.summary,status:'answered',citations:evidence,retrieval:{context_transport:'mcp',intent_planning_model_used:true,context_graph_outcome:{status:'recorded',trace_id:'trace:checkout-review',event_id:'saved-answer'},context_packet,answer_contract,retrieval_strategy:{requested:'graph_expand',applied:'graph_expand',graph_expansion_status:'completed',graph_tool_calls:1,graph_evidence_count:2,graph_relationship_count:1},processing_trace:[{stage:'RETRIEVAL_PLANNING',message:'Prepared the evidence plan.',status:'COMPLETE'},{stage:'RELATIONSHIP_SEARCH',message:'Loaded one source-supported relationship.',status:'COMPLETE'}]}}
+{id:'answer',role:'assistant',content:answer_contract.summary,status:'answered',citations:evidence,retrieval:{context_transport:'mcp',intent_planning_model_used:true,context_graph_outcome:{status:'recorded',trace_id:'trace:checkout-review',event_id:'saved-answer'},context_packet,answer_contract,retrieval_strategy:{requested:'graph_expand',applied:'graph_expand',graph_expansion_status:'completed',graph_tool_calls:1,graph_evidence_count:2,graph_relationship_count:1},processing_trace:[{stage:'RETRIEVAL_PLANNING',message:'Prepared the evidence plan.',status:'COMPLETE'},{stage:'RELATIONSHIP_SEARCH',message:'Loaded one source-supported relationship.',status:'COMPLETE'}]}},
+{id:'chart',role:'assistant',content:chart_contract.summary,status:'answered',citations:evidence,context_packet,answer_contract:chart_contract},
+{id:'trend',role:'assistant',content:line_contract.summary,status:'answered',citations:evidence,context_packet,answer_contract:line_contract}
 ]});
 createRoot(document.getElementById('root')).render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><AuthProvider><GroundedAssistant/></AuthProvider></QueryClientProvider>);
 `;
@@ -56,7 +60,7 @@ test('saved chatbot context exposes actual retrieval, versioned evidence and the
   await context.getByText('2 items · 2 sources · 2 document versions',{exact:true}).waitFor();
   await context.getByText('1 witnessed link in this context',{exact:true}).waitFor();
   await context.getByText('Recorded task context · response outcome recorded',{exact:true}).waitFor();
-  assert.equal(await page.locator('.grounding-chip').innerText(),'Grounded','A saved supported answer must retain its grounded status.');
+  assert.equal(await page.locator('.grounding-chip').first().innerText(),'Grounded','A saved supported answer must retain its grounded status.');
   assert.equal(await context.getByRole('link',{name:'Open this task’s Context Graph',exact:true}).getAttribute('href'),'/knowledge?view=context&trace_id=trace%3Acheckout-review');
   await mkdir('/tmp/qaira-chatbot-context-ui',{recursive:true});
   await context.scrollIntoViewIfNeeded();await page.screenshot({path:'/tmp/qaira-chatbot-context-ui/context-provenance-desktop.png',fullPage:true});
@@ -64,6 +68,21 @@ test('saved chatbot context exposes actual retrieval, versioned evidence and the
   assert.ok(await context.evaluate(node=>node.scrollWidth<=node.clientWidth+1));
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
   await page.screenshot({path:'/tmp/qaira-chatbot-context-ui/context-provenance-mobile.png',fullPage:true});
+  const chart=page.getByRole('figure',{name:'Pie chart: Checks by contract',exact:true});
+  await chart.scrollIntoViewIfNeeded();
+  await chart.getByText('75%',{exact:true}).waitFor();
+  assert.ok(await chart.evaluate(node=>node.scrollWidth<=node.clientWidth+1),'The chart fills the mobile answer without horizontal page overflow.');
+  const data=chart.getByRole('region',{name:'Chart data',exact:true});
+  assert.equal(await data.isVisible(),false);
+  await chart.getByText('View chart data',{exact:true}).click();
+  await data.getByRole('columnheader',{name:'Value (checks)',exact:true}).waitFor();
+  await data.getByRole('row',{name:/Checkout 3/}).waitFor();
+  await data.getByRole('row',{name:/Refund 1/}).waitFor();
+  await data.getByLabel(/Show source 1|Source 1/).waitFor();
+  await chart.screenshot({path:'/tmp/qaira-chatbot-context-ui/answer-pie-mobile.png'});
+  const trend=page.getByRole('figure',{name:'Line chart: Weekly checks',exact:true});
+  await trend.scrollIntoViewIfNeeded();
+  assert.ok(await trend.locator('canvas').evaluate(canvas=>canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data.some((value,index)=>index%4===3&&value>0)), 'The line remains visible when rendered on mobile.');
   await page.reload();await restore();
   await page.getByRole('region',{name:'Context for this answer',exact:true}).getByText('Recorded task context · response outcome recorded',{exact:true}).waitFor();
   assert.deepEqual(errors,[]);

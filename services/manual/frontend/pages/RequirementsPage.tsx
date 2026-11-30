@@ -78,8 +78,8 @@ import { InfoTooltip } from "@hellotest/platform/frontend/src/shared/components/
 import { HierarchyQuickInsights } from "@hellotest/testing/frontend/components/HierarchyQuickInsights";
 import { EntityHealthButton, EntityHealthDialog } from "../components/EntityHealthDialog";
 import { sprintHealthMetrics } from "../lib/sprintHealthMetrics";
-import { deriveBacklogPlanningMetrics, deriveStoryMetrics, formatStoryPassRate, storyCoverageBreakdown } from "../lib/storyMetrics";
-import { deriveStoryReadiness, storyReadinessMethodology } from "../lib/storyReadiness";
+import { deriveBacklogPlanningMetrics, deriveStoryMetrics, formatStoryPassRate, storyCoverageBreakdown, storyCoverageMetricIdentity, storyDefectDensityMetricIdentity } from "../lib/storyMetrics";
+import { deriveStoryReadiness, storyReadinessMethodology, storyReadinessMetricIdentity } from "../lib/storyReadiness";
 import { StoryReadinessReviewDialog } from "../components/StoryReadinessChecklist";
 import { getStoryReleaseOptions, isRequirementReleaseClosed } from "../lib/requirementReleaseSelection";
 import type { RequirementCatalogMetrics } from "../lib/requirementCatalog";
@@ -98,7 +98,7 @@ import { RichTextEditor, richTextToPlainText } from "@hellotest/platform/fronten
 import { SpecKitEditor } from "../components/SpecKitEditor";
 import { StatusBadge } from "@hellotest/platform/frontend/src/shared/components/StatusBadge";
 
-import { formatTileCardLabel, TileCardMetric, TileCardProgress } from "@hellotest/platform/frontend/src/shared/components/TileCardPrimitives";
+import { formatTileCardLabel, TileCardMetric, TileCardProgress, TileCardValue } from "@hellotest/platform/frontend/src/shared/components/TileCardPrimitives";
 import { TileBrowserPane } from "@hellotest/platform/frontend/src/shared/components/TileBrowserPane";
 import { TileCardSkeletonGrid } from "@hellotest/platform/frontend/src/shared/components/TileCardSkeletonGrid";
 import { ToastMessage } from "@hellotest/platform/frontend/src/shared/components/ToastMessage";
@@ -126,7 +126,7 @@ import { composeGherkinDocument, splitGherkinDocument } from "@hellotest/testing
 import { asArray, getVerifiedNextPageCursor, normalizePagedResult } from "@hellotest/platform/frontend/src/shared/lib/collectionGuards";
 import { downloadCsvRecords } from "@hellotest/platform/frontend/src/shared/lib/csvExport";
 import { loadAllCursorPages } from "@hellotest/platform/frontend/src/shared/lib/cursorPagination";
-import { isDeliveryStatusComplete } from "../lib/deliveryStatus";
+import { formatStoryStatus, isDeliveryStatusComplete } from "../lib/deliveryStatus";
 import { useCapabilityAccess } from "@hellotest/platform/frontend/src/platform/hooks/useCapabilityAccess";
 import { optionalQueryView } from "@hellotest/platform/frontend/src/shared/lib/optionalQueryView";
 import { getJiraBrowseUrl } from "@hellotest/integration/frontend/lib/jiraBrowseUrl";
@@ -163,7 +163,7 @@ import { parseStoryAcceptanceCriteria, storyAcceptanceCriteria } from "../lib/st
 import { createStoryImportTemplate, parseRequirementCsv, resolveImportedRequirementPlanning, validateStoryImportMetadata, type ImportedRequirementRow } from "../lib/requirementImport";
 import { findByRoutableId, getRoutableId } from "@hellotest/platform/frontend/src/shared/lib/urlSelection";
 import { readDefaultCatalogViewMode } from "@hellotest/platform/frontend/src/shared/lib/viewPreferences";
-import type { AiDesignImageInput, AiDesignedTestCaseCandidate, Execution, ExecutionResult, Integration, Issue, Requirement, RequirementDefectLink, RequirementIteration, RequirementRelatedItem, RequirementRelease, StoryGroomingPreviewResponse, TestCase, User } from "@hellotest/platform/frontend/src/types";
+import type { AiDesignImageInput, AiDesignedTestCaseCandidate, ExecutionResult, Integration, Issue, Requirement, RequirementDefectLink, RequirementIteration, RequirementRelatedItem, RequirementRelease, StoryGroomingPreviewResponse, TestCase, User } from "@hellotest/platform/frontend/src/types";
 import "./RequirementsPage.ai.css";
 import "./RequirementsPage.import.css";
 import "./RequirementsPage.authoring.css";
@@ -443,6 +443,7 @@ function RequirementProgressBar({
   const tone = isComplete ? getRequirementCoverageTone(metric.covered, metric.total) : "neutral";
   return (
     <TileCardProgress
+      {...storyCoverageMetricIdentity[kind]}
       breakdown={storyCoverageBreakdown(metric, kind)}
       displayValue={isNoRuns ? "No runs" : isComplete && hasDenominator ? `${safeValue}%` : "—"}
       label={label}
@@ -872,13 +873,19 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
   const storyAcceptanceBusyRef = useRef(false);
   const agentProposalRevisionRef = useRef<{ id: string; revision: number } | null>(null);
   const [optimizationSuggestion, setOptimizationSuggestion] = useState<RequirementOptimizationSuggestion | null>(null);
+  const optimizationSuggestionRef = useRef(optimizationSuggestion);
+  optimizationSuggestionRef.current = optimizationSuggestion;
   const [requirementCreationDrafts, setRequirementCreationDrafts] = useState<RequirementCreationSuggestion[]>([]);
   const [storyAiHumanEditedFieldsByDraftId, setStoryAiHumanEditedFieldsByDraftId] = useState<Record<string, string[]>>({});
   const [selectedRequirementCreationDraftIds, setSelectedRequirementCreationDraftIds] = useState<string[]>([]);
   const [expandedRequirementCreationDraftIds, setExpandedRequirementCreationDraftIds] = useState<string[]>([]);
   const [requirementCreationJobId, setRequirementCreationJobId] = useState("");
+  const storyGenerationReceiptKey = useRef("");
   const [includeGherkin, setIncludeGherkin] = useState(true);
   const [isGeneratingGherkin, setIsGeneratingGherkin] = useState(false);
+  const scenarioRequestRef = useRef<{ inputKey: string; controller: AbortController } | null>(null);
+  const [scenarioReviewRevision, setScenarioReviewRevision] = useState<number>();
+  useEffect(() => () => scenarioRequestRef.current?.controller.abort(), []);
   const [isRequirementAiContextBusy, setIsRequirementAiContextBusy] = useState(false);
   const [isRequirementAiReferenceBusy, setIsRequirementAiReferenceBusy] = useState(false);
   const gherkinGenerationKeyRef = useRef("");
@@ -996,8 +1003,8 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     staleTime: 15_000
   });
   const requirementDetailQuery = useQuery({
-    queryKey: ["requirement-detail", projectId, selectedRequirementId, canViewRequirementResults],
-    queryFn: () => api.requirements.get(selectedRequirementId, { project_id: projectId, include_execution: canViewRequirementResults }),
+    queryKey: ["requirement-detail", projectId, selectedRequirementId, canViewRequirementResults, canViewTestCases],
+    queryFn: () => api.requirements.get(selectedRequirementId, { project_id: projectId, include_execution: canViewRequirementResults, include_linked_test_cases: canViewTestCases }),
     enabled: canViewRequirements && Boolean(projectId && selectedRequirementId),
     staleTime: 30_000
   });
@@ -1306,18 +1313,12 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     refetchOnWindowFocus: false
   });
   const executionResultsQuery = optionalQueryView(useQuery({
-    queryKey: ["requirements-execution-results", projectId, appTypeId],
-    queryFn: async () => asArray(await api.executionResults.list({ project_id: projectId, app_type_id: appTypeId, run_limit: 10, limit: 100 })),
-    enabled: canViewRequirementResults && Boolean(appTypeId && (selectedRequirementId || isAiStudioOpen) && can("run.view") && can("result.view")),
+    queryKey: ["requirements-execution-results", projectId, appTypeId, selectedRequirementId],
+    queryFn: ({ signal }) => api.executions.history({ project_id: projectId, app_type_id: appTypeId || undefined, requirement_id: selectedRequirementId, page_size: 100 }, { signal }),
+    enabled: canViewRequirementResults && Boolean(projectId && selectedRequirementId),
     staleTime: 60_000,
     refetchOnWindowFocus: false
   }), canViewRequirementResults);
-  const executionsQuery = optionalQueryView(useQuery({
-    queryKey: ["requirements-executions", projectId, appTypeId],
-    queryFn: async () => asArray(await api.executions.list({ project_id: projectId, app_type_id: appTypeId || undefined })),
-    enabled: canViewRuns && Boolean(projectId && selectedRequirementId),
-    staleTime: 60_000
-  }), canViewRuns);
   const issuesQuery = optionalQueryView(useQuery({
     queryKey: ["requirements-issues", projectId],
     queryFn: async () => asArray(await api.issues.list({ project_id: projectId, page_size: 25, projection: "summary" })),
@@ -1430,6 +1431,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     queryKey: ["ai-requirement-generation-job", projectId, requirementCreationJobId],
     queryFn: () => api.requirements.getGenerationJob(requirementCreationJobId, { project_id: projectId }),
     enabled: Boolean(canUseRequirementAi && projectId && requirementCreationJobId && isOptimizeModalOpen && requirementAiMode === "create"),
+    retry: (failureCount, error) => failureCount < 3 && ![401, 403].includes((error as { status?: number }).status || 0),
     refetchInterval: (query) => {
       const status = String(query.state.data?.status || "").toLowerCase();
       return canUseRequirementAi && ["queued", "running"].includes(status) ? 3_000 : false;
@@ -1453,6 +1455,12 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
       context_reduction_reason: job.context_reduction_reason || submittedRequirementCreationJob.context_reduction_reason };
   }, [requirementCreationJobQuery.data, submittedRequirementCreationJob, requirementCreationJobId, isOptimizeModalOpen, requirementAiMode, storyAiScope]);
   const isRequirementCreationJobRunning = canUseRequirementAi && ["queued", "running"].includes(String(requirementCreationJob?.status || "").toLowerCase());
+  const isCheckingStoryGenerationReceipt = Boolean(requirementCreationJobId && !requirementCreationJob && requirementCreationJobQuery.isFetching);
+  useEffect(() => {
+    if (requirementCreationJobId && requirementCreationJobQuery.isError
+      && (requirementCreationJobQuery.error as { status?: number })?.status === 404
+      && storyAiRequestRef.current.jobId === requirementCreationJobId) storyAiRequestRef.current.busy = false;
+  }, [requirementCreationJobId, requirementCreationJobQuery.isError, requirementCreationJobQuery.error]);
 
   const projects = asArray(projectsQuery.data);
   const appTypes = asArray(appTypesQuery.data);
@@ -1559,8 +1567,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     for (const page of asArray(testCasesQuery.data?.pages)) for (const testCase of asArray(page.items)) byId.set(testCase.id, testCase);
     return [...byId.values()];
   }, [testCasesQuery.data, canViewTestCases]);
-  const executionResults = asArray(executionResultsQuery.data);
-  const executions = asArray<Execution>(executionsQuery.data);
   const issues = asArray<Issue>(issuesQuery.data);
   const sharedGroups = asArray(sharedGroupsQuery.data);
   const suites = asArray(suitesQuery.data);
@@ -2058,59 +2064,20 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
   const bugResolutionByRequirementId = useMemo(() => Object.fromEntries(
     Object.entries(storyMetricsById).map(([id, metric]) => [id, metric.bugResolution])
   ), [storyMetricsById]);
-  const executionById = useMemo(
-    () => new Map(executions.map((execution) => [execution.id, execution])),
-    [executions]
-  );
-
-  const runHistoryByRequirementId = useMemo(() => {
-    const map: Record<string, RequirementRunHistoryRow[]> = {};
-    const testCaseById = new Map(testCases.map((testCase) => [testCase.id, testCase]));
-    const latestResultByExecutionCase = new Map<string, ExecutionResult>();
-
-    executionResults.forEach((result) => {
-      const key = `${result.execution_id}:${result.test_case_id}`;
-      const current = latestResultByExecutionCase.get(key);
-      const currentTime = current?.created_at ? new Date(current.created_at).getTime() || 0 : 0;
-      const nextTime = result.created_at ? new Date(result.created_at).getTime() || 0 : 0;
-
-      if (!current || nextTime >= currentTime) {
-        latestResultByExecutionCase.set(key, result);
-      }
-    });
-
-    requirements.forEach((requirement) => {
-      const linkedCaseIds = new Set(linkedCaseIdsByRequirementId[requirement.id] || []);
-
-      map[requirement.id] = Array.from(latestResultByExecutionCase.values())
-        .filter((result) => linkedCaseIds.has(result.test_case_id))
-        .map((result) => {
-          const execution = executionById.get(result.execution_id);
-          const testCase = testCaseById.get(result.test_case_id);
-
-          return {
-            key: `${result.execution_id}:${result.test_case_id}`,
-            executionId: result.execution_id,
-            executionName: execution?.name || result.execution_id,
-            executionStatus: execution?.status || null,
-            testCaseId: result.test_case_id,
-            testCaseTitle: result.test_case_title || testCase?.title || result.test_case_id,
-            resultStatus: result.status,
-            defects: result.defects || [],
-            createdAt: result.created_at,
-            startedAt: execution?.started_at || null,
-            endedAt: execution?.ended_at || null
-          };
-        })
-        .sort((left, right) => {
-          const leftTime = new Date(left.endedAt || left.createdAt || left.startedAt || 0).getTime() || 0;
-          const rightTime = new Date(right.endedAt || right.createdAt || right.startedAt || 0).getTime() || 0;
-          return rightTime - leftTime;
-        });
-    });
-
-    return map;
-  }, [executionById, executionResults, linkedCaseIdsByRequirementId, requirements, testCases]);
+  const selectedRequirementRunHistory = useMemo(() => {
+    const latest = new Map<string, RequirementRunHistoryRow>();
+    for (const row of executionResultsQuery.data || []) {
+      const key = `${row.execution_id}:${row.test_case_id}`;
+      if (!latest.has(key)) latest.set(key, {
+        key, executionId: row.execution_id, executionName: row.execution_name || "Test Run",
+        executionStatus: row.execution_status, testCaseId: row.test_case_id,
+        testCaseTitle: row.test_case_title || "Linked Test Case", resultStatus: row.result_status,
+        defects: row.defects || [], createdAt: row.result_created_at || undefined,
+        startedAt: row.started_at, endedAt: row.ended_at
+      });
+    }
+    return [...latest.values()];
+  }, [executionResultsQuery.data]);
 
   const predefinedRequirementStatuses = domainMetadataQuery.data?.requirements?.statuses || [];
   const requirementStatusOptions = useMemo(
@@ -2525,7 +2492,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
       width: 260,
       minWidth: 220,
       sortValue: (item) => item.title,
-      render: (item) => <strong className="data-table-primary-title" title={item.title}>{item.title}</strong>
+      render: (item) => <strong className="data-table-primary-title story-readable-title" title={item.title}>{item.title}</strong>
     },
     {
       key: "description",
@@ -2591,7 +2558,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
       width: 108,
       minWidth: 96,
       sortValue: (item) => item.status || defaultRequirementStatus,
-      render: (item) => <StatusBadge value={formatTileCardLabel(item.status || defaultRequirementStatus, "Open")} />
+      render: (item) => <StatusBadge value={item.status || defaultRequirementStatus} label={formatStoryStatus(item.status || defaultRequirementStatus, predefinedRequirementStatuses)} />
     },
     {
       key: "priority",
@@ -2694,6 +2661,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     defectsByRequirementId,
     linkedCaseIdsByRequirementId,
     passCoverageByRequirementId,
+    predefinedRequirementStatuses,
     storyMetricsById,
     userById
   ]);
@@ -2758,9 +2726,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
   const selectedRequirementTestCoverage = selectedStoryMetrics.testCoverage;
   const selectedRequirementReadiness = selectedStoryMetrics.readiness;
   const selectedStoryReadiness = deriveStoryReadiness(selectedRequirement);
-  const selectedRequirementRunHistory = selectedRequirement
-    ? runHistoryByRequirementId[selectedRequirement.id] || []
-    : [];
   const selectedRequirementFailureContext = useMemo(
     () => selectedRequirementRunHistory
       .filter((row) => ["failed", "blocked"].includes(String(row.resultStatus || "").toLowerCase()))
@@ -2771,7 +2736,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     if (!selectedRequirement || !selectedRequirementFailureContext.length || !canUseAiBugCreation) return;
     const runIds = [...new Set(selectedRequirementFailureContext.map((row) => row.executionId).filter(Boolean))];
     const selectedRunId = runIds.length === 1 ? runIds[0] : "";
-    const selectedRun = selectedRunId ? executionById.get(selectedRunId) : null;
+    const selectedRun = selectedRunId ? selectedRequirementFailureContext.find(row => row.executionId === selectedRunId) : null;
     const selectedSprint = requirementIterationById.get(selectedRequirement.id) || null;
     const linkedReleases = requirementReleases.filter((release) =>
       release.requirement_ids.includes(selectedRequirement.id)
@@ -2787,8 +2752,8 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
 
     navigate(buildBugReportPath({
       runId: selectedRunId,
-      runName: selectedRun?.name || null,
-      runStatus: selectedRun?.status || null,
+      runName: selectedRun?.executionName || null,
+      runStatus: selectedRun?.executionStatus || null,
       testCaseIds: selectedRequirementFailureContext.map((row) => row.testCaseId),
       requirementIds: [selectedRequirement.id],
       sprint: selectedSprint?.jira_sprint_name || selectedSprint?.name || selectedRequirement.sprint,
@@ -2805,14 +2770,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
       returnLabel: "Story details"
     }, "ai"));
   };
-  const selectedTestCaseFallbackLabels = useMemo(() => {
-    const labels: Record<string, string> = {};
-    (selectedRequirement?.related_items || []).forEach((item) => {
-      if (item.hellotest_kind !== "test-case") return;
-      labels[item.id] = [item.display_id, item.title].filter(Boolean).join(" · ") || `Linked test case ${item.id}`;
-    });
-    return labels;
-  }, [selectedRequirement]);
+  const linkedCaseSummaries = useMemo(() => new Map((requirementDetailQuery.data?.linked_test_cases || []).map(testCase => [testCase.id, testCase])), [requirementDetailQuery.data?.linked_test_cases]);
   const selectedRunHistoryByTestCaseId = useMemo(() => {
     const map: Record<string, RequirementRunHistoryRow[]> = {};
 
@@ -3020,7 +2978,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
       }),
       queryClient.invalidateQueries({ queryKey: ["requirements-test-cases", projectId, appTypeId] }),
       queryClient.invalidateQueries({ queryKey: ["requirements-execution-results", projectId, appTypeId] }),
-      queryClient.invalidateQueries({ queryKey: ["requirements-executions", projectId, appTypeId] }),
       queryClient.invalidateQueries({ queryKey: ["requirements-issues", projectId] }),
       queryClient.invalidateQueries({ queryKey: ["domain-metadata"] }),
       queryClient.invalidateQueries({ queryKey: ["test-cases"] }),
@@ -3380,8 +3337,8 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
         fix_version: createDraft.fixVersion || undefined,
         release: createDraft.release || undefined,
         release_id: createRequirementReleaseId || undefined,
-        dev_completion_target_date: toSprintDateTimeIsoValue(createDraft.devCompletionTargetDate) || undefined,
-        qa_completion_target_date: toSprintDateTimeIsoValue(createDraft.qaCompletionTargetDate) || undefined,
+        dev_completion_target_date: createDraft.devCompletionTargetDate || undefined,
+        qa_completion_target_date: createDraft.qaCompletionTargetDate || undefined,
         scrum_team: createDraft.scrumTeam || undefined,
         specification_format: createDraft.specificationFormat,
         specification_content: createDraft.specificationContent.trim() === STORY_SPECKIT_TEMPLATE.trim() ? undefined : createDraft.specificationContent || undefined,
@@ -4002,7 +3959,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
 	      const response = await updateRequirement.mutateAsync({
 	        id: selectedRequirement.id,
 	        input: {
-          title: draft.title,
+	          title: draft.title.trim(),
           description: draft.description,
           acceptance_criteria: parseStoryAcceptanceCriteria(draft.acceptanceCriteriaText),
 	          gherkin_scenarios: parseGherkinScenarios(draft.gherkinScenariosText),
@@ -4012,8 +3969,8 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
 	          fix_version: draft.fixVersion,
           release: draft.release,
           ...(releaseMappingChanged ? { release_id: nextRelease?.releaseId || "" } : {}),
-          dev_completion_target_date: toSprintDateTimeIsoValue(draft.devCompletionTargetDate) || "",
-          qa_completion_target_date: toSprintDateTimeIsoValue(draft.qaCompletionTargetDate) || "",
+          ...(draft.devCompletionTargetDate !== sprintDateTimeInputValue(selectedRequirement.dev_completion_target_date) ? { dev_completion_target_date: draft.devCompletionTargetDate } : {}),
+          ...(draft.qaCompletionTargetDate !== sprintDateTimeInputValue(selectedRequirement.qa_completion_target_date) ? { qa_completion_target_date: draft.qaCompletionTargetDate } : {}),
           scrum_team: draft.scrumTeam,
           specification_format: draft.specificationFormat,
           specification_content: draft.specificationContent,
@@ -4385,6 +4342,9 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     // A new identity prevents any older mutation, poll, or Gherkin response
     // from updating a reopened dialog, a different Story, or another scope.
     storyAiRequestRef.current.active = false;
+    scenarioRequestRef.current?.controller.abort();
+    scenarioRequestRef.current = null;
+    setScenarioReviewRevision(undefined);
     storyAiRequestRef.current = { active, scope: storyAiScopeRef.current, busy: false, jobId: "", includeGherkin: false, integrationId: "", additionalContext: "" };
     createRequirementGenerationJob.reset();
     previewRequirementCreation.reset();
@@ -4668,15 +4628,25 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     setSearchParams(previous => { const next = new URLSearchParams(previous); next.delete("agent_proposal"); return next; }, { replace: true });
   }, [searchParams, selectedRequirement, requirementDetailQuery.isPending, canUseRequirementAi, canUpdateRequirements, projectId, appTypeId]);
 
-  const openAiRequirementCreation = () => {
+  const openAiRequirementCreation = (iteration?: RequirementIteration) => {
     if (!canUseRequirementAi || !canCreateRequirements || !projectId) {
       showError(null, !canUseRequirementAi ? "Permission required to use Story AI." : "Permission required to create Stories.");
       return;
     }
+    if (iteration && deriveSprintLifecycleState(iteration) === "closed") {
+      showError(null, "Completed Sprints are read-only. Select a planned or active Sprint for the new Story.");
+      return;
+    }
 
     invalidateRequirementAiDraft(true);
+    const storageKey = session?.user.id
+      ? `hellotest:story-generation:v1:${JSON.stringify([session.user.id, projectId, appTypeId, iteration?.id || ""])}`
+      : "";
+    storyGenerationReceiptKey.current = storageKey;
+    let savedJobId = "";
+    try { if (storageKey) savedJobId = getRequirementSprintMoveStorage()?.getItem(storageKey) || ""; } catch { /* Optional browser storage. */ }
     setRequirementAiMode("create");
-    setCreateDraft(emptyRequirementDraft);
+    setCreateDraft(iteration ? { ...emptyRequirementDraft, sprint: requirementSprintOptionValue(iteration), iterationId: iteration.id } : emptyRequirementDraft);
     setCreateRequirementReleaseId("");
     createRequirementGenerationJob.reset();
     previewRequirementCreation.reset();
@@ -4692,13 +4662,14 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     setStoryAiHumanEditedFieldsByDraftId({});
     setSelectedRequirementCreationDraftIds([]);
     setExpandedRequirementCreationDraftIds([]);
-    setRequirementCreationJobId("");
+    storyAiRequestRef.current.jobId = savedJobId;
+    setRequirementCreationJobId(savedJobId);
     gherkinGenerationKeyRef.current = "";
     hydratedRequirementCreationJobKeyRef.current = "";
     setRequirementAiDraftCount(DEFAULT_STORY_AI_DRAFT_COUNT);
     setIncludeGherkin(true);
     setOptimizationFields({ title: true, description: true, external_references: true, priority: true, status: true, gherkin: true });
-    setPreviewMessage("");
+    setPreviewMessage(savedJobId ? "Recovering your saved Story generation request…" : "");
     setPreviewTone("success");
     setIsRequirementAiSidebarCollapsed(false);
     setIsOptimizeModalOpen(true);
@@ -4710,9 +4681,15 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     || updateRequirement.isPending
     || isRequirementAiContextBusy
     || isRequirementAiReferenceBusy;
-  const isStoryAiGenerateBusy = isStoryAiBlockingClose || isRequirementCreationJobRunning
+  const isStoryAiProposalBusy = isStoryAiBlockingClose || isRequirementCreationJobRunning || isCheckingStoryGenerationReceipt
     || previewRequirementOptimization.isPending || previewRequirementCreation.isPending
-    || createRequirementGenerationJob.isPending || isGeneratingGherkin;
+    || createRequirementGenerationJob.isPending;
+  const isStoryAiGenerateBusy = isStoryAiProposalBusy || isGeneratingGherkin;
+
+  const storyScenarioInput = (suggestion: RequirementOptimizationSuggestion) => ({
+    title: suggestion.title, description: composeAiRequirementDescription(suggestion),
+    acceptance_criteria: normalizeAiAcceptanceCriteria(suggestion.acceptance_criteria)
+  });
 
   const closeRequirementAiModal = () => {
     if (isStoryAiBlockingClose) {
@@ -4804,6 +4781,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     storyAiRequestRef.current = request;
     previewRequirementOptimization.reset();
     createRequirementGenerationJob.reset();
+    setScenarioReviewRevision(undefined);
     setOptimizationSuggestion(null);
     try {
       const selectedIntegration = integrations.find((integration) => integration.id === integrationId);
@@ -4854,13 +4832,34 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
         hydratedRequirementCreationJobKeyRef.current = "";
         setPreviewTone("success");
         setPreviewMessage("Generating a bounded Story draft set…");
-        const job = await createRequirementGenerationJob.mutateAsync({
+        const receiptKey = storyGenerationReceiptKey.current;
+        const requestId = crypto.randomUUID();
+        try { if (receiptKey) getRequirementSprintMoveStorage()?.setItem(receiptKey, requestId); } catch { /* Optional browser storage. */ }
+        let job: Awaited<ReturnType<typeof api.requirements.createGenerationJob>>;
+        try {
+          job = await createRequirementGenerationJob.mutateAsync({
+            request_id: requestId,
             project_id: projectId,
             ...promptInput,
             priority: 3,
             status: defaultRequirementStatus,
             max_requirements: requirementAiDraftCount
           });
+        } catch (error) {
+          const status = (error as { status?: number } | null)?.status;
+          if (status && status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status)) {
+            try {
+              const storage = getRequirementSprintMoveStorage();
+              if (receiptKey && storage?.getItem(receiptKey) === requestId) storage.removeItem(receiptKey);
+            } catch { /* Optional browser storage. */ }
+            throw error;
+          }
+          if (!isCurrentStoryAiRequest(request)) return;
+          request.jobId = requestId;
+          setRequirementCreationJobId(requestId);
+          setPreviewMessage("The submission response was interrupted. Checking the original Story generation request…");
+          return;
+        }
         if (!isCurrentStoryAiRequest(request)) return;
         request.jobId = job.id || job.job_id || "";
         if (!request.jobId) throw new Error("Story generation did not return a job identifier. Try generating again.");
@@ -4879,7 +4878,8 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
         input: promptInput
       });
       if (!isCurrentStoryAiRequest(request)) return;
-      let suggestion = response.suggestion;
+      const suggestion = response.suggestion;
+      optimizationSuggestionRef.current = suggestion;
       setOptimizationSuggestion(suggestion);
       const savedReferenceKey = [...asArray(selectedRequirementForAi!.external_references)].sort().join("\n");
       const proposedReferenceKey = [...asArray(suggestion.external_references)].sort().join("\n");
@@ -4905,8 +4905,11 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
           : `Story completion is ready from ${response.integration?.name || "AI"}.`
       );
       if (includeGherkin && !suggestion.no_changes_proposed && normalizeAiAcceptanceCriteria(suggestion.acceptance_criteria).length > 0) {
+        const input = storyScenarioInput(suggestion);
+        const scenarioRequest = { inputKey: JSON.stringify(input), controller: new AbortController() };
+        scenarioRequestRef.current = scenarioRequest;
         setIsGeneratingGherkin(true);
-        setPreviewMessage("Story completion is ready. Generating Gherkin scenarios from the completed draft…");
+        setPreviewMessage("");
         try {
           const gherkinResponse = await api.requirements.previewGherkin({
             project_id: projectId,
@@ -4915,15 +4918,19 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
             additional_context: request.additionalContext || undefined,
             requirements: [{
               client_id: selectedRequirementForAi!.id,
-              title: suggestion.title,
-              description: suggestion.description,
-              acceptance_criteria: normalizeAiAcceptanceCriteria(suggestion.acceptance_criteria)
+              ...input
             }]
-          });
-          if (!isCurrentStoryAiRequest(request)) return;
-          suggestion = { ...suggestion, gherkin_scenarios: gherkinResponse.requirements[0]?.gherkin_scenarios || [] };
-          setOptimizationSuggestion(suggestion);
-          setOptimizationFields((current) => ({ ...current, gherkin: asArray(suggestion.gherkin_scenarios).length > 0 }));
+          }, scenarioRequest.controller.signal);
+          if (!isCurrentStoryAiRequest(request) || scenarioRequestRef.current !== scenarioRequest) return;
+          const currentProposal = optimizationSuggestionRef.current;
+          if (!currentProposal || JSON.stringify(storyScenarioInput(currentProposal)) !== scenarioRequest.inputKey) {
+            setPreviewMessage("Story review is ready. The draft changed during scenario generation. Complete the revised draft to request scenarios for the new text.");
+            return;
+          }
+          const scenarios = gherkinResponse.requirements[0]?.gherkin_scenarios || [];
+          setOptimizationSuggestion(current => current && JSON.stringify(storyScenarioInput(current)) === scenarioRequest.inputKey
+            ? { ...current, gherkin_scenarios: scenarios } : current);
+          setOptimizationFields((current) => ({ ...current, gherkin: scenarios.length > 0 }));
           setPreviewTone(response.fallback_used || gherkinResponse.fallback_used ? "error" : "success");
           setPreviewMessage(gherkinResponse.validation?.repaired_story_count
             ? "Story completion and Gherkin are ready. Invalid model formatting was safely replaced with complete validated scenarios."
@@ -4931,13 +4938,14 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
               ? `Story completion is ready. Gherkin used the validated fallback because ${gherkinResponse.fallback_reason || "the LLM was unavailable"}`
               : "Story completion and Gherkin scenarios are ready for review.");
         } catch (gherkinError) {
-          if (!isCurrentStoryAiRequest(request)) return;
+          if (!isCurrentStoryAiRequest(request) || scenarioRequestRef.current !== scenarioRequest) return;
           // Gherkin is an optional, second-stage enhancement. Never discard a
           // valid first-stage Story completion when this focused pass fails.
-          setOptimizationSuggestion(suggestion);
           setOptimizationFields((current) => ({ ...current, gherkin: false }));
           setPreviewTone("error");
           setPreviewMessage(`Story completion is ready and remains usable. The optional Gherkin pass could not complete${gherkinError instanceof Error ? `: ${gherkinError.message}` : "."}`);
+        } finally {
+          if (scenarioRequestRef.current === scenarioRequest) scenarioRequestRef.current = null;
         }
       } else if (includeGherkin && !suggestion.no_changes_proposed) {
         setPreviewMessage("Story completion is ready for review. Gherkin was not generated because no evidence-backed acceptance criteria were available.");
@@ -4964,8 +4972,9 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     storyAcceptanceBusyRef.current=true;
     setIsAttachingStoryFiles(true);
     const attachmentScope=storyAiScopeRef.current;
+    const pendingScenarios = scenarioRequestRef.current;
     try {
-    const promptFiles=[...new Set([...storyContextFiles,...optimizeReferenceImages.flatMap(image=>storyOriginalImagesRef.current.get(image.url)||[])])];
+    const promptFiles=scenarioReviewRevision === undefined ? [...new Set([...storyContextFiles,...optimizeReferenceImages.flatMap(image=>storyOriginalImagesRef.current.get(image.url)||[])])] : [];
     if(promptFiles.length&&!canCreateAttachments)throw new Error('Attachment upload permission is required to save these prompt files on the accepted Story.');
     const attachmentMeta=promptFiles.length?await platformApi.attachments.meta():{enabled:true,uploadLimit:0};
     validateStoryPromptFiles(promptFiles,attachmentMeta);
@@ -5089,6 +5098,11 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
           });
           createdIds.push(response.id);
           createdDraftIds.push(draftId);
+          try {
+            const key = storyGenerationReceiptKey.current;
+            const storage = getRequirementSprintMoveStorage();
+            if (key && requirementCreationJobId && storage?.getItem(key) === requirementCreationJobId) storage.removeItem(key);
+          } catch { /* The confirmation remains visible when browser storage is unavailable. */ }
           await attachToAcceptedStory(response.id,candidate.title);
           if (targetIteration) {
             // Record each successful Jira create before starting the next draft.
@@ -5175,6 +5189,16 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
       setPreviewMessage("The Story changed since the agent review. Run the review again before applying this proposal.");
       return;
     }
+    if (scenarioReviewRevision !== undefined && scenarioReviewRevision !== fullRequirement.revision) {
+      setPreviewTone("error");
+      setPreviewMessage("The saved Story changed after the accepted completion. Run AI Complete again before applying scenarios.");
+      return;
+    }
+    if (optimizationFields.gherkin && (isGeneratingGherkin || !asArray(optimizationSuggestion.gherkin_scenarios).length)) {
+      setPreviewTone("error");
+      setPreviewMessage("Select a reviewed Gherkin scenario before applying scenario changes.");
+      return;
+    }
 
     const baseDraft = {
       title: fullRequirement.title,
@@ -5231,8 +5255,11 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
       return;
     }
 
+    const keepScenarioReview = pendingScenarios && !optimizationFields.gherkin && scenarioReviewRevision === undefined
+      && pendingScenarios.inputKey === JSON.stringify({ title: nextDraft.title, description: nextDraft.description,
+        acceptance_criteria: parseStoryAcceptanceCriteria(nextDraft.acceptanceCriteriaText) });
     try {
-      await updateRequirement.mutateAsync({
+      const saved = await updateRequirement.mutateAsync({
         id: activeOptimizeRequirement!.id,
         input: {
           title: nextDraft.title,
@@ -5256,13 +5283,30 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
       if (activeOptimizeRequirement!.id === selectedRequirement?.id) {
         setDraft(nextDraft);
       }
+      if (keepScenarioReview) {
+        setScenarioReviewRevision(saved.revision);
+        setOptimizationFields(current => ({ title: false, description: false, external_references: false, priority: false, status: false, gherkin: current.gherkin }));
+        queryClient.setQueryData<Requirement>(["requirement-ai-complete-detail", projectId, fullRequirement.id, canViewRequirementResults], current => current ? {
+          ...current, revision: saved.revision, title: nextDraft.title, description: nextDraft.description,
+          acceptance_criteria: parseStoryAcceptanceCriteria(nextDraft.acceptanceCriteriaText),
+          external_references: parseReferenceList(nextDraft.externalReferencesText), priority: nextDraft.priority, status: nextDraft.status
+        } : current);
+        showSuccess("Reviewed Story fields saved. Review the optional scenarios separately.");
+        if (scenarioRequestRef.current === pendingScenarios) setPreviewMessage("");
+        await Promise.all([refresh(), aiCompleteRequirementDetailQuery.refetch()]);
+        return;
+      }
+      scenarioRequestRef.current?.controller.abort();
+      scenarioRequestRef.current = null;
       setOptimizationSuggestion(null);
       setPreviewMessage(failedAttachments.length?'Story changes were saved, but some original prompt files could not be attached. Retry the files below without applying the changes again.':'');
       setPreviewTone(failedAttachments.length?'error':'success');
       setIsOptimizeModalOpen(false);
       setOptimizeRequirementIds([]);
         setDeleteSelectedRequirementIds((current) => current.filter((id) => id !== activeOptimizeRequirement!.id));
-      showSuccess(`AI Story changes applied to "${activeOptimizeRequirement!.title}".`);
+      showSuccess(pendingScenarios
+        ? "Reviewed fields saved. Reopen AI Complete to generate scenarios for this saved revision."
+        : `AI Story changes applied to "${activeOptimizeRequirement!.title}".`);
       await refresh();
     } catch (error) {
       setPreviewTone("error");
@@ -5352,7 +5396,19 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
   const storyAiContextLabel = `${requirementAiMode === "improve"
     ? aiCompleteRequirementDetailQuery.data ? "Selected Story loaded" : "Selected Story loading"
     : optimizeContext.trim() ? "Written or packed context" : "No written context"} · ${storyAiKnowledgeSourceCount} project source${storyAiKnowledgeSourceCount === 1 ? "" : "s"} · ${optimizeReferenceImages.length} image${optimizeReferenceImages.length === 1 ? "" : "s"} · ${optimizeExternalLinksText.split(/\r?\n/).filter((value) => value.trim()).length} link${optimizeExternalLinksText.split(/\r?\n/).filter((value) => value.trim()).length === 1 ? "" : "s"}`;
-  const storyAiAgentStatus = isStoryAiGenerateBusy
+  const storyAiDeliveryScope = requirementAiMode === "create" ? [
+    createStorySprintAssignment.iteration?.name ? `Sprint assignment · ${createStorySprintAssignment.iteration.name}` : createStorySprintAssignment.input.sprint || "No Sprint assignment",
+    createDraft.release || createDraft.fixVersion ? `Release assignment · ${createDraft.release || createDraft.fixVersion}` : "No Release assignment"
+  ].join(" · ") : undefined;
+  const storyGenerationRecoveryNotice = requirementAiMode === "create" && requirementCreationJobId && requirementCreationJobQuery.isError ? (
+    <div role="alert" className="story-studio-state-message is-error">
+      <p>{(requirementCreationJobQuery.error as { status?: number })?.status === 404
+        ? "The Story generation request could not be found. Check again or submit a new request."
+        : "The saved Story generation request is temporarily unreachable."}</p>
+      <button className="ghost-button compact" disabled={requirementCreationJobQuery.isFetching} onClick={() => void requirementCreationJobQuery.refetch()} type="button">Check request again</button>
+    </div>
+  ) : null;
+  const storyAiAgentStatus = (requirementAiMode === "create" ? isStoryAiGenerateBusy : isStoryAiProposalBusy)
     ? "running" as const
     : requirementAiMode === "create"
       ? String(requirementCreationJob?.status || "").toLowerCase() === "completed"
@@ -5438,7 +5494,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     { key: "external_references", label: "References", value: formatReferenceList(optimizationSuggestion.external_references), checked: optimizationFields.external_references },
     { key: "priority", label: "Priority", value: `P${optimizationSuggestion.priority}`, checked: optimizationFields.priority },
     { key: "status", label: "Status", value: optimizationSuggestion.status, checked: optimizationFields.status },
-    { key: "gherkin", label: "Gherkin scenarios", value: asArray(optimizationSuggestion.gherkin_scenarios).length ? `${asArray(optimizationSuggestion.gherkin_scenarios).length} generated` : "No scenario returned", checked: optimizationFields.gherkin }
+    { key: "gherkin", label: "Gherkin scenarios", value: isGeneratingGherkin ? "Generating optional scenarios" : asArray(optimizationSuggestion.gherkin_scenarios).length ? `${asArray(optimizationSuggestion.gherkin_scenarios).length} generated` : "No scenario returned", checked: optimizationFields.gherkin, disabled: isGeneratingGherkin || !asArray(optimizationSuggestion.gherkin_scenarios).length }
   ] : [];
 
   const retrospectiveStories = useMemo(() => retrospectiveIteration
@@ -5662,6 +5718,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
             {renderSprintIdentity(iteration)}
             <div className="action-row hierarchy-parent-actions">
               {canCreateRequirements ? (<button className="ghost-button compact" disabled={!canCreateRequirements || deriveSprintLifecycleState(iteration) === "closed"} onClick={() => openCreateRequirementModal(iteration)} title={deriveSprintLifecycleState(iteration) === "closed" ? "Completed Sprints are read-only" : "Create Story in this Sprint"} type="button"><AddIcon size={15} /><span>Add Story</span></button>) : null}
+              {canCreateRequirements && canUseRequirementAi ? <button aria-label={`Create Stories using AI for ${iteration.name}`} className="ghost-button compact" disabled={deriveSprintLifecycleState(iteration) === "closed"} onClick={() => openAiRequirementCreation(iteration)} type="button"><SparkIcon size={15} /><span>AI Stories</span></button> : null}
               {deriveSprintLifecycleState(iteration) === "future" || deriveSprintLifecycleState(iteration) === "overdue" ? (
                 (canUpdateRequirementIterations ? (<button aria-label={`Start sprint ${iteration.name}`} className="ghost-button compact sprint-start-button" disabled={!canUpdateRequirementIterations || updateRequirementIteration.isPending} onClick={() => void changeSprintLifecycle(iteration, "active")} title="Start Sprint" type="button"><IconPlayerPlay size={16} /><span>Start</span></button>) : null)
               ) : null}
@@ -5847,7 +5904,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                       <option value="all">All statuses</option>
                       {requirementStatusOptions.map((status) => (
                         <option key={status} value={status}>
-                          {formatTileCardLabel(status, "Open")}
+                          {formatStoryStatus(status, predefinedRequirementStatuses)}
                         </option>
                       ))}
                     </select>
@@ -6030,7 +6087,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                 iconOnly={false}
                 label="Create Stories using AI"
                 menuLabel="Open create Story options"
-                onClick={openAiRequirementCreation}
+                onClick={() => openAiRequirementCreation(workspaceMode === "sprints" && selectedIterationIds.length === 1 ? requirementIterations.find(item => item.id === selectedIterationIds[0]) : undefined)}
                 tone="ai"
                 actions={[
                   {
@@ -6144,6 +6201,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                           {renderSprintIdentity(entry.iteration)}
                           <div className="action-row hierarchy-parent-actions">
                             {canCreateRequirements ? (<button className="ghost-button compact" disabled={!canCreateRequirements || deriveSprintLifecycleState(entry.iteration) === "closed"} onClick={() => openCreateRequirementModal(entry.iteration)} title={deriveSprintLifecycleState(entry.iteration) === "closed" ? "Completed Sprints are read-only" : "Create Story in this Sprint"} type="button"><AddIcon size={15} /></button>) : null}
+                            {canCreateRequirements && canUseRequirementAi ? <button aria-label={`Create Stories using AI for ${entry.iteration.name}`} title="Create Stories using AI in this Sprint" className="ghost-button compact" disabled={deriveSprintLifecycleState(entry.iteration) === "closed"} onClick={() => openAiRequirementCreation(entry.iteration)} type="button"><SparkIcon size={15} /></button> : null}
                             {deriveSprintLifecycleState(entry.iteration) === "future" || deriveSprintLifecycleState(entry.iteration) === "overdue" ? (canUpdateRequirementIterations ? (<button aria-label={`Start sprint ${entry.iteration.name}`} className="ghost-button compact sprint-start-button" disabled={!canUpdateRequirementIterations || updateRequirementIteration.isPending} onClick={() => void changeSprintLifecycle(entry.iteration, "active")} title="Start Sprint" type="button"><IconPlayerPlay size={16} /></button>) : null) : null}
                             {deriveSprintLifecycleState(entry.iteration) === "active" || deriveSprintLifecycleState(entry.iteration) === "overdue" ? (canUpdateRequirementIterations ? (<button aria-label={`Complete sprint ${entry.iteration.name}`} className="ghost-button compact sprint-complete-button" disabled={!canUpdateRequirementIterations || updateRequirementIteration.isPending || completionCheckSprintId === entry.iteration.id} onClick={() => void changeSprintLifecycle(entry.iteration, "closed")} title="Complete Sprint" type="button"><IconFlagCheck size={16} /></button>) : null) : null}
                             <button aria-label={`Open retrospective for ${entry.iteration.name}`} className="ghost-button compact sprint-retrospective-button" onClick={() => setRetrospectiveIteration(entry.iteration)} title="Open Sprint retrospective" type="button"><IconHistoryToggle size={17} stroke={2} /></button>
@@ -6235,8 +6293,8 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                     const automationCoverage = recordMetrics.automation;
                     const hasCompleteAutomationCoverage = automationCoverage.complete !== false;
                     const linkedBugCount = recordMetrics.totalBugs;
-                    const readinessScore = recordMetrics.readiness;
                     const storyReadiness = deriveStoryReadiness(item);
+                    const readinessScore = storyReadiness.score;
                     const deliveryRisk = deriveStoryDeliveryRisk(item);
                     const isCoverageRisk = deliveryRisk.isRisk || !linkedCaseCount || (item.priority ?? 3) <= 2 && readinessScore !== null && readinessScore < 70;
                     const passCoverageTitle = passCoverage.complete === false
@@ -6330,13 +6388,13 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                               <DisplayIdBadge value={item.display_id || item.id} href={getJiraBrowseUrl(item.display_id || item.id, item.jira_url)} />
                             </span>
 		                            <div className="catalog-inline-actions requirement-top-actions" onClick={(event) => event.stopPropagation()}>
-		                              <StatusBadge value={formatTileCardLabel(item.status || defaultRequirementStatus, "Open")} />
+		                              <StatusBadge value={item.status || defaultRequirementStatus} label={formatStoryStatus(item.status || defaultRequirementStatus, predefinedRequirementStatuses)} />
 		                              <CatalogActionMenu actions={tileActions} label={`${item.title} actions`} />
 		                            </div>
 	                          </div>
 		                          <div className="tile-card-header requirement-tile-header">
 		                            <div className="tile-card-title-group">
-		                              <button className="tile-card-open-button" aria-label={`Open Story ${item.display_id || item.id}: ${item.title}`} onClick={event => { event.stopPropagation(); openRequirementWorkspace(item.id); }} type="button"><strong>{item.title}</strong></button>
+		                              <button className="tile-card-open-button story-readable-title" aria-label={`Open Story ${item.display_id || item.id}: ${item.title}`} onClick={event => { event.stopPropagation(); openRequirementWorkspace(item.id); }} type="button"><strong>{item.title}</strong></button>
 		                            </div>
 	                          </div>
                           <CatalogCardDescription
@@ -6349,18 +6407,22 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                             {canUseAutomationWorkspace ? <RequirementProgressBar detail={automationCoverageTitle} kind="automation" label="Automation coverage" metric={automationCoverage} /> : null}
                           </div> : null}
                           <div className="tile-card-facts story-tile-metrics" aria-label={`${item.title} health metrics`}>
-                            <StoryMetricFact label="Priority" tone={(item.priority ?? 3) <= 2 ? "danger" : "info"} value={`P${item.priority ?? 3}`} />
-                            <StoryMetricFact label="Linked cases" tone={linkedCaseCount ? "success" : "neutral"} value={String(linkedCaseCount)} />
-                            <StoryMetricFact
+                            <TileCardValue label="Priority" title="Story priority" tone={(item.priority ?? 3) <= 2 ? "danger" : "info"} value={`P${item.priority ?? 3}`} />
+                            <TileCardValue label="Linked cases" title="Distinct Test Cases linked to this Story" tone={linkedCaseCount ? "success" : "neutral"} value={String(linkedCaseCount)} />
+                            <TileCardMetric
+                              {...storyDefectDensityMetricIdentity}
                               label="Defect density"
                               tone={linkedBugCount ? "danger" : "success"}
+                              title="Distinct Defects linked to this Story, including closed Defects"
                               value={recordMetrics.defectDensity === null ? "—" : recordMetrics.defectDensity.toFixed(2)}
                             />
-                            <StoryMetricFact
+                            <TileCardMetric
+                              {...storyReadinessMetricIdentity(storyReadiness.mode)}
+                              className="story-tile-metric"
                               label={storyReadiness.label}
-                              title={`${storyReadiness.label}: ${storyReadiness.met}/5 Checks Met. ${storyReadiness.checks.map(check => `${check.label}: ${check.status === 'unverified' ? 'Unverified' : check.status === 'met' ? 'Met' : 'Not Met'} — ${check.evidence}`).join(' ')}`}
+                              title={`${storyReadiness.met}/${storyReadiness.total} checks met; ${storyReadiness.known}/${storyReadiness.total} verified. ${storyReadiness.checks.map(check => `${check.label}: ${check.status.replace(/_/g, ' ')} — ${check.evidence}`).join(' ')}`}
                               tone={readinessScore === null ? "neutral" : readinessScore === 100 ? "success" : readinessScore >= 50 ? "info" : "danger"}
-                              value={readinessScore === null ? "—" : `${readinessScore}%`}
+                              value={readinessScore === null ? "Unverified" : `${readinessScore}%`}
                             />
                           </div>
                         </div>
@@ -6410,7 +6472,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
               {!isRequirementCatalogLoading && !iterationTileEntries.length && !requirementsQuery.hasNextPage && !requirementsQuery.isError ? (
                 <div className="empty-state compact">
                   <div>{hasActiveRequirementCatalogFilter ? "No Stories match the current search and filters." : workspaceMode === "stories" ? "No Stories exist in this project yet." : workspaceMode === "backlog" ? "No Stories are waiting in the Backlog." : "No Sprints yet for this project."}</div>
-	                  {canUseRequirementAi ? ((canUseRequirementAi && canCreateRequirements ? (<button className="primary-button" disabled={!canUseRequirementAi || !canCreateRequirements || !projectId} onClick={openAiRequirementCreation} type="button">
+	                  {canUseRequirementAi ? ((canUseRequirementAi && canCreateRequirements ? (<button className="primary-button" disabled={!canUseRequirementAi || !canCreateRequirements || !projectId} onClick={() => openAiRequirementCreation()} type="button">
                       <SparkIcon size={16} />
                       <span>Create Stories using AI</span>
                     </button>) : null)) : null}
@@ -6666,7 +6728,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                       </div>
                       <div className="record-grid story-delivery-target-grid">
                         <FormField label="Dev Completion Target Date"><input type="date" value={draft.devCompletionTargetDate} onChange={(event) => setDraft((current) => ({ ...current, devCompletionTargetDate: event.target.value }))} /></FormField>
-                        <FormField label="QA Completion Target Date"><input min={draft.devCompletionTargetDate || undefined} type="date" value={draft.qaCompletionTargetDate} onChange={(event) => setDraft((current) => ({ ...current, qaCompletionTargetDate: event.target.value }))} /></FormField>
+                        <FormField label="QA Completion Target Date"><input type="date" value={draft.qaCompletionTargetDate} onChange={(event) => setDraft((current) => ({ ...current, qaCompletionTargetDate: event.target.value }))} /></FormField>
                         <ScrumTeamField value={draft.scrumTeam} onChange={scrumTeam => setDraft(current => ({ ...current, scrumTeam }))} />
                       </div>
                       <StoryPlanningFields additionalFields={draft.additionalFields} onChange={(field, value) => updateAdditionalRequirementField("edit", field, value)} users={users} />
@@ -6791,6 +6853,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                         />
                       }
                       reviewState="review-required"
+                      stepReferences={requirementAssurancePreviewMatchesDraft ? previewRequirementImpact.data?.assurance_review?.story_step_references : undefined}
                       title="Story quality & design analysis"
                     />
                     {can("agentic_workflow.run") && areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.ai.agentic_workflows"]) && <AiLifecycleReview projectId={projectId} inputs={{ story_id: selectedRequirement.id }} integrations={integrations} features={["coverage-assurance", "quality-graph"]} title="Acceptance coverage & quality graph" />}
@@ -6803,6 +6866,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                       disabled={!canUseRequirementAi || !projectId || previewStoryGrooming.isPending || storyGroomingContextBusy}
                       error={previewStoryGrooming.error instanceof Error && storyGroomingMutationMatchesSelection ? previewStoryGrooming.error.message : null}
                       failure={storyGroomingMutationMatchesSelection ? groomingJob.failure || (previewStoryGrooming.error instanceof Error ? previewStoryGrooming.error : null) : null}
+                      canViewModelCalls={can("ops.view")}
                       processing={groomingJob.processing}
                       onCancel={() => void groomingJob.cancel()}
                       isLoading={previewStoryGrooming.isPending && storyGroomingMutationMatchesSelection}
@@ -6817,9 +6881,13 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                 {selectedRequirementHasSprint && canViewTestCases && activeTraceabilityTab === "cases" ? (
                   <div className="detail-section-panel requirement-detail-wide-panel" role="tabpanel">
                     <RelatedWorkItemsPanel key={selectedRequirement.id} ariaLabel="Linked test cases" title="Linked test cases" eyebrow="Coverage" description="Review linked coverage, then connect reusable Test Cases from this workspace."
-                      items={(selectedRequirement.test_case_ids || []).map(id => {
-                        const testCase = testCases.find(item => item.id === id);
-                        return { id, displayId: testCase?.display_id, title: testCase?.title || selectedTestCaseFallbackLabels[id] || id, description: richTextToPlainText(testCase?.description || ""), relation: "tested by", status: testCase?.status, owner: testCase?.assignee_name, icon: <TestCaseIcon />, canUnlink: canUpdateRequirements && canEditCaseLinks, onOpen: () => openTestCaseWorkspace(id) };
+                      isLoading={requirementDetailQuery.isPending}
+                      notice={requirementDetailQuery.isError ? <p role="alert">Linked Test Cases could not be loaded. <button type="button" onClick={() => void requirementDetailQuery.refetch()}>Retry</button></p> : undefined}
+                      items={requirementDetailQuery.isPending ? [] : (selectedRequirement.test_case_ids || []).map(id => {
+                        const testCase = linkedCaseSummaries.get(id);
+                        const people = testCase ? [["Author", testCase.author_id], ["Reviewer", testCase.reviewer_id]]
+                          .flatMap(([role, userId]) => userId && userById[userId]?.name ? [`${role} ${userById[userId].name}`] : []) : [];
+                        return { id, displayId: testCase?.display_id, showInternalId: false, title: testCase?.title || "Linked Test Case details unavailable", description: richTextToPlainText(testCase?.description || ""), relation: "tested by", status: testCase?.status, people, icon: <TestCaseIcon />, canUnlink: canUpdateRequirements && canEditCaseLinks, onOpen: testCase ? () => openTestCaseWorkspace(id) : undefined };
                       })}
                       onUnlink={canUpdateRequirements && canEditCaseLinks ? async item => {
                         const scope = `${projectId}:${selectedRequirement.id}`;
@@ -6832,7 +6900,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                         scopeKey: `story-cases:${projectId}:${appTypeId}:${selectedRequirement.id}`,
                         loadCandidates: async ({ search, cursor }) => {
                           const page = await api.testCases.listPage({ project_id: projectId, app_type_id: appTypeId, search: search || undefined, cursor, page_size: 25, projection: "summary" });
-                          return { items: asArray(page.items).map(testCase => ({ id: testCase.id, displayId: testCase.display_id, title: testCase.title, description: richTextToPlainText(testCase.description || ""), relation: "tested by", status: testCase.status, owner: testCase.assignee_name, icon: <TestCaseIcon />, onOpen: () => openTestCaseWorkspace(testCase.id) })), nextCursor: getVerifiedNextPageCursor(page) || undefined };
+                          return { items: asArray(page.items).map(testCase => ({ id: testCase.id, displayId: testCase.display_id, title: testCase.title, description: richTextToPlainText(testCase.description || ""), relation: "tested by", status: testCase.status, people: [], icon: <TestCaseIcon />, onOpen: () => openTestCaseWorkspace(testCase.id) })), nextCursor: getVerifiedNextPageCursor(page) || undefined };
                         },
                         onLink: async item => {
                           const scope = `${projectId}:${selectedRequirement.id}`;
@@ -7039,8 +7107,8 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                     </FormField>
                   </div>
                   <div className="record-grid story-delivery-target-grid">
-                    <FormField label="Dev Completion Target Date"><input type="date" value={createDraft.devCompletionTargetDate} onChange={(event) => setCreateDraft((current) => ({ ...current, devCompletionTargetDate: event.target.value }))} /></FormField>
-                    <FormField label="QA Completion Target Date"><input min={createDraft.devCompletionTargetDate || undefined} type="date" value={createDraft.qaCompletionTargetDate} onChange={(event) => setCreateDraft((current) => ({ ...current, qaCompletionTargetDate: event.target.value }))} /></FormField>
+                    <FormField label="Dev Completion Target Date"><input min="1900-01-01" max="9999-12-31" type="date" value={createDraft.devCompletionTargetDate} onChange={(event) => setCreateDraft((current) => ({ ...current, devCompletionTargetDate: event.target.value }))} /></FormField>
+                    <FormField label="QA Completion Target Date"><input min={createDraft.devCompletionTargetDate && createDraft.devCompletionTargetDate > "1900-01-01" ? createDraft.devCompletionTargetDate : "1900-01-01"} max="9999-12-31" type="date" value={createDraft.qaCompletionTargetDate} onChange={(event) => setCreateDraft((current) => ({ ...current, qaCompletionTargetDate: event.target.value }))} /></FormField>
                     <ScrumTeamField value={createDraft.scrumTeam} onChange={scrumTeam => setCreateDraft(current => ({ ...current, scrumTeam }))} />
                   </div>
                   <StoryPlanningFields additionalFields={createDraft.additionalFields} onChange={(field, value) => updateAdditionalRequirementField("create", field, value)} users={users} />
@@ -7675,13 +7743,16 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
               agentStatus={storyAiAgentStatus}
               contextLabel={storyAiContextLabel}
               contextState={storyAiContextState}
+              deliveryScope={storyAiDeliveryScope}
+              scenarioInFlight={requirementAiMode === "improve" && isGeneratingGherkin}
+              scenarioOnlyReview={scenarioReviewRevision !== undefined}
               closeDisabled={isStoryAiBlockingClose}
               commandBar={(requirementAiMode === "create" ? requirementCreationDrafts.length > 0 : Boolean(optimizationSuggestion)) ? (
                 <>
                   <div className="story-studio-command-bar__secondary">
                     <button
                       className="story-studio-command-button"
-                      disabled={isStoryAiGenerateBusy || (requirementAiMode === "create" && !activeRequirementCreationDraftId)}
+                      disabled={isStoryAiProposalBusy || (requirementAiMode === "create" && (isGeneratingGherkin || !activeRequirementCreationDraftId))}
                       onClick={() => {
                         if (requirementAiMode === "improve") {
                           closeRequirementAiModal();
@@ -7702,8 +7773,8 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                   </div>
                   <button
                     className="story-studio-accept-button"
-                    disabled={isStoryAiGenerateBusy || (requirementAiMode === "create"
-                      ? !canCreateRequirements || Boolean(createStoryRequiresIterationUpdate && !canUpdateRequirementIterations) || !selectedRequirementCreationDraftCount || Boolean(invalidSelectedRequirementCreationDraftTitleCount) || isRequirementAiCreateMetadataIncomplete || previewRequirementCreation.isPending || createRequirementGenerationJob.isPending || isRequirementCreationJobRunning || createRequirement.isPending || requirementCreateMetadataQuery.isLoading || requirementCreateMetadataQuery.isError
+                    disabled={isStoryAiProposalBusy || (requirementAiMode === "create"
+                      ? isGeneratingGherkin || !canCreateRequirements || Boolean(createStoryRequiresIterationUpdate && !canUpdateRequirementIterations) || !selectedRequirementCreationDraftCount || Boolean(invalidSelectedRequirementCreationDraftTitleCount) || isRequirementAiCreateMetadataIncomplete || previewRequirementCreation.isPending || createRequirementGenerationJob.isPending || isRequirementCreationJobRunning || createRequirement.isPending || requirementCreateMetadataQuery.isLoading || requirementCreateMetadataQuery.isError
                       : !canUpdateRequirements || !optimizationSuggestion || !Object.values(optimizationFields).some(Boolean) || invalidRequirementAiCompletionContent || updateRequirement.isPending || !aiCompleteRequirementDetailQuery.data)}
                     title={invalidRequirementAiCompletionContent ? "Include a title, description and at least one observable acceptance criterion before applying AI changes." : undefined}
                     onClick={() => void handleApplyRequirementOptimization()}
@@ -7711,11 +7782,9 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                   >
                     <IconLibraryPlus size={18} stroke={2} />
                     <span>
-                      {isGeneratingGherkin
-                        ? "Finishing Gherkin…"
-                        : updateRequirement.isPending || createRequirement.isPending
+                      {updateRequirement.isPending || createRequirement.isPending
                           ? requirementAiMode === "create" ? "Accepting…" : "Applying…"
-                          : requirementAiMode === "create" ? "Accept into Library" : "Apply to Story"}
+                          : requirementAiMode === "create" ? "Accept into Library" : scenarioReviewRevision !== undefined ? "Apply scenarios" : isGeneratingGherkin ? "Apply reviewed fields" : "Apply to Story"}
                     </span>
                   </button>
                 </>
@@ -7726,19 +7795,19 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
               hasProposal={requirementAiMode === "create" ? requirementCreationDrafts.length > 0 : Boolean(optimizationSuggestion)}
               processing={storyAiEnvelope?.processing || (requirementAiMode === "improve" ? getAiFailureProcessing(previewRequirementOptimization.error) : undefined)}
               failure={requirementAiMode === "improve" ? previewRequirementOptimization.error : requirementCreationJob?.failure || (createRequirementGenerationJob.error instanceof Error ? createRequirementGenerationJob.error : null)}
+              canViewModelCalls={requirementAiMode === "create" && can("ops.view")}
               onCancel={() => { if (requirementCreationJobId) void api.requirements.cancelGenerationJob(requirementCreationJobId, projectId).then(() => requirementCreationJobQuery.refetch()); }}
               reviewStatus={storyAiReviewStatus}
               inspectorContent={(
                 <StoryAiDraftInspector
                   baseline={requirementAiMode === "improve" && aiCompleteRequirementDetailQuery.data ? { title: aiCompleteRequirementDetailQuery.data.title, description: aiCompleteRequirementDetailQuery.data.description || "" } : undefined}
                   draft={storyAiActiveDraft}
-                  editable={!isStoryAiGenerateBusy && (requirementAiMode === "create"
-                    ? Boolean(storyAiActiveDraft)
-                    : Boolean(optimizationSuggestion))}
+                  editable={requirementAiMode === "create" ? !isStoryAiGenerateBusy && Boolean(storyAiActiveDraft) : !isStoryAiProposalBusy && scenarioReviewRevision === undefined && Boolean(optimizationSuggestion)}
+                  scenarioEditable={!isStoryAiGenerateBusy && Boolean(storyAiActiveDraft)}
                   fieldSelection={requirementAiMode === "improve"
-                    ? storyAiCompletionFieldSelection
+                    ? storyAiCompletionFieldSelection.filter(field => scenarioReviewRevision === undefined || field.key === "gherkin")
                     : []}
-                  fieldSelectionDisabled={isStoryAiGenerateBusy}
+                  fieldSelectionDisabled={isStoryAiProposalBusy}
                   onAcceptanceCriteriaChange={(criteria) => {
                     if (requirementAiMode === "create") {
                       setRequirementCreationDrafts((current) => current.map((candidate, index) =>
@@ -7773,7 +7842,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                       ));
                     } else {
                       setOptimizationSuggestion((current) => current ? { ...current, gherkin_scenarios: gherkinScenarios } : current);
-                      setOptimizationFields((current) => ({ ...current, gherkin: true }));
+                      setOptimizationFields((current) => ({ ...current, gherkin: gherkinScenarios.length > 0 }));
                     }
                   }}
                   onPriorityChange={(priority) => {
@@ -7806,11 +7875,11 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                     <div className="story-studio-state-message is-error" role="alert">HelloTest could not load this Story’s full connected-workspace context. Refresh before completing or applying changes.</div>
                   ) : aiCompleteRequirementDetailQuery.isLoading && requirementAiMode === "improve" ? (
                     <LoadingState label="Loading the selected Story’s full connected-workspace context" />
-                  ) : previewMessage ? (
+                  ) : storyGenerationRecoveryNotice || (previewMessage ? (
                     <div className={previewTone === "error" ? "story-studio-state-message is-error" : "story-studio-state-message"} role={previewTone === "error" ? "alert" : "status"}>
                       <ToastMessage message={previewMessage} onDismiss={() => setPreviewMessage("")} tone={previewTone} />
                     </div>
-                  ) : null}
+                  ) : null)}
                 />
               )}
               mode={requirementAiMode}
@@ -8267,11 +8336,11 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                       : `${Object.values(optimizationFields).filter(Boolean).length} fields selected`}
                   </span>
                 </div>
-                {previewMessage ? (
+                {storyGenerationRecoveryNotice || (previewMessage ? (
                   <div className={previewTone === "error" ? "story-ai-dialog-status is-error" : "story-ai-dialog-status"} role={previewTone === "error" ? "alert" : "status"}>
                     <ToastMessage message={previewMessage} onDismiss={() => setPreviewMessage("")} tone={previewTone} />
                   </div>
-                ) : null}
+                ) : null)}
 
                 {requirementAiMode === "create" ? (
                   <section className="issue-form-section story-ai-dialog-scope-section">
@@ -8591,17 +8660,15 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
               </button>
 		              <button
                   className="primary-button story-ai-dialog-submit"
-                  disabled={isStoryAiGenerateBusy || (requirementAiMode === "create"
-                    ? !canCreateRequirements || Boolean(createStoryRequiresIterationUpdate && !canUpdateRequirementIterations) || !selectedRequirementCreationDraftCount || Boolean(invalidSelectedRequirementCreationDraftTitleCount) || previewRequirementCreation.isPending || createRequirementGenerationJob.isPending || isRequirementCreationJobRunning || createRequirement.isPending || requirementCreateMetadataQuery.isLoading || requirementCreateMetadataQuery.isError
+                  disabled={isStoryAiProposalBusy || (requirementAiMode === "create"
+                    ? isGeneratingGherkin || !canCreateRequirements || Boolean(createStoryRequiresIterationUpdate && !canUpdateRequirementIterations) || !selectedRequirementCreationDraftCount || Boolean(invalidSelectedRequirementCreationDraftTitleCount) || previewRequirementCreation.isPending || createRequirementGenerationJob.isPending || isRequirementCreationJobRunning || createRequirement.isPending || requirementCreateMetadataQuery.isLoading || requirementCreateMetadataQuery.isError
                     : !canUpdateRequirements || !optimizationSuggestion || !Object.values(optimizationFields).some(Boolean) || updateRequirement.isPending)}
                   onClick={() => void handleApplyRequirementOptimization()}
                   type="button"
                 >
-	                {isGeneratingGherkin
-                    ? "Finishing Gherkin…"
-                    : updateRequirement.isPending || createRequirement.isPending
+	                {updateRequirement.isPending || createRequirement.isPending
                     ? requirementAiMode === "create" ? "Creating…" : "Applying…"
-                    : requirementAiMode === "create" && requirementCreateMetadataQuery.isLoading ? "Checking Story fields…" : requirementAiMode === "create" ? `Create selected Stories${selectedRequirementCreationDraftCount ? ` (${selectedRequirementCreationDraftCount})` : ""}` : "Apply selected"}
+                    : requirementAiMode === "create" && requirementCreateMetadataQuery.isLoading ? "Checking Story fields…" : requirementAiMode === "create" ? `Create selected Stories${selectedRequirementCreationDraftCount ? ` (${selectedRequirementCreationDraftCount})` : ""}` : scenarioReviewRevision !== undefined ? "Apply scenarios" : isGeneratingGherkin ? "Apply reviewed fields" : "Apply selected"}
               </button>
                 </div>
               </>
@@ -8797,20 +8864,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
       ) : null}
     </div>
   );
-}
-
-function StoryMetricFact({
-  label,
-  tone,
-  value,
-  title
-}: {
-  label: string;
-  tone: "danger" | "info" | "neutral" | "success";
-  value: string;
-  title?:string;
-}) {
-  return <TileCardMetric className="story-tile-metric" label={label} tone={tone} value={value} title={title} />;
 }
 
 function StoryDetailSectionContext({
@@ -9015,7 +9068,7 @@ function StoryCreateRelatedPicker({
                   return (
                     <label className={checked ? "is-selected" : ""} key={story.id}>
                       <input checked={checked} onChange={(event) => toggle(story.id, event.target.checked)} type="checkbox" />
-                      <span><small>{story.display_id || story.id} · {formatTileCardLabel(story.status, "Open")}</small><strong>{story.title}</strong></span>
+                      <span><small>{story.display_id || story.id} · {formatStoryStatus(story.status)}</small><strong>{story.title}</strong></span>
                     </label>
                   );
                 })}

@@ -37,7 +37,7 @@ function fixture(reply, settings = {}) {
     db: settings.db || { prepare: () => ({}) },
     'aiLlmSelection.service': { resolveLlmIntegrationForUsage: async () => Object.hasOwn(settings, 'integration') ? settings.integration : integration },
     'optionalEvidenceAccess.service': { getOptionalEvidenceAccess: async () => ({ 'testcase.view': false }) },
-    'aiKnowledge.service': { buildKnowledgeContextPackage: async () => { knowledgeCalls++; return { knowledge: [] }; } },
+    'aiKnowledge.service': { buildKnowledgeContextPackage: async () => { knowledgeCalls++; return { knowledge: settings.knowledge || [] }; } },
     llmHttpClient: {
       fetchLlmWithRetry: async (url, options, policy) => {
         const call = { url, body: JSON.parse(options.body), policy };
@@ -70,6 +70,29 @@ function imageDraft(call, overrides = {}) {
     ...overrides
   }] };
 }
+
+test("Story creation repairs missing primary field citations without asking for a brief already supplied", async () => {
+  let modelCalls = 0;
+  const f = fixture(call => {
+    modelCalls++;
+    const prompt = userText(call.body);
+    const ref = prompt.match(/"ref":"(user-guidance:[^"]+)"/)?.[1] || "user-guidance";
+    if (modelCalls === 2) {
+      assert.match(prompt, /missing_primary_evidence/);
+      assert.match(prompt, /requirements\[0\]\.field_evidence\.acceptance_criteria/);
+      assert.match(prompt, /workspace administrator can invite/);
+    }
+    return { requirements: [{
+      title: "Invite a coworker", description: "A workspace administrator can invite a coworker by email.",
+      status: "open", priority: 3, acceptance_criteria: ["The workspace shows one invitation after confirmation."],
+      evidence_refs: [ref], field_evidence: { title: [ref], description: [ref], acceptance_criteria: modelCalls === 1 ? [] : [ref] }
+    }] };
+  });
+  const result = await f.service.previewRequirementCreation({ project_id: "project", max_requirements: 1,
+    additional_context: "A workspace administrator can invite a coworker by email and the workspace shows one invitation after confirmation." });
+  assert.equal(result.generated, 1);
+  assert.equal(modelCalls, 2);
+});
 
 test('image-only Story creation sends actual image content and accepts its exact field evidence', async () => {
   const f = fixture(imageDraft);
@@ -115,6 +138,21 @@ test('the configured Story creation example is valid JSON with one complete requ
   assert.equal(parsed.requirements[0].acceptance_criteria.length, 1, 'The example must not encourage an empty mandatory acceptance contract');
   assert.ok(Array.isArray(parsed.requirements[0].evidence_refs));
   assert.ok(parsed.requirements[0].field_evidence);
+});
+
+test('Story creation retains e-commerce intent when workspace help and model output drift', async () => {
+  const ref = 'user-guidance:story-brief';
+  const field_evidence = { title: [ref], description: [ref], acceptance_criteria: [ref] };
+  const draft = {
+    title: 'Pay for the shopping cart', description: 'A customer pays for their products from the shopping cart.',
+    priority: 3, acceptance_criteria: ['A successful payment confirms the cart order.'], evidence_refs: [ref], field_evidence
+  };
+  const f = fixture({ requirements: [draft, { ...draft, title: 'Explore Knowledge and Context Graphs' }] }, { knowledge: [
+    { id: 'product-help', title: 'Checkout through the HelloTest workspace navigation', description: 'Shopping cart testing documentation.', metadata: { citation: { source_kind: 'product_help' } } }
+  ] });
+  const result = await f.service.previewRequirementCreation({ project_id: 'project', additional_context: 'Create e-commerce Stories for customers to pay for items in their shopping cart.' });
+  assert.deepEqual(result.requirements.map(row => row.title), [draft.title]);
+  assert.doesNotMatch(userText(f.calls[0].body), /Checkout through the HelloTest workspace navigation/);
 });
 
 for (const [name, patch] of [

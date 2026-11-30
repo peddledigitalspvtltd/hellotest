@@ -14,13 +14,28 @@ function engine(t,{reject,initial=initialized,toolResult=nativeResult,preview,co
     const rejected=await reject?.(rpc,init);if(rejected)return rejected;
     if(rpc.method==='notifications/initialized')return new Response(null,{status:202});
     const lifecycle=typeof contextReceipt==='function'?contextReceipt(rpc):contextReceipt;
-    return Response.json({jsonrpc:'2.0',id:rpc.id,result:rpc.method==='initialize'?initial(rpc):rpc.method==='tools/list'?{tools:catalog}:typeof toolResult==='function'?toolResult(rpc):toolResult,...(preview||lifecycle?{_meta:{hellotest:{...(preview?{browser_preview:preview}:{}),...(lifecycle?{browser_context:lifecycle}:{})}}}:{})},{headers:{'mcp-session-id':'native-session','set-cookie':'OTHER=hidden; Path=/, HELLOTEST_ENGINE=worker-1; HttpOnly; Path=/'}});
+    return Response.json({jsonrpc:'2.0',id:rpc.id,result:rpc.method==='initialize'?initial(rpc):rpc.method==='tools/list'?(typeof catalog==='function'?catalog(rpc.params):{tools:catalog}):typeof toolResult==='function'?toolResult(rpc):toolResult,...(preview||lifecycle?{_meta:{hellotest:{...(preview?{browser_preview:preview}:{}),...(lifecycle?{browser_context:lifecycle}:{})}}}:{})},{headers:{'mcp-session-id':'native-session','set-cookie':'OTHER=hidden; Path=/, HELLOTEST_ENGINE=worker-1; HttpOnly; Path=/'}});
   };
   t.mock.method(globalThis,'fetch',transport);
   return {calls,transport};
 }
 
 const freshContext={schema:'hellotest.browser-context.v1',owned:true,context_mode:'fresh_isolated',initial_storage_empty:true,storage_state_loaded:false,created_before_navigation:true};
+
+test('native discovery retains every tool in paginated catalogs and refuses duplicate contracts or a repeating cursor',async t=>{
+  const snapshot={name:'browser_snapshot',inputSchema:{type:'object'}};
+  const ready=engine(t,{catalog:params=>params?{tools:[snapshot]}:{tools,nextCursor:'page-2'}});
+  const browser=await connectUpstreamPlaywright({integration,startUrl:'https://application.test/'});
+  assert.deepEqual(browser.tools,[...tools,snapshot]);
+  assert.deepEqual(ready.calls.filter(call=>call.rpc?.method==='tools/list').map(call=>call.rpc.params),[undefined,{cursor:'page-2'}]);
+  await browser.close();
+  for(const catalog of [params=>params?{tools}:{tools,nextCursor:'page-2'},()=>({tools:[],nextCursor:'repeated'})]){
+    const fixture=engine(t,{catalog});
+    await assert.rejects(connectUpstreamPlaywright({integration,startUrl:'https://application.test/'}),{code:'AUTOMATION_UPSTREAM_MCP_UNSUPPORTED'});
+    assert.equal(fixture.calls.at(-1).init.method,'DELETE');
+    assert.equal(fixture.calls.some(call=>call.rpc?.method==='tools/call'),false);
+  }
+});
 
 test('workflow preview retries a transient native handshake once before any application or model work',async t=>{
   const {connectPreviewBrowser}=require('../../backend/lib/upstream/automationPreviewBrowser');
@@ -47,6 +62,59 @@ test('workflow preview skips reconnect on authorization and cancellation',async 
   await assert.rejects(connectPreviewBrowser({integration,startUrl:'https://application.test/',signal:ctl.signal},{retryStartup:true,beforeConnect,
     onProgress:async()=>ctl.abort()}),{name:'AbortError'});
   assert.equal(busy.calls.length,1);
+});
+
+test('private Start URLs are reported as policy rejections before any browser or model work', async t => {
+  const { connectPreviewBrowser } = require('../../backend/lib/upstream/automationPreviewBrowser');
+  for (const status of [200, 400]) await t.test(`HTTP ${status}`, async t => {
+    const fixture = engine(t, { reject: rpc => Response.json({ jsonrpc: '2.0', id: rpc.id, error: {
+      code: -32602,
+      message: status === 200 ? 'This address is private to the Test Engine. Use a connected local session, or ask an administrator to allow this exact hostname.' : 'Internal worker detail',
+      ...(status === 400 ? { data: { entry_code: 'INSPECTION_PRIVATE_TARGET' } } : {})
+    } }, { status }) });
+    await assert.rejects(connectPreviewBrowser({ integration, startUrl: 'http://localhost:8080/login' }, {
+      retryStartup: true, requireInspectionTools: true, beforeConnect: async () => {}, onProgress: async () => assert.fail('Private targets cannot be retried.')
+    }), error => {
+      assert.equal(error.code, 'AUTOMATION_BROWSER_PRIVATE_TARGET');
+      assert.equal(error.failure_stage, 'browser_startup');
+      assert.equal(error.effect_dispatched, false);
+      assert.equal(error.browser_http_status, status);
+      assert.doesNotMatch(error.message, /Internal worker detail/);
+      return true;
+    });
+    assert.deepEqual(fixture.calls.map(call => call.rpc?.method), ['initialize']);
+  });
+});
+
+test('valid native initialization rejections stay distinct from invalid protocol replies', async t => {
+  const { connectPreviewBrowser } = require('../../backend/lib/upstream/automationPreviewBrowser');
+  for (const [status, rpcCode, entryCode, hostCode] of [
+    [503, -32000, 'PLAYWRIGHT_INITIALIZATION_FAILED', 'AUTOMATION_BROWSER_RUNTIME_INITIALIZATION_FAILED'],
+    [400, -32602, 'PLAYWRIGHT_INITIALIZATION_INPUT_INVALID', 'AUTOMATION_BROWSER_STARTUP_INPUT_INVALID']
+  ]) await t.test(entryCode, async t => {
+    const fixture = engine(t, { reject: rpc => Response.json({jsonrpc:'2.0', id:rpc.id,
+      error:{code:rpcCode, message:'PRIVATE_WORKER_DETAIL', data:{entry_code:entryCode}}}, {status}) });
+    await assert.rejects(connectPreviewBrowser({integration,startUrl:'https://application.test'},{retryStartup:true,
+      requireInspectionTools:true,beforeConnect:async()=>{},onProgress:async()=>assert.fail('A classified runtime rejection may not be replayed.')
+    }), error => {
+      assert.equal(error.code,hostCode);
+      assert.equal(error.browser_http_status,status);
+      assert.equal(error.failure_stage,'browser_startup');
+      assert.equal(error.outcome_unknown,false);
+      assert.doesNotMatch(error.message,/PRIVATE_WORKER_DETAIL/);
+      return true;
+    });
+    assert.deepEqual(fixture.calls.map(call=>call.rpc?.method),['initialize']);
+  });
+});
+
+test('preflight and authoring require the same inspection capabilities and release incompatible sessions', async t => {
+  const { connectPreviewBrowser } = require('../../backend/lib/upstream/automationPreviewBrowser');
+  const fixture = engine(t);
+  await assert.rejects(connectPreviewBrowser({ integration, startUrl: 'https://application.test' }, {
+    retryStartup: true, requireInspectionTools: true, beforeConnect: async () => {}, onProgress: async () => assert.fail('Incompatible catalogs cannot be retried.')
+  }), { code: 'AUTOMATION_UPSTREAM_MCP_UNSUPPORTED', failure_stage: 'browser_startup', effect_dispatched: false });
+  assert.deepEqual(fixture.calls.map(call => call.rpc?.method || call.init.method), ['initialize', 'notifications/initialized', 'tools/list', 'DELETE']);
 });
 
 test('trusted initial context evidence is accepted only from completed host tool responses and is not forgeable through browser/tool properties',async t=>{

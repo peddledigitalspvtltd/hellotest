@@ -27,3 +27,31 @@ test('a current receipt cannot hide missing authentication, frozen-scope or gene
  const db={prepare:sql=>({get:async()=>sql.includes('to_regclass')?{name:'runtime_schema_receipts'}:sql.includes('missing_columns')?{missing_columns:1}:{version:REQUIRED_SCHEMA_VERSION}})};
  await assert.rejects(verifySchema(db,'main'),{code:'SCHEMA_MIGRATION_REQUIRED',statusCode:503});
 });
+
+test('the deployment verifier reads both committed schema receipts and identifies the failing phase', async t => {
+  const db = require('../src/db');
+  const obsDb = require('../src/obsDb');
+  const { verify } = require('../src/migrate');
+  const checkedComponents = [];
+  let obsVersion = 3;
+
+  for (const [handle, component] of [[db, 'main'], [obsDb, 'observability']]) {
+    t.mock.method(handle, 'query', () => assert.fail('Verification used an unprepared query'));
+    t.mock.method(handle, 'transaction', () => assert.fail('Verification opened a migration transaction'));
+    t.mock.method(handle, 'prepare', sql => {
+      assert.match(sql, /^SELECT /);
+      return { get: async (...args) => {
+        if (sql.includes('to_regclass')) return { name: 'runtime_schema_receipts' };
+        if (sql.includes('missing_columns')) return { missing_columns: 0 };
+        assert.deepEqual(args, [component]);
+        checkedComponents.push(component);
+        return { version: component === 'main' ? REQUIRED_SCHEMA_VERSION : obsVersion };
+      } };
+    });
+  }
+
+  await verify();
+  assert.deepEqual(checkedComponents, ['main', 'observability']);
+  obsVersion = 2;
+  await assert.rejects(verify(), { message: /Observability schema verification \(SCHEMA_MIGRATION_REQUIRED\)/ });
+});

@@ -8,6 +8,7 @@ test('Test Case import preserves authoring relationships, is atomic and keeps du
   const service = require('../../../../testing/backend/services/testCase.service');
   const transactions = require('../../services/workspaceTransaction.service');
   const queue = require('../../../../testing/backend/services/batchProcess.service');
+  t.mock.method(queue, 'triggerProcessing', () => {});
   try {
     await db.query(fs.readFileSync(path.resolve(__dirname, '../../instance-setup-data/schema-setup/schema.sql'), 'utf8'));
     await require('../../src/db/bootstrap').ensureRuntimeSchema();
@@ -24,12 +25,28 @@ test('Test Case import preserves authoring relationships, is atomic and keeps du
     const steps = [{ action: 'Open @base_url', expected_result: 'Login appears', group_kind: 'reusable', group_name: 'Login setup' }, { action: 'Enter @username', expected_result: 'User input accepted', group_kind: 'local', group_name: 'Credentials' }];
     const row = { title: 'Import all metadata', description: 'Detailed\nDescription', status: 'ready', priority: 2, labels: ['smoke','authentication'], author: 'author@example.test', reviewer: 'reviewer@example.test', test_case_type: 'functional', authoring_mode: 'structured', requirements: 'STORY-71', suites: 'TS-71', modules: 'TCM-71', test_data_references: 'dataset', parameter_values: { base_url:'https://example.test', username:'person' }, steps, shared_groups: [{ name:'Login setup', steps:[steps[0]], parameter_values:{base_url:'https://example.test'} }] };
     let receipt, imported;
+    await t.test('preflight validates row and reference scope without creating suites, shared groups, or cases', async () => {
+      const result = await service.preflightTestCaseImport({ app_type_id: 'web', batches: [{
+        file_name: 'cases.csv', row_offset: 20, rows: [
+          { ...row, suites: 'Future suite' }, { ...row, requirements: 'STORY-72' }, { ...row, priority: 99 }
+        ]
+      }] });
+      assert.equal(result.failed, 2);
+      assert.deepEqual(result.errors.map(error => [error.file_name, error.row]), [['cases.csv', 22], ['cases.csv', 23]]);
+      assert.match(result.errors[0].message, /Story not found/);
+      for (const [table, count] of [['test_suites', 1], ['shared_step_groups', 0], ['test_cases', 0]]) {
+        assert.equal((await db.prepare(`SELECT count(*)::int AS count FROM ${table}`).get()).count, count);
+      }
+    });
     await t.test('queued receipt exists before worker execution and results link every authored field', async () => {
       receipt = await queue.queueTestCaseImport({ app_type_id:'web', rows:[row], created_by:'author', import_source:'csv' });
       const queued = await obsDb.prepare('SELECT * FROM batch_process_jobs WHERE transaction_id = ?').get(receipt.transaction_id);
       assert.equal(queued.status,'queued');
       assert.equal((await transactions.getTransaction(receipt.transaction_id)).status,'queued');
-      imported = await service.bulkImportTestCases({ app_type_id:'web', rows:[row], created_by:'author', transaction_id:receipt.transaction_id });
+      await queue.processQueuedJobs();
+      const finishedJob = await obsDb.prepare('SELECT status, result FROM batch_process_jobs WHERE transaction_id = ?').get(receipt.transaction_id);
+      assert.equal(finishedJob.status, 'completed');
+      imported = finishedJob.result;
       assert.equal(imported.imported,1,JSON.stringify(imported.errors));
       assert.equal(imported.failed,0);
       const item = await service.getTestCase(imported.created[0].id);
@@ -44,6 +61,32 @@ test('Test Case import preserves authoring relationships, is atomic and keeps du
       const artifact = await transactions.getTransactionArtifact(imported.artifact_id);
       const result = JSON.parse(artifact.content);
       assert.equal(result.created[0].id,item.id); assert.match(result.created[0].display_id,/^TC[-_]/); assert.equal(result.transaction_id,receipt.transaction_id);
+      assert.equal((await transactions.getTransaction(receipt.transaction_id)).metadata.import_results_artifact_id, artifact.id);
+      assert.equal((await transactions.listTransactionArtifacts(receipt.transaction_id)).length, 1);
+    });
+    await t.test('linked case summaries and run history use Story or Suite scope before the recent limit', async () => {
+      const catalog = require('../../../../manual/backend/services/requirementCatalog.service');
+      const caseId = imported.created[0].id;
+      const [linked] = await catalog.getLinkedTestCaseSummaries({ project_id: 'project', test_case_ids: [caseId] });
+      assert.equal(linked.title, row.title);
+      assert.equal(linked.author_id, 'author');
+      assert.equal(linked.reviewer_id, 'reviewer');
+      assert.deepEqual(await catalog.getLinkedTestCaseSummaries({ project_id: 'foreign', test_case_ids: [caseId] }), []);
+      await db.query(`INSERT INTO executions(id,project_id,app_type_id,status,trigger,created_at) VALUES
+        ('scoped-suite-run','project','web','passed','manual','2026-01-02'),
+        ('direct-run','project','web','passed','manual','2026-01-03'),
+        ('unrelated-recent-run','project','web','passed','manual','2026-02-03');
+        INSERT INTO execution_suites(execution_id,suite_id,suite_name) VALUES ('scoped-suite-run','suite','Smoke');`);
+      for (const execution of ['scoped-suite-run', 'direct-run']) {
+        await db.prepare("INSERT INTO execution_results(id,execution_id,test_case_id,app_type_id,suite_id,status,created_at) VALUES(?,?,?,'web','suite','passed','2026-01-02')").run(`${execution}-result`, execution, caseId);
+      }
+      const suiteHistory = await require('../../../../testing/backend/services/executionResult.service').getExecutionResults({
+        project_id: 'project', app_type_id: 'web', suite_id: 'suite', run_limit: 1, projection: 'summary'
+      });
+      assert.deepEqual(suiteHistory.map(result => [result.execution_id, result.execution_status]), [['scoped-suite-run', 'passed']]);
+      const storyHistory = await require('../../../../testing/backend/services/executionHistory.service').list({ projectId: 'project', appTypeId: 'web', requirementId: 'story' });
+      assert.equal(storyHistory.length, 2);
+      assert.ok(storyHistory.every(result => result.test_case_id === caseId));
     });
     await t.test('retry preserves edited imported case and never overwrites an existing shared group', async () => {
       const id = imported.created[0].id;

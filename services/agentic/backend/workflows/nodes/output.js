@@ -1,10 +1,30 @@
 
 const graphContract=require('@hellotest/platform/backend/src/utils/agenticWorkflowGraph');
 const scheduling=require('../workflowScheduling');
-const {contextFor}=require('./shared/values');
+const {contextFor,readPath,safePath}=require('./shared/values');
 const {collectReviews,reviewSource}=require('./shared/reviewContext');
 const {verificationId,needsExecutionReview}=require('../automationResult');
+
+function configuration(data) {
+  const errors = [];
+  const { resultTitle, resultFields } = data || {};
+  const title = typeof resultTitle === 'string' ? resultTitle.trim() : '';
+  if (resultTitle !== undefined && (typeof resultTitle !== 'string' || title.length > 120 || /[\r\n]/.test(title))) {
+    errors.push('Use a single-line Result title of at most 120 characters.');
+  }
+  const fields = typeof resultFields === 'string' && resultFields.length <= 2048
+    ? [...new Set(resultFields.split(/[,\r\n]+/).map(path => path.trim()).filter(Boolean))]
+    : [];
+  if (resultFields !== undefined && (typeof resultFields !== 'string' || resultFields.length > 2048
+    || fields.length > 20 || fields.some(path => path.length > 160 || !safePath(path)))) {
+    errors.push('Select up to 20 simple field paths separated by commas or line breaks.');
+  }
+  return { title, fields, errors };
+}
+
 async function execute({run,node,sources}){
+    const { title, fields, errors } = configuration(node.data);
+    if (errors.length) throw Object.assign(new Error(errors.join(' ')), { statusCode: 422, publicMessage: errors.join(' ') });
     const ancestors = new Set();
     const bodies = graphContract.loopBodies(run.workflow_snapshot.nodes, run.workflow_snapshot.edges);
     const visit = id => {
@@ -35,10 +55,13 @@ async function execute({run,node,sources}){
         counts.needs_input += Array.isArray(row.automation_input_required) ? row.automation_input_required.filter(Boolean).length : Number(Boolean(row.automation_input_required));
       }
     }
-    return {reviews:collectReviews(results.filter(reviewSource)),data:contextFor(run,sources).input,
+    const input = contextFor(run, sources).input;
+    const project = value => Object.fromEntries(fields.map(path => [path, readPath(value, path)]).filter(([, selected]) => selected !== undefined));
+    const data = fields.length ? (Array.isArray(input) ? input.map(project) : project(input)) : input;
+    return {reviews:collectReviews(results.filter(reviewSource)),data,...(title ? { title } : {}),
       sources:sources.map(source=>({node_id:source.node_id,node_name:source.node_name,output_key:source.output_key,status:source.status})),
       ...(hasAutomation ? {automation_counts:counts} : {}),
       ...(executionReviewCount ? {automation_execution_review_count:executionReviewCount} : {}),
       ...(batchFailures.length ? {iteration_failures:batchFailures} : {}),requires_human_review:true};
 }
-module.exports=require("./definition")("output",{connectionPolicy:{incoming:'required',outgoing:'forbidden'},validate:()=>[],execute});
+module.exports=require("./definition")("output",{connectionPolicy:{incoming:'required',outgoing:'forbidden'},validate:node=>configuration(node.data).errors,execute});

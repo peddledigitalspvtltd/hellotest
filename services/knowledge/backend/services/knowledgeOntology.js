@@ -110,8 +110,34 @@ const constraintMigrationStatements = () => {
   ];
 };
 
+const sourceConstraintMigrationStatement = () => {
+  const version = require("node:crypto").createHash("sha256")
+    .update(JSON.stringify([NODE_KINDS, PERMISSION_BY_KIND])).digest("hex").slice(0, 12);
+  const id = `source-constraints-${version}`;
+  const permissions = [...new Set(Object.values(PERMISSION_BY_KIND))];
+  const permissionForKind = `CASE source_kind ${Object.entries(PERMISSION_BY_KIND)
+    .map(([kind, permission]) => `WHEN ${quote([kind])} THEN ${quote([permission])}`).join(" ")} ELSE NULL END`;
+  return `DO $migration$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM knowledge_schema_migrations WHERE id = '${id}') THEN
+        ALTER TABLE ai_knowledge_sources DROP CONSTRAINT IF EXISTS ai_knowledge_sources_source_kind_check;
+        ALTER TABLE ai_knowledge_sources ADD CONSTRAINT ai_knowledge_sources_source_kind_check CHECK (source_kind IN (${quote(NODE_KINDS)}));
+        ALTER TABLE ai_knowledge_sources DROP CONSTRAINT IF EXISTS ai_knowledge_sources_required_permission_check;
+        ALTER TABLE ai_knowledge_sources ADD CONSTRAINT ai_knowledge_sources_required_permission_check
+          CHECK (required_permission IS NULL OR required_permission IN (${quote(permissions)}));
+        UPDATE ai_knowledge_sources SET required_permission = ${permissionForKind}
+          WHERE required_permission IS DISTINCT FROM ${permissionForKind};
+        UPDATE ai_knowledge_native_outbox SET status = 'queued', attempts = 0, next_attempt_at = CURRENT_TIMESTAMP,
+          lease_owner = NULL, lease_expires_at = NULL, last_error_fingerprint = NULL, updated_at = CURRENT_TIMESTAMP
+          WHERE status = 'failed' AND last_error_code IS NULL AND source_kind IN (${quote(NATIVE_KINDS)});
+        INSERT INTO knowledge_schema_migrations(id, description) VALUES ('${id}', 'Source kinds and permissions from knowledgeOntology.js');
+      END IF;
+    END
+    $migration$`;
+};
+
 module.exports = {
   CURATABLE_RELATION_TYPES, DOCUMENT_KINDS, EDGE_STATUSES, NATIVE_KINDS, NODE_KINDS, PERMISSION_BY_KIND, PROVENANCE_TYPES,
   RELATION_DEFINITIONS, RELATION_TYPES, RETRIEVAL_SOURCE_KINDS, TRUSTED_PROVENANCE, checks, constraintMigrationStatements,
-  impliedRelations, ontologyVersion, quote
+  impliedRelations, ontologyVersion, quote, sourceConstraintMigrationStatement
 };

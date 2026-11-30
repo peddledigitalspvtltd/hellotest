@@ -43,4 +43,15 @@ test('caller retrieval hints stay anchored to the original task and cannot repla
  await assert.rejects(f.service.retrieveDirect({projectId:'project',query:question,user:{id:'reader'},planningMode:'deterministic',intentPlan:{queries:['unrelated records']}}),{code:'RETRIEVAL_PLAN_INVALID',statusCode:400});
 });
 
+test('exact aggregate reads keep their selected scope and skip generative planning', async () => {
+  const f = fixture();
+  const filters = { requested_scopes: ['runs', 'knowledge'] };
+  const packet = await f.service.retrieveDirect({ projectId: 'project', query: 'What is the average duration of test runs?',
+    user: { id: 'reader' }, filters, budgets: { max_tool_calls: 3 } });
+  assert.equal(packet.retrieval.intent_planning_mode, 'deterministic_aggregate');
+  assert.equal(packet.retrieval.intent_model_calls, 0);
+  assert.deepEqual(f.calls[0].request.filters.requested_scopes, filters.requested_scopes);
+  assert.equal(f.calls[0].request.budgets.max_tool_calls, 3);
+});
+
 test.after(()=>{assert.equal(execution.current(),undefined);});

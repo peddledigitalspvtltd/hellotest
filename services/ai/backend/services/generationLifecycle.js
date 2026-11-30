@@ -1,4 +1,41 @@
 const { stages: STAGES } = require("../../shared/generationStages.json");
+const AUTHORING_ISSUE_TEXT = {
+  required_object: "Provide the required structured section.",
+  required_string_empty_when_unknown: "Provide text or leave this field empty when the evidence is unavailable.",
+  required_text_array_empty_when_unknown: "Provide a list of text entries or an empty list.",
+  expected_array_of_evidence_refs: "Provide a list of valid evidence citations.",
+  unknown_or_forbidden_evidence_ref: "Use only the evidence citations allowed for this field.",
+  populated_section_requires_allowed_evidence: "Cite permitted evidence for the populated section.",
+  required_grounded_purpose_or_missing_evidence_review: "Ground the purpose or explain the missing evidence.",
+  required_canonical_check_array: "Return the canonical readiness checks.",
+  unknown_canonical_check: "Use the published readiness check identifiers.",
+  duplicate_check: "Include this readiness check once.",
+  required_check: "Include this readiness check.",
+  expected_met_partial_or_missing: "Use one of the supported readiness statuses.",
+  expected_ready_for_planning_needs_clarification_or_not_ready: "Use a supported planning readiness status.",
+  required_evidence_or_gap_explanation: "Explain the supporting evidence or remaining gap.",
+  met_or_partial_requires_evidence: "Cite evidence for a met or partially met check.",
+  met_coverage_requires_linked_test_record: "A met coverage check requires a linked Test Case. Use partial or missing when that evidence is unavailable.",
+  required_for_assumptions: "Cite the evidence behind the assumptions.",
+  required_for_open_questions: "Cite the evidence behind the open questions.",
+  required_for_risks: "Cite the evidence behind the risks.",
+  invalid_json_object: "Return a readable JSON object.",
+  missing_model_content: "The model returned an empty response.",
+  missing_value: "Supply this required Story field.",
+  missing_observable_criteria: "Provide an observable acceptance criterion grounded in the brief.",
+  missing_primary_evidence: "Cite the supplied brief or image for this field.",
+  unrelated_product_topic: "Keep the draft within the product behavior requested by the brief.",
+  invalid_story_contract: "Return a complete Story that follows the requested output contract."
+};
+const AUTHORING_ISSUE_PATH = /^(?:grooming|walkthrough|layman|business|technical|scope|assumptions|open_questions|risks|review_evidence_refs|readiness|requirements)(?:\[\d{1,2}\]|\.[a-z][a-z0-9_-]{0,45}){0,5}$/;
+
+function publicValidationIssues(error) {
+  if (!["AI_GROOMING_OUTPUT_INVALID", "AI_STORY_EVIDENCE_REQUIRED", "AI_STORY_RESPONSE_INVALID"].includes(error?.code)) return [];
+  return (Array.isArray(error.validation_errors) ? error.validation_errors : []).flatMap(item => {
+    const message = Object.hasOwn(AUTHORING_ISSUE_TEXT, item?.issue) && AUTHORING_ISSUE_TEXT[item.issue];
+    return message && AUTHORING_ISSUE_PATH.test(item.path || "") ? [{ path: item.path, message }] : [];
+  }).slice(0, 8);
+}
 
 // This contract is shared by persisted jobs and immediate authoring previews.
 // A stage is advanced by the operation that actually completed it, never by
@@ -43,7 +80,9 @@ function withLifecycle(profile, operation, { snapshotProgress = false } = {}) {
 
 function classifiedFailure(error, stage) {
   const classified = require("@hellotest/platform/backend/src/utils/httpErrorPolicy").classifyError(error);
-  return failure({ ...classified, retryAfterSeconds: classified.retryAfterSeconds }, stage);
+  const validationIssues = publicValidationIssues(error);
+  return { ...failure({ ...classified, retryAfterSeconds: classified.retryAfterSeconds }, stage),
+    ...(validationIssues.length ? { validation_issues: validationIssues } : {}) };
 }
 
 async function run(profile, operation, { onProgress } = {}) {

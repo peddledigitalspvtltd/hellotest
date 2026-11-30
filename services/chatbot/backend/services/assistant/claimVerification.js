@@ -18,7 +18,7 @@
 //                       costs another model call.
 
 const { IDENTIFIER_PATTERN } = require("@hellotest/knowledge/backend/services/knowledgeLexicalQuery");
-const { normalizeClaimText } = require("@hellotest/knowledge/backend/services/knowledgeGrounding.service");
+const { normalizeClaimText, readComputedFact } = require("@hellotest/knowledge/backend/services/knowledgeGrounding.service");
 
 const squash = (value) => String(value || "").toLowerCase().replace(/\s+/g, " ").trim();
 const withoutCitations = (statement) => String(statement || "").replace(/\[[A-Za-z0-9][A-Za-z0-9_.:-]*\]/g, " ");
@@ -28,6 +28,19 @@ const quotedStrings = (statement) => [...String(statement).matchAll(/"([^"\n]{3,
 const identifiers = (statement) => [...new Set((String(statement).match(new RegExp(IDENTIFIER_PATTERN.source, "gi")) || []).map((value) => value.toLowerCase()))];
 // Figures with at least two digits, or a decimal / percentage, so "step 2" is not flagged.
 const figures = (statement) => [...new Set((String(statement).match(/\b\d{2,}(?:[.,]\d+)?%?|\b\d+[.,]\d+%?|\b\d+%/g) || []).map((value) => value.replace(/,/g, "")))];
+
+function hasUncomputedFigure(statement, evidence) {
+  const facts = evidence.map(item => readComputedFact(item));
+  if (!facts.length || facts.some(fact => !fact)) return false;
+  const supported = new Set(facts.flatMap(fact => [fact.value, fact.total, fact.sample_count, fact.difference?.value, fact.period?.complete_calendar_days,
+    ...(Array.isArray(fact.series) ? fact.series.flatMap(item => [item?.value, item?.sample_count]) : [])]).filter(Number.isFinite));
+  const exactDates = facts.flatMap(fact => [fact.as_of, fact.period?.start_date, fact.period?.end_date_exclusive,
+    ...(Array.isArray(fact.series) ? fact.series.map(item => item?.label) : [])])
+    .flatMap(value => typeof value === "string" ? value.match(/^\d{4}-\d{2}-\d{2}/) || [] : []);
+  const prose = exactDates.reduce((text, date) => text.replaceAll(date, " "), String(statement));
+  const numbers = Array.from(prose.matchAll(/(?<![\p{L}\p{N}])([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:e[-+]?\d+)?)(?:([ \t]*(?:%|percent\b|percentage points?\b))|(?=ms\b|$|[^\p{L}\p{N}]))/giu));
+  return numbers.some(([, number, percent]) => percent || !supported.has(Number(number.replace(/,/g, ""))));
+}
 
 /**
  * @param {{statement: string, evidence: Array<{content?: string, title?: string}>}} claim
@@ -40,7 +53,7 @@ const specificsVerifier = ({ statement, evidence }) => {
   const missingQuotes = quotedStrings(text).filter((quote) => !corpus.includes(squash(quote)));
   // A reference or quotation that the cited evidence does not contain is not an
   // interpretation of it: it is invented. The claim is removed.
-  if (missingIdentifiers.length || missingQuotes.length) return false;
+  if (missingIdentifiers.length || missingQuotes.length || hasUncomputedFigure(text, evidence || [])) return false;
   const notes = figures(text).filter((figure) => !corpus.replace(/,/g, "").includes(figure))
     .map((figure) => `The figure ${figure} does not appear in the cited evidence.`).slice(0, 5);
   return { status: "unverified", method: "specifics_check", ...(notes.length ? { notes } : {}) };
@@ -65,12 +78,17 @@ const verifyWithModel = async ({ deps, integration, question, hits, draftOutcome
     recommendations: draftOutcome.answer_structure?.recommendations || [],
     evidence_gaps: draftOutcome.answer_structure?.evidence_gaps || [],
     supported_claims: draftOutcome.answer_structure?.supported_claims || [],
-    citation_ids: (draftOutcome.citations || []).map((citation) => citation.id)
+    citation_ids: (draftOutcome.citations || []).map((citation) => citation.id),
+    presentation: draftOutcome.answer_structure?.presentation
   };
   const candidate = await deps.requestVerification({ integration, question, hits, draft, projectScope, reviewedContext, contextPacket });
   const audited = deps.normalizeModelAnswer(candidate, hits);
   if (audited.safety?.invented_citations_rejected || audited.safety?.citation_required) {
     throw Object.assign(new Error("The verification pass did not satisfy the evidence citation contract."), { code: "MODEL_INVALID_RESPONSE" });
+  }
+  if (audited.status === "answered" && audited.answer_structure && !audited.answer_structure.presentation && draft.presentation) {
+    // The contract validates it again against the claims the audit kept.
+    audited.answer_structure.presentation = draft.presentation;
   }
   const kept = new Set((audited.answer_structure?.supported_claims || []).map((claim) => normalizeClaimText(claim.statement)));
   const dropped = draft.supported_claims.filter((claim) => !kept.has(normalizeClaimText(claim.statement))).length;

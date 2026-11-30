@@ -9,6 +9,12 @@ export type StoryCoverageMetric = {
   complete: boolean;
 };
 
+export const storyCoverageMetricIdentity = {
+  pass: { criteriaKey: "metric.story.linked_case_pass_rate", population: "story_linked_cases_with_finalized_delivery_outcomes", unit: "percent" },
+  automation: { criteriaKey: "metric.story.linked_automation_coverage", population: "story_linked_cases", unit: "percent" }
+};
+export const storyDefectDensityMetricIdentity = { criteriaKey: "metric.defect.density", population: "defect_density_scope", unit: "count" };
+
 const count = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0;
 const percent = (value: number, total: number) => total ? Math.round(value / total * 100) : 0;
 const uniqueCount = (values?: string[]) => new Set(values || []).size;

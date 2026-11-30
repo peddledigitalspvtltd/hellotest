@@ -42,7 +42,6 @@ import type {
   KnowledgeAssistantMessageResponse,
   KnowledgeAssistantSession,
   KnowledgeAssistantIntegration,
-  KnowledgeAnswerStructure,
   KnowledgeCitation,
   KnowledgeSearchFilters,
   KnowledgeRetrievalEvent
@@ -56,7 +55,7 @@ import { KnowledgeSourceDetail } from "@hellotest/knowledge/frontend/components/
 import { knowledgeAnswerGrounding, knowledgeCitationHref, knowledgeCitationLocation, validateKnowledgeAnswer } from "../lib/knowledgeAnswer";
 import { appendKnowledgeProgressEvent, KnowledgeStreamError, knowledgeModelFailureMessage, knowledgeTurnNotice, resumePendingKnowledgeTurn, type KnowledgeTurnNotice } from "../lib/knowledgeAssistantStream";
 import { KnowledgeTurnProgress } from "./KnowledgeTurnProgress";
-import { assistantConversationMarkdown, assistantMessageMarkdown, findAssistantConversations } from "../lib/assistantExperience";
+import { assistantConversationMarkdown, assistantMessageMarkdown, findAssistantConversations, legacyAssistantBody } from "../lib/assistantExperience";
 import "./GroundedAssistant.css";
 
 const EMPTY_CITATIONS: KnowledgeCitation[] = [];
@@ -135,26 +134,14 @@ function contextRouteLabel(value?: string) {
   return String(value || "project question").replace(/_/g, " ");
 }
 
-const StructuredAssistantAnswer = memo(function StructuredAssistantAnswer({ content, structure }: { content: string; structure?: KnowledgeAnswerStructure }) {
-  if (structure?.summary || structure?.findings?.length || structure?.recommendations?.length || structure?.evidence_gaps?.length) {
-    const sections = [
-      { key: "findings", title: "Findings", items: structure.findings || [] },
-      { key: "recommendations", title: "Recommended next steps", items: structure.recommendations || [] },
-      { key: "evidence-gaps", title: "Evidence gaps", items: structure.evidence_gaps || [] }
-    ].filter((section) => section.items.length);
-    return (
-      <div aria-label="Structured grounded answer" className="grounded-assistant-structured-answer">
-        {structure.summary ? <section><h3>Summary</h3><KnowledgeFormattedText text={structure.summary} /></section> : null}
-        {sections.map((section) => (
-          <section key={section.key}>
-            <h3>{section.title}</h3>
-            <ul>{section.items.map((item, index) => <li key={`${section.key}-${index}`}><KnowledgeFormattedText text={item} /></li>)}</ul>
-          </section>
-        ))}
-      </div>
-    );
-  }
-  return <KnowledgeFormattedText className="grounded-assistant-structured-answer" text={content} />;
+const LegacyAssistantAnswer = memo(function LegacyAssistantAnswer({ message }: { message: KnowledgeAssistantMessage }) {
+  const { text, gaps } = legacyAssistantBody(message);
+  return <>
+    <KnowledgeFormattedText softWrap text={text} />
+    {gaps.length ? <details className="knowledge-answer-limitations"><summary>Evidence information · {gaps.length}</summary>
+      <ul>{gaps.map(gap => <li key={gap}>{gap}</li>)}</ul>
+    </details> : null}
+  </>;
 });
 
 const AnswerProcessingDetails = memo(function AnswerProcessingDetails({ message, sourceCount }: {
@@ -822,8 +809,9 @@ export function GroundedAssistant() {
             {messages.map((message) => {
               const isAssistant = message.role === "assistant";
               const validatedAnswer = validatedAnswers.get(message) ?? null;
+              const hasAnswerContract = Boolean(message.answer_contract || message.retrieval?.answer_contract);
               const hasInterpretations = validatedAnswer?.claims.some((claim) => claim.classification === "INTERPRETATION");
-              const citations = validatedAnswer ? Array.from(validatedAnswer.citations.values()) : message.citations || EMPTY_CITATIONS;
+              const citations = validatedAnswer ? Array.from(validatedAnswer.citations.values()) : hasAnswerContract ? EMPTY_CITATIONS : message.citations || EMPTY_CITATIONS;
               const sourcesExpanded = Boolean(expandedSources[message.id]);
               const notice = turnNotices[message.id];
               const retryTurn = retryTurns[message.id];
@@ -843,7 +831,7 @@ export function GroundedAssistant() {
                   </div>
                   <div className="grounded-assistant-message-content">
                     {notice ? <div className="grounded-assistant-turn-notice" role={notice.kind === "error" ? "alert" : "status"}><strong>{notice.title}</strong><p>{notice.message}</p>{message.content && ![notice.message, notice.title].includes(message.content) && notice.kind === "error" ? <details><summary>Service details</summary><p>{message.content}</p></details> : null}</div>
-                      : <>{modelUnavailable ? <div className="grounded-assistant-evidence-notice"><strong>{citations.length ? "Sources found; answer model unavailable" : "Answer model unavailable"}</strong><span>{citations.length ? knowledgeModelFailureMessage(message.retrieval?.provider_error_code) : "The model could not finish this answer. Try evidence only to look for relevant sources."}</span></div> : null}{isAssistant ? validatedAnswer ? <KnowledgeAnswer message={message} answer={validatedAnswer} onEvidenceOpen={openAnswerEvidence} /> : message.answer_contract || message.retrieval?.answer_contract ? <p>This saved answer uses an unsupported evidence contract. Ask the question again to retrieve current evidence.</p> : <StructuredAssistantAnswer content={message.content} structure={message.retrieval?.answer_structure} /> : message.content}</>}
+                      : <>{modelUnavailable ? <div className="grounded-assistant-evidence-notice"><strong>{citations.length ? "Sources found; answer model unavailable" : "Answer model unavailable"}</strong><span>{citations.length ? knowledgeModelFailureMessage(message.retrieval?.provider_error_code) : "The model could not finish this answer. Try evidence only to look for relevant sources."}</span></div> : null}{isAssistant ? validatedAnswer ? <KnowledgeAnswer message={message} answer={validatedAnswer} onEvidenceOpen={openAnswerEvidence} /> : hasAnswerContract ? <p>This saved answer uses an unsupported evidence contract. Ask the question again to retrieve current evidence.</p> : <LegacyAssistantAnswer message={message} /> : message.content}</>}
                   </div>
                   {retryTurn ? <div className="grounded-assistant-turn-actions">
                     {notice?.retryable !== false ? <button
@@ -855,8 +843,9 @@ export function GroundedAssistant() {
                     <button disabled={isSending} onClick={() => prepareQuestion(retryTurn.prompt)} type="button">Edit question</button>
                     {retryTurn.responseMode === "answer" ? <button disabled={isSending} onClick={() => prepareQuestion(retryTurn.prompt, true)} type="button">Try evidence only</button> : null}
                   </div> : null}
-                  {isAssistant && citations.length ? (
-                    <div className="grounded-assistant-sources">
+                  {isAssistant ? <footer className="grounded-assistant-answer-tools" aria-label="Answer sources and actions">
+                  {citations.length ? (
+                    <div className={`grounded-assistant-sources${sourcesExpanded ? " is-expanded" : ""}`}>
                       <button
                         aria-expanded={sourcesExpanded}
                         className="grounded-assistant-sources-toggle"
@@ -899,11 +888,12 @@ export function GroundedAssistant() {
                       ) : null}
                     </div>
                   ) : null}
-                  {isAssistant && message.retrieval ? <AnswerProcessingDetails message={message} sourceCount={citations.length} /> : null}
-                  {isAssistant && !notice && !["failed", "cancelled", "pending"].includes(message.status || "") ? <div className="grounded-assistant-follow-ups" aria-label="Continue this answer">
+                  {message.retrieval ? <AnswerProcessingDetails message={message} sourceCount={citations.length} /> : null}
+                  {!notice && !["failed", "cancelled", "pending"].includes(message.status || "") ? <div className="grounded-assistant-follow-ups" aria-label="Continue this answer">
                     <button aria-label={copiedAnswerId === message.id ? "Answer copied" : "Copy answer with sources"} onClick={() => void copyAnswer(message)} type="button">{copiedAnswerId === message.id ? <IconCheck size={14} /> : <IconCopy size={14} />}{copiedAnswerId === message.id ? "Copied" : "Copy"}</button>
                     <button disabled={isSending} onClick={() => prepareQuestion(modelUnavailable ? "Show the project evidence relevant to my previous question." : validatedAnswer?.partial || !citations.length ? "What specific evidence is missing to answer my previous question?" : "What should I verify next based on this evidence?", modelUnavailable)} type="button">{modelUnavailable ? "Ask with evidence only" : validatedAnswer?.partial || !citations.length ? "Explore missing evidence" : "What should I verify next?"}<IconArrowRight size={13} /></button>
                   </div> : null}
+                  </footer> : null}
                 </article>
               );
             })}

@@ -52,13 +52,16 @@ test('the deterministic path retains cancellation and access guards before retur
 
 test('an unavailable display mapper preserves each validated source operation as custom code without another generation',async()=>{
  const source='if (params["r.enabled"]) { await page.locator("button").click(); }';
- let calls=0;
- const result=await mapGeneratedSectionInstructions({step,source,complete:async()=>{calls++;throw Object.assign(new Error('Quota unavailable'),{code:'LLM_QUOTA_EXCEEDED',statusCode:429});}});
- assert.equal(calls,1);
- assert.equal(result.instruction_mapping_warning.display_mode,'custom_source');
- assert.ok(validSavedInstructionMapping(result.automation_instructions,{source,stepId:step.id}));
- assert.equal(result.automation_instructions.instructions.length,prepareSteps([{...step,automation_code:source}])[0].operations.length);
- assert.ok(result.automation_instructions.instructions.every(row=>row.label==='Run custom code'));
+ for(const code of ['LLM_QUOTA_EXCEEDED','AI_OUTPUT_TRUNCATED']){
+  let calls=0;
+  const result=await mapGeneratedSectionInstructions({step,source,complete:async()=>{calls++;throw Object.assign(new Error('Display mapping unavailable'),{code});}});
+  assert.equal(calls,1);
+  assert.equal(result.instruction_mapping_warning.error_code,code);
+  assert.equal(result.instruction_mapping_warning.display_mode,'custom_source');
+  assert.ok(validSavedInstructionMapping(result.automation_instructions,{source,stepId:step.id}));
+  assert.equal(result.automation_instructions.instructions.length,prepareSteps([{...step,automation_code:source}])[0].operations.length);
+  assert.ok(result.automation_instructions.instructions.every(row=>row.label==='Run custom code'));
+ }
 });
 
 test('upstream rebuild retries source but retains the saved expected value without repeating the confirmed action', async () => {

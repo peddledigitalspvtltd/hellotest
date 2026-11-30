@@ -280,7 +280,8 @@ function authoredApiTargets(steps, resolver) {
 
 const artifactProgressPhases = new Set([
   'automation.agent.section.started', 'automation.agent.section.completed', 'automation.agent.browser.startup_retry',
-  'automation.agent.validation.blocked', 'automation.agent.verification'
+  'automation.agent.section.blocked', 'automation.agent.validation.blocked', 'automation.agent.verification',
+  'automation.agent.browser.failed', 'automation.agent.save.failed', 'automation.llm.failed', 'automation.agent.generation.partitioned'
 ]);
 
 /** Develop an unsaved complete case using the same native completion, browser
@@ -365,12 +366,12 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
       resolveText: resolver.projectText, apiOrigins: ports.navigationOrigins(startUrl, additional_context, steps, authoredApiTargets(steps, resolver)) }
   };
   if (inspect_browser && hasWeb) {
-    require('../../lib/build/automationBuildInputPreflight').assertBuildInputs(steps, resolver, { environment });
+    require('../../lib/build/automationBuildInputPreflight').assertBuildInputs(steps, resolver, { environment, requireInteractiveSetup: allow_browser_actions });
     const engine = await ports.resolveTestEngineIntegration({ project_id, app_type_id });
     const browser = await require('../../lib/upstream/automationPreviewBrowser').connectPreviewBrowser({
       integration: engine, startUrl, secrets: resolver.upstreamBindings().secrets, signal,
       captureModelImages: integration.config?.supports_vision !== false
-    }, { retryStartup: retry_browser_startup === true, onProgress, beforeConnect: assertAccess });
+    }, { retryStartup: retry_browser_startup === true, onProgress, beforeConnect: assertAccess, requireInspectionTools: true });
     let build;
     try {
     const complete = browserModelCompletion({
@@ -417,10 +418,12 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     const nativeSteps = nativeStepsFor(build);
     const nativeDraft = previewDraft(draft, nativeSteps, automationCaseType, resolver);
     const executable = await ports.createArtifactContent({ testCase: nativeDraft, updates: build.updates, values: resolver.exportParameterValues, baseURL: startUrl });
-    return {draft:nativeDraft,steps:nativeSteps,parameter_values:nativeDraft.parameter_values,automation_start_url:startUrl,test_environment_id:executionContext.test_environment_id,execution_context:executionContext,summary:build.summary,instructions:previewInstructions(nativeSteps),executable:{filename:'automation.spec.ts',language:'typescript',framework:'playwright',code:executable},verification_status:verification?.status==='passed'?'verified':'unverified',...(verification?{verification}:{}),live_validation:build.browser_evidence?.live_validation,...(Array.isArray(build.browser_evidence?.sections)?{browser_checks:build.browser_evidence.sections}:{}),validation:{status:'passed',checks:['upstream_playwright_source','source_parameter_binding','expected_result_assertions','source_preserving_instruction_mapping',...(nativeSteps.some(step=>step.step_type==='api')?['native_api_contract']:[])]},generation_mode:'llm',build_engine:'upstream-playwright-v1',warnings:build.warnings||[],...(detailed ? { browser_evidence: build.browser_evidence } : {}),side_effects:{cases_saved:0,target_requests:1,browser_actions:build.side_effects?.browser_actions||0},completion_attempts:1,integration:{id:integration.id,name:integration.name,model:integration.model},parameter_bindings:{private_parameter_references:resolver.privateParameterNames,required_external_parameters:resolver.referencedParameterNames(nativeSteps).filter(name=>resolver.privateParameterNames.includes(name)&&!Object.hasOwn(nativeDraft.parameter_values,name))}};
+    return {draft:nativeDraft,steps:nativeSteps,parameter_values:nativeDraft.parameter_values,automation_start_url:startUrl,test_environment_id:executionContext.test_environment_id,execution_context:executionContext,summary:build.summary,instructions:previewInstructions(nativeSteps),executable:{filename:'automation.spec.ts',language:'typescript',framework:'playwright',code:executable},verification_status:verification?.status==='passed'?'verified':'unverified',...(verification?{verification}:{}),live_validation:build.browser_evidence?.live_validation,...(Array.isArray(build.browser_evidence?.sections)?{browser_checks:build.browser_evidence.sections}:{}),validation:{status:'passed',checks:['upstream_playwright_source','source_parameter_binding','expected_result_assertions','source_preserving_instruction_mapping',...(nativeSteps.some(step=>step.step_type==='api')?['native_api_contract']:[])]},generation_mode:'llm',build_engine:'upstream-playwright-v1',warnings:build.warnings||[],...(detailed ? { browser_evidence: build.browser_evidence } : {}),
+      side_effects:{cases_saved:0,target_requests:1,browser_actions:build.side_effects?.browser_actions||0,browser_effect_dispatched:build.side_effects?.browser_effect_dispatched===true},
+      completion_attempts:1,integration:{id:integration.id,name:integration.name,model:integration.model},parameter_bindings:{private_parameter_references:resolver.privateParameterNames,required_external_parameters:resolver.referencedParameterNames(nativeSteps).filter(name=>resolver.privateParameterNames.includes(name)&&!Object.hasOwn(nativeDraft.parameter_values,name))}};
     }catch(error){
       if(Object.isExtensible(error)){
-        if(build?.side_effects?.browser_actions>0)error.effect_dispatched=true;
+        if(build?.side_effects?.browser_effect_dispatched || build?.side_effects?.browser_actions > 0) error.effect_dispatched = true;
         resolver.redactError(error);
       }
       throw error;
@@ -442,13 +445,39 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     const validateMetadata = payload => {
       if (typeof payload?.summary !== 'string' || !payload.summary.trim()) throw Object.assign(new Error('The complete automation response needs its own nonempty summary.'), {code:'AI_MANAGED_SCHEMA_INVALID'});
     };
-    const build = await generateContractProgram({
+    const contract = {
       featureKey, featureProfile, startUrl,
       grounding: { ...nativeContext.grounding, origins: nativeContext.grounding.apiOrigins },
       steps, displaySteps: promptSteps, sequential: false, availableParameters: resolver.availableParameterNames,
       validateMetadata, onProgress,
       generate: ({ feedback, feedbackInstruction }) => complete([prompt, feedbackInstruction, JSON.stringify(feedback)].join('\n\n'))
-    });
+    };
+    const canPartition = steps.length > 1 && steps.every(step => step.step_type === 'web');
+    let build;
+    try { build = await generateContractProgram({ ...contract, retryTruncatedOutput: !canPartition }); }
+    catch (error) {
+      if (error.code !== 'AI_OUTPUT_TRUNCATED' || !canPartition) throw error;
+      signal?.throwIfAborted();
+      const deadline = Date.now() + Math.min(300_000, Math.max(90_000, ports.LLM_TIMEOUT_MS * 3));
+      await onProgress({ phase: 'automation.agent.generation.partitioned', level: 'warning',
+        message: 'The provider reached its output limit. Generating and validating one authored section at a time.',
+        details: { total_sections: steps.length, verification_status: 'unverified' } });
+      build = await generateContractProgram({ ...contract, sequential: true, maxAttempts: 2,
+        generate: ({ activeStepId, completionOnly, feedback, feedbackInstruction }) => {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) throw Object.assign(new Error('The time budget for section-by-section drafting elapsed.'), { code: 'AUTOMATION_BUILD_DEADLINE', statusCode: 504 });
+          const scopedPrompt = buildPrompt({ ...nativeContext.prompt,
+            steps: promptSteps.filter(step => step.id === activeStepId),
+            buildContext: { ...nativeContext.prompt.buildContext, browser_policy: { transport: 'not_requested', interaction_mode: 'not_configured' } }
+          });
+          const instruction = completionOnly
+            ? 'Return only whole-case summary metadata and an empty steps array. All authored sections have already been validated.'
+            : 'Return instructions for the single requested section. Preserve its ordered actions, exact scoped parameters and every expected result. Return a concise summary.';
+          return complete([scopedPrompt, feedbackInstruction, instruction, JSON.stringify(feedback)].join('\n\n'), remaining);
+        }
+      });
+      build.summary = `Drafted and validated ${steps.length} authored sections. Isolated verification is pending.`;
+    }
     await assertAccess();
     const nativeSteps=build.updates.map(update=>({...update.step,step_type:update.step_type,automation_code:update.automation_code,api_request:update.api_request}));
     if (resolver.projectPrivateText(JSON.stringify(nativeSteps),{preserveReferences:true}) !== JSON.stringify(nativeSteps)) throw Object.assign(new Error('Generated automation contains a private input literal. Regenerate it using its exact scoped parameter reference.'),{
@@ -561,7 +590,6 @@ const buildCaseCore = async ({
     test_case_id = preparedTarget.test_case_id;
     testCase = await ports.selectCaseWithScope.get(test_case_id);
     steps = await ports.selectStepsForCase.all(test_case_id);
-    ports.resolveAutomationCaseSteps(testCase, steps, { appTypeKind: testCase.app_type_kind });
   }
   const preparedPlatform = ports.resolveAutomationCaseSteps(testCase, steps, { appTypeKind: testCase.app_type_kind });
   if (preparedPlatform.automation_case_type !== automationCaseType) throw Object.assign(new Error('The linked automation case uses a different platform than the reviewed source. Open the automation case, review its steps and build using its selected type.'), { code: 'AUTOMATION_CASE_TYPE_CHANGED', statusCode: 409, nonRetryable: true });
@@ -571,13 +599,30 @@ const buildCaseCore = async ({
   if (ports.storedAutomationCaseType(testCase) !== reviewedPlatformKey) throw Object.assign(new Error('The automation case type changed before generation started. Review the current platform and start a new build.'), { code: 'AUTOMATION_CASE_TYPE_CHANGED', statusCode: 409, nonRetryable: true });
   if((testCase.automation_start_url||null)!==reviewedNavigation.savedStartUrl)throw Object.assign(new Error('Start URL changed before generation started. Submit a new build with the current target.'),{statusCode:409,code:'AUTOMATION_START_URL_CHANGED'});
   const needsFlowPlanning=!steps.length;
-  if(needsFlowPlanning)require("../../lib/build/automationFlowPlanning").assertFlowPlanningFeature(ports.buildFeature(ai_feature));
+  const flowPlanning = require('../../lib/build/automationFlowPlanning');
+  if (needsFlowPlanning) flowPlanning.assertFlowPlanningFeature(ports.buildFeature(ai_feature));
+  const readManualLinkIds = async caseId => {
+    const links = await ports.db.prepare('SELECT manual_test_case_id FROM automation_case_links WHERE automation_test_case_id = ? ORDER BY manual_test_case_id').all(caseId);
+    return links.map(link => link.manual_test_case_id);
+  };
+  const linkedManualCases = await ports.loadAutomationManualContext({caseId:test_case_id,projectId:testCase.project_id,userId:created_by});
+  const manualLinkIds = await readManualLinkIds(test_case_id);
   const flowBrief=ports.normalizeRichText(additional_context)||ports.normalizeRichText(testCase.description);
-  if(needsFlowPlanning&&!flowBrief)throw Object.assign(new Error('Describe the intended flow and expected outcome in Agent brief before building an empty automation case.'),{code:'AUTOMATION_FLOW_BRIEF_REQUIRED',statusCode:422,nonRetryable:true});
+  const flowSource = needsFlowPlanning ? flowPlanning.resolveAutomationFlowSource({
+    manualLinkIds, manualCases: linkedManualCases, brief: flowBrief, allowedTypes: preparedPlatform.allowed_step_types,
+    resolveStepType: step => ports.automationStepType(step, automationCaseType)
+  }) : { kind: 'saved_sections' };
+  if (browserBuild && flowSource.steps?.some(step => !['web', 'api'].includes(step.step_type))) throw Object.assign(
+    new Error('Build browser and API sections together. Build native device sections separately using supplied selector evidence.'),
+    {code:'AUTOMATION_UPSTREAM_RUNTIME_UNSUPPORTED',statusCode:422,nonRetryable:true});
+  const { requireGroundedManualCoverage } = require('../../lib/build/automationBuildCompletion');
+  if (flowSource.steps) requireGroundedManualCoverage(flowSource.steps.map((step, index) => ({ ...step, id: `planned-${index + 1}` })), linkedManualCases);
+  let manualLineage = browserBuild && steps.length ? requireGroundedManualCoverage(steps, linkedManualCases) : undefined;
   await require(".././automationBuildTargets.service").registerTarget(transaction_id,test_case_id);
   const progress=async event=>{await execution_guard?.ensureOwnership();return require(".././automationAgentActivity.service").recordProgress(transaction_id,{...event,details:{test_case_id,...event.details},metadata:{current_phase:event.phase,phase_message:event.message}});};
   const progressionPolicy=allow_browser_actions===true&&browserBuild?'performed_generated_saved':'generated_saved';
-  await progress({phase:'automation.agent.plan',message:needsFlowPlanning?'Preparing a manual flow from the agent brief.':`Queued ${steps.length} saved sections for generation.`,details:{progression_policy:progressionPolicy,flow_source:needsFlowPlanning?'agent_brief':'saved_sections',steps:steps.map(step=>({step_id:step.id,step_order:step.step_order,step_type:step.step_type,action:step.action,expected_result:step.expected_result})),manual_steps:[]}});
+  const planMessage = { linked_manual: 'Preparing the Plan from the linked manual steps.', agent_brief: 'Preparing a manual flow from the agent brief.', saved_sections: `Queued ${steps.length} saved sections for generation.` }[flowSource.kind];
+  await progress({phase:'automation.agent.plan',message:planMessage,details:{progression_policy:progressionPolicy,flow_source:flowSource.kind,steps:steps.map(step=>({step_id:step.id,step_order:step.step_order,step_type:step.step_type,action:step.action,expected_result:step.expected_result})),manual_steps:[]}});
 
   const contextSelection = ports.normalizeAgentContext(agent_context);
   const cacheRows = access['automation.view'] && contextSelection.context_scopes.includes('automation')
@@ -598,17 +643,13 @@ const buildCaseCore = async ({
     test_configuration_id,
     test_data_set_id
   });
-  buildContext.linked_manual_cases = await ports.loadAutomationManualContext({caseId:test_case_id,projectId:testCase.project_id,userId:created_by});
-  const { requireGroundedManualCoverage } = require('../../lib/build/automationBuildCompletion');
-  let manualLineage = browserBuild && steps.length ? requireGroundedManualCoverage(steps, buildContext.linked_manual_cases) : undefined;
-  const manualLinkIds=(await ports.db.prepare('SELECT manual_test_case_id FROM automation_case_links WHERE automation_test_case_id = ? ORDER BY manual_test_case_id').all(test_case_id)).map(row=>row.manual_test_case_id);
+  buildContext.linked_manual_cases = linkedManualCases;
   buildContext.story_context = contextPolicy.mode !== "none" && contextSelection.context_scopes.includes("stories") ? await ports.loadAutomationStoryContext({ caseId: test_case_id, projectId: testCase.project_id, userId: created_by }) : {stories:[],related_stories:[]};
   buildContext.retrieval = {transport:knowledgeRows.context_transport,scopes:contextSelection.context_scopes,limitations:knowledgeRows.limitations,coverage:knowledgeRows.coverage,reviewed_context:knowledgeRows.reviewed_context,supplemental_limitations:knowledgeRows.supplemental_limitations};
   buildContext.case_metadata = {id:testCase.id,title:testCase.title,description:testCase.description,automation_case_type:automationCaseType,allowed_step_types:selectedPlatform.allowed_step_types,authoring_mode:testCase.authoring_mode,gherkin_document:testCase.gherkin_document,preconditions:testCase.preconditions,priority:testCase.priority,labels:ports.safeJson(testCase.labels,[])};
   let navigation = ports.resolveAutomationStartUrl({startUrl:selectedStartUrl,caseUrl:testCase.automation_start_url,environmentUrl:buildContext.environment?.base_url,steps,required:browserBuild});
   let startUrl = navigation.url;
   buildContext.browser_policy={transport:browserBuild?'playwright_mcp':'not_requested',interaction_mode:browserBuild&&startUrl?(allow_browser_actions===true?'interactive':'read_only'):'not_configured',entry_url:startUrl,entry_origin:startUrl?new URL(startUrl).origin:null,target_source:navigation.source,entry_url_is_authoritative:browserBuild,verification_status:'unverified'};
-  let integration = null;
   let build = null;
 
   await ports.appendEvent(transaction_id, {
@@ -629,18 +670,26 @@ const buildCaseCore = async ({
     }
   });
 
-  try {
-    integration = await ports.resolveLlmIntegration(integration_id, {
-      userId: created_by,
-      projectId: testCase.project_id,
-      usageKey: ports.buildFeature(ai_feature)
-    });
-  } catch (error) {
-    throw error;
-  }
-
+  const integration = await ports.resolveLlmIntegration(integration_id, {
+    userId: created_by,
+    projectId: testCase.project_id,
+    usageKey: ports.buildFeature(ai_feature)
+  });
   if (!integration) throw new Error("No active LLM integration is configured. Select a model and retry the automation build.");
   const parameterContext=await ports.loadAutomationParameterContext({testCase,projectId:testCase.project_id,userId:created_by});
+  const savePlannedFlow = proposed => require('.././automationFlowPlan.service').saveFlowPlan({
+    testCase, steps: proposed, userId: created_by, executionGuard: execution_guard, flowSource: flowSource.kind,
+    assertSources: async () => {
+      const currentManual = await ports.loadAutomationManualContext({caseId:test_case_id,projectId:testCase.project_id,userId:created_by,lock:true});
+      const currentParameters = await ports.loadAutomationParameterContext({testCase,projectId:testCase.project_id,userId:created_by,lock:true});
+      const currentLinkIds = await readManualLinkIds(test_case_id);
+      if (ports.manualContextKey(currentManual) !== ports.manualContextKey(linkedManualCases) ||
+          JSON.stringify(currentLinkIds) !== JSON.stringify(manualLinkIds) || currentParameters.source_key !== parameterContext.source_key) {
+        throw Object.assign(new Error('Linked case context or test parameters changed while the manual flow was being planned.'),
+          {code:'AUTOMATION_FLOW_BASELINE_CHANGED',statusCode:409,nonRetryable:true});
+      }
+    }
+  });
   const browserParameters=await require("../../lib/parameters/automationBrowserParameters").loadBrowserParameterResolver({testCase,projectId:testCase.project_id,userId:created_by,caseValues:parameterContext.runtime_parameter_values,privateParameterNames:parameterContext.private_parameter_names,parameterOverrides:parameterContext.parameter_overrides,steps:[...steps,...buildContext.linked_manual_cases.flatMap(item=>item.steps)],test_environment_id,test_configuration_id,test_data_set_id,test_suite_id,buildParameterValues,defaultMissingInputs:true});
   if(reviewedParameterState&&reviewedParameterState.inputSourceKey!==browserParameters.inputSourceKey)throw Object.assign(new Error('Reviewed build parameters changed before generation started. Review the current inputs before rebuilding.'),{statusCode:409,code:'AUTOMATION_PARAMETER_PLAN_CHANGED',nonRetryable:true,failure_stage:'context',automation_stage:'context',generation_provider_requests:0,browser_actions:0});
   if(reviewedParameterState){
@@ -665,6 +714,36 @@ const buildCaseCore = async ({
   startUrl=navigation.url;
   buildContext.browser_policy={...buildContext.browser_policy,interaction_mode:browserBuild&&startUrl?(allow_browser_actions===true?'interactive':'read_only'):'not_configured',entry_url:startUrl,entry_origin:startUrl?new URL(startUrl).origin:null};
   const promptBuildContext=browserParameters.projectBuildContext(buildContext);
+  const verifyGeneratedBuild = ({ assertBuildAccess, completeRepair, getBuild, commitBuild, resolveIntegration, liveValidation }) => {
+    const signal = execution_guard?.signal;
+    const hooks = require('../../lib/build/automationSavedBuildVerificationHooks').createSavedBuildVerificationHooks({
+      assertBuildAccess, getVerificationAccess: permissions => ports.getOptionalEvidenceAccess({ id: created_by }, testCase.project_id, permissions),
+      parameterResolver: browserParameters, featureKey: ports.buildFeature(ai_feature), signal, parseResponse: ports.extractJsonPayload,
+      completeRepair, getBuild, commitBuild
+    });
+    return require('.././automationSavedBuildVerification.service').verifySavedBuild({
+      options: pipelineOptions, liveValidation, testCase, startUrl, state: progressiveState, activityId: transaction_id,
+      parameterResolver: browserParameters, manualLinkIds, manualContext: buildIdentity.manual_context, signal
+    }, {
+      ...hooks,
+      readCase: id => ports.selectCaseWithScope.get(id),
+      readSteps: id => ports.selectStepsForCase.all(id),
+      readManualLinkIds,
+      readManualContext: caseId => ports.loadAutomationManualContext({ caseId, projectId: testCase.project_id, userId: created_by }),
+      manualContextKey: ports.manualContextKey,
+      readParameters: currentCase => ports.loadAutomationParameterContext({ testCase: currentCase, projectId: testCase.project_id, userId: created_by }),
+      readInputs: (currentCase, params, selection) => require('../../lib/parameters/automationBrowserParameters').loadBrowserParameterResolver({
+        testCase: currentCase, projectId: testCase.project_id, userId: created_by,
+        caseValues: params.runtime_parameter_values, privateParameterNames: params.private_parameter_names,
+        parameterOverrides: params.parameter_overrides, ...selection, materialize: false
+      }),
+      prepareRun: async () => {
+        const integration = await resolveIntegration();
+        return request => require('../../lib/verification/automationVerificationClient').verifyRecordedAutomation({ integration, request, signal });
+      },
+      onProgress: summary => progress({ phase: 'automation.agent.verification', message: summary.message, details: { verification: summary } })
+    });
+  };
   for(const manualCase of promptBuildContext.linked_manual_cases){
     const sourceCase=buildContext.linked_manual_cases.find(item=>item.id===manualCase.id);
     for(const step of manualCase.steps){
@@ -683,28 +762,35 @@ const buildCaseCore = async ({
     const configuredBudget = Number(process.env.AUTOMATION_BUILDER_CASE_TIMEOUT_MS);
     const deadlineMs = Date.now() + (configuredBudget > 0 ? Math.max(240_000, Math.min(1_800_000, configuredBudget)) : 1_800_000);
     const assertAccess=async()=>{await execution_guard?.ensureOwnership();const permissions=[...new Set(['automation.ai','automation.build',...resourcePermissions,...(cacheRows.length?['automation.view']:[]),...(buildContext.linked_manual_cases.length?['testcase.view']:[]),...(buildContext.story_context.stories.length?['requirement.view']:[]),...browserParameters.required_permissions,...(browserParameters.availableParameterNames.length?['data.view']:[])])];const access=await ports.getOptionalEvidenceAccess({id:created_by},testCase.project_id,permissions);if(permissions.some(key=>!access[key]))throw Object.assign(new Error('Automation build or data access changed. Existing edits were retained.'),{statusCode:403});};
-    const assertInputs = () => require('../../lib/build/automationBuildInputPreflight').assertBuildInputs(
-      steps.map(step => ({ ...step, step_type: ports.automationStepType(step, automationCaseType) })), browserParameters, buildContext);
+    const assertInputs = (candidateSteps = steps) => require('../../lib/build/automationBuildInputPreflight').assertBuildInputs(
+      candidateSteps.map(step => ({ ...step, step_type: ports.automationStepType(step, automationCaseType) })), browserParameters,
+      { ...buildContext, requireInteractiveSetup: allow_browser_actions === true });
     if (steps.length) assertInputs();
+    else if (flowSource.steps) {
+      const sourceSteps = linkedManualCases.flatMap(item => item.steps);
+      assertInputs(flowSource.steps.map((step, index) => ({ ...step, id: sourceSteps[index].id })));
+    }
     await assertAccess();
     const engine=await ports.resolveBuildBrowserIntegration(testCase,pairedBrowserScope);
     let pendingBrowserPreview;
     const browser=await require("../../lib/upstream/automationPreviewBrowser").connectPreviewBrowser({integration:engine,startUrl,buildId:transaction_id,secrets:browserParameters.upstreamBindings().secrets,signal:execution_guard?.signal,captureModelImages:integration.config?.supports_vision!==false,
       capturePreview:Boolean(transaction_id),onPreview:transaction_id?async preview=>{pendingBrowserPreview=preview;}:undefined},
-      {retryStartup:true,onProgress:progress,beforeConnect:assertAccess});
+      {retryStartup:true,onProgress:progress,beforeConnect:assertAccess,requireInspectionTools:true});
     let initialNavigation;
     try{
     if(!steps.length){
-      const planning=require("../../lib/build/automationFlowPlanning");
-      const applicationEvidence=await planning.observeUpstreamEntry({browser,startUrl,redact:browserParameters.redactUpstream,assertAccess,signal:execution_guard?.signal,onNavigation:result=>{initialNavigation=result;}});
-      const proposed=await planning.planAutomationFlow({featureKey:ports.buildFeature(ai_feature),allowedTypes:['web'],deadlineMs,context:{user_request:browserParameters.projectPrivateText(flowBrief,{preserveReferences:true}),case:promptCase,build_context:promptBuildContext,application_evidence:applicationEvidence},complete:async (input, timeoutMs)=>{await assertAccess();return ports.requestChatCompletion({integration,featureKey:ports.buildFeature(ai_feature),prompt:input,signal:execution_guard?.signal,timeoutMs:Math.min(ports.LLM_TIMEOUT_MS,timeoutMs),browserReview:true,beforeDispatch:assertAccess});},parse:ports.extractJsonPayload,onProgress:progress,signal:execution_guard?.signal,requiredParameterNames:browserParameters.referencedParameterNames([{action:flowBrief,expected_result:''}]),referencedParameterNames:browserParameters.referencedParameterNames});
-      requireGroundedManualCoverage(proposed.map((step, index) => ({ ...step, id: `planned-${index + 1}` })), buildContext.linked_manual_cases, { beforeDispatch: false });
-      steps=await require(".././automationFlowPlan.service").saveFlowPlan({testCase,steps:proposed,userId:created_by,executionGuard:execution_guard,assertSources:async()=>{const currentManual=await ports.loadAutomationManualContext({caseId:test_case_id,projectId:testCase.project_id,userId:created_by,lock:true});const currentParameters=await ports.loadAutomationParameterContext({testCase,projectId:testCase.project_id,userId:created_by,lock:true});if(ports.manualContextKey(currentManual)!==ports.manualContextKey(buildContext.linked_manual_cases)||currentParameters.source_key!==parameterContext.source_key)throw Object.assign(new Error('The manual context changed during flow planning.'),{statusCode:409,code:'AUTOMATION_FLOW_BASELINE_CHANGED'});}});
+      let proposed = flowSource.steps;
+      if (!proposed) {
+        const applicationEvidence=await flowPlanning.observeUpstreamEntry({browser,startUrl,redact:browserParameters.redactUpstream,assertAccess,signal:execution_guard?.signal,deadlineMs,onNavigation:result=>{initialNavigation=result;}});
+        proposed=await flowPlanning.planAutomationFlow({featureKey:ports.buildFeature(ai_feature),allowedTypes:['web'],deadlineMs,
+          context:{user_request:flowPlanning.projectFlowPlanningBrief(flowBrief,browserParameters),case:promptCase,build_context:promptBuildContext,application_evidence:applicationEvidence},complete:async (input, timeoutMs)=>{await assertAccess();return ports.requestChatCompletion({integration,featureKey:ports.buildFeature(ai_feature),prompt:input,signal:execution_guard?.signal,timeoutMs:Math.min(ports.LLM_TIMEOUT_MS,timeoutMs),browserReview:true,beforeDispatch:assertAccess});},parse:ports.extractJsonPayload,onProgress:progress,signal:execution_guard?.signal,requiredParameterNames:browserParameters.referencedParameterNames([{action:flowBrief,expected_result:''}]),referencedParameterNames:browserParameters.referencedParameterNames});
+      }
+      try{steps=await savePlannedFlow(proposed);}catch(error){error.automation_stage='save';throw error;}
       browserParameters.registerStepReferences(steps);
       assertInputs();
       dataSnapshot=await require("../../lib/build/automationBuildDataSnapshot").prepareBuildDataSnapshot({testCase,projectId:testCase.project_id,userId:created_by,generatedValues:browserParameters.generatedCaseValues,authoredValues:browserParameters.reviewedCaseValues,authoredTemplates:buildParameterValues,defaultedValues:browserParameters.defaultedCaseValues,parameterOverrides:parameterContext.parameter_overrides,privateNames:browserParameters.privateParameterNames});
       Object.assign(progressiveState,{steps:structuredClone(steps),data_snapshot:dataSnapshot});buildIdentity.data_snapshot=dataSnapshot;
-      await progress({phase:'automation.agent.flow.planned',message:`Prepared ${steps.length} authored sections for upstream Playwright MCP.`,details:{steps:steps.map(step=>({step_id:step.id,step_order:step.step_order,action:step.action,expected_result:step.expected_result,step_type:step.step_type})),verification_status:'unverified'}});
+      await progress({phase:'automation.agent.flow.planned',message:`Prepared ${steps.length} authored sections for Playwright.`,details:{flow_source:flowSource.kind,steps:steps.map(step=>({step_id:step.id,step_order:step.step_order,action:step.action,expected_result:step.expected_result,step_type:step.step_type})),verification_status:'unverified'}});
     }
     manualLineage ??= requireGroundedManualCoverage(steps, buildContext.linked_manual_cases, { beforeDispatch: false });
     await progress({phase:'automation.agent.plan',message:`Queued ${steps.length} sections with grounded linked manual-step coverage.`,details:{generation_mode:'sequential',progression_policy:progressionPolicy,steps:steps.map(step=>({step_id:step.id,step_order:step.step_order,step_type:step.step_type,action:step.action,expected_result:step.expected_result})),manual_steps:manualLineage.manualSteps.map(step=>({manual_step_id:step.id,manual_test_case_id:step.test_case_id,step_order:step.step_order,action:step.action,expected_result:step.expected_result})),manual_coverage:manualLineage.manualCoverage,unmapped_manual_step_ids:manualLineage.unmappedManualStepIds,verification_status:'unverified'}});
@@ -764,13 +850,18 @@ const buildCaseCore = async ({
         await progress({phase:'automation.agent.section.saved',message:update.step_type==='api'?`Saved API section ${original.step_order} from its configured contract.`:`Saved section ${original.step_order} from upstream Playwright MCP.`,details:{...preview,...(!preview?{preview_status:'unavailable'}:{}),step_id:original.id,step_ids:[original.id],active_step_id:original.id,active_manual_step_ids:activeManualStepIds,instruction_status:'saved',development_status:'completed',saved_at:new Date().toISOString(),verification_status:'unverified',browser_driver:'playwright_mcp_upstream',runtime:update.step_type}});
       }});
       let stepUpdates=await ports.applyBuild({build:{...result,...buildIdentity},executionGuard:execution_guard,createdBy:created_by,progressiveState});
-      const verificationHooks=require("../../lib/build/automationSavedBuildVerificationHooks").createSavedBuildVerificationHooks({
-        assertBuildAccess:assertAccess,getVerificationAccess:permissions=>ports.getOptionalEvidenceAccess({id:created_by},testCase.project_id,permissions),
-        parameterResolver:browserParameters,featureKey:ports.buildFeature(ai_feature),signal:execution_guard?.signal,parseResponse:ports.extractJsonPayload,
-        completeRepair:({prompt,timeoutMs,generationScope,sectionId,beforeDispatch})=>complete({prompt,phase:generationScope,step:{id:sectionId},timeoutMs,beforeDispatch}),
-        getBuild:()=>result,commitBuild:async repaired=>{stepUpdates=await ports.applyBuild({build:{...repaired,...buildIdentity},executionGuard:execution_guard,createdBy:created_by,progressiveState});result=repaired;return progressiveState;}
+      const verification = await verifyGeneratedBuild({
+        assertBuildAccess: assertAccess,
+        liveValidation: result.browser_evidence?.live_validation,
+        resolveIntegration: () => engine,
+        completeRepair: ({prompt, timeoutMs, generationScope, sectionId, beforeDispatch}) => complete({prompt, phase: generationScope, step: {id: sectionId}, timeoutMs, beforeDispatch}),
+        getBuild: () => result,
+        commitBuild: async repaired => {
+          stepUpdates = await ports.applyBuild({build: {...repaired, ...buildIdentity}, executionGuard: execution_guard, createdBy: created_by, progressiveState});
+          result = repaired;
+          return progressiveState;
+        }
       });
-      const verification=await require(".././automationSavedBuildVerification.service").verifySavedBuild({options:pipelineOptions,liveValidation:result.browser_evidence?.live_validation,testCase,startUrl,state:progressiveState,activityId:transaction_id,parameterResolver:browserParameters,manualLinkIds,manualContext:buildIdentity.manual_context,signal:execution_guard?.signal},{...verificationHooks,readCase:id=>ports.selectCaseWithScope.get(id),readSteps:id=>ports.selectStepsForCase.all(id),readManualLinkIds:async id=>(await ports.db.prepare('SELECT manual_test_case_id FROM automation_case_links WHERE automation_test_case_id=? ORDER BY manual_test_case_id').all(id)).map(row=>row.manual_test_case_id),readManualContext:id=>ports.loadAutomationManualContext({caseId:id,projectId:testCase.project_id,userId:created_by}),manualContextKey: ports.manualContextKey,readParameters:currentCase=>ports.loadAutomationParameterContext({testCase:currentCase,projectId:testCase.project_id,userId:created_by}),readInputs:(currentCase,params,selection)=>require("../../lib/parameters/automationBrowserParameters").loadBrowserParameterResolver({testCase:currentCase,projectId:testCase.project_id,userId:created_by,caseValues:params.runtime_parameter_values,privateParameterNames:params.private_parameter_names,parameterOverrides:params.parameter_overrides,...selection,materialize:false}),prepareRun:async()=>request=>require("../../lib/verification/automationVerificationClient").verifyRecordedAutomation({integration:engine,request,signal:execution_guard?.signal}),onProgress:summary=>progress({phase:'automation.agent.verification',message:summary.message,details:{verification:summary}})});
       let artifact;const warnings=[...(result.warnings||[])];
       if(transaction_id)try{artifact=await ports.workspaceTransactionService.createTransactionArtifact(transaction_id,{file_name:`${testCase.display_id||testCase.id}-automation.spec.ts`,mime_type:'text/typescript; charset=utf-8',content:await ports.createArtifactContent({testCase,updates:result.updates,values:browserParameters.exportParameterValues,sensitiveNames:browserParameters.privateParameterNames,baseURL:startUrl})});}catch(error){if(execution_guard?.signal?.aborted||[401,403].includes(error.statusCode))throw error;warnings.push('Instructions were saved. The optional downloadable source artifact could not be stored.');}
       return {test_case_id,source_test_case_id:preparedTarget.source_test_case_id,title:testCase.title,automated:'yes',automation_status:'ready',generated_step_count:stepUpdates.length,completion_attempts:1,verification_status:verification.status==='passed'?'verified':'unverified',verification,warnings,learned_locator_count:0,cache_hits:0,fallback_used:false,integration:{id:integration.id,name:integration.name,model:integration.model},summary:result.summary,artifact_id:artifact?.id||null,step_updates:stepUpdates,manual_coverage:manualLineage.manualCoverage,build_engine:'upstream-playwright-v1',browser_evidence:result.browser_evidence,live_validation:result.browser_evidence?.live_validation};
@@ -829,16 +920,12 @@ const buildCaseCore = async ({
   try {
     await ports.appendEvent(transaction_id,{phase:'automation.agent.context',message:'Generating API or native automation from the supplied case and repository context.'});
     if(needsFlowPlanning){
-      const flowPlanning=require("../../lib/build/automationFlowPlanning"),planningCase={...promptCase};
+      const planningCase={...promptCase};
       for(const field of ['title','description','gherkin_document','preconditions'])if(typeof testCase[field]==='string')planningCase[field]=flowPlanning.projectFlowPlanningBrief(testCase[field],browserParameters);
-      const draftFlow=await flowPlanning.planAutomationFlow({featureKey:ports.buildFeature(ai_feature),allowedTypes:selectedPlatform.allowed_step_types,complete:completeBuild,parse:ports.extractJsonPayload,deadlineMs:completionDeadline,signal:execution_guard?.signal,onProgress:progress,
+      const draftFlow=flowSource.steps||await flowPlanning.planAutomationFlow({featureKey:ports.buildFeature(ai_feature),allowedTypes:selectedPlatform.allowed_step_types,complete:completeBuild,parse:ports.extractJsonPayload,deadlineMs:completionDeadline,signal:execution_guard?.signal,onProgress:progress,
         requiredParameterNames:browserParameters.referencedParameterNames([{action:flowBrief,expected_result:''}]),referencedParameterNames:browserParameters.referencedParameterNames,
         context:{user_request:flowPlanning.projectFlowPlanningBrief(flowBrief,browserParameters),case:planningCase,build_context:promptBuildContext,repository:ports.summarizeCache(cacheRows),knowledge:ports.summarizeKnowledge(knowledgeRows.knowledge)}});
-      try{steps=await require(".././automationFlowPlan.service").saveFlowPlan({testCase,steps:draftFlow,userId:created_by,executionGuard:execution_guard,assertSources:async()=>{
-        const currentManual=await ports.loadAutomationManualContext({caseId:test_case_id,projectId:testCase.project_id,userId:created_by,lock:true});
-        const currentParameters=await ports.loadAutomationParameterContext({testCase,projectId:testCase.project_id,userId:created_by,lock:true});
-        if(ports.manualContextKey(currentManual)!==ports.manualContextKey(buildContext.linked_manual_cases)||currentParameters.source_key!==parameterContext.source_key)throw Object.assign(new Error('Linked case context or test parameters changed while the manual flow was being planned.'),{code:'AUTOMATION_FLOW_BASELINE_CHANGED',statusCode:409,nonRetryable:true});
-      }});}catch(error){error.automation_stage='save';throw error;}
+      try{steps=await savePlannedFlow(draftFlow);}catch(error){error.automation_stage='save';throw error;}
       browserParameters.registerStepReferences(steps);
       promptSteps=projectBuildSteps(steps);
       dataSnapshot=await require("../../lib/build/automationBuildDataSnapshot").prepareBuildDataSnapshot({testCase,projectId:testCase.project_id,userId:created_by,generatedValues:browserParameters.generatedCaseValues,authoredValues:browserParameters.reviewedCaseValues,authoredTemplates:buildParameterValues,defaultedValues:browserParameters.defaultedCaseValues,parameterOverrides:parameterContext.parameter_overrides,privateNames:browserParameters.privateParameterNames});
@@ -848,7 +935,7 @@ const buildCaseCore = async ({
       planningFlow=false;
       if(transaction_id)try{const artifact=await require(".././automationAgentActivity.service").createBuildData(transaction_id,browserParameters.buildData({testCaseId:test_case_id,steps,manualCases:buildContext.linked_manual_cases}));await progress({phase:'automation.agent.data',message:'Prepared the fixed test data for the planned sections.',details:artifact});}
       catch(error){if([401,403].includes(error.statusCode)||error.name==='AbortError'||['BATCH_LEASE_LOST','BATCH_JOB_LEASE_LOST'].includes(error.code))throw error;await ports.appendEvent(transaction_id,{phase:'automation.agent.data.unavailable',level:'warning',message:'The optional planned-data display could not be stored. Generation continues with the same fixed values.'}).catch(()=>{});}
-      await progress({phase:'automation.agent.flow.planned',message:`Prepared ${steps.length} draft native actions.`,details:{flow_source:'agent_brief',total_sections:steps.length,verification_status:'unverified'}});
+      await progress({phase:'automation.agent.flow.planned',message:`Prepared ${steps.length} draft native actions.`,details:{flow_source:flowSource.kind,total_sections:steps.length,verification_status:'unverified'}});
     }
     build=await generateContractProgram({
       featureKey: ports.buildFeature(ai_feature), featureProfile, startUrl, repositoryRows: cacheRows,
@@ -907,11 +994,9 @@ const buildCaseCore = async ({
   try{await assertBuildContextAccess();stepUpdates=await ports.applyBuild({build,executionGuard:execution_guard,createdBy:created_by,progressiveState});}
   catch(error){if(execution_guard?.signal.aborted)throw execution_guard.signal.reason;error.automation_stage='save';error.failure_stage='save';annotateBuildFailure(error);await progress({phase:'automation.agent.save.failed',level:'error',message:'Final completion could not be saved. Previously saved sections remain in Plan; current edits were preserved.',details:{error_code:error.code||null,failure_stage:'save'}}).catch(()=>{});throw error;}
   const warnings=[];
-  const verificationHooks = require("../../lib/build/automationSavedBuildVerificationHooks").createSavedBuildVerificationHooks({
+  const verification = await verifyGeneratedBuild({
     assertBuildAccess: assertBuildContextAccess,
-    getVerificationAccess: permissions => ports.getOptionalEvidenceAccess({id: created_by}, testCase.project_id, permissions),
-    parameterResolver: browserParameters, featureKey: ports.buildFeature(ai_feature), signal: execution_guard?.signal,
-    parseResponse: ports.extractJsonPayload,
+    resolveIntegration: () => ports.resolveBuildBrowserIntegration(testCase, pairedBrowserScope),
     completeRepair: ({prompt, timeoutMs, generationScope, beforeDispatch}) => completeBuild(prompt, timeoutMs, {generationScope, beforeDispatch}),
     getBuild: () => build,
     commitBuild: async repaired => {
@@ -919,31 +1004,6 @@ const buildCaseCore = async ({
       build = repaired;
       return progressiveState;
     }
-  });
-  const verification = await require(".././automationSavedBuildVerification.service").verifySavedBuild({
-    options: pipelineOptions, testCase, startUrl, state: progressiveState, activityId: transaction_id,
-    parameterResolver: browserParameters, manualLinkIds, manualContext: buildIdentity.manual_context,
-    signal: execution_guard?.signal
-  }, {
-    ...verificationHooks,
-    readCase: id => ports.selectCaseWithScope.get(id),
-    readSteps: id => ports.selectStepsForCase.all(id),
-    readManualLinkIds: async id => (await ports.db.prepare('SELECT manual_test_case_id FROM automation_case_links WHERE automation_test_case_id = ? ORDER BY manual_test_case_id').all(id)).map(row => row.manual_test_case_id),
-    readManualContext: id => ports.loadAutomationManualContext({caseId: id, projectId: testCase.project_id, userId: created_by}),
-    manualContextKey: ports.manualContextKey,
-    readParameters: currentCase => ports.loadAutomationParameterContext({testCase: currentCase, projectId: testCase.project_id, userId: created_by}),
-    readInputs: (currentCase, params, selection) => require("../../lib/parameters/automationBrowserParameters").loadBrowserParameterResolver({
-      testCase: currentCase, projectId: testCase.project_id, userId: created_by,
-      caseValues: params.runtime_parameter_values, privateParameterNames: params.private_parameter_names,
-      parameterOverrides: params.parameter_overrides, ...selection, materialize: false
-    }),
-    prepareRun: async () => {
-      const integration = await ports.resolveBuildBrowserIntegration(testCase,pairedBrowserScope);
-      return request => require("../../lib/verification/automationVerificationClient").verifyRecordedAutomation({
-        integration, request, signal: execution_guard?.signal
-      });
-    },
-    onProgress: summary => progress({phase: 'automation.agent.verification', message: summary.message, details: {verification: summary}})
   });
   let learnedCount=0;
   try {learnedCount+=await ports.persistLearning({testCase,learnedLocators:build.learned_locators,capturedActions,capturedNetwork,transactionId:transaction_id,integrationId:integration_id});}
@@ -1002,6 +1062,6 @@ const buildCaseCore = async ({
     step_updates: stepUpdates
   };
 };
-return { buildPrompt, normalizeStepCandidate, normalizeLlmBuild, buildCaseCore };
+return { buildPrompt, normalizeLlmBuild, buildCaseCore };
 }
 module.exports = { createProgramGeneration };

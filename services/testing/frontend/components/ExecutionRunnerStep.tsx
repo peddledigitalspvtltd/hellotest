@@ -8,7 +8,7 @@ import { gherkinDescriptionToPlainText, matchGherkinKeyword, normalizeGherkinPar
 import { StatusBadge } from "@hellotest/platform/frontend/src/shared/components/StatusBadge";
 import { EXECUTION_ATTACHMENT_ACCEPT } from "../lib/executionAttachments";
 import { type ExecutionStepApiDetail, type ExecutionStepEvidence, type ExecutionStepStatus, type ExecutionStepAutomationDetail, type ExecutionStepWebDetail } from "../lib/executionLogs";
-import { parseStepParameterName, resolveStepParameterText } from "@hellotest/platform/frontend/src/shared/lib/stepParameters";
+import { mapStepParameterSegments, parseStepParameterName, resolveStepParameterText } from "@hellotest/platform/frontend/src/shared/lib/stepParameters";
 import type { ExecutionResult, Issue, TestStep } from "@hellotest/platform/frontend/src/types";
 
 export function executionStepText(value?: string | null, parameterValues: Record<string, string> = {}) {
@@ -70,10 +70,11 @@ export function ExecutionEvidenceDeleteIcon() {
   );
 }
 
-export function ExecutionStructuredStepText({ label, text, values }: {
+export function ExecutionStructuredStepText({ label, text, values, protectedNames }: {
   label: string;
   text: string | null | undefined;
   values: Record<string, string>;
+  protectedNames?: string[];
 }) {
   const source = normalizeGherkinParameterReferences(gherkinDescriptionToPlainText(text));
   const content = source.split(/\r?\n/).map((line) => {
@@ -82,13 +83,14 @@ export function ExecutionStructuredStepText({ label, text, values }: {
   }).join("\n");
   return <span className="execution-structured-step-field">
     <strong>{label}</strong>
-    <StepParameterizedText text={content} values={values} fallback="Not specified" />
+    <StepParameterizedText text={content} values={values} availableProtectedNames={protectedNames} fallback="Not specified" />
   </span>;
 }
 
-export function ExecutionBehaviorText({ text, values, fallbackKeyword }: {
+export function ExecutionBehaviorText({ text, values, fallbackKeyword, protectedNames }: {
   text: string | null | undefined;
   values: Record<string, string>;
+  protectedNames?: string[];
   fallbackKeyword: "Given" | "When" | "Then";
 }) {
   const source = normalizeGherkinParameterReferences(gherkinDescriptionToPlainText(text));
@@ -99,7 +101,7 @@ export function ExecutionBehaviorText({ text, values, fallbackKeyword }: {
     const body = match?.kind === "step" ? match.rest.trimStart() : line;
     return <span className="execution-behavior-line" key={index}>
       {keyword ? <strong className="gherkin-keyword">{keyword}</strong> : null}
-      <StepParameterizedText text={body} values={values} fallback=" " />
+      <StepParameterizedText text={body} values={values} availableProtectedNames={protectedNames} fallback=" " />
     </span>;
   })}</span>;
 }
@@ -124,6 +126,8 @@ export function ExecutionStepCard({
   canPreviewAutomation,
   isRunningApi,
   parameterValues,
+  unresolvedParameters = [],
+  protectedParameters,
   isLocked,
   isSelected,
   isExpanded,
@@ -165,6 +169,8 @@ export function ExecutionStepCard({
   canPreviewAutomation: boolean;
   isRunningApi: boolean;
   parameterValues: Record<string, string>;
+  unresolvedParameters?: string[];
+  protectedParameters?: string[];
   isLocked: boolean;
   isSelected: boolean;
   isExpanded: boolean;
@@ -225,6 +231,9 @@ export function ExecutionStepCard({
   const linkedDefectIdSet = new Set(linkedDefectIds);
   const availableDefectOptions = availableBugs.filter((bug) => !linkedDefectIdSet.has(String(bug.id)));
   const stepTypeLabel = String(step.step_type || (canInspectApi ? "api" : "web")).toUpperCase();
+  const parameterText = [step.action, step.expected_result].map(value => normalizeGherkinParameterReferences(gherkinDescriptionToPlainText(value))).join("\n");
+  const missingParameters = [...new Set(mapStepParameterSegments(parameterText, parameterValues).flatMap(segment =>
+    segment.type === "token" && unresolvedParameters.includes(segment.name) ? [segment.token] : []))];
   const toneClass = [
     "step-card execution-step-card execution-behavior-step",
     isExpanded ? "is-expanded" : "",
@@ -271,15 +280,16 @@ export function ExecutionStepCard({
             <span className="execution-step-card-primary">
               {viewMode === "gherkin" ? (
                 <>
-                  <ExecutionBehaviorText text={step.action} values={parameterValues} fallbackKeyword={(step.group_name || "").trim().toLowerCase() === "preconditions" ? "Given" : "When"} />
-                  {step.expected_result ? <ExecutionBehaviorText text={step.expected_result} values={parameterValues} fallbackKeyword="Then" /> : null}
+                  <ExecutionBehaviorText text={step.action} values={parameterValues} protectedNames={protectedParameters} fallbackKeyword={(step.group_name || "").trim().toLowerCase() === "preconditions" ? "Given" : "When"} />
+                  {step.expected_result ? <ExecutionBehaviorText text={step.expected_result} values={parameterValues} protectedNames={protectedParameters} fallbackKeyword="Then" /> : null}
                 </>
               ) : (
                 <>
-                  <ExecutionStructuredStepText label="Action" text={step.action} values={parameterValues} />
-                  <ExecutionStructuredStepText label="Expected result" text={step.expected_result} values={parameterValues} />
+                  <ExecutionStructuredStepText label="Action" text={step.action} values={parameterValues} protectedNames={protectedParameters} />
+                  <ExecutionStructuredStepText label="Expected result" text={step.expected_result} values={parameterValues} protectedNames={protectedParameters} />
                 </>
               )}
+              {missingParameters.length ? <small className="case-run-parameter-gap">Missing test data · {missingParameters.join(", ")}</small> : null}
             </span>
           </div>
         </button>

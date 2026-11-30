@@ -2,12 +2,13 @@ import { isPreparedCaseData, type SprintTestData } from './sprintDraftResults';
 import { WorkflowDataView } from './WorkflowDataView';
 
 const sourceLabels: Record<string, string> = {
-  case: 'Authored case value', case_template: 'Authored runtime generator', prior_step_capture: 'Captured by an earlier step',
+  case: 'Authored case value', case_template: 'Authored runtime generator', case_ai_template: 'Authored AI data request', prior_step_capture: 'Captured by an earlier step',
   automation_node: 'Configured automation input', test_data_set: 'Selected Test Data Set', llm: 'Synthetic sample',
   deterministic_fallback: 'Deterministic sample', case_instruction: 'Explicit blank in the authored action'
 };
 const missingLabels: Record<string, string> = {
   dataset_binding_missing: 'The selected Test Data Set has no matching binding.',
+  dataset_ai_intent_conflict: 'Choose the authored AI value or the matching Test Data Set column.',
   ai_data_generation_required: 'Use the test data utility to generate and review the authored AI data request.',
   reviewed_fixture_required: 'Supply a reviewed fixture or protected value.',
   reviewed_input_required: 'Supply the case value or a reviewed Test Data Set binding.',

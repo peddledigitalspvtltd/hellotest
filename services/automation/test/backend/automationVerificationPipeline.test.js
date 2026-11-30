@@ -11,6 +11,18 @@ const failed={status:'failed',verification_status:'unverified',failure,snapshot,
 const passed={status:'passed',verification_status:'verified',replay_safe:false,completed_operations:2,completed_interactions:1,assertion_count:1};
 const receipt=(request,result)=>({schema_version:1,verification_id:request.verification_id,...(request.execution_driver?{execution_driver:request.execution_driver}:{}),browser:'chromium',duration_ms:10,...result});
 
+test('closed verification retains an exact accessible-role name from a fixed public parameter', () => {
+ const automation_code='await expect(page.getByRole("heading", {exact:true, name: params["r.heading"]})).toBeVisible();';
+ const authored={id:'heading',step_type:'web',expected_result:'The named heading is visible',automation_code};
+ const resolved=prepareVerificationSections([authored],{publicParameterValues:{'r.heading':'Account access'}});
+ assert.equal(resolved.sections[0].automation_code,automation_code);
+ assert.equal(resolved.parameters['r.heading'],'Account access');
+ assert.equal(resolved.sections[0].operations[0].arguments.assertion,'visible');
+ assert.throws(()=>prepareVerificationSections([authored],{publicParameterValues:{}}),{code:'AUTOMATION_VERIFICATION_DATA_MISSING'});
+ for (const source of [automation_code.replace('exact:true','exact:false'),automation_code.replace('params["r.heading"]','getRuntimeValue()'),automation_code.replace('})).','}).first()).')])
+   assert.throws(()=>prepareVerificationSections([{...authored,automation_code:source}],{publicParameterValues:{'r.heading':'Account access'}}),{code:'AUTOMATION_VERIFICATION_UNSUPPORTED'});
+});
+
 test('legacy requests save only; MCP is required and verification needs explicit interaction authorization',()=>{
  assert.equal(UPSTREAM_BROWSER_DRIVER,'playwright_mcp_upstream');assert.equal(UPSTREAM_BUILD_ENGINE,'upstream-playwright-v1');
  assert.deepEqual(normalizeBuildPipelineOptions(),{verification_mode:'generate_only',browser_driver:UPSTREAM_BROWSER_DRIVER,verification_driver:'native'});

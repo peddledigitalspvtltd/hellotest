@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { handoverAutomationRun } from "../../frontend/lib/automationExecution.ts";
-import { AutomationStartError, confirmReviewedAutomationRun, retrySavedAutomationRun } from "../../frontend/lib/automationRunDispatch.ts";
+import ts from "typescript";
+import * as runDispatch from "../../frontend/lib/automationRunDispatch.ts";
+const { AutomationStartError, confirmReviewedAutomationRun, retrySavedAutomationRun } = runDispatch;
+const exports = {};
+const source = readFileSync(new URL("../../frontend/lib/automationExecution.ts", import.meta.url), "utf8");
+const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+new Function("require", "exports", compiled)(name => name === "./automationRunDispatch" ? runDispatch : {}, exports);
+const { handoverAutomationRun } = exports;
 const input = { project_id: "project", app_type_id: "web", test_case_ids: ["case", "case"], created_by: "author", test_environment_id: "environment", test_configuration_id: "configuration", test_data_set_id: "data", execution_hooks: [{ test_case_id: "setup", phase: "before" }] };
 for (const mode of ["local", "remote"]) test(`${mode} hands its scope and context to the execution API exactly once`, async () => {
   const calls = [];

@@ -56,7 +56,8 @@ test("Story candidate normalization requires grounded title, description and acc
     externalLinks: ["https://provided.test/spec"],
     priority: 3,
     status: "open",
-    allowedEvidenceRefs: new Set(["user-guidance:story-brief"])
+    allowedEvidenceRefs: new Set(["user-guidance:story-brief"]),
+    primaryEvidenceRefs: new Set(["user-guidance:story-brief"])
   };
   const rejected = internals.normalizeRequirementCreationCandidate({
     client_id: "draft-1",

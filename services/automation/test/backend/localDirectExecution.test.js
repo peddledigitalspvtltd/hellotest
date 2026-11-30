@@ -41,19 +41,28 @@ test('local dispatch immediately posts a fresh Playwright run with retained arti
 test('case Before / After hooks stay scoped to their owner and compose inside the run setup and teardown',async t=>{
  configureSecret(t);
  t.mock.method(require('@hellotest/platform/backend/services/aiConfiguration.service'),'resolve',async()=>({config:{instruction_blocks:{'engineRepair.goal':'Retain behavior','engineRepair.screen_selection':'Observed screen','engineRepair.correction_policy':'Retain assertions'}}}));
- t.mock.method(obs.pool,'query',async()=>({rows:[],rowCount:0}));
+ let repositoryReads = 0;
+ t.mock.method(obs.pool,'query',async query=>{
+  if (/FROM automation_learning_cache/.test(query.text)) {
+    repositoryReads += 1;
+    assert.deepEqual(query.values,['a','p','p']);
+  }
+  return {rows:[],rowCount:0};
+ });
  t.mock.method(workspace,'createTransaction',async()=>({...tx}));t.mock.method(workspace,'appendTransactionEvent',async()=>{});
  t.mock.method(globalThis,'fetch',async()=>{throw Error('Preparing paired suite envelopes must not launch a browser.');});
- const frozen=(id,phase,stepType='api')=>({id,name:id,scope:'test',phase,steps:[{id:`${id}-step`,order:1,step_type:stepType,automation_code:stepType==='web'?'await page.locator("#setup").click();':null,api_request:stepType==='api'?{method:'GET',url:'https://fixture.test/'}:null,
+ const frozen=(id,phase,stepType='api')=>({id,name:id,scope:'test',phase,steps:[{id:`${id}-step`,test_case_id:`${id}-source`,order:1,step_type:stepType,automation_code:stepType==='web'?'await page.locator("#setup").click();':null,api_request:stepType==='api'?{method:'GET',url:'https://fixture.test/'}:null,
    source_case_context:{case_parameters:{'t.email':'source@example.test'},suite_parameters:{'s.region':'source'},data_policy:{version:2,case:{}},data_set:null}}]});
  const owner={test_case_id:'owner',test_case_title:'Owner',execution_hooks:[frozen('owner-before','pre','web'),frozen('owner-after','post')]},other={test_case_id:'other',test_case_title:'Other'};
  const active={...run,case_snapshots:[owner,other],execution_hooks:[frozen('run-before','pre'),frozen('run-after','post')]};
  const prepared=await dispatch.preparePairedLocalDispatch({pairedDispatchId:'paired-suite',callbackFor:()=>({url:'https://api.test/api/testengine/callbacks/runs',signing_secret:'per-run-fixture-secret'}),integration:{config:{}},plan:{execution:active,project:{id:'p',name:'Project'},appType:{id:'a',name:'App',type:'web'},automated_case_count:2,manual_case_count:0,unsupported_automated_case_count:0,warnings:[],eligibleCases:[owner,other].map(case_snapshot=>({engine_run_id:`engine-${case_snapshot.test_case_id}`,case_snapshot,steps:[{id:`main-${case_snapshot.test_case_id}`,step_type:'api',action:'Main',api_request:{method:'GET',url:'https://fixture.test/main'}}]}))}});
  const requests=prepared.envelopes;
+ assert.equal(repositoryReads,1,'A dispatch uses one repository read for every case in the application.');
  assert.equal(requests.length,2);assert.deepEqual(requests[0].hooks.map(hook=>hook.id),['run-before','owner-before','owner-after','run-after']);
  assert.deepEqual(requests[1].hooks.map(hook=>hook.id),['run-before','run-after']);
  assert.equal(requests[0].hooks[1].steps[0].source_case_context.case_parameters['t.email'],'source@example.test');
  assert.equal(requests[0].hooks[1].steps[0].source_case_context.suite_parameters['s.region'],'source');
+ assert.equal(requests[0].hooks[1].steps[0].source_case_id,'owner-before-source');
 });
 
 test('shared local and remote engine envelopes honor the saved case environment with current actor access',async t=>{

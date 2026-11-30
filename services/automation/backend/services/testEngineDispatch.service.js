@@ -16,38 +16,11 @@ const attachInlineArtifacts = createInlineArtifactAttacher((id, ref) => workspac
 const apiRequestExecutionService = require("./apiRequestExecution.service");
 const executionStepRuntimeService = require("@hellotest/platform/backend/src/domain/executionStepEvidence");
 const opsTelemetryService = require("@hellotest/trace/backend/services/opsTelemetry.service");
-const { AsyncLocalStorage } = require('node:async_hooks');
-// Optional hierarchy delivery must never own a job-row lock or delay a worker
-// acknowledgement. Coalesce bursts to one active send plus the latest event
-// per Run; durable step/case receipts remain in their existing transaction.
-const queuedTelemetryScope = new AsyncLocalStorage();
-const queuedTelemetryRuns = new Map();
-const deliverQueuedTelemetry = payload => {
-  const existing = queuedTelemetryRuns.get(payload.execution_id);
-  if (existing) { existing.pending = payload; return; }
-  const state = { pending: payload };
-  queuedTelemetryRuns.set(payload.execution_id, state);
-  const deliver = async () => {
-    try {
-      while (state.pending) {
-        const next = state.pending; state.pending = null;
-        try { await opsTelemetryService.emitExecutionHierarchyEvents(next); }
-        catch { /* Best-effort delivery never changes the committed receipt. */ }
-      }
-    } finally { queuedTelemetryRuns.delete(payload.execution_id); }
-  };
-  // Detached work must not inherit either database's transaction connection.
-  void Promise.resolve().then(() => db.outsideTransaction(() => obsDb.outsideTransaction(deliver))).catch(() => {});
-};
-const withCommittedQueuedTelemetry = operation => async (...args) => {
-  if (queuedTelemetryScope.getStore()) return operation(...args);
-  const pending = [];
-  const receipt = await queuedTelemetryScope.run(pending, () => operation(...args));
-  // The outer queue transaction has committed and released its connection.
-  for (const payload of pending) deliverQueuedTelemetry(payload);
-  return receipt;
-};
-const queueCommittedTelemetry = payload => { queuedTelemetryScope.getStore()?.push(payload); };
+const { createQueuedExecutionTelemetry } = require('./dispatch/queuedExecutionTelemetry');
+const { withCommittedQueuedTelemetry, queueCommittedTelemetry } = createQueuedExecutionTelemetry({
+  runOutsideTransactions: send => db.outsideTransaction(() => obsDb.outsideTransaction(send)),
+  emitHierarchy: payload => opsTelemetryService.emitExecutionHierarchyEvents(payload)
+});
 const {
   normalizeApiRequest,
   normalizeRichText,
@@ -101,11 +74,10 @@ const selectTestCaseDispatchMetadata = db.prepare(`
 const selectObjectRepositoryEntries = obsDb.prepare(`
   SELECT id, project_id, app_type_id, test_case_id, page_url, page_key, locator_intent, locator, locator_kind, confidence, source, metadata, created_at, updated_at
   FROM automation_learning_cache
-  WHERE (?::text IS NULL OR project_id = ?::text OR (project_id IS NULL AND app_type_id = ?::text
-    AND EXISTS(SELECT 1 FROM app_types owner_app WHERE owner_app.id=automation_learning_cache.app_type_id AND owner_app.project_id=?::text)))
-    AND (?::text IS NULL OR app_type_id = ?::text)
+  WHERE app_type_id = ? AND (project_id = ? OR (project_id IS NULL
+    AND EXISTS(SELECT 1 FROM app_types owner_app WHERE owner_app.id=automation_learning_cache.app_type_id AND owner_app.project_id=?)))
     AND COALESCE(metadata->>'merged_into_entry_id', '') = ''
-  ORDER BY hit_count DESC, updated_at DESC
+  ORDER BY hit_count DESC, updated_at DESC, id
 `);
 
 const selectExecutionCaseIds = db.prepare(`
@@ -263,15 +235,13 @@ const normalizeText = (value) => {
 const { normalizeEngineHostUrl, normalizeFallbackLocator, normalizeFallbackLocators, normalizeObjectRepositoryEntry, normalizeInteger, normalizeBoolean, toRowArray, normalizeTestEngineWebEngine, normalizeEngineClass, resolveStepEngineClass, resolveStepEngineClasses, resolveOrchestrationClass, getQueueMaxWorkers, resolveIntegrationEngineMaxWorkers, resolveIntegrationEngineWorkerCaps, recommendWorkersForQueue, normalizeEngineBrowser, normalizeSessionMode, normalizeHookFailBehavior, normalizeEngineHookStep, normalizeEngineHooks, buildHookStepFromSnapshot, normalizeHookArray, resolveExecutionHooks, buildStepAutomationDetail, buildProviderLiveViewUrl, resolveDirectCallbackBaseUrl, resolveCallbackSecret, buildDirectCallback, normalizeInlineEvidence, normalizeApiDetail, normalizeWebDetail, normalizeAutomationDetail, normalizeArtifactBundle, normalizePatchProposals, normalizeJsonValue, normalizeStringRecord, normalizeCapturedValuesRecord, normalizeStepCapturesRecord, toEngineKeyValueEntries, toEngineDataSetRows, resolveCaseDataSetContext, resolveEngineStepType, buildManualSpec } = require('./dispatch/engineTypes').createEngineTypes({exports,require: dispatchDependency,get SUPPORTED_ENGINE_STEP_TYPES(){return SUPPORTED_ENGINE_STEP_TYPES;},get TESTENGINE_BROWSER_ALIASES(){return TESTENGINE_BROWSER_ALIASES;},get TESTENGINE_ENGINE_CLASSES(){return TESTENGINE_ENGINE_CLASSES;},get TESTENGINE_WEB_ENGINE_VALUES(){return TESTENGINE_WEB_ENGINE_VALUES;},get normalizeApiRequest(){return normalizeApiRequest;},get normalizeParameterLayer(){return normalizeParameterLayer;},get normalizeRichText(){return normalizeRichText;},get normalizeTestStepType(){return normalizeTestStepType;},get normalizeText(){return normalizeText;},get nowIso(){return nowIso;},get resolveTestEngineSecret(){return resolveTestEngineSecret;}});
 
 
-const listObjectRepositoryForEnvelope = async ({ projectId, appTypeId, testCaseId }) => {
-  const scopedProjectId = projectId || null;
-  const scopedAppTypeId = appTypeId || null;
-  const rows = await selectObjectRepositoryEntries.all(scopedProjectId, scopedProjectId, scopedAppTypeId, scopedProjectId, scopedAppTypeId, scopedAppTypeId);
+const loadObjectRepositoryForApplication = async ({ projectId, appTypeId }) => {
+  const rows = await selectObjectRepositoryEntries.all(appTypeId, projectId, projectId);
   const identity = require("../lib/build/repositoryScreenIdentity");
   const canonical = identity.canonicalizeRepositoryRows(rows.map(row => ({...row,
-    project_id: row.project_id || scopedProjectId, app_type_id: row.app_type_id || scopedAppTypeId
+    project_id: row.project_id || projectId, app_type_id: row.app_type_id || appTypeId
   }))).rows;
-  const normalized = canonical
+  return canonical
     .filter(entry => !identity.isRepositoryScreen(entry))
     .map(normalizeObjectRepositoryEntry)
     .filter((entry) =>
@@ -280,9 +250,16 @@ const listObjectRepositoryForEnvelope = async ({ projectId, appTypeId, testCaseI
       && entry.locator_intent !== "__screen__"
       && entry.metadata?.record_kind !== "screen"
     );
+};
 
-  const direct = normalized.filter((entry) => entry.test_case_id && entry.test_case_id === testCaseId);
-  const shared = normalized.filter((entry) => !entry.test_case_id || entry.test_case_id !== testCaseId);
+const listObjectRepositoryForEnvelope = async ({ projectId, appTypeId, testCaseId, cache }) => {
+  if (!projectId || !appTypeId) return [];
+  const scope = JSON.stringify([projectId, appTypeId]);
+  if (cache && !cache.has(scope)) cache.set(scope, loadObjectRepositoryForApplication({ projectId, appTypeId }));
+  const entries = await (cache ? cache.get(scope) : loadObjectRepositoryForApplication({ projectId, appTypeId }));
+  const owns = entry => entry.test_case_id === testCaseId || entry.source_case_ids.includes(testCaseId);
+  const direct = entries.filter(owns);
+  const shared = entries.filter(entry => !owns(entry));
 
   return [...direct, ...shared];
 };

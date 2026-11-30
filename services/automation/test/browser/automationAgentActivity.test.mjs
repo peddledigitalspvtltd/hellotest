@@ -46,6 +46,20 @@ test('the Engineer restores one simplified workspace with honest partial status 
   assert.equal(await activity.getByRole('region',{name:'Application evidence',exact:true}).count(),0);
   await activity.getByRole('tab',{name:'Request JSON',exact:true}).click();
   await expect(activity.getByRole('tabpanel',{name:'Request JSON',exact:true})).toContainText('"url": "/orders"');
+  await page.evaluate(()=>{
+    window.currentActivity.status='failed';
+    Object.assign(window.currentActivity.metadata,{outcome_status:'incomplete',case_outcomes:[{
+      test_case_id:'case1',title:'Checkout',status:'failed',failure_stage:'browser_startup',
+      error_code:'AUTOMATION_BROWSER_PRIVATE_TARGET',browser_http_status:400,browser_content_type:'application/json',
+      message:'The remote TestEngine cannot open this private Start URL.'
+    }]});
+  });
+  await activity.getByRole('button',{name:'Refresh activity',exact:true}).click();
+  const startupFailure=activity.getByRole('alert',{name:'Build failure'});
+  await expect(startupFailure).toContainText('Browser setup could not finish');
+  await expect(startupFailure).toContainText('HTTP 400 · application/json');
+  await activity.getByRole('tab',{name:'Build Error',exact:true}).click();
+  await expect(activity.getByRole('tabpanel',{name:'Build Error',exact:true})).toContainText('Browser setup stopped the build before this step');
   assert.deepEqual(errors,[]);
  }finally{await browser?.close();await Promise.all([rm(new URL(name+'.tsx',root),{force:true}),rm(new URL(name+'.html',root),{force:true})]);}
 });

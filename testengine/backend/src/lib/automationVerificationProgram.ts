@@ -40,6 +40,9 @@ export function recordedLocatorSource(input: string, frame?: string[]) {
   if (frame !== undefined && !validRecordedFramePath(frame)) return null;
   if (!bounded(input) || !input.trim()) return null;
   let source = input.trim();
+  const root = 'page' + (frame || []).map(selector => `.frameLocator(${quoted(selector)})`).join('');
+  const roleName = recordedRoleNameParameter(source);
+  if (roleName) return `${root}.getByRole(${quoted(roleName.role)}, { name: params[${quoted(roleName.key)}], exact: true })`;
   if (/^(?:page\.)?(?:getByRole|getByLabel|getByPlaceholder|getByText|getByTestId|getByTitle|getByAltText|locator)\s*\(/i.test(source) && source.endsWith(';')) {
     let parsed;try { parsed = parseExpressionAt(source, 0, { ecmaVersion: 'latest' }); } catch { return null; }
     if (source.slice(parsed.end).trim() !== ';') return null;
@@ -47,7 +50,6 @@ export function recordedLocatorSource(input: string, frame?: string[]) {
   }
   const selection = recordedScopedSelectionLocator(source);
   if (selection) {
-    const root = 'page' + (frame || []).map(selector => `.frameLocator(${quoted(selector)})`).join('');
     return `${root}.locator(${quoted(selection.scope)}).getByText(${quoted(selection.name)}, {"exact":true})`;
   }
   const suffix = source.match(/\.(nth\(\s*(\d+)\s*\)|first\(\s*\)|last\(\s*\))$/);
@@ -98,7 +100,6 @@ export function recordedLocatorSource(input: string, frame?: string[]) {
       } else result = `page.locator(${quoted(base.replace(/^xpath=/i, 'xpath='))})`;
     }
   }
-  const root = 'page' + (frame || []).map(selector => `.frameLocator(${quoted(selector)})`).join('');
   return result.replace(/^page\b/, root) + (suffix ? suffix[2] === undefined ? `.${suffix[1].startsWith('last') ? 'last' : 'first'}()` : `.nth(${Number(suffix[2])})` : '');
 }
 
@@ -110,6 +111,40 @@ export function parameterKey(value: string) {
     const key = node.type === 'MemberExpression' && node.computed && !node.optional && node.object?.name === 'params' ? literal(node.property) : null;
     return node.end === value.length && key && /^@?[tsr]\./i.test(key) ? normalizeParameterKey(key, 't') : null;
   } catch { return null; }
+}
+
+export function roleNameParameterArguments(args: any[]): { role: string; key: string } | null {
+  if (args.length !== 2 || args[0]?.type !== 'Literal') return null;
+  const role = literal(args[0]), options = args[1];
+  if (!role || !/^[a-z][a-z0-9-]{0,63}$/.test(role) || options?.type !== 'ObjectExpression' || options.properties.length !== 2) return null;
+  let name: string | null = null, exact = false;
+  const seen = new Set<string>();
+  for (const property of options.properties) {
+    const key = property.key?.name ?? property.key?.value, value = property.value;
+    if (property.type !== 'Property' || property.kind !== 'init' || property.computed || property.method || property.shorthand || seen.has(key)) return null;
+    seen.add(key);
+    if (key === 'name' && value?.type === 'MemberExpression' && value.computed && !value.optional
+      && value.object?.type === 'Identifier' && value.object.name === 'params' && value.property?.type === 'Literal') name = literal(value.property);
+    else if (key === 'exact' && value?.type === 'Literal' && value.value === true) exact = true;
+    else return null;
+  }
+  return exact && name && /^[tsr]\..+/.test(name) && !/[\u0000-\u001f\u007f]/.test(name) && normalizeParameterKey(name) === name
+    ? { role, key: name } : null;
+}
+
+/** One complete role query whose exact name comes from a frozen parameter. */
+export function recordedRoleNameParameter(input: unknown): { role: string; key: string } | null {
+  if (!bounded(input)) return null;
+  const source = input.trim();
+  if (!/^(?:page\.)?getByRole\s*\(/.test(source)) return null;
+  let node: any;
+  try { node = parseExpressionAt(source, 0, { ecmaVersion: 'latest' }); } catch { return null; }
+  if (node.type !== 'CallExpression' || node.optional || node.end !== source.length) return null;
+  const callee = node.callee;
+  if (!(callee.type === 'Identifier' && callee.name === 'getByRole'
+    || callee.type === 'MemberExpression' && !callee.computed && !callee.optional && callee.object?.type === 'Identifier'
+      && callee.object.name === 'page' && callee.property?.name === 'getByRole')) return null;
+  return roleNameParameterArguments(node.arguments);
 }
 
 function scopedParameterReference(key: string) {

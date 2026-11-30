@@ -3,8 +3,23 @@ FROM node:22-bookworm-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-yaml ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
+COPY services/platform/backend/package*.json ./services/platform/backend/
+COPY services/platform/package.json ./services/platform/package.json
+COPY services/mcp/package.json ./services/mcp/package.json
+COPY services/testing/package.json ./services/testing/package.json
+COPY services/knowledge/package.json ./services/knowledge/package.json
+COPY services/manual/package.json ./services/manual/package.json
+COPY services/dashboard/package.json ./services/dashboard/package.json
+COPY services/automation/package.json ./services/automation/package.json
+COPY services/agentic/package.json ./services/agentic/package.json
+COPY services/chatbot/package.json ./services/chatbot/package.json
+COPY services/ai/package.json ./services/ai/package.json
+COPY services/trace/package.json ./services/trace/package.json
+COPY services/integration/package.json ./services/integration/package.json
+COPY services/contracts/package.json ./services/contracts/package.json
+RUN --mount=type=cache,id=hellotest-npm,target=/root/.npm,sharing=locked npm ci --prefix services/platform/backend --omit=dev --no-audit --no-fund \
+    && npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY services ./services
-RUN npm ci --prefix services/platform/backend --omit=dev --no-audit --no-fund && npm ci --omit=dev --ignore-scripts --no-audit --no-fund && npm cache clean --force
 ENV NODE_ENV=production HELLOTEST_SERVICE_PROFILE=agentic HELLOTEST_SCHEMA_MODE=verify
 USER node
 CMD ["node", "services/agentic/backend/workflows/temporal/worker.cjs"]

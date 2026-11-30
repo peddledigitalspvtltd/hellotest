@@ -11,6 +11,7 @@ const stories = require('../../../manual/backend/services/requirement.service');
 const design = require('../../../manual/backend/services/requirementDesign.service');
 const assurance = require('../../../ai/backend/services/artifactAssurance.service');
 const automation = require('../../../automation/backend/services/aiAutomationBuilder.service');
+const { resolveAutomationDraftSteps } = require('../src/utils/automationCaseType');
 const user = { id: 'user-a', role: 'member' };
 const story = id => ({ id, project_id: 'project-a', iteration_id: 'sprint-a', title: `${id} customer reads an invoice`, description: 'As a customer I can read an existing invoice so that I can confirm the saved amount. The response returns the saved invoice.', acceptance_criteria: ['Given an existing invoice, when the customer reads it, then return its saved amount.'], test_case_ids: [], labels: [], external_references: [] });
 const node = (id, kind, data = {}) => ({ id, type: 'agenticStep', data: { label: id, kind, ...data } });
@@ -48,7 +49,13 @@ test('Sprint Automator follows real authenticated HTTP cursor pages and feeds ea
   const reviews = [], generations = [], builds = [];
   t.mock.method(assurance, 'reviewArtifact', async input => { reviews.push(input); return { assurance_review: { summary: `Review ${input.savedArtifact.id}`, dimensions: [], insights: [], limitations: [], automation_readiness: {status:'ready',summary:'The reviewed API fixture supplies the automation inputs.',evidence_refs:[`draft:test-case:${input.savedArtifact.id}`],missing_context:[]} }, verification: { status: 'passed' }, generation_mode: 'hybrid' }; });
   t.mock.method(design, 'previewRequirementsTestCases', async input => { generations.push(input); return { generated: 1, cases: [{ client_id: 'draft-1', title: `Read ${input.requirements[0].id}`, description: 'Read the saved invoice', priority: 2, test_case_type: 'Functional', authoring_mode: 'structured', requirement_ids: [input.requirements[0].id], parameter_values: {}, steps: [{ action: 'GET /invoices/one', expected_result: 'Response status equals 200 and amount equals the saved invoice', step_type: 'manual' }] }] }; });
-  t.mock.method(automation, 'previewAutomationDraft', async input => { builds.push(input); return { steps: input.draft.steps.map(step => ({ ...step, step_type: 'api', api_request: { method: 'GET', url: 'https://invoices.example/invoices/one', assertions: [{ type: 'status_code', expected: 200 }] } })), validation: { status: 'passed' }, verification_status: 'unverified', generation_mode: 'llm' }; });
+  t.mock.method(automation, 'previewAutomationDraft', async input => {
+    builds.push(input);
+    const steps = resolveAutomationDraftSteps(input.draft, input.draft.steps).steps.map(step => ({
+      ...step, api_request: { method: 'GET', url: 'https://invoices.example/invoices/one', validations: [{ kind: 'status', expected: '200' }] }
+    }));
+    return { steps, validation: { status: 'passed' }, verification_status: 'unverified', generation_mode: 'llm' };
+  });
   const run = await runtime.start(graph(), { request_id: 'sprint-first-run', input_payload: { sprint_id: 'sprint-a', integration_id: 'selected-model', max_cases_per_story: 2 } }, user);
   await runtime._internals.active.get(run.id)?.promise;
   const saved = rows.get(run.id);

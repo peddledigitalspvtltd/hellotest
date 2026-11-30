@@ -17,13 +17,17 @@ const frozenRun=run=>({build:run.build,parameter_scope:run.parameter_scope_defau
   hooks:run.execution_hooks,validation:run.repair_validation});
 const failureFingerprint=(run,steps,caseSnapshot)=>rules.hash({run:frozenRun(run),case:caseSnapshot,steps,
   result_id:run.failure_result_id,error:run.failure_error,logs:run.failure_logs});
-async function assertFailureCurrent(projectId,base) {
-  if(!base.failure_source_hash)return; // Earlier proposals still require all three fresh runner checks.
-  const run=await db.prepare('SELECT e.*,r.id AS failure_result_id,r.logs AS failure_logs,r.error AS failure_error FROM executions e JOIN execution_results r ON r.execution_id=e.id WHERE e.project_id=? AND e.id=? AND r.test_case_id=? AND r.id=? AND r.status=\'failed\' FOR SHARE OF e,r').get(projectId,base.execution_id,base.test_case_id,base.failure_result_id);
-  const steps=await db.prepare('SELECT * FROM execution_step_snapshots WHERE execution_id=? AND test_case_id=? ORDER BY step_order FOR SHARE').all(base.execution_id,base.test_case_id);
-  const snapshot=await db.prepare('SELECT * FROM execution_case_snapshots WHERE execution_id=? AND test_case_id=? FOR SHARE').get(base.execution_id,base.test_case_id);
+async function failureIsCurrent(projectId,base,{lock=false}={}) {
+  if(!base.failure_source_hash)return true; // Earlier proposals still require all three fresh runner checks.
+  const run=await db.prepare(`SELECT e.*,r.id AS failure_result_id,r.logs AS failure_logs,r.error AS failure_error FROM executions e JOIN execution_results r ON r.execution_id=e.id WHERE e.project_id=? AND e.id=? AND r.test_case_id=? AND r.id=? AND r.status='failed'${lock?' FOR SHARE OF e,r':''}`).get(projectId,base.execution_id,base.test_case_id,base.failure_result_id);
+  if(!run)return false;
+  const steps=await db.prepare(`SELECT * FROM execution_step_snapshots WHERE execution_id=? AND test_case_id=? ORDER BY step_order${lock?' FOR SHARE':''}`).all(base.execution_id,base.test_case_id);
+  const snapshot=await db.prepare(`SELECT * FROM execution_case_snapshots WHERE execution_id=? AND test_case_id=?${lock?' FOR SHARE':''}`).get(base.execution_id,base.test_case_id);
   execution.assertActive();
-  if(!run||failureFingerprint(run,steps,snapshot)!==base.failure_source_hash)reject('The recorded failure evidence or frozen test data changed during review. Generate a new repair proposal.');
+  return failureFingerprint(run,steps,snapshot)===base.failure_source_hash;
+}
+async function assertFailureCurrent(projectId,base,options={lock:true}) {
+  if(!await failureIsCurrent(projectId,base,options))reject('The recorded failure evidence or frozen test data changed during review. Generate a new repair proposal.');
 }
 async function source(projectId,caseId) {
   execution.assertActive();
@@ -112,9 +116,11 @@ async function verification(row,lock=false) {
 }
 async function load(projectId,id) {
   const row=await record(projectId,id),current=await source(projectId,row.test_case_id),checked=await verification(row);
+  const sourceCurrent=current.hash===row.base.source_hash;
+  const failureCurrent=row.applied_at?null:await failureIsCurrent(projectId,row.base);
   const neighbors=await db.prepare(`SELECT id,title FROM test_cases WHERE app_type_id=? AND id<>? AND automated='yes' ORDER BY title,id LIMIT 201`).all(row.base.app_type_id,row.test_case_id);
   const dataSets=await db.prepare(`SELECT id,name FROM test_data_sets WHERE project_id=? AND (app_type_id=? OR app_type_id IS NULL) AND mode='key_value' ORDER BY name,id LIMIT 201`).all(projectId,row.base.app_type_id);
-  return {id:row.id,status:row.applied_at?'applied':checked.status,patch:row.patch,source_current:current.hash===row.base.source_hash,build:row.base.build,environment_id:row.base.environment_id,
+  return {id:row.id,status:row.applied_at?'applied':sourceCurrent&&failureCurrent?checked.status:'stale',patch:row.patch,source_current:sourceCurrent,failure_current:failureCurrent,build:row.base.build,environment_id:row.base.environment_id,
     validation:row.validation,verification:checked,neighbors:neighbors.slice(0,200),data_sets:dataSets.slice(0,200),inventory_truncated:neighbors.length>200||dataSets.length>200,
     verification_scope:{focused_step_id:row.patch.step_id,focused_step_order:row.patch.step_order,total_sections:row.base.steps.length,successor_sections:row.base.steps.filter(step=>step.step_order>row.patch.step_order).length,execution:row.base.steps.some(step=>step.step_type==='api')?'whole_case_frozen_runtime':'whole_case_fresh_browser'},
     assertions:row.base.steps.filter(step=>step.step_order>=row.patch.step_order&&rules.hasProtectedAssertion(step)).map(step=>({id:step.id,step_order:step.step_order,label:step.expected_result}))};
@@ -187,6 +193,7 @@ async function start(projectId,id,user,input) {
   const item=row.validation[phase],evidence=await runEvidence(item.id);
   if(evidence?.hash!==item.hash)reject('The pinned validation run changed. Generate a new proposal.');
   if(evidence.status==='queued'){
+    await assertFailureCurrent(projectId,row.base,{lock:false});
     const engine=await require('@hellotest/integration/backend/services/integration.service').getActiveIntegrationByTypeForProject('testengine',projectId);
     if(!engine)reject('Connect an active Test Engine in Integrations before starting validation.',400);
     execution.assertActive();
@@ -206,7 +213,7 @@ async function apply(projectId,id,user) {
     await db.prepare('SELECT id FROM test_steps WHERE test_case_id=? FOR UPDATE').all(row.test_case_id);
     const current=await source(projectId,row.test_case_id);
     if(current.hash!==row.base.source_hash)reject('The authored Test Case changed. Review a new proposal.');
-    if(row.patch.kind==='replace_api_url')await assertFailureCurrent(projectId,row.base);
+    await assertFailureCurrent(projectId,row.base);
     await db.prepare('SELECT id FROM executions WHERE id IN (?,?,?) FOR SHARE').all(...['original','patched','negative'].map(phase=>row.validation?.[phase]?.id||''));
     const checked=await verification(row,true);
     if(checked.status!=='verified')reject('Every pinned runner check must pass before applying a repair.');

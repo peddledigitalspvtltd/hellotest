@@ -3,7 +3,7 @@ import { parseApiRequestDraftSource } from "../../lib/apiRequestSource";
 import { applyAutomationStepOptions, parseAutomationStepOptions } from "../../lib/automationStepOptions";
 import { useMutation } from "@tanstack/react-query";
 import { automationMappingIsComplete } from "../../lib/automationPlan";
-import { automationCaseMappingStatus, automationMappingFieldsEqual, isAutomationStepMapped, resolveAutomationMappingSave, getAutomationStepReorder } from "../../lib/automationStepPersistence";
+import { automationMappingFieldsEqual, isAutomationStepMapped, resolveAutomationMappingSave, getAutomationStepReorder } from "../../lib/automationStepPersistence";
 import { api } from "@hellotest/platform/frontend/src/lib/api";
 import { excludeSensitiveStepParameterValues } from "@hellotest/platform/frontend/src/shared/lib/stepParameters";
 import type { StepApiRequest, TestStep, TestStepType } from "@hellotest/platform/frontend/src/types";
@@ -12,7 +12,7 @@ import type { AutomationCaseState } from './useAutomationCaseState';
 import type { AutomationCaseModel } from './useAutomationCaseModel';
 import type { AutomationCaseServices } from './useAutomationCaseServices';
 export function useAutomationCasePlanActions(input: AutomationCaseScope & AutomationCaseState & AutomationCaseModel & AutomationCaseServices) {
-    const {activeCase, sectionGroupDialog, automationGroupName, saveAutomationGroupAsShared, setSectionGroupDialog, caseSelection, setAutomationGroupName, setSaveAutomationGroupAsShared, showSuccess, queryClient, showError, automatedSteps, setIsSharedGroupLibraryOpen, canEditAutomationCode, automationDraftStore, refreshAutomationStepAfterSave, syncAutomationStepDrafts, setApiSourceDrafts, setAutomationStudioStep, canUseAutomationAi, appTypeId, agentMission, testCaseParameterValues, visiblePrivateNames, sectionClipboard, projectId, unsavedAutomationStepIds, setStepDrafts, setStepCodeDrafts, setStepOptionDrafts} = input;
+    const {activeCase, sectionGroupDialog, automationGroupName, saveAutomationGroupAsShared, setSectionGroupDialog, caseSelection, setAutomationGroupName, setSaveAutomationGroupAsShared, showSuccess, queryClient, showError, automatedSteps, setIsSharedGroupLibraryOpen, canEditAutomationCode, automationDraftStore, reconcileAutomationPlanSave, refreshAutomationStepAfterSave, syncAutomationStepDrafts, setApiSourceDrafts, setAutomationStudioStep, canUseAutomationAi, appTypeId, agentMission, testCaseParameterValues, visiblePrivateNames, sectionClipboard, projectId, unsavedAutomationStepIds, setStepDrafts, setStepCodeDrafts, setStepOptionDrafts} = input;
     const groupAutomationSteps = useMutation({
         mutationFn: async () => {
             if (!activeCase || !sectionGroupDialog?.stepIds.length)
@@ -78,14 +78,14 @@ export function useAutomationCasePlanActions(input: AutomationCaseScope & Automa
                 throw new Error("Use Edit instructions or Source to change this recorded or custom program. Its existing instructions have been preserved.");
             const authoredCode = mappingSave.code;
             const automation_code = !authoredCode.trim() ? "" : mappingUnchanged && optionsUnchanged ? authoredCode : applyAutomationStepOptions(authoredCode, options);
-            await api.testSteps.update(step.id, {
+            const receipt = await api.testSteps.update(step.id, {
                 action: buildAutomationStepAction({ ...draft, name: draft.name.trim() || step.action || "" }),
                 expected_result: draft.expected_result,
                 step_type: draft.step_type,
                 automation_code,
                 api_request: mappingUnchanged ? step.api_request : automationMappingIsComplete(draft) ? buildAutomationApiRequest(draft, step.api_request) : null
             });
-            return refreshAutomationStepAfterSave(step.test_case_id, step.id);
+            return refreshAutomationStepAfterSave(step.test_case_id, step.id, receipt);
         },
         onSuccess: (updated) => {
             syncAutomationStepDrafts(updated);
@@ -103,23 +103,22 @@ export function useAutomationCasePlanActions(input: AutomationCaseScope & Automa
                 const draft = automationDraftStore.read("steps")[step.id] || parseAutomationStepDraft(step);
                 const savedOptions = parseAutomationStepOptions(step);
                 const options = automationDraftStore.read("options")[step.id] || savedOptions;
-                await api.testSteps.update(step.id, { action: buildAutomationStepAction(draft), expected_result: draft.expected_result,
+                const receipt = await api.testSteps.update(step.id, { action: buildAutomationStepAction(draft), expected_result: draft.expected_result,
                     ...(source !== undefined ? { api_request: parseApiRequestDraftSource(source) } : {}),
                     ...(JSON.stringify(options) !== JSON.stringify(savedOptions) ? { automation_code: applyAutomationStepOptions(step.automation_code || "", options) } : {}) });
-                setApiSourceDrafts((current) => { const next = { ...current }; delete next[step.id]; return next; });
-                return refreshAutomationStepAfterSave(step.test_case_id, step.id);
+                return refreshAutomationStepAfterSave(step.test_case_id, step.id, receipt);
             }
             const code = (automationDraftStore.read("code")[step.id] ?? step.automation_code ?? "").trim();
             const codeChanged = code !== (step.automation_code || "").trim();
             const automation_code = code ? applyAutomationStepOptions(code, automationDraftStore.read("options")[step.id] || parseAutomationStepOptions(step)) : "";
             const draft = automationDraftStore.read("steps")[step.id] || parseAutomationStepDraft(step);
-            await api.testSteps.update(step.id, {
+            const receipt = await api.testSteps.update(step.id, {
                 action: buildAutomationStepAction(draft),
                 expected_result: draft.expected_result,
                 automation_code,
                 ...(codeChanged ? { api_request: null } : {})
             });
-            return refreshAutomationStepAfterSave(step.test_case_id, step.id);
+            return refreshAutomationStepAfterSave(step.test_case_id, step.id, receipt);
         },
         onSuccess: (updated) => {
             syncAutomationStepDrafts(updated);
@@ -140,12 +139,12 @@ export function useAutomationCasePlanActions(input: AutomationCaseScope & Automa
             if (!canEditAutomationCode)
                 throw new Error("Permission required: automation.build and automation.code.view");
             const draft = automationDraftStore.read("steps")[step.id] || parseAutomationStepDraft(step);
-            await api.testSteps.update(step.id, {
+            const receipt = await api.testSteps.update(step.id, {
                 ...input,
                 action: buildAutomationStepAction(draft),
                 expected_result: draft.expected_result
             });
-            return refreshAutomationStepAfterSave(step.test_case_id, step.id);
+            return refreshAutomationStepAfterSave(step.test_case_id, step.id, receipt);
         },
         onSuccess: (updated) => {
             syncAutomationStepDrafts(updated);
@@ -183,11 +182,11 @@ export function useAutomationCasePlanActions(input: AutomationCaseScope & Automa
                     expected_result: step.expected_result
                 }
             });
-            await api.testSteps.update(step.id, {
+            const receipt = await api.testSteps.update(step.id, {
                 action: response.step.action || step.action || "",
                 expected_result: response.step.expected_result || step.expected_result || ""
             });
-            return refreshAutomationStepAfterSave(step.test_case_id, step.id);
+            return refreshAutomationStepAfterSave(step.test_case_id, step.id, receipt);
         },
         onSuccess: (updated) => {
             syncAutomationStepDrafts(updated);
@@ -227,8 +226,8 @@ export function useAutomationCasePlanActions(input: AutomationCaseScope & Automa
         mutationFn: async (step: TestStep) => {
             if (!canEditAutomationCode)
                 throw new Error("Permission required: automation.build and automation.code.view");
-            await api.testSteps.update(step.id, { automation_code: "", api_request: null });
-            return refreshAutomationStepAfterSave(step.test_case_id, step.id);
+            const receipt = await api.testSteps.update(step.id, { automation_code: "", api_request: null });
+            return refreshAutomationStepAfterSave(step.test_case_id, step.id, receipt);
         },
         onSuccess: (updated) => {
             syncAutomationStepDrafts(updated);
@@ -253,10 +252,11 @@ export function useAutomationCasePlanActions(input: AutomationCaseScope & Automa
                     kind: "local"
                 });
             }
-            await api.testSteps.delete(step.id);
-            const steps = await api.testSteps.list({ test_case_id: step.test_case_id });
-            queryClient.setQueryData(["test-steps", "automation-workspace", step.test_case_id], steps);
-            await api.testCases.update(step.test_case_id, { automated: "yes", automation_status: automationCaseMappingStatus(steps) });
+            const receipt = await api.testSteps.delete(step.id);
+            const stepsKey = ["test-steps", "automation-workspace", step.test_case_id];
+            queryClient.setQueryData<TestStep[]>(stepsKey, current => current?.filter(item => item.id !== step.id));
+            reconcileAutomationPlanSave(step.test_case_id, receipt);
+            void queryClient.invalidateQueries({ queryKey: stepsKey, exact: true });
             return step.id;
         },
         onSuccess: (stepId) => {

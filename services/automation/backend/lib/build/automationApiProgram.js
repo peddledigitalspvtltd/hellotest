@@ -31,9 +31,12 @@ async function generateApiSection({ step, startUrl, brief, context, authoredFlow
         configured_contract: configuredContract, authored_flow: authoredFlow, feedback
       }) }));
     } catch (error) {
-      if (!(error instanceof SyntaxError) && error.code !== 'AI_INVALID_JSON') throw error;
-      if (attempt === 2) throw invalid('The API source model did not return valid request JSON after three proposals.', 'AI_INVALID_JSON');
-      feedback = 'Return valid JSON with exactly one authored API request.';
+      const code = error instanceof SyntaxError ? 'AI_INVALID_JSON' : error.code;
+      if (!['AI_INVALID_JSON', 'AI_OUTPUT_TRUNCATED'].includes(code)) throw error;
+      if (attempt === 2) throw invalid('The API source model did not return complete request JSON after three proposals.', code);
+      feedback = code === 'AI_OUTPUT_TRUNCATED'
+        ? 'Return only the required API request and assertions in compact JSON. Omit commentary and optional metadata; keep the exact authored inputs and checks.'
+        : 'Return valid JSON with exactly one authored API request.';
       continue;
     }
     try {

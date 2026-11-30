@@ -1,4 +1,5 @@
 import {formatProjectTimeAgo, formatProjectDuration} from "../src/platform/lib/projectEvidenceFormatters";
+import { catalogNameError, projectCreateNameErrors } from "../src/platform/lib/projectNameValidation";
 import { FormEvent, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { getAssignableProjectRoles, getDefaultProjectMemberRoleId } from "../src/platform/lib/projectMemberRoles";
 import type { CSSProperties, DragEvent, ReactNode } from "react";
@@ -559,6 +560,10 @@ export function ProjectsPage() {
   );
   const [projectDraft, setProjectDraft] = useState<ProjectCreateDraft>(() => createInitialProjectDraft(defaultAppTypeValue));
   const [projectDetailsDraft, setProjectDetailsDraft] = useState<ProjectDetailsDraft>({ name: "", description: "" });
+  const [createNameErrors, setCreateNameErrors] = useState<Record<string, string>>({});
+  const [detailsNameError, setDetailsNameError] = useState("");
+  const [quickAppName, setQuickAppName] = useState("");
+  const [quickAppNameError, setQuickAppNameError] = useState("");
   const [quickAddAppTypeType, setQuickAddAppTypeType] = useState(defaultAppTypeValue);
   const projectAttachmentMetaQuery = useQuery({
     queryKey: ["project-attachment-meta"],
@@ -647,11 +652,17 @@ export function ProjectsPage() {
   const [, setCurrentAppTypeId] = useCurrentAppType(projectId);
 
   useEffect(() => {
+    setDetailsNameError("");
     setProjectDetailsDraft({
       name: focusedProject?.name || "",
       description: focusedProject?.description || ""
     });
   }, [focusedProject?.description, focusedProject?.id, focusedProject?.name]);
+
+  useEffect(() => {
+    setQuickAppName("");
+    setQuickAppNameError("");
+  }, [projectId]);
 
   useEffect(() => {
     if (focusedProjectId && !projectItems.some((project) => String(project.id) === String(focusedProjectId))) {
@@ -1516,6 +1527,10 @@ export function ProjectsPage() {
       await invalidate();
     },
     onError: (error) => {
+      if (error instanceof Error && "code" in error && error.code === "PROJECT_NAME_INVALID") {
+        setCreateNameErrors({ project: error.message });
+        return;
+      }
       setMessageTone("error");
       setMessage(error instanceof Error ? error.message : "Unable to create project");
     }
@@ -1563,6 +1578,10 @@ export function ProjectsPage() {
       await invalidate();
     },
     onError: (error) => {
+      if (error instanceof Error && "code" in error && error.code === "PROJECT_NAME_INVALID") {
+        setDetailsNameError(error.message);
+        return;
+      }
       setMessageTone("error");
       setMessage(error instanceof Error ? error.message : "Unable to update project details");
     }
@@ -1597,11 +1616,17 @@ export function ProjectsPage() {
   const createAppType = useMutation({
     mutationFn: api.appTypes.create,
     onSuccess: async () => {
+      setQuickAppName("");
+      setQuickAddAppTypeType(defaultAppTypeValue);
       setMessageTone("success");
       setMessage("Application added.");
       await invalidate();
     },
     onError: (error) => {
+      if (error instanceof Error && "code" in error && error.code === "APPLICATION_NAME_INVALID") {
+        setQuickAppNameError(error.message);
+        return;
+      }
       setMessageTone("error");
       setMessage(error instanceof Error ? error.message : "Unable to add application");
     }
@@ -1639,6 +1664,7 @@ export function ProjectsPage() {
     }
 
     const nextDraft = createInitialProjectDraft(defaultAppTypeValue);
+    setCreateNameErrors({});
     setProjectDraft(nextDraft);
     setExpandedProjectAppTypeId(nextDraft.appTypes[0]?.id || "");
     setProjectMemberSearch("");
@@ -1783,6 +1809,7 @@ export function ProjectsPage() {
 
   const resetProjectDetailsDraft = () => {
     if (!focusedProject || updateProjectDetails.isPending) return;
+    setDetailsNameError("");
     setProjectDetailsDraft({
       name: focusedProject.name,
       description: focusedProject.description || ""
@@ -1793,12 +1820,13 @@ export function ProjectsPage() {
     event.preventDefault();
     if (!focusedProject || !projectDetailsQuery.isSuccess || !canManageProjects || !isProjectDetailsDirty || updateProjectDetails.isPending) return;
 
-    const name = projectDetailsDraft.name.trim();
-    if (!name) {
-      setMessageTone("error");
-      setMessage("Project name is required.");
+    const nameChanged = projectDetailsDraft.name !== focusedProject.name;
+    const nameError = nameChanged ? catalogNameError(projectDetailsDraft.name, "Project name") : "";
+    if (nameError) {
+      setDetailsNameError(nameError);
       return;
     }
+    const name = nameChanged ? projectDetailsDraft.name.trim() : focusedProject.name;
 
     updateProjectDetails.mutate({
       id: focusedProject.id,
@@ -1898,23 +1926,11 @@ export function ProjectsPage() {
     }
 
     const normalizedName = projectDraft.name.trim();
-    if (!normalizedName) {
-      setMessageTone("error");
-      setMessage("Project name is required.");
-      return;
-    }
-
-    const normalizedAppTypes = projectDraft.appTypes
-      .map((appType) => ({
-        name: appType.name.trim(),
-        type: appType.type,
-        is_unified: appType.is_unified
-      }))
-      .filter((appType) => appType.name);
-
-    if (!normalizedAppTypes.length) {
-      setMessageTone("error");
-      setMessage("At least one application is required.");
+    const errors = projectCreateNameErrors(projectDraft.name, projectDraft.appTypes);
+    setCreateNameErrors(errors);
+    if (Object.keys(errors).length) {
+      const invalidApp = projectDraft.appTypes.find(appType => errors[appType.id]);
+      if (invalidApp) setExpandedProjectAppTypeId(invalidApp.id);
       return;
     }
 
@@ -1935,7 +1951,7 @@ export function ProjectsPage() {
           user_id: userId,
           role_id: projectDraft.memberRoleIds[userId] || defaultNewProjectMemberRoleId
         })),
-        app_types: normalizedAppTypes
+        app_types: projectDraft.appTypes.map(({ name, type, is_unified }) => ({ name: name.trim(), type, is_unified }))
       },
       attachments: projectDraft.attachments,
       ownerId: session.user.id
@@ -2686,11 +2702,11 @@ export function ProjectsPage() {
                         </div>
                       </div>
                       <div className="project-details-edit-fields">
-                        <FormField label="Project name" inputId="project-details-name" required>
+                        <FormField label="Project name" inputId="project-details-name" error={detailsNameError} required>
                           <input
                             disabled={!canManageProjects || !projectDetailsQuery.isSuccess || updateProjectDetails.isPending}
                             id="project-details-name"
-                            onChange={(event) => setProjectDetailsDraft((current) => ({ ...current, name: event.target.value }))}
+                            onChange={(event) => { setDetailsNameError(""); setProjectDetailsDraft((current) => ({ ...current, name: event.target.value })); }}
                             value={projectDetailsDraft.name}
                           />
                         </FormField>
@@ -2719,7 +2735,7 @@ export function ProjectsPage() {
                         <div className="project-details-edit-actions">
                           <span>You have unsaved changes.</span>
                           <button className="ghost-button" disabled={updateProjectDetails.isPending} onClick={resetProjectDetailsDraft} type="button">Cancel</button>
-                          <button className="primary-button" disabled={!projectDetailsDraft.name.trim() || updateProjectDetails.isPending} type="submit">
+                          <button className="primary-button" disabled={updateProjectDetails.isPending} type="submit">
                             {updateProjectDetails.isPending ? "Saving…" : "Save changes"}
                           </button>
                         </div>
@@ -2968,19 +2984,22 @@ export function ProjectsPage() {
                 className="elevated-toolbar"
 	                onSubmit={(event) => {
 	                  event.preventDefault();
-	                  if (!canManageAppTypes || !projectId) return;
+                  if (!canManageAppTypes || !projectId || createAppType.isPending) return;
+                  const nameError = catalogNameError(quickAppName, "Application name");
+                  setQuickAppNameError(nameError);
+                  if (nameError) return;
 	                  const formData = new FormData(event.currentTarget);
                   createAppType.mutate({
                     project_id: projectId,
-                    name: String(formData.get("name") || ""),
+                    name: quickAppName.trim(),
                     type: String(formData.get("type") || quickAddAppTypeType || defaultAppTypeValue) as AppType["type"],
                     is_unified: false
                   });
-                  event.currentTarget.reset();
-                  setQuickAddAppTypeType(defaultAppTypeValue);
                 }}
               >
-                <input name="name" required placeholder="Web app" />
+                <FormField label="Application name" error={quickAppNameError} required>
+                  <input name="name" placeholder="Web app" value={quickAppName} onChange={event => { setQuickAppNameError(""); setQuickAppName(event.target.value); }} />
+                </FormField>
                 <AppTypeDropdown
                   ariaLabel="Select an application platform"
                   name="type"
@@ -3295,13 +3314,13 @@ export function ProjectsPage() {
                     <span>Project Details</span>
                   </h3>
                   <div className="project-create-general-card">
-                    <FormField label="Project name" inputId="project-name-input" required>
+                    <FormField label="Project name" inputId="project-name-input" error={createNameErrors.project} required>
                       <input
                         autoComplete="organization"
                         autoFocus
                         data-autofocus="true"
                         id="project-name-input"
-                        onChange={(event) => updateProjectDraft({ name: event.target.value })}
+                        onChange={(event) => { setCreateNameErrors(current => ({ ...current, project: "" })); updateProjectDraft({ name: event.target.value }); }}
                         placeholder="e.g. Q4 Data Pipeline Refactor"
                         value={projectDraft.name}
                       />
@@ -3451,11 +3470,10 @@ export function ProjectsPage() {
                           </button>
                         </div>
                         <div className="project-app-type-grid" hidden={!isExpanded} id={appPanelId}>
-                          <FormField label="App Name" required>
+                          <FormField label="App Name" error={createNameErrors[appType.id]} required>
                             <input
-                              onChange={(event) => updateProjectAppType(appType.id, { name: event.target.value })}
+                              onChange={(event) => { setCreateNameErrors(current => ({ ...current, [appType.id]: "" })); updateProjectAppType(appType.id, { name: event.target.value }); }}
                               placeholder="e.g. Mobile API"
-                              required
                               value={appType.name}
                             />
                           </FormField>

@@ -49,7 +49,7 @@ import { ProgressMeter } from "@hellotest/platform/frontend/src/shared/component
 import { QualityMetricStrip } from "@hellotest/dashboard/frontend/components/QualityMetricStrip";
 import { ReportBugSplitActionButton } from "../components/ReportBugSplitActionButton";
 import { richTextToPlainText } from "@hellotest/platform/frontend/src/platform/components/RichTextEditor";
-import { getExecutionResultDurationMs } from "../lib/executionCaseLifecycle";
+import { executionDetailQueryKey, executionResultQueryKey, getExecutionResultDurationMs } from "../lib/executionCaseLifecycle";
 import { StatusBadge } from "@hellotest/platform/frontend/src/shared/components/StatusBadge";
 import { type SuitePickerMetadataByCaseId } from "../components/SuiteCasePicker";
 import { TileCardProgress } from "@hellotest/platform/frontend/src/shared/components/TileCardPrimitives";
@@ -306,7 +306,7 @@ export function ExecutionsPage() {
     enabled: (can("project_member.view")) && Boolean(projectId && session)
   }), can("project_member.view"));
   const selectedExecutionQuery = useQuery({
-    queryKey: ["execution", selectedExecutionId, projectId],
+    queryKey: executionDetailQueryKey(selectedExecutionId, projectId),
     queryFn: () => api.executions.get(selectedExecutionId),
     enabled: (can("run.view")) && Boolean(selectedExecutionId),
     refetchInterval: (query) => {
@@ -374,25 +374,18 @@ export function ExecutionsPage() {
     staleTime: 60_000
   }), can("suite.view"));
   const executionResultsQuery = optionalQueryView(useQuery({
-    queryKey: ["execution-results", selectedExecutionId, projectId],
+    queryKey: executionResultQueryKey(selectedExecutionId, projectId),
     queryFn: ({ signal }) => api.executionResults.list({ execution_id: selectedExecutionId }, { signal }),
     enabled: (can("result.view")) && Boolean(selectedExecutionId),
     refetchInterval: () => ["queued", "running", "retrying"].includes(String(selectedExecutionQuery.data?.status || ""))
       ? EXECUTION_POLL_INTERVAL_MS
       : false
   }), can("result.view"));
-  // Completion may arrive between the run poll and the result poll. Fetch the final
-  // step statuses/evidence once more before polling stops on a terminal run.
-  useEffect(() => {
-    if (selectedExecutionId && ["completed", "failed", "cancelled", "stopped"].includes(String(selectedExecutionQuery.data?.status || ""))) {
-      void queryClient.invalidateQueries({ queryKey: ["execution-results", selectedExecutionId, projectId], exact: true });
-    }
-  }, [selectedExecutionId, projectId, selectedExecutionQuery.data?.status, queryClient]);
   useEffect(() => {
     // Fetch the final outcomes once when a run finishes before stopping polling.
     const status = selectedExecutionQuery.data?.status;
     if (selectedExecutionId && status && !["queued", "running", "retrying"].includes(status)) {
-      void queryClient.invalidateQueries({ queryKey: ["execution-results", selectedExecutionId, projectId], exact: true });
+      void queryClient.invalidateQueries({ queryKey: executionResultQueryKey(selectedExecutionId, projectId), exact: true });
     }
   }, [selectedExecutionId, selectedExecutionQuery.data?.status, projectId, queryClient]);
   const integrationsQuery = optionalQueryView(useQuery({
@@ -1161,6 +1154,10 @@ export function ExecutionsPage() {
 
   const { syncExecutionSearchParams, focusExecution, focusExecutionSchedule, closeExecutionScheduleDetail, closeExecutionDrilldown, closeCaseDrilldown, toggleSuiteGroup } = useExecutionRouteNavigation({ router: { searchParams, setSearchParams, location, navigate }, selection: { dismissedExecutionRouteRef, dismissedCaseRouteRef, setSelectedExecutionId, setFocusedSuiteId, setSelectedTestCaseId, setSelectedCaseInstanceKey, dismissedScheduleRouteRef, setTestRunsView, setSelectedScheduleId, selectedExecutionQuery, testRunsView, selectedExecutionId, selectedScheduleId, selectedOperationId, setSelectedOperationId, selectedTestCaseId, setExpandedExecutionSuiteIds }, access: { featureFlagsQuery, canRunLocalAutomation }, scope: { executions, executionsQuery, availableExecutionCatalogRows } });
 
+  const isExecutionDetailReady = selectedExecutionQuery.isSuccess
+    && selectedExecutionQuery.data?.id === selectedExecutionId
+    && Array.isArray(selectedExecutionQuery.data.case_snapshots);
+  const isCaseAttemptReadReady = can("result.view") && executionResultsQuery.isSuccess && executionResultsQuery.isFetchedAfterMount;
   const selectedExecution = selectedExecutionQuery.data || executions.find((execution) => execution.id === selectedExecutionId) || null;
   const selectedRunAnalysisOperation = runAnalysisOperations[selectedExecution?.id || ""] || null;
   const isSelectedRunAnalysisPending = selectedRunAnalysisOperation?.status === "running";
@@ -1516,7 +1513,7 @@ export function ExecutionsPage() {
   const stepStatuses = selectedCaseLogs.stepStatuses || {};
   const stepNotes = selectedCaseLogs.stepNotes || {};
   const stepEvidence = selectedCaseLogs.stepEvidence || {};
-  const stepDefects = selectedCaseLogs.stepDefects || {};
+  const stepDefects = resultForCaseInstance(selectedExecutionCaseInstance)?.step_defects ?? selectedCaseLogs.stepDefects ?? {};
   const stepApiDetails = selectedCaseLogs.stepApiDetails || {};
   const stepWebDetails = selectedCaseLogs.stepWebDetails || {};
   const stepAutomationDetails = selectedCaseLogs.stepAutomationDetails || {};
@@ -1827,10 +1824,8 @@ export function ExecutionsPage() {
   const refreshExecutionScope = async (executionId = selectedExecutionId) => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["executions"] }),
-      queryClient.invalidateQueries({ queryKey: ["executions", projectId] }),
-      queryClient.invalidateQueries({ queryKey: ["execution-results", executionId] }),
-      queryClient.invalidateQueries({ queryKey: ["execution", executionId] }),
       queryClient.invalidateQueries({ queryKey: ["execution-results"] }),
+      queryClient.invalidateQueries({ queryKey: executionDetailQueryKey(executionId, projectId), exact: true }),
       queryClient.invalidateQueries({ queryKey: ["requirement-release-readiness", "project", projectId] }),
       queryClient.invalidateQueries({ predicate: ({ queryKey }) =>
         queryKey[1] === projectId && ["requirements", "requirement-detail", "requirement-route-detail", "requirement-sprint-health", "sprint-requirement-children", "test-case-module-children"].includes(String(queryKey[0]))
@@ -1838,28 +1833,10 @@ export function ExecutionsPage() {
       }),
       queryClient.invalidateQueries({ queryKey: ["workspace-transactions"] })
     ]);
-
-    await Promise.all([
-      executionsQuery.refetch(),
-      allExecutionResultsQuery.refetch(),
-      executionId
-        ? queryClient.fetchQuery({
-            queryKey: ["execution", executionId],
-            queryFn: () => api.executions.get(executionId)
-          })
-        : Promise.resolve(),
-      executionId
-        ? queryClient.fetchQuery({
-            queryKey: ["execution-results", executionId],
-            queryFn: () => api.executionResults.list({ execution_id: executionId })
-          })
-        : Promise.resolve(),
-      workspaceTransactionsQuery.refetch()
-    ]);
   };
 
   const patchExecutionCache = (executionId: string, patch: Partial<Execution>) => {
-    queryClient.setQueryData<Execution>(["execution", executionId], (current) =>
+    queryClient.setQueryData<Execution>(executionDetailQueryKey(executionId, projectId), (current) =>
       current ? { ...current, ...patch } : current
     );
     queryClient.setQueriesData<Execution[]>({ queryKey: ["executions"] }, (current) =>
@@ -1979,7 +1956,7 @@ export function ExecutionsPage() {
             expected_revision: selectedExecutionResult.revision
           }
         });
-        queryClient.setQueryData<ExecutionResult[]>(["execution-results", selectedExecution.id], (current = []) =>
+        queryClient.setQueryData<ExecutionResult[]>(executionResultQueryKey(selectedExecution.id, projectId), (current = []) =>
           current.map((item) => item.id === selectedExecutionResult.id ? { ...item, external_references: externalReferences, case_defects: updateResponse.case_defects, defects: updateResponse.defects, revision: updateResponse.revision } : item)
         );
       } else {
@@ -2000,7 +1977,7 @@ export function ExecutionsPage() {
           executed_by: session!.user.id
         });
 
-        queryClient.setQueryData<ExecutionResult[]>(["execution-results", selectedExecution.id], (current = []) => [
+        queryClient.setQueryData<ExecutionResult[]>(executionResultQueryKey(selectedExecution.id, projectId), (current = []) => [
           {
             id: response.id,
             execution_id: selectedExecution.id,
@@ -2433,7 +2410,7 @@ export function ExecutionsPage() {
   };
 
 	  const handleStartSelectedExecution = async (mode: "manual" | "remote" | "local" = selectedExecutionStartMode) => {
-	    if (!selectedExecution) {
+	    if (!selectedExecution || !isExecutionDetailReady) {
 	      return;
 	    }
 
@@ -2616,6 +2593,7 @@ export function ExecutionsPage() {
       execution: selectedExecution,
       runStatus: currentExecutionStatus,
       result: failureResult,
+      caseDisplayId: failureResult.test_case_display_id || failureCase?.display_id || smartExecutionLibraryCaseById.get(failureResult.test_case_id)?.display_id,
       caseTitle: scopedCaseTitle || failureCase?.title || failureResult.test_case_title || "",
       suiteName: suiteName || failureCase?.suite_name || "",
       moduleName: moduleName || failureCase?.module_name || "",
@@ -2653,7 +2631,8 @@ export function ExecutionsPage() {
     else returnParams.delete("module");
     const returnTo = `${location.pathname}?${returnParams.toString()}`;
     const fallback = buildExecutionDefectFallback({ scope, execution: selectedExecution, runStatus: currentExecutionStatus,
-      caseId: scopedCase?.id, caseTitle: scopedCaseTitle, suiteName: suiteName || suiteId, moduleName: moduleName || moduleId,
+      caseDisplayId: selectedCaseResult?.test_case_display_id || scopedCase?.display_id || linkedLibraryCase?.display_id,
+      caseTitle: scopedCaseTitle, suiteName, moduleName,
       totals: { all: executionProgress.totalCases, failed: executionStatusCounts.failed, blocked: executionStatusCounts.blocked }, result: selectedCaseResult });
 
     const sourceResultId = can("testcase.view")
@@ -2784,7 +2763,7 @@ export function ExecutionsPage() {
     }
   };
 
-  const { caseLifecycleAction, setCaseLifecycleAction, createResult, updateResult, resolvePersistedCaseDurationMs, persistCaseResult, handleStepDefectsChange, handleRecordStep, pendingStepNoteSavesRef, handleSaveStepNote, handleBulkStepStatus, selectedExecutionCase, selectedExecutionResult, isSelectedResultDerived, isSelectedCaseAutomated, isSelectedCaseTimerActive, canRecordSelectedCase, selectedExecutionCaseEffectiveUser, selectedExecutionCaseExplicitAssigneeId, selectedExecutionCaseReadableTitle, selectedExecutionCaseReadableDescription, ensureSelectedCaseResult, handleCaseLifecycle, prepareCaseForBulkResult, persistCaseOutcomeOnly } = useExecutionCaseLifecycle({ scope: { selectedExecution, snapshotCases, executionCaseOrder, selectedTestCaseId, selectedExecutionCaseInstance, executionResults, stepsByCaseId, isExecutionLocked, stepNotes, isExecutionStarted, stepStatuses, selectedSteps, bulkSelectedStepIds, resultForCaseInstance, selectedExecutionCaseSnapshot, selectedExecutionStartMode, executionStepParameterValues }, cache: { queryClient, refreshExecutionScope }, access: { session, canManageRunResults, canExecuteRuns }, feedback: { showError, setLinkingDefectStepId, showSuccess, setBulkSelectedStepIds, setLiveNow } });
+  const { caseLifecycleAction, setCaseLifecycleAction, createResult, updateResult, resolvePersistedCaseDurationMs, persistCaseResult, handleStepDefectsChange, handleRecordStep, pendingStepNoteSavesRef, handleSaveStepNote, handleBulkStepStatus, selectedExecutionCase, selectedExecutionResult, isSelectedResultDerived, isSelectedCaseAutomated, isSelectedCaseTimerActive, canRecordSelectedCase, selectedExecutionCaseEffectiveUser, selectedExecutionCaseExplicitAssigneeId, selectedExecutionCaseReadableTitle, selectedExecutionCaseReadableDescription, ensureSelectedCaseResult, handleCaseLifecycle, prepareCaseForBulkResult, persistCaseOutcomeOnly } = useExecutionCaseLifecycle({ scope: { selectedExecution, snapshotCases, executionCaseOrder, selectedTestCaseId, selectedExecutionCaseInstance, executionResults, stepsByCaseId, isExecutionLocked, stepNotes, isExecutionStarted, stepStatuses, selectedSteps, bulkSelectedStepIds, resultForCaseInstance, selectedExecutionCaseSnapshot, selectedExecutionStartMode, executionStepParameterValues, isCaseAttemptReadReady }, cache: { queryClient, projectId, refreshExecutionScope }, access: { session, canManageRunResults, canExecuteRuns }, feedback: { showError, setLinkingDefectStepId, showSuccess, setBulkSelectedStepIds, setLiveNow } });
 
   const openExecutionEvidence = async (step: Pick<TestStep, "id" | "step_order">, evidence: ExecutionStepEvidence, label = `Step ${step.step_order}`) => {
     if (!hasExecutionEvidence(evidence)) {
@@ -3914,7 +3893,13 @@ export function ExecutionsPage() {
     );
   };
 
-  const renderExecutionStepCard = (step: TestStep) => (
+  const renderExecutionStepCard = (step: TestStep) => {
+    const parameters = resolveExecutionParameterContext({ execution: selectedExecution, caseSnapshot: selectedExecutionCaseSnapshot,
+      stepSnapshot: snapshotSteps.find(snapshot => snapshot.snapshot_step_id === step.id),
+      steps: [step], dataSetRow: selectedExecutionCaseInstance?.data_set_row_snapshot, rowIndex: selectedExecutionCaseInstance?.data_set_iteration_index,
+      capturedValues: { ...suiteExecutionOutputParameterValues, ...executionOutputParameterValues }
+    });
+    return (
     <ExecutionStepCard
       viewMode={visibleExecutionStepViewMode === "gherkin" ? "gherkin" : "structured"}
       apiDetail={stepApiDetails[step.id] || null}
@@ -3961,16 +3946,15 @@ export function ExecutionsPage() {
       }
       onUploadEvidence={(file) => void handleUploadStepEvidence(step, file)}
       onViewEvidence={() => openExecutionEvidence(step, stepEvidence[step.id] as ExecutionStepEvidence)}
-      parameterValues={resolveExecutionParameterContext({ execution: selectedExecution, caseSnapshot: selectedExecutionCaseSnapshot,
-        stepSnapshot: snapshotSteps.find(snapshot => snapshot.snapshot_step_id === step.id),
-        dataSetRow: selectedExecutionCaseInstance?.data_set_row_snapshot, rowIndex: selectedExecutionCaseInstance?.data_set_iteration_index,
-        capturedValues: { ...suiteExecutionOutputParameterValues, ...executionOutputParameterValues }
-      }).values}
+      parameterValues={parameters.values}
+      unresolvedParameters={parameters.unresolved}
+      protectedParameters={parameters.entries.filter(entry => entry.sensitive && entry.resolved).map(entry => entry.name)}
       status={stepStatuses[step.id] || "queued"}
       step={step}
       webDetail={stepWebDetails[step.id] || null}
     />
-  );
+    );
+  };
 
 
   const renderScheduleCommandCenter = () => {
@@ -3980,11 +3964,8 @@ export function ExecutionsPage() {
 
     const scheduledSuites = scopeSuites.filter((suite) => selectedSchedule.suite_ids.includes(suite.id));
     const scheduledDirectCases = runCaseReferences(selectedSchedule.test_case_ids || [], smartExecutionLibraryCases);
-    const scheduledSuiteCaseCount = scheduledSuites.reduce((count, suite) => count + (suite.test_case_ids?.length || 0), 0);
-    const totalScheduledCases = new Set([
-      ...scheduledDirectCases.map((testCase) => testCase.id),
-      ...scheduledSuites.flatMap((suite) => suite.test_case_ids || [])
-    ]).size;
+    const scheduledSuiteCaseCount = selectedSchedule.suite_case_count;
+    const totalScheduledCases = selectedSchedule.total_case_count;
     const nextRunTimestamp = toTimestamp(selectedSchedule.next_run_at);
     const lastRunTimestamp = toTimestamp(selectedSchedule.last_run_at);
     const nowTimestamp = Date.now();
@@ -4083,7 +4064,7 @@ export function ExecutionsPage() {
               <div>
                 <span>Suite scope</span>
                 <strong>{selectedSchedule.suite_ids.length}</strong>
-                <small>{scheduledSuiteCaseCount} suite-linked cases</small>
+                <small>{scheduledSuiteCaseCount == null ? "Suite case count unavailable" : `${scheduledSuiteCaseCount} suite-linked cases`}</small>
               </div>
             </div>
           </article>
@@ -4092,7 +4073,7 @@ export function ExecutionsPage() {
               <TestCaseIcon size={32} strokeWidth={1.7} />
               <div>
                 <span>Total case scope</span>
-                <strong>{totalScheduledCases || selectedSchedule.test_case_ids.length}</strong>
+                <strong>{totalScheduledCases ?? "—"}</strong>
                 <small>{selectedSchedule.test_case_ids.length} direct cases</small>
               </div>
             </div>
@@ -4620,12 +4601,26 @@ export function ExecutionsPage() {
                 </div>
               )}
             </Panel>
+          ) : selectedExecutionId && !isExecutionDetailReady ? (
+            <Panel className="execution-panel execution-panel--tree" title={selectedExecution?.name || "Run details"}
+              actions={<WorkspaceBackButton label="Back to run library" onClick={closeExecutionDrilldown} />}>
+              <div className="empty-state compact" role={selectedExecutionQuery.isError ? "alert" : "status"}>
+                {selectedExecutionQuery.isError || selectedExecutionQuery.isSuccess
+                  ? "The saved Run scope could not be loaded. Reconnect before starting the Run or recording evidence."
+                  : "Loading the saved Run scope…"}
+              </div>
+              {(selectedExecutionQuery.isError || selectedExecutionQuery.isSuccess) && (
+                <button className="ghost-button" type="button" disabled={selectedExecutionQuery.isFetching} onClick={() => void selectedExecutionQuery.refetch()}>
+                  Retry Run scope
+                </button>
+              )}
+            </Panel>
           ) : activeExecutionStage === "case" ? (
             <ExecutionRunnerWorkspace
             snapshot={{ selectedExecution, selectedExecutionCase, selectedExecutionCaseReadableTitle, selectedExecutionCaseReadableDescription, hasSelectedCaseTestData, selectedExecutionCaseInstance, selectedCaseLiveView, currentExecutionStatus, selectedExecutionResult, selectedExecutionCaseSnapshot, selectedExecutionAppTypeKind, instanceDerivedStatus, selectedSteps, suiteExecutionOutputParameterValues, executionOutputParameterValues, executionPreconditionSteps, executionStepGroupIds, executionMainSteps, executionStepBlocks, stepAutomationDetails, stepApiDetails, stepNotes, stepStatuses, stepWebDetails, selectedTestCaseId, executionResults, selectedCaseHistory, executionById, stepEvidence, selectedExecutionCaseEffectiveUser, assigneeOptions }}
             view={{ hasSelectedStepAutomationCode, setActiveTab, setExecutionStepViewMode, setRunConfigurationResource, activeTab, expandedExecutionStepSections, setExpandedExecutionStepSections, visibleExecutionStepViewMode, bulkSelectedStepIds, setBulkSelectedStepIds, expandedExecutionStepGroupIds, setExpandedExecutionStepGroupIds, setHistoryResult }}
-            access={{ canReportBugs, canUseAiBugTriage, canExportRunReports, canShareRunReports, canViewRunAutomationCode, canExecuteRuns, canManageRunResults, canViewRunEvidence, canViewRunGherkin, session, canRecordSelectedCase, canPreviewRunAutomation, canUseRunAi, can, featureFlagsQuery, projectId, appTypeId, integrations, canCreateRunEvidence, canDeleteRunEvidence, canUpdateRuns }}
-            actions={{ handleReportSelectedExecutionIssue, downloadExecutionCaseReport, handleDownloadExecutionCaseReport, shareExecutionCaseReport, handleOpenCaseReportEmailModal, completeExecution, startExecution, handleFinalizeExecution, executionFinalizeAction, handleStartSelectedExecution, rerunExecution, handleRerunExecution, caseLifecycleAction, handleCaseLifecycle, renderExecutionStepCard, openHookEvidence, handleBulkStepStatus, openExecutionGroupAutomationPreview, openExecutionEvidence, ensureSelectedCaseResult, refreshExecutionScope }}
+            access={{ canReportBugs, canUseAiBugTriage, canExportRunReports, canShareRunReports, canViewRunAutomationCode, canExecuteRuns, canManageRunResults, canViewRunEvidence, canViewRunGherkin, session, canRecordSelectedCase, isCaseAttemptReadReady, canPreviewRunAutomation, canUseRunAi, can, featureFlagsQuery, projectId, appTypeId, integrations, canCreateRunEvidence, canDeleteRunEvidence, canUpdateRuns }}
+            actions={{ handleReportSelectedExecutionIssue, downloadExecutionCaseReport, handleDownloadExecutionCaseReport, shareExecutionCaseReport, handleOpenCaseReportEmailModal, completeExecution, startExecution, handleFinalizeExecution, executionFinalizeAction, handleStartSelectedExecution, rerunExecution, handleRerunExecution, caseLifecycleAction, handleCaseLifecycle, renderExecutionStepCard, openHookEvidence, handleBulkStepStatus, openExecutionGroupAutomationPreview, openExecutionEvidence, ensureSelectedCaseResult, refreshExecutionScope, retryCaseAttemptRead: executionResultsQuery.refetch }}
             progress={{ selectedCaseStatusLabel, selectedCaseDurationMs, isSelectedResultDerived, isSelectedCaseAutomated, isExecutionStarted, isExecutionLocked, isSelectedCaseTimerActive, selectedStepProgress, selectedRuntimeTelemetry, resolvedEvidenceArtifactCount }}
             navigation={{ focusedExecutionSuite, closeCaseDrilldown, focusExecutionCase, previousExecutionCaseInstance, focusNeighborExecutionCase, selectedExecutionCaseInstanceIndex, executionCaseInstanceOrder, nextExecutionCaseInstance }}
             assignment={{ selectedExecutionCaseAssignmentHint, updateExecutionCaseAssignment, caseAssignmentDraft, setCaseAssignmentDraft, hasCaseAssignmentChange, handleSaveCaseAssignment, updateResult, createResult, caseReferenceDraft, setCaseReferenceDraft, setCaseDefectDraft, caseDefectDraft, hasCaseReferenceChange, handleSaveCaseReferences }}
@@ -4661,7 +4656,7 @@ export function ExecutionsPage() {
             ? Boolean(selectedSchedule)
             : testRunsView === "batch-process"
               ? Boolean(selectedWorkspaceTransaction)
-              : Boolean(selectedExecution)
+              : Boolean(selectedExecutionId)
         }
       />
 

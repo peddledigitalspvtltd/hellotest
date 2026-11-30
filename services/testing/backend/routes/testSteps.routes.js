@@ -167,7 +167,9 @@ module.exports = async function (fastify) {
       await requireMobileStepWrite(fastify, req, targetScope, req.body, step);
     }
 
-    return service.updateTestStep(req.params.id, req.body);
+    const canViewAutomationCode = await canReadStepAutomation(req, scope).catch(() => false);
+    const result = await service.updateTestStep(req.params.id, req.body, { expectedTestCaseId: step.test_case_id });
+    return result.saved_step ? { ...result, saved_step: projectTestStepRead(result.saved_step, canViewAutomationCode) } : result;
   });
 
   fastify.post("/test-steps/move-automation", async (req) => {

@@ -10,10 +10,19 @@ import * as helpers from "../../frontend/lib/knowledgeAnswer.ts";
 const require = createRequire(new URL('../../../platform/frontend/package.json', import.meta.url));
 const { createElement } = require("react");
 const { renderToStaticMarkup } = require("react-dom/server");
+const transpile = source => ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+const loadComponent = (file, imports = require) => {
+  const output = {};
+  new Function("require", "exports", transpile(readFileSync(new URL(file, import.meta.url), "utf8")))(imports, output);
+  return output;
+};
+const formattedText = loadComponent("../../../platform/frontend/src/shared/components/FormattedText.tsx", path => path.endsWith(".css") ? {} : require(path));
+const chartExports = loadComponent("../../frontend/components/KnowledgeChart.tsx");
 const componentExports = {};
 const source = readFileSync(new URL("../../frontend/components/KnowledgeAnswer.tsx", import.meta.url), "utf8");
-new Function("require", "exports", ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText)((path) => path === "../lib/knowledgeAnswer" ? helpers
-  : path === "./KnowledgeFormattedText" ? { KnowledgeFormattedText: ({ text, className = "" }) => createElement("div", { className: `knowledge-formatted-text ${className}`.trim() }, text) }
+new Function("require", "exports", transpile(source))((path) => path === "../lib/knowledgeAnswer" ? helpers
+  : path === "./KnowledgeFormattedText" ? { KnowledgeFormattedText: formattedText.FormattedText, knowledgeInlineText: formattedText.knowledgeInlineText }
+    : path === "./KnowledgeChart" ? chartExports
     : require(path), componentExports);
 const message = (overrides = {}) => ({ id: "message", role: "assistant", content: "Legacy content", citations: [{ id: "e1", title: "Permission design", uri: "https://example.test/source" }], context_packet: { contract_version: "1.0", packet_id: "packet", evidence: [{ id: "e1", evidence_id: "e1", title: "Permission design", uri: "https://example.test/source", freshness: { current: true }, visibility: { state: "FULL" } }], retrieval: { status: "COMPLETE" } }, answer_contract: { contract_type: "AnswerContract", contract_version: "1.0", status: "answered", summary: "The design changed.", claims: [{ claim_id: "c1", statement: "The source supports this statement.", classification: "SUPPORTED", evidence_ids: ["e1"] }], citation_ids: ["e1"], evidence_gaps: [], presentation: { recommended_type: "TEXT", structured_payload: {} }, limitations: { retrieval_status: "COMPLETE" }, ...overrides } });
 const html = (input) => renderToStaticMarkup(createElement(componentExports.KnowledgeAnswer, { message: input, onEvidenceOpen() {} }));
@@ -26,6 +35,65 @@ test("validated claims render once with readable citations instead of the derive
   const withoutClaims = html(message({ claims: [], summary: "No permitted evidence answers this question." }));
   assert.match(withoutClaims, /knowledge-answer-summary/);
   assert.match(withoutClaims, /No permitted evidence answers this question/);
+});
+
+test("prose flows in verified claim order and soft wraps report lines", () => {
+  const claims = [{ claim_id: "c1", statement: "Three test runs passed.", evidence_ids: ["e1"] },
+    { claim_id: "c2", statement: "The fourth run timed out.", evidence_ids: ["e1"] },
+    { claim_id: "c3", statement: "The payment service may explain the timeout.", classification: "INTERPRETATION", evidence_ids: ["e1"] }];
+  const grouped = message({ claims, answer: { paragraphs: [{ text: "Unverified injected paragraph", claim_ids: ["c1", "c2"] }, { text: "Unverified grouping text", claim_ids: ["c3"] }] } });
+  assert.deepEqual(helpers.validateKnowledgeAnswer(grouped).proseGroups.map(group => group.map(claim => claim.id)), [["c1", "c2"], ["c3"]]);
+  const markup = html(grouped);
+  assert.match(markup, /<p>.*Three test runs passed.*The fourth run timed out.*?<\/p>/);
+  assert.doesNotMatch(markup, /Unverified injected paragraph|Unverified grouping text/);
+  assert.equal((markup.match(/aria-label="Source 1/g) || []).length, 3);
+  const wrapped = renderToStaticMarkup(createElement(formattedText.FormattedText, { softWrap: true, text: "One readable\nparagraph.\n\n- Item one\n- Item two" }));
+  assert.match(wrapped, /<p>One readable paragraph\.<\/p><ul><li>Item one<\/li><li>Item two<\/li><\/ul>/);
+});
+
+test("bullet answers are the primary body and never repeat their exact supporting claims", () => {
+  const input = message({ claims: [{ statement: "Start with the refund tests.", evidence_ids: ["e1"] }], presentation: {
+    recommended_type: "BULLET_LIST", structured_payload: { items: [{ text: "Start with the refund tests.", evidence_ids: ["e1"] }] }
+  } });
+  const markup = html(input);
+  assert.match(markup, /<ul class="knowledge-answer-bullets"><li>Start with the refund tests/);
+  assert.equal(markup.split("Start with the refund tests.").length - 1, 1);
+  assert.doesNotMatch(markup, /Supporting details/);
+  input.answer_contract.claims[0].classification = "INTERPRETATION";
+  assert.match(html(input), /<li><strong class="knowledge-interpretation-label">Interpretation /);
+  input.answer_contract.presentation.structured_payload.items[0].text = "Unverified extra bullet";
+  assert.equal(helpers.validateKnowledgeAnswer(input).presentation.type, "TEXT");
+  assert.doesNotMatch(html(input), /Unverified extra bullet/);
+});
+
+test("charts are finite, cited numeric data with an accessible table fallback", () => {
+  const data = { title: "Issues by status", unit: "issues", items: [{ label: "Open", value: 3, evidence_ids: ["e1"] }, { label: "Closed", value: 1, evidence_ids: ["e1"] }] };
+  for (const [type, kind] of [["BAR_CHART", "Bar"], ["LINE_CHART", "Line"], ["PIE_CHART", "Pie"]]) {
+    const markup = html(message({ presentation: { recommended_type: type, structured_payload: data } }));
+    assert.match(markup, new RegExp(`aria-label="${kind} chart: Issues by status"`));
+    assert.match(markup, /<summary>View chart data<\/summary>/);
+    assert.match(markup, /Value \(issues\)/);
+    assert.match(markup, /<th scope="row">Open<\/th><td>3<\/td>/);
+    assert.match(markup, /aria-label="Source 1/);
+    assert.match(markup, /<summary>Supporting details<\/summary>/);
+  }
+  for (const patch of [{ value: "3" }, { value: Infinity }, { value: -1 }, { evidence_ids: ["outside-scope"] }]) {
+    const presentation = { recommended_type: "PIE_CHART", structured_payload: { ...data, items: [{ ...data.items[0], ...patch }] } };
+    assert.equal(helpers.validateKnowledgePresentation(presentation, new Set(["e1"])).type, "TEXT");
+  }
+  const zero = { recommended_type: "PIE_CHART", structured_payload: { items: [{ label: "None", value: 0, evidence_ids: ["e1"] }] } };
+  assert.equal(helpers.validateKnowledgePresentation(zero, new Set(["e1"])).type, "TEXT");
+});
+
+test("a structured answer can lead with one cited interpretation without restating numeric groups", () => {
+  const input = message({ claims: [
+    { statement: "Three runs passed and one failed.", classification: "SUPPORTED", evidence_ids: ["e1"] },
+    { statement: "Refund is the smaller group.", classification: "INTERPRETATION", evidence_ids: ["e1"] }
+  ], presentation: { recommended_type: "PIE_CHART", structured_payload: { items: [{ label: "Passed", value: 3, evidence_ids: ["e1"] }, { label: "Failed", value: 1, evidence_ids: ["e1"] }] } } });
+  const markup = html(input);
+  assert.ok(markup.indexOf("Refund is the smaller group.") < markup.indexOf("<figure"));
+  assert.ok(markup.indexOf("Three runs passed and one failed.") > markup.indexOf("<summary>Supporting details</summary>"));
+  assert.equal(markup.split("Refund is the smaller group.").length - 1, 1);
 });
 
 test("product guidance has a Product guide label and retains one cited response", () => {

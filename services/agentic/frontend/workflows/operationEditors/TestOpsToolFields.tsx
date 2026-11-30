@@ -7,15 +7,14 @@ const {field}=workflowFieldInputs(data,onChange);
 return (<>
           {field("knowledgeQuery", "Search question", true)}
           <p className="studio-caption">
-            Retrieves current permitted project evidence. Results include source
-            IDs and evidence limits.
+            Searches indexed TestOps evidence in this project, with up to 10 matching snippets. Results include source IDs and retrieval limits.
           </p>
           {data.testOpsAction !== "read-runs" ? (
             <button
               type="button"
               onClick={() => onChange({ testOpsAction: "read-runs" })}
             >
-              Use Read runs
+              Use indexed TestOps search
             </button>
           ) : null}
         </>);

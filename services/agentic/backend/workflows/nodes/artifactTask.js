@@ -1,19 +1,8 @@
-
-const connections=require("../connections");
-
 const {contextFor}=require("./shared/values");
 function validate(node) {
     const { data = {} } = node;
     const kind = "artifactTask";
     const errors = [];
-    const check = (task) => {
-        try {
-            task();
-        }
-        catch (error) {
-            errors.push(error.publicMessage || error.message);
-        }
-    };
     if (Number(data.retryCount) > 0 && !require("../runtimeEvents").canRetry(kind, data))
         errors.push("Retries are available for AI reviews and HTTP GET/HEAD requests. Set retries to zero for this node.");
     if (!require("../artifactTasks").TASKS.has(data.artifactTask))
@@ -46,11 +35,9 @@ function validate(node) {
     }
     return errors;
 }
-async function execute({ run, node, sources, user, signal, onProgress, agentPresentation }) {
-    const data = node.data || {}, kind = "artifactTask";
-    const context = contextFor(run, sources, { internal: kind === "artifactTask" });
-    return require("../artifactTasks").execute({ run, node, sources, user, signal, onProgress, context, agentPresentation });
-    throw connections.fail("This node does not have an execution adapter.");
+async function execute({ run, node, sources, user, signal, onProgress, onEvent, agentPresentation }) {
+    const context = contextFor(run, sources, { internal: true });
+    return require("../artifactTasks").execute({ run, node, user, signal, onProgress, onEvent, context, agentPresentation });
 }
 function inputContract(node) {
     return require('../automationNodeInputs').manualCaseSource(node.data) ? 'manualAutomationCase' : 'nativeStory';

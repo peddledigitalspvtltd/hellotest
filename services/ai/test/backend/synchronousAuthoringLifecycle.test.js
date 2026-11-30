@@ -98,6 +98,7 @@ test("actual authoring route preserves intake validation, provider failures and 
     await app.register(require("../../../platform/backend/src/plugins/errorHandler"));
     await app.register(require("../../../platform/backend/src/plugins/validator"));
     const route = load(require.resolve("../../../testing/backend/routes/testCases.routes"), new Proxy({
+      "./testCaseImport.routes": () => {},
       "@hellotest/ai/services/generationLifecycle": lifecycle,
       "@hellotest/ai/services/aiCaseAuthoring": { previewCaseAuthoring: input => f.service.previewCaseAuthoring(input) },
       "@hellotest/platform/backend/public/applicationAccess": { getAppType: async () => appType },
@@ -123,6 +124,67 @@ test("actual authoring route preserves intake validation, provider failures and 
     assert.equal(timeout.json().failure.stage_id, "specialist");
     assert.equal(timeout.json().failure.code, SERVICE_ERROR_CODES.TIMEOUT);
     assert.equal(timeout.json().processing.active_stage_id, "specialist");
+  } finally { await app.close(); }
+});
+
+test("Case authoring identifies explicit setup across native proposals without losing the action", async () => {
+  const output = candidate();
+  output.steps.unshift({ phase: "precondition", action: "Check the approved reviewer session", expected_result: "Reviewer access is active", step_type: "web" });
+  for (const family of ["case-design", "case-authoring"]) {
+    const preview = await fixture({ family, output }).preview();
+    const draft = family === "case-design" ? preview.cases[0] : preview.case;
+    assert.equal(draft.steps[0].phase, "precondition");
+    assert.equal(draft.steps[1].action, output.steps[1].action);
+  }
+});
+
+test("durable Case proposal admission and recovery use the same project, application and actor identity", async () => {
+  const app = require("fastify")({ logger: false });
+  const jobs = new Map();
+  try {
+    await app.register(require("../../../platform/backend/src/plugins/errorHandler"));
+    await app.register(require("../../../platform/backend/src/plugins/validator"));
+    const route = load(require.resolve("../../../testing/backend/routes/testCases.routes"), new Proxy({
+      "./testCaseImport.routes": () => {},
+      "node:crypto": require("node:crypto"),
+      "@hellotest/platform/backend/public/applicationAccess": { getAppType: async () => appType },
+      "@hellotest/platform/backend/public/projectAccess": { getProject: async () => ({ id: "project" }) },
+      "@hellotest/platform/backend/src/utils/mobileFeature": require("../../../platform/backend/src/utils/mobileFeature"),
+      "@hellotest/platform/backend/src/utils/aiArtifactContext": require("../../../platform/backend/src/utils/aiArtifactContext"),
+      "@hellotest/manual/backend/services/requirementGenerationJobs.service": {
+        createCaseLibraryGenerationJob: async options => {
+          if (!jobs.has(options.requestId)) jobs.set(options.requestId, { ...options, id: options.requestId, status: "queued" });
+          const { id, status } = jobs.get(options.requestId);
+          return { id, status };
+        },
+        getCaseLibraryGenerationJob: async ({ id }) => {
+          if (!jobs.has(id)) throw Object.assign(new Error("Case proposal request not found."), { statusCode: 404 });
+          return { id, status: "completed", result_payload: { cases: [candidate()] } };
+        }
+      }
+    }, { getOwnPropertyDescriptor: () => ({ configurable: true, enumerable: true }), get: (object, key) => object[key] || {} }));
+    await route({
+      get: (path, handler) => { if (path === "/test-cases/ai-preview-jobs/:requestId") app.get(path, handler); },
+      post: (path, handler) => { if (path === "/test-cases/ai-preview-jobs") app.post(path, handler); },
+      put() {}, delete() {},
+      authenticate: async req => { req.user = { id: req.headers["x-test-actor"] || "author" }; },
+      requirePermission: (permission, scope) => async () => { assert.equal(permission, "testcase.ai"); assert.equal(scope.projectId, "project"); },
+      validate: app.validate
+    });
+    const submission = { method: "POST", url: "/test-cases/ai-preview-jobs", headers: { "idempotency-key": "case-test-request" },
+      payload: { app_type_id: "web", kind: "authoring", test_case: { ...candidate(), parameter_values: { password: "unsafe-to-store" } } } };
+    const first = await app.inject(submission), retry = await app.inject(submission);
+    assert.equal(first.statusCode, 202);
+    assert.equal(first.headers["retry-after"], "2");
+    assert.deepEqual(first.json(), retry.json());
+    assert.equal(jobs.size, 1);
+    assert.doesNotMatch(JSON.stringify([...jobs.values()]), /unsafe-to-store/);
+    const url = "/test-cases/ai-preview-jobs/case-test-request?app_type_id=web";
+    const own = await app.inject({ url });
+    assert.equal(own.statusCode, 200);
+    assert.equal(own.json().status, "completed");
+    assert.equal(own.json().id, first.json().id);
+    assert.equal((await app.inject({ url, headers: { "x-test-actor": "someone-else" } })).statusCode, 404);
   } finally { await app.close(); }
 });
 

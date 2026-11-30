@@ -561,7 +561,7 @@ export function CaseLibraryView({ setSearchParams, workflowReviewScope, session,
                           ) : null}
                           <div className="action-row">
                             <div className="hierarchy-parent-actions">
-                              <button aria-label={`Create test case in ${entry.module.name}`} className="ghost-button compact module-add-case-button" onClick={() => beginCreateCase("", entry.module.requirement_ids?.[0] || "", {}, entry.module.id)} title="Create Test Case" type="button">
+                              <button aria-label={`Create test case in ${entry.module.name}`} className="ghost-button compact module-add-case-button" onClick={() => beginCreateCase("", entry.module.requirement_ids?.length === 1 ? entry.module.requirement_ids[0] : "", {}, entry.module.id)} title="Create Test Case" type="button">
                                 <AddIcon /><span className="sr-only">Create Test Case</span>
                               </button>
                               {renamingModuleId === entry.module.id ? (

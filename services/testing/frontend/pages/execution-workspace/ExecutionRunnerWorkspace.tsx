@@ -94,6 +94,7 @@ export interface RunnerAccess {
   canViewRunGherkin: boolean;
   session: SessionPayload | null;
   canRecordSelectedCase: boolean;
+  isCaseAttemptReadReady: boolean;
   canPreviewRunAutomation: boolean;
   canUseRunAi: boolean;
   can: (permission: string, overrideProjectId?: string | null | undefined) => boolean;
@@ -128,6 +129,7 @@ export interface RunnerActions {
   openExecutionEvidence: (step: Pick<TestStep, "id" | "step_order">, evidence: ExecutionStepEvidence, label?: string) => Promise<void>;
   ensureSelectedCaseResult: () => Promise<ExecutionResult>;
   refreshExecutionScope: (executionId?: string) => Promise<void>;
+  retryCaseAttemptRead: () => Promise<unknown>;
 }
 
 export interface RunnerProgress {
@@ -184,8 +186,8 @@ export interface ExecutionRunnerWorkspaceProps {
 export function ExecutionRunnerWorkspace({ snapshot, view, access, actions, progress, navigation, assignment }: ExecutionRunnerWorkspaceProps) {
   const { selectedExecution, selectedExecutionCase, selectedExecutionCaseReadableTitle, selectedExecutionCaseReadableDescription, hasSelectedCaseTestData, selectedExecutionCaseInstance, selectedCaseLiveView, currentExecutionStatus, selectedExecutionResult, selectedExecutionCaseSnapshot, selectedExecutionAppTypeKind, instanceDerivedStatus, selectedSteps, suiteExecutionOutputParameterValues, executionOutputParameterValues, executionPreconditionSteps, executionStepGroupIds, executionMainSteps, executionStepBlocks, stepAutomationDetails, stepApiDetails, stepNotes, stepStatuses, stepWebDetails, selectedTestCaseId, executionResults, selectedCaseHistory, executionById, stepEvidence, selectedExecutionCaseEffectiveUser, assigneeOptions } = snapshot;
   const { hasSelectedStepAutomationCode, setActiveTab, setExecutionStepViewMode, setRunConfigurationResource, activeTab, expandedExecutionStepSections, setExpandedExecutionStepSections, visibleExecutionStepViewMode, bulkSelectedStepIds, setBulkSelectedStepIds, expandedExecutionStepGroupIds, setExpandedExecutionStepGroupIds, setHistoryResult } = view;
-  const { canReportBugs, canUseAiBugTriage, canExportRunReports, canShareRunReports, canViewRunAutomationCode, canExecuteRuns, canManageRunResults, canViewRunEvidence, canViewRunGherkin, session, canRecordSelectedCase, canPreviewRunAutomation, canUseRunAi, can, featureFlagsQuery, projectId, appTypeId, integrations, canCreateRunEvidence, canDeleteRunEvidence, canUpdateRuns } = access;
-  const { handleReportSelectedExecutionIssue, downloadExecutionCaseReport, handleDownloadExecutionCaseReport, shareExecutionCaseReport, handleOpenCaseReportEmailModal, completeExecution, startExecution, handleFinalizeExecution, executionFinalizeAction, handleStartSelectedExecution, rerunExecution, handleRerunExecution, caseLifecycleAction, handleCaseLifecycle, renderExecutionStepCard, openHookEvidence, handleBulkStepStatus, openExecutionGroupAutomationPreview, openExecutionEvidence, ensureSelectedCaseResult, refreshExecutionScope } = actions;
+  const { canReportBugs, canUseAiBugTriage, canExportRunReports, canShareRunReports, canViewRunAutomationCode, canExecuteRuns, canManageRunResults, canViewRunEvidence, canViewRunGherkin, session, canRecordSelectedCase, isCaseAttemptReadReady, canPreviewRunAutomation, canUseRunAi, can, featureFlagsQuery, projectId, appTypeId, integrations, canCreateRunEvidence, canDeleteRunEvidence, canUpdateRuns } = access;
+  const { handleReportSelectedExecutionIssue, downloadExecutionCaseReport, handleDownloadExecutionCaseReport, shareExecutionCaseReport, handleOpenCaseReportEmailModal, completeExecution, startExecution, handleFinalizeExecution, executionFinalizeAction, handleStartSelectedExecution, rerunExecution, handleRerunExecution, caseLifecycleAction, handleCaseLifecycle, renderExecutionStepCard, openHookEvidence, handleBulkStepStatus, openExecutionGroupAutomationPreview, openExecutionEvidence, ensureSelectedCaseResult, refreshExecutionScope, retryCaseAttemptRead } = actions;
   const { selectedCaseStatusLabel, selectedCaseDurationMs, isSelectedResultDerived, isSelectedCaseAutomated, isExecutionStarted, isExecutionLocked, isSelectedCaseTimerActive, selectedStepProgress, selectedRuntimeTelemetry, resolvedEvidenceArtifactCount } = progress;
   const { focusedExecutionSuite, closeCaseDrilldown, focusExecutionCase, previousExecutionCaseInstance, focusNeighborExecutionCase, selectedExecutionCaseInstanceIndex, executionCaseInstanceOrder, nextExecutionCaseInstance } = navigation;
   const { selectedExecutionCaseAssignmentHint, updateExecutionCaseAssignment, caseAssignmentDraft, setCaseAssignmentDraft, hasCaseAssignmentChange, handleSaveCaseAssignment, updateResult, createResult, caseReferenceDraft, setCaseReferenceDraft, setCaseDefectDraft, caseDefectDraft, hasCaseReferenceChange, handleSaveCaseReferences } = assignment;
@@ -343,12 +345,12 @@ export function ExecutionRunnerWorkspace({ snapshot, view, access, actions, prog
                   <div className="execution-case-lifecycle" data-status={selectedCaseStatusLabel} aria-label="Case execution controls">
                     <div className="execution-case-clock" aria-label="Current attempt active time" title="Active time for this attempt. Earlier attempts remain included in the run total."><IconClock size={19} aria-hidden="true" /><span className="execution-case-clock-label">Active time</span><strong>{formatDuration(selectedCaseDurationMs, "0s")}</strong><StatusBadge value={selectedCaseStatusLabel === "running" ? "in_progress" : selectedCaseStatusLabel === "queued" ? "pending" : selectedCaseStatusLabel} /></div>
                     <div className="execution-case-lifecycle-actions">
-                      {canExecuteRuns && canManageRunResults && !isSelectedResultDerived ? (<button className="execution-case-run-button is-primary" title={isSelectedCaseAutomated ? 'TestEngine owns execution of this automated case.' : undefined} disabled={isSelectedCaseAutomated || !canExecuteRuns || !canManageRunResults || !isExecutionStarted || isExecutionLocked || Boolean(caseLifecycleAction)} onClick={() => void handleCaseLifecycle(isSelectedCaseTimerActive ? "pause" : selectedCaseStatusLabel === "paused" ? "resume" : "start")} type="button">
+                      {canExecuteRuns && canManageRunResults && !isSelectedResultDerived ? (<button className="execution-case-run-button is-primary" title={isSelectedCaseAutomated ? 'TestEngine owns execution of this automated case.' : undefined} disabled={!isCaseAttemptReadReady || isSelectedCaseAutomated || !canExecuteRuns || !canManageRunResults || !isExecutionStarted || isExecutionLocked || Boolean(caseLifecycleAction)} onClick={() => void handleCaseLifecycle(isSelectedCaseTimerActive ? "pause" : selectedCaseStatusLabel === "paused" ? "resume" : "start")} type="button">
                         {isSelectedCaseTimerActive ? <IconPlayerPause size={17} /> : <IconPlayerPlay size={17} />}
                         <span>{caseLifecycleAction ? "Saving…" : isSelectedCaseTimerActive ? "Pause case" : selectedCaseStatusLabel === "paused" ? "Resume case" : ["queued", "pending", "running"].includes(selectedCaseStatusLabel) ? "Start case" : "Start new attempt"}</span>
                       </button>) : null}
                       <label className="execution-case-outcome-control"><span className="sr-only">Set case outcome</span>
-                        <select aria-label="Set case outcome" value="" disabled={isSelectedCaseAutomated || isSelectedResultDerived || !canExecuteRuns || !canManageRunResults || !isExecutionStarted || isExecutionLocked || Boolean(caseLifecycleAction)} onChange={(event) => { if (event.target.value) void handleCaseLifecycle(event.target.value as ExecutionCaseLifecycleAction); }}>
+                        <select aria-label="Set case outcome" value="" disabled={!isCaseAttemptReadReady || isSelectedCaseAutomated || isSelectedResultDerived || !canExecuteRuns || !canManageRunResults || !isExecutionStarted || isExecutionLocked || Boolean(caseLifecycleAction)} onChange={(event) => { if (event.target.value) void handleCaseLifecycle(event.target.value as ExecutionCaseLifecycleAction); }}>
                           <option value="" disabled>Set outcome…</option>
                           <option value="block">Blocked</option><option value="skip">N/A</option><option value="abort">Aborted</option><option value="reset">Unexecuted</option>
                         </select>
@@ -356,6 +358,12 @@ export function ExecutionRunnerWorkspace({ snapshot, view, access, actions, prog
                     </div>
                   </div>
 
+                  {!isCaseAttemptReadReady && can("result.view") && (canExecuteRuns || canManageRunResults) ? (
+                    <div role="status" className="execution-case-context">
+                      <span>The saved case attempt is unavailable. Reconnect before recording an outcome.</span>
+                      <button className="ghost-button compact" type="button" onClick={() => void retryCaseAttemptRead()}>Reconnect to case attempt</button>
+                    </div>
+                  ) : null}
                   {isSelectedCaseAutomated ? <p role="status">TestEngine starts this automated case and records its outcome. Refresh the run to follow its queue and results.</p> : null}
                   {isSelectedResultDerived ? <section className="execution-case-context" aria-label="Linked automation outcome"><div className="execution-case-context-heading"><strong>Outcome from {selectedExecutionResult?.source_display_id || "linked automation"}</strong><span>This manual case is covered by an automation result. Evidence and instructions belong to the source automation case.</span></div><button className="ghost-button compact" type="button" onClick={() => {
                     if (selectedExecutionResult?.source_test_case_id) focusExecutionCase(selectedExecutionResult.source_test_case_id, selectedExecutionResult.execution_id);

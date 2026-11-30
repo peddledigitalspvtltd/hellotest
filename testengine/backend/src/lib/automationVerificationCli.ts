@@ -17,7 +17,7 @@ type Options = { signal?: AbortSignal; artifactRoot?: string; temporaryRoot?: st
 function cliEnvironment(artifactRoot?: string) {
   const env: NodeJS.ProcessEnv = { CI: "1", NO_COLOR: "1", FORCE_COLOR: "0", NODE_ENV: "production" };
   for (const name of ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL",
-    "PLAYWRIGHT_EXECUTABLE_PATH", "PLAYWRIGHT_BROWSERS_PATH", "RECORDER_ALLOWED_PRIVATE_HOSTS", "RECORDER_TARGET_ORIGIN_ALIASES", "ARTIFACT_ROOT"]) {
+    "PLAYWRIGHT_EXECUTABLE_PATH", "PLAYWRIGHT_BROWSERS_PATH", "RECORDER_ALLOWED_PRIVATE_HOSTS", "RECORDER_TARGET_ORIGIN_ALIASES", "HELLOTEST_LOCAL_FRONTEND_PORT", "ARTIFACT_ROOT"]) {
     if (process.env[name] !== undefined) env[name] = process.env[name];
   }
   if (artifactRoot) env.ARTIFACT_ROOT = artifactRoot;

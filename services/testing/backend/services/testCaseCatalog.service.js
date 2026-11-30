@@ -229,7 +229,7 @@ exports.listPage = async (query = {}) => {
       FROM test_cases tc WHERE tc.id IN (${ids.map(() => '?').join(',')})`).all(...ids);
   }
   const byId = new Map(summaries.map((row) => [row.id, row]));
-  const items = pageRows.map(({ cursor_activity, ...row }) => {
+  const items = pageRows.map(({ cursor_activity, source_request_fingerprint: _requestFingerprint, ...row }) => {
     if (picker) return { ...row, labels: normalizeStoredReferenceList(row.labels), detail_complete: false, summary_complete: false };
     const summary = byId.get(row.id) || {};
     const result = { ...row, ...summary, external_references: normalizeStoredReferenceList(row.external_references), labels: normalizeStoredReferenceList(row.labels), detail_complete: false, summary_complete: true };
@@ -297,7 +297,7 @@ exports.getMetrics = async (query = {}) => {
     COUNT(*) FILTER (WHERE covered)::int AS covered, COUNT(*) FILTER (WHERE executable)::int AS executable,
     COUNT(*) FILTER (WHERE with_suites)::int AS with_suites,
     COUNT(*) FILTER (WHERE automated = 'yes' OR has_linked_automation)::int AS automated,
-    COUNT(*) FILTER (WHERE automated IN ('yes','no'))::int AS automation_known,
+    COUNT(*) FILTER (WHERE automated IN ('yes','no') OR has_linked_automation)::int AS automation_known,
     COUNT(*) FILTER (WHERE runs > 0)::int AS with_history,
     COUNT(*) FILTER (WHERE latest_finalized = 'blocked')::int AS blocked,
     COUNT(*) FILTER (WHERE latest_finalized = 'failed')::int AS failed,
@@ -312,7 +312,8 @@ exports.getMetrics = async (query = {}) => {
       WHERE rollups.catalog = 1 OR rollups.module_id = ANY(ds.module_ids) OR (rollups.module_id IS NULL AND cardinality(ds.module_ids) = 0)) AS defects FROM rollups`).all(...params);
   const health = (row = {}) => ({
     count: Number(row.count || 0), traceabilityPercent: percent(row.covered, row.count), executablePercent: percent(row.executable, row.count),
-    automationPercent: percent(row.automated, row.automation_known), summaryComplete: true, unknownSummaryCount: 0,
+    automationPercent: percent(row.automated, row.automation_known), automatedCount: Number(row.automated || 0),
+    automationKnownCount: Number(row.automation_known || 0), summaryComplete: true, unknownSummaryCount: 0,
     executionPercent: percent(row.executed, row.count), passRatePercent: row.finalized ? percent(row.passed, row.finalized) : null,
     latestPassRatePercent: row.executed ? percent(row.latest_passed, row.executed) : null,
     stabilityPercent: row.finalized ? percent(row.passed, row.finalized) : null,

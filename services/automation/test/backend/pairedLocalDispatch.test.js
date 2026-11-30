@@ -102,7 +102,7 @@ test('paired dispatch freezes all three authored modes and each suite data row w
   }
   assert.doesNotMatch(JSON.stringify(prepared), /GLOBAL_SECRET_MUST_NOT_ESCAPE|remote\.test/);
   assert.doesNotMatch(JSON.stringify(f.transactions), /scoped-|signing_secret/);
-  assert.equal(f.queries.filter(sql => /FROM automation_learning_cache/.test(sql)).length, 3, 'Repository bindings load once per case rather than once per row.');
+  assert.equal(f.queries.filter(sql => /FROM automation_learning_cache/.test(sql)).length, 1, 'All cases and data rows in one dispatch use one scoped repository read.');
   assert.ok(!f.queries.some(sql => /test_suites/.test(sql)), 'No live suite settings are read for frozen policies.');
   assert.ok(!f.queries.some(sql => /FROM test_cases/.test(sql)), 'Frozen case identities need no per-case authoring reads.');
 });

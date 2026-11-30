@@ -140,7 +140,18 @@ async function createRun(input, user, { file, requestKey, workflowTrace } = {}) 
 }
 async function cancelRun(id, user) {
   await getRun(id, user, 'agentic_workflow.run');
-  await db.prepare("UPDATE repository_agent_runs SET status = 'cancelled', error = NULL, completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('queued','running')").run(id);
+  await db.prepare(`UPDATE repository_agent_runs
+    SET status = 'cancelled', error = NULL, completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP,
+        stages = COALESCE((
+          SELECT jsonb_agg(
+            CASE WHEN stage->>'status' = 'running'
+              THEN stage || jsonb_build_object('status', 'cancelled', 'detail', 'Stopped when the analysis was cancelled.')
+              ELSE stage END
+            ORDER BY position
+          )
+          FROM jsonb_array_elements(stages) WITH ORDINALITY AS snapshot(stage, position)
+        ), '[]'::jsonb)
+    WHERE id = ? AND status IN ('queued','running')`).run(id);
   active.get(id)?.abort();
   return getRun(id, user);
 }

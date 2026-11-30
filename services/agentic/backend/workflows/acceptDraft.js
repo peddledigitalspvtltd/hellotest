@@ -5,6 +5,7 @@ const tasks = require('./artifactTasks');
 const { fail } = require('./connections');
 const { normalizeDataOptions } = require('@hellotest/platform/backend/src/utils/scopedTestData');
 const { manualCaseSource } = require('./automationNodeInputs');
+const { needsExecutionReview } = require('./automationResult');
 
 const manualAcceptanceSlot = (nodeId, path, sourceId) => `manual-case:${tasks.fingerprint([nodeId,path || [],sourceId])}`;
 const manualAcceptanceDigest = (source, automation, appTypeId) => tasks.fingerprint({source,automation,app_type_id:appTypeId});
@@ -47,13 +48,22 @@ async function projectManualAutomationSaves(run, nodes, user) {
   }
 }
 
+function automationDataSetIds(automated) {
+  const sources = [automated?.test_data_set_ids ?? [], automated?.draft?.test_data_set_ids ?? []];
+  if (automated?.execution_context?.test_data_set_id) sources.push([automated.execution_context.test_data_set_id]);
+  if (sources.some(source => !Array.isArray(source))) throw fail('The recorded automation has invalid Test Data Set references. Rebuild this draft before acceptance.', 409);
+  const ids = [...new Set(sources.flat())];
+  if (ids.length > 1) throw fail('The recorded automation has conflicting Test Data Set references. Rebuild this draft before acceptance.', 409);
+  return ids;
+}
+
 async function dataOptionsForDraft({ run, user, draft, automated }) {
   const options = { ...(draft.test_data_options || {}), ...(automated?.test_data_options || {}) };
   const environmentIds = [...new Set([options.test_environment_id, automated?.test_environment_id, automated?.execution_context?.test_environment_id].filter(id => id != null))];
   if (environmentIds.length > 1) throw fail('The recorded automation has conflicting Test Environment references. Rebuild this draft before acceptance.', 409);
   if (environmentIds.length) options.test_environment_id = environmentIds[0];
   const hasOptions = Object.values(options).some(value => value != null && (!Array.isArray(value) || value.length > 0));
-  if (hasOptions || automated?.test_data_set_ids?.length) await tasks.access(user, run.project_id, ['data.view']);
+  if (hasOptions || automationDataSetIds(automated).length) await tasks.access(user, run.project_id, ['data.view']);
   if (!hasOptions) return undefined;
   const normalized = normalizeDataOptions(options);
   if (normalized.test_environment_id) await require('./automationNodeInputs').selectedEnvironment({ run, node: { data: { testEnvironmentId: normalized.test_environment_id } }, user, access: tasks.access });
@@ -96,7 +106,8 @@ async function acceptManualCaseAutomation({run,nodeId,node,path,definition,user}
       status:'draft',authoring_mode:current.draft.authoring_mode,gherkin_document:current.draft.gherkin_document,
       automated:'yes',automation_status:'incomplete',automation_case_type:resolveAutomationCaseType(automation,{steps:automation.steps}),
       automation_start_url:automation.automation_start_url || undefined,manual_test_case_ids:[source.id],steps:automation.steps,
-      parameter_values:automation.parameter_values || {},test_data_set_ids:draft.test_data_set_ids || [],
+      parameter_values:automation.parameter_values || {},test_data_set_ids:automationDataSetIds(automation),
+      ...(current.draft.execution_hooks?.length ? {execution_hooks:current.draft.execution_hooks} : {}),
       ...(dataOptions ? {test_data_options:dataOptions} : {}),source_idempotency_key:key,
       ai_generation_source:'interactive',ai_generation_review_status:'pending',review_status:'pending',
       reviewer_id:user.id,author_id:user.id,created_by:user.id,updated_by:user.id
@@ -155,7 +166,7 @@ async function accept(app, req, run) {
     const dataOptions = await dataOptionsForDraft({ run, user: req.user, draft, automated: kind === 'automation' ? automated : null });
     const payload = { app_type_id: run.app_type_id, title: draft.title, description: draft.description, priority: draft.priority, test_case_type: draft.test_case_type, status: 'draft', requirement_ids: [story.id], authoring_mode: draft.authoring_mode, gherkin_document: draft.gherkin_document, parameter_values: draft.parameter_values || {}, steps: draft.steps, ai_generation_source: 'interactive', ai_generation_review_status: 'pending', review_status: 'pending', reviewer_id: req.user.id,
       ...(dataOptions ? { test_data_options: dataOptions } : {}),
-      ...(kind === 'automation' ? { automated: 'yes', automation_status: 'incomplete', automation_case_type: resolveAutomationCaseType(automated,{steps:automated.steps}), automation_start_url: automated.automation_start_url || automated.start_url || undefined, steps: automated.steps, parameter_values: automated.parameter_values || draft.parameter_values || {}, test_data_set_ids: Array.isArray(automated.test_data_set_ids) ? automated.test_data_set_ids : [], ...(manualReceipt?.receipt?.id ? { manual_test_case_ids: [manualReceipt.receipt.id] } : {}) } : {}) };
+      ...(kind === 'automation' ? { automated: 'yes', automation_status: 'incomplete', automation_case_type: resolveAutomationCaseType(automated,{steps:automated.steps}), automation_start_url: automated.automation_start_url || automated.start_url || undefined, steps: automated.steps, parameter_values: automated.parameter_values || draft.parameter_values || {}, test_data_set_ids: automationDataSetIds(automated), ...(manualReceipt?.receipt?.id ? { manual_test_case_ids: [manualReceipt.receipt.id] } : {}) } : {}) };
     const response = await app.inject({ method: 'POST', url: '/test-cases', headers: { authorization: `Bearer ${createToken(req.user)}` }, payload });
     let body; try { body = response.json(); } catch { throw fail('The Test Case service returned an invalid receipt.', 502); }
     if (response.statusCode >= 400) throw fail(body.publicMessage || body.error || body.message || 'The Test Case could not be accepted.', response.statusCode);
@@ -226,7 +237,7 @@ async function publishCase({ run, nodeId, packet, draft, caseIndex, kind, automa
       ...(kind === 'automation' ? { automated: 'yes', automation_status: 'incomplete', automation_case_type: resolveAutomationCaseType(automated,{steps:automated.steps}),
         automation_start_url: automated.automation_start_url || automated.start_url || undefined,
         steps: automated.steps, parameter_values: automated.parameter_values || draft.parameter_values || {},
-        test_data_set_ids: Array.isArray(automated.test_data_set_ids) ? automated.test_data_set_ids : [],
+        test_data_set_ids: automationDataSetIds(automated),
         manual_test_case_ids: [manual.receipt.id] } : {}) };
     assertPublicationActive(signal);
     const saved = await require('@hellotest/testing/backend/services/testCase.service').createTestCase(payload);
@@ -285,13 +296,14 @@ async function publishNodeArtifacts({ run, node, user, signal }) {
           || !['unverified','verified'].includes(automated.verification_status) || !Array.isArray(automated.steps) || !automated.steps.length) {
           throw fail('Automatic automation publication requires an assessed and validated native draft.', 409);
         }
+        if (needsExecutionReview(automated)) continue;
       }
       receipts.push(await publishCase({ run: stored, nodeId, packet, draft, caseIndex,
         kind: task === 'test-case-generation' ? 'manual' : 'automation', automated, user, signal }));
     }
   }
   } catch (error) {
-    error.library_publication = summary('partial');
+    error.library_publication = summary(receipts.length ? 'partial' : error.transactionOutcomeUnknown ? 'unknown' : 'failed');
     if (error.transactionOutcomeUnknown) {
       Object.assign(error, { code: 'AGENT_LIBRARY_PUBLICATION_OUTCOME_UNKNOWN', outcome_unknown: true,
         retryable: false, nonRetryable: true,
@@ -303,6 +315,6 @@ async function publishNodeArtifacts({ run, node, user, signal }) {
     error.code ||= 'WORKFLOW_PUBLICATION_FAILED';
     throw error;
   }
-  return summary('saved');
+  return summary(receipts.length ? 'saved' : 'skipped');
 }
 module.exports = { accept, projectManualAutomationSaves, publishNodeArtifacts, isAutomaticPublication: automaticPublication };

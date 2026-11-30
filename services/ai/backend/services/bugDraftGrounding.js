@@ -666,7 +666,7 @@ const inferImpact = ({ intent, evidence, failures }) => {
   const highMatch = text.match(/\b(crash|blocked|cannot|failure|failed|error)\b/i);
   if (criticalMatch) return { severity: "critical", priority: "Highest", signal: criticalMatch[0] };
   if (failures.length || highMatch) return { severity: "high", priority: "High", signal: highMatch?.[0] || `${failures.length} failed or blocked result${failures.length === 1 ? "" : "s"}` };
-  return { severity: "medium", priority: "Medium", signal: "" };
+  return { severity: "", priority: "", signal: "" };
 };
 
 const deterministicDraft = ({ input, context, evidenceSources }) => {
@@ -739,8 +739,8 @@ const deterministicDraft = ({ input, context, evidenceSources }) => {
   if (!draft.actual_result) addGap("actual_result", "No observed-result evidence was supplied.", "What happened instead?");
   if (!draft.environment) addGap("environment", "The selected evidence does not name an environment.", "Which environment reproduced the problem?");
   if (!draft.build) addGap("build", "The selected evidence does not identify a build or version.", "Which build or version was affected?");
-  if (!impact.signal) addGap("severity", "No explicit impact signal was found; medium is a review default, not a confirmed severity.", "What user or business impact was observed?");
-  if (!impact.signal) addGap("priority", "No explicit urgency signal was found; Medium is a review default, not a confirmed priority.", "How urgently should this Defect be addressed, and why?");
+  if (!impact.signal) addGap("severity", "The supplied evidence does not establish severity.", "What user or business impact was observed?");
+  if (!impact.signal) addGap("priority", "The supplied evidence does not establish priority.", "How urgently should this Defect be addressed, and why?");
   return { draft, field_evidence: fieldEvidence, gaps, assumptions: [] };
 };
 
@@ -764,12 +764,12 @@ const normalizeCandidate = (candidate, fallback, evidenceSources) => {
   };
   const severityCandidate = String(rawDraft.severity || "").toLowerCase();
   const severityRefs = normalizeFieldRefs(rawFieldEvidence.severity, allowedRefs);
-  const severity = allowedSeverity.has(severityCandidate) && severityRefs.length
+  const severity = fallback.draft.severity && allowedSeverity.has(severityCandidate) && severityRefs.length
     ? (fieldEvidence.severity = severityRefs, severityCandidate)
     : (fallbackFields.push("severity"), fieldEvidence.severity = fallback.field_evidence.severity || [], fallback.draft.severity);
   const priorityCandidate = normalizePriority(rawDraft.priority, "");
   const priorityRefs = normalizeFieldRefs(rawFieldEvidence.priority, allowedRefs);
-  const priority = allowedPriority.has(priorityCandidate) && priorityRefs.length
+  const priority = fallback.draft.priority && allowedPriority.has(priorityCandidate) && priorityRefs.length
     ? (fieldEvidence.priority = priorityRefs, priorityCandidate)
     : (fallbackFields.push("priority"), fieldEvidence.priority = fallback.field_evidence.priority || [], fallback.draft.priority);
   const labels = normalizeReferenceList(rawDraft.labels).slice(0, 20);
@@ -817,6 +817,7 @@ const requestLlmDraft = async (integration, input, context, evidenceSources, ima
     compact ? "Compact completion retry: the previous response reached its output limit. Return the complete agreed JSON object only. Do not explain your analysis or repeat evidence excerpts. Keep message and rationale brief, keep actual results to observed facts, and use the shortest valid evidence refs. For each host-owned canonical field below, return its exact short source-reference placeholder as the draft value and its evidence_refs as the matching field_evidence. HelloTest restores the full source text after native contract validation. These known fields are not evidence gaps. Never invent or expand source actions. Keep gaps focused on genuinely missing facts. The same complete evidence and screenshots are attached." : "Output concision: return only the agreed JSON object. Summarize evidence instead of repeating it. Preserve supplied Test Case actions in order in steps_to_reproduce without expanding them. Keep message, rationale, expected/actual results, gaps, and assumptions concise.",
     compact && Object.keys(canonicalFields).length ? `Host-owned canonical fields:\n${JSON.stringify(canonicalFields)}` : '',
     aiInstructionBlock("ai.bug.draft", "aiBugDraft.service.js.prompt.final.1"),
+    "When evidence does not establish severity or priority, use an empty string for the field, cite no evidence for it, and record the missing impact or urgency in gaps. Do not assign Medium as a default.",
     images.length && !hasWrittenIncident(input, context)
       ? aiInstructionBlock("ai.bug.draft", "aiBugDraft.imageOnlyContext")
       : "",

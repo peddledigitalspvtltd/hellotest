@@ -235,7 +235,7 @@ exports.getModuleCases = async (moduleId) => {
     ORDER BY test_case_effective_module_cases.sort_order ASC, test_cases.title ASC
   `).all(moduleId);
 
-  return rows.map((row) => ({
+  return rows.map(({ source_request_fingerprint: _requestFingerprint, ...row }) => ({
     ...row,
     external_references: normalizeStoredReferenceList(row.external_references),
     labels: normalizeStoredReferenceList(row.labels)
@@ -340,15 +340,18 @@ exports.assignCases = async (id, testCaseIds = [], { append = true } = {}) => {
   const caseIds = normalizeTextList(testCaseIds);
   await ensureCasesMatchAppType(caseIds, module.app_type_id);
 
-  const existingIds = append ? (await db.prepare("SELECT test_case_id FROM test_case_module_cases WHERE module_id = ? ORDER BY sort_order, test_case_id").all(id)).map((row) => row.test_case_id) : [];
-  const nextIds = [...new Set([...existingIds, ...caseIds])];
-
   const transaction = db.transaction(async () => {
-    await deleteModuleCases.run(id);
+    await db.prepare("SELECT id FROM test_case_modules WHERE id = ? FOR UPDATE").get(id);
+    if (!append) await deleteModuleCases.run(id);
+    const existing = append ? await db.prepare(`SELECT test_case_id, sort_order FROM test_case_module_cases
+      WHERE module_id = ? ORDER BY sort_order, test_case_id`).all(id) : [];
+    const existingIds = new Set(existing.map((row) => row.test_case_id));
+    let sortOrder = Number(existing.at(-1)?.sort_order) || 0;
 
-    for (const [index, testCaseId] of nextIds.entries()) {
+    for (const testCaseId of caseIds) {
+      if (existingIds.has(testCaseId)) continue;
       await deleteCaseModuleMembership.run(testCaseId);
-      await insertModuleCase.run(id, testCaseId, index + 1);
+      await insertModuleCase.run(id, testCaseId, ++sortOrder);
     }
   });
 

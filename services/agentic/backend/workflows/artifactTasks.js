@@ -9,12 +9,14 @@ const apps = require('@hellotest/platform/backend/public/applicationAccess');
 const { storyAiSnapshot } = require('@hellotest/platform/backend/src/utils/aiArtifactContext');
 const { normalizeParameterLayer } = require('@hellotest/platform/backend/src/utils/stepParameterResolution');
 const { normalizeApiRequest, apiCaptureNames } = require('@hellotest/platform/backend/src/utils/testStepAutomation');
+const { resolveAutomationDraftSteps } = require('@hellotest/platform/backend/src/utils/automationCaseType');
 const { referenceKey, parameterReference, createBrowserParameterResolver } = require('@hellotest/automation/parameters');
 const { UPSTREAM_BUILD_ENGINE } = require('@hellotest/automation/build-options');
 const { fail } = require('./connections');
-const { safeMessage, failureInfo, withArtifact } = require('./runtimeEvents');
+const { safeMessage, failureInfo, unavailableModel, withArtifact } = require('./runtimeEvents');
 const automationInputs = require('./automationNodeInputs');
 const { executionEvidence, needsExecutionReview, preservesSections } = require('./automationResult');
+const { createBuildProgress, createAutomationCheckpointReporter } = require('./automationBuildProgress');
 const testData = require('./testDataGenerator');
 const { generationOptions,pinnedGenerationOptions } = require('./generationNodeOptions');
 const modelTrace = require('@hellotest/platform/backend/src/utils/llmTraceContext');
@@ -32,13 +34,6 @@ const fingerprint = value => createHash('sha256').update(JSON.stringify(canonica
 const revision = story => fingerprint({ revision: story.revision, updated_at: story.updated_at, snapshot: storyAiSnapshot(story) });
 const metrics = () => import('@hellotest/ai/shared/artifactAssurance');
 const list = value => Array.isArray(value) ? value : [];
-// Workflow previews publish a complete draft only after generation succeeds.
-// The standalone builder has a section-persistence callback; these previews do
-// not, so its shared failure message cannot imply that source was saved.
-function previewProgressMessage(event) {
-  const message = typeof event?.message === 'string' ? event.message : 'Generating automation.';
-  return message.replace('Previously saved sections remain in Plan.', 'The manual case and test data are unchanged. Automation generation did not finish.');
-}
 // Behavioral guidance belongs to the saved node. Domain authorization, source
 // lineage and executable-source validation remain enforced by their services.
 function taskGuidance(node) {
@@ -296,24 +291,44 @@ function manualAutomationBuildIssue(error, draft, sourceId, recordedFailure) {
   if (code) return { automation_failure: { ...failureInfo(error), code } };
   return null;
 }
-async function generateCase({run,node,user,signal,interactive,identity,iterationPath,supplied,builderInput,requestedVerification}) {
+async function generateCase({run,node,user,signal,interactive,identity,iterationPath,supplied,builderInput,requestedVerification,prepareBuildInputs}) {
   const generate = async () => {
+    // Resolve explicitly requested samples inside the same journal dispatch as
+    // the browser work. A reused receipt carries the actual samples used and
+    // cannot issue another model call for the same interactive operation.
+    let prepared;
+    if (prepareBuildInputs) {
+      try { prepared = await prepareBuildInputs(); }
+      catch (error) { throw Object.assign(supplied.redactError(error), {effect_dispatched:false}); }
+      if (prepared.inputGap) return {build_test_data:prepared.preparedData, build_input_gap:prepared.inputGap};
+      supplied = prepared.supplied;
+    }
+    const testDataEvidence = prepared ? {build_test_data:prepared.preparedData} : {};
     try {
-      const completed = supplied.project(await require('@hellotest/automation/build').previewAutomationDraft({
-        ...builderInput,draft:supplied.draft,runtime_parameter_values:supplied.runtimeValues,presentation:'artifact',
+      const builder = require('@hellotest/automation/build');
+      const authored = resolveAutomationDraftSteps(supplied.draft, supplied.draft.steps, { appTypeKind: builderInput.app_type_kind }).steps;
+      const completed = supplied.project(await builder.previewAutomationDraft({
+        ...builderInput,draft:{ ...supplied.draft, steps:authored },runtime_parameter_values:supplied.runtimeValues,presentation:'artifact',
         retry_browser_startup:builderInput.inspect_browser === true,signal
       }));
       if (completed?.verification?.outcome_unknown === true) throw Object.assign(
         fail('The generated test was dispatched, but its verification result could not be confirmed.', 502), {
           code:'AUTOMATION_VERIFICATION_OUTCOME_UNKNOWN',verification_id:completed.verification.verification_id,effect_dispatched:true,outcome_unknown:true
         });
-      if (completed?.validation?.status !== 'passed' || !preservesSections(supplied.project(supplied.draft.steps), completed.steps)) {
+      if (completed?.validation?.status !== 'passed' || !preservesSections(supplied.project(authored), completed.steps)) {
         throw Object.assign(fail('The native automation generator did not return a complete validated draft for every authored step.', 422), {
-          code:'AUTOMATION_BUILD_INCOMPLETE',effect_dispatched:interactive && completed?.side_effects?.browser_actions > 0,outcome_unknown:false
+          code:'AUTOMATION_BUILD_INCOMPLETE',
+          effect_dispatched:interactive && (completed?.side_effects?.browser_effect_dispatched === true
+            || completed?.side_effects?.browser_actions > 0 || completed?.verification?.attempts > 0),
+          outcome_unknown:false
         });
       }
-      const evidence = executionEvidence(completed, { ...builderInput, requestedVerification });
-      return { ...completed, execution_evidence: evidence, verification_status: evidence.verification === 'passed' ? 'verified' : 'unverified' };
+      const sourceFingerprint = completed.verification?.status === 'passed' ? builder.draftVerificationFingerprint(completed.steps) : undefined;
+      const evidence = executionEvidence(completed, { ...builderInput, requestedVerification, sourceFingerprint });
+      const parameterValues = supplied.publicInputs.parameter_values;
+      return { ...completed, ...testDataEvidence, parameter_values: parameterValues,
+        ...(completed.draft ? { draft: { ...completed.draft, parameter_values: parameterValues } } : {}),
+        execution_evidence: evidence, verification_status: evidence.verification === 'passed' ? 'verified' : 'unverified' };
     } catch (error) {
       error = supplied.redactError(error);
       if (interactive) {
@@ -330,7 +345,7 @@ async function generateCase({run,node,user,signal,interactive,identity,iteration
           const gap = Object.hasOwn(automationInputMessages,detail.code);
           if (gap) detail.blocked_steps=automationBlockedSteps(error);
           const scoped = Boolean(caseCode) || gap;
-          return {case_failure:detail,...(!scoped ? {systemic_failure:true} : {})};
+          return {case_failure:detail,...testDataEvidence,...(!scoped ? {systemic_failure:true} : {})};
         }
       }
       throw error;
@@ -363,17 +378,18 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
     throw fail('The case-level task needs one revision-pinned Story packet from the For each Test Case loop.', 422);
   }
   const packet = items[0], draft = context.item, caseIndex = run.iteration_index;
-  if (packet.cases?.[caseIndex]?.client_id !== draft.client_id || fingerprint(packet.cases[caseIndex]) !== fingerprint(draft)) {
+  const caseFingerprint = fingerprint(draft);
+  if (packet.cases?.[caseIndex]?.client_id !== draft.client_id || fingerprint(packet.cases[caseIndex]) !== caseFingerprint) {
     throw fail('The selected Test Case does not match its revision-pinned Story packet. Reconnect the For each Test Case input.', 409);
   }
   const story = await loadStory(run, user, packet);
-  if (packet.story_revision !== revision(story)) throw fail('A Story changed during this workflow. Start a new run to use its current acceptance criteria.', 409);
+  const storyRevision = revision(story);
+  if (packet.story_revision !== storyRevision) throw fail('A Story changed during this workflow. Start a new run to use its current acceptance criteria.', 409);
   const assessed = packet.case_assurance?.[caseIndex];
-  const caseVerified = assessed?.verification?.status === 'passed' && assessed.case_fingerprint === fingerprint(draft);
+  const caseVerified = assessed?.verification?.status === 'passed' && assessed.case_fingerprint === caseFingerprint;
   const integrationId = node.data.llmIntegrationId || run.input_payload.integration_id || undefined;
-  const supportingContext = task === 'test-data-generator' ? null : await supportingStoryContext(run, node, user, story, signal);
-
   if (task === 'test-case-assurance') {
+    const supportingContext = await supportingStoryContext(run, node, user, story, signal);
     await access(user, run.project_id, ['testcase.ai']);
     const core = await metrics(), baseline = caseBaseline(core, draft);
     let review;
@@ -393,13 +409,13 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
         verification: { status: 'needs_input', checks: ['case_identity', 'case_fingerprint'], limitations: [message] },
         failure: { code: failure.code || 'TEST_CASE_ASSURANCE_INCOMPLETE', message } };
     }
-    const result = { client_id: draft.client_id, case_fingerprint: fingerprint(draft), ...review, baseline,
+    const result = { client_id: draft.client_id, case_fingerprint: caseFingerprint, ...review, baseline,
       analysis: review.analysis || core.mergeAssuranceReview(baseline, review.assurance_review), comparison: review.comparison || comparison(baseline) };
     const reviews = [...list(packet.case_assurance)];
     reviews[caseIndex] = result;
     const failures = list(packet.case_assurance_failures).filter(item => item.case_index !== caseIndex);
     if (result.verification?.status !== 'passed') failures.push({ case_index: caseIndex, client_id: draft.client_id,
-      case_fingerprint: fingerprint(draft), code: result.failure?.code || 'TEST_CASE_ASSURANCE_INCOMPLETE',
+      case_fingerprint: caseFingerprint, code: result.failure?.code || 'TEST_CASE_ASSURANCE_INCOMPLETE',
       message: safeMessage(result.failure?.message || 'Test Case assurance needs another review.') });
     const nextPacket = { ...packet, case_assurance: reviews, case_assurance_failures: failures };
     const row = caseScopedRow(packet, draft, caseIndex, { case_assurance: result });
@@ -419,7 +435,7 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
     else {
       try {
         const steps = await automationSteps(draft);
-        prepared = await testData.prepareCase({ run, node, user, access, story, packet, draft, caseIndex, steps, promptInstruction: taskGuidance(node), signal });
+        prepared = await testData.prepareCase({ run, node, user, access, story, draft, steps, promptInstruction: taskGuidance(node), signal });
         assertActive(signal);
       } catch (failure) {
         assertActive(signal);
@@ -443,8 +459,8 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
 
   await access(user, run.project_id, ['automation.build', 'automation.code.view']);
   if (!caseVerified) {
-    const stale = assessed?.case_fingerprint !== fingerprint(draft);
-    const inputGap = { case_index: caseIndex, client_id: draft.client_id, case_fingerprint: fingerprint(draft), story_id: story.id,
+    const stale = assessed?.case_fingerprint !== caseFingerprint;
+    const inputGap = { case_index: caseIndex, client_id: draft.client_id, case_fingerprint: caseFingerprint, story_id: story.id,
       code: stale ? 'TEST_CASE_ASSURANCE_STALE' : assessed?.failure?.code || 'TEST_CASE_ASSURANCE_INCOMPLETE',
       message: stale ? 'The Test Case changed after quality assessment. Reassess this case before generating automation.'
         : safeMessage(assessed?.failure?.message || 'Test Case quality assessment did not complete. Review or reassess this case before generating automation.') };
@@ -481,7 +497,7 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
     || draftParameterInputGap(supplied.inputDraft, supplied.draft.steps, story.id, caseIndex, availableNames)
     || (readinessPolicy === 'require-ready' ? assuranceAutomationInputGap(assessed, draft, story.id, caseIndex) : null);
   if (inputGap) {
-    const gap = { ...inputGap, case_fingerprint: fingerprint(draft) };
+    const gap = { ...inputGap, case_fingerprint: caseFingerprint };
     const nextPacket = { ...packet, automation_input_required_by_case: { ...(packet.automation_input_required_by_case || {}), [draft.client_id]: gap } };
     const row = caseScopedRow(packet, draft, caseIndex, { automation: [null], automation_failures: [], automation_input_required: [gap], test_data: testDataResult || null });
     const metadata = { processed: 1, artifact_task: task, generation_mode: 'native', publication_status: 'proposal', requires_human_review: true,
@@ -499,36 +515,23 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
       missing_parameters: testDataResult.missing_parameters } : null })].filter(Boolean).join('\n\n');
   const app = await apps.getAppType(run.app_type_id);
   const appTypeKind = app.kind || app.type || 'web';
-  let nativeSteps;
-  let completedSections = null, activeStepOrder = null, progressPercent = 0;
-  const reportProgress = async event => {
-    const details = event?.details && typeof event.details === 'object' ? event.details : {};
-    const stepId = details.active_step_id || details.step_id;
-    const activeStep = stepId ? nativeSteps.find(step => step.id === stepId)
-      : nativeSteps.find(step => Number.isInteger(details.step_order) && step.step_order === details.step_order);
-    if (activeStep) activeStepOrder = activeStep.step_order;
-    if (Number.isInteger(details.completed_sections)) {
-      completedSections = Math.max(completedSections || 0, Math.min(nativeSteps.length, Math.max(0, details.completed_sections)));
-    }
-    if (completedSections != null) progressPercent = Math.min(99, Math.round(completedSections * 100 / Math.max(1, nativeSteps.length)));
-    else if (Number.isFinite(event?.percent)) progressPercent = Math.max(0, Math.min(99, Math.round(event.percent)));
-    const row = caseScopedRow(packet, draft, caseIndex, { automation_progress: { processed: 0, total: 1,
-      active_case_index: caseIndex, active_phase: String(event?.phase || 'automation.agent.started').slice(0, 120),
-      active_message: previewProgressMessage(event).slice(0, 500),
-      ...(activeStepOrder != null ? { active_step_order: activeStepOrder } : {}),
-      ...(completedSections != null ? { completed_sections: completedSections } : {}), total_sections: nativeSteps.length } });
-    await onProgress({ percent: progressPercent, current_item: 1, total_items: 1,
-      current_case: caseIndex + 1, total_cases: packet.cases.length, completed_items: [row], automation_progress: row.automation_progress,
-      ...(event.phase==='automation.agent.browser.startup_retry' ? {automation_startup_retry:true} : {}) });
-  };
   let automation;
   try {
     const runtime = automationInputs.caseRuntime(supplied.draft, appTypeKind, inputs);
-    nativeSteps = runtime.nativeSteps;
-    const publishProgress = agentPresentation?.progress === false ? undefined : reportProgress;
+    const supportingContext = await supportingStoryContext(run, node, user, story, signal);
+    const { nativeSteps } = runtime;
+    const buildProgress = createBuildProgress(nativeSteps, supplied.project);
+    const publishProgress = agentPresentation?.progress === false ? undefined : async event => {
+      const { automation_progress, ...progress } = buildProgress(event);
+      const row = caseScopedRow(packet, draft, caseIndex, { automation_progress: {
+        ...automation_progress, processed: 0, total: 1, active_case_index: caseIndex
+      } });
+      await onProgress({ ...progress, current_item: 1, total_items: 1, current_case: caseIndex + 1,
+        total_cases: packet.cases.length, completed_items: [row], automation_progress: row.automation_progress });
+    };
     await publishProgress?.({ phase: 'automation.agent.case.started', percent: 0, message: `Starting automation for case ${caseIndex + 1} of ${packet.cases.length}.`, details: { step_order: nativeSteps[0]?.step_order } });
     automation = await generateCase({run,node,user,signal,supplied,interactive:runtime.interactive,requestedVerification:runtime.requestedVerification,
-      identity:{ story_id: story.id, story_revision: revision(story), case_fingerprint: fingerprint(draft), browser_mode: inputs.browserMode,
+      identity:{ story_id: story.id, story_revision: storyRevision, case_fingerprint: caseFingerprint, browser_mode: inputs.browserMode,
         ...(testDataResult?.test_data_set_revision ? { test_data_set_revision:testDataResult.test_data_set_revision } : {}) },
       iterationPath:['automation',story.id,caseIndex],builderInput:{test_environment_id: inputs.testEnvironmentId || undefined,
         test_data_set_id: testDataResult?.test_data_set_id || undefined, expected_test_data_set_revision: testDataResult?.test_data_set_revision, app_type_kind: appTypeKind,
@@ -544,17 +547,17 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
     const failure = !gap && (error.case_failure ? recordedCaseFailure(error.case_failure,draft,story.id,caseIndex) : automationCaseFailure(error, draft, story.id, caseIndex));
     if (!gap && !failure) throw error;
     const nextPacket = { ...packet,
-      ...(gap ? { automation_input_required_by_case: { ...(packet.automation_input_required_by_case || {}), [draft.client_id]: { ...gap, case_fingerprint: fingerprint(draft) } } }
+      ...(gap ? { automation_input_required_by_case: { ...(packet.automation_input_required_by_case || {}), [draft.client_id]: { ...gap, case_fingerprint: caseFingerprint } } }
         : { automation_failures_by_case: { ...(packet.automation_failures_by_case || {}), [draft.client_id]: failure } }) };
     const row = caseScopedRow(packet, draft, caseIndex, { automation: [null], automation_failures: failure ? [failure] : [],
-      automation_input_required: gap ? [{ ...gap, case_fingerprint: fingerprint(draft) }] : [], test_data: testDataResult || null });
+      automation_input_required: gap ? [{ ...gap, case_fingerprint: caseFingerprint }] : [], test_data: testDataResult || null });
     const metadata = { processed: 1, artifact_task: task, generation_mode: 'native', publication_status: 'proposal', requires_human_review: true,
       ...(failure ? { outcome: 'automation_partial', failed_case_count: 1 } : { outcome: 'automation_input_required', input_required_count: 1 }),
       verification: { status: 'needs_input', checks: ['selected_case_identity', 'story_revision', 'case_assurance'], limitations: ['Generated automation remains unverified until a Test Engine run completes.'] } };
     await onProgress({ percent: 100, current_item: 1, total_items: 1, completed_items: [row] });
     return { __workflow_result: { output: { ...metadata, data: [row] }, context: { ...metadata, data: [nextPacket] } } };
   }
-  const completed = { ...automation, client_id: draft.client_id, case_index: caseIndex, case_fingerprint: fingerprint(draft),
+  const completed = { ...automation, client_id: draft.client_id, case_index: caseIndex, case_fingerprint: caseFingerprint,
     test_data_options: supplied.draft.test_data_options,
     ...(inputs.testEnvironmentId ? { test_environment_id: inputs.testEnvironmentId } : {}),
     test_data_set_ids: supplied.draft.test_data_set_ids || [],
@@ -592,12 +595,14 @@ function dataPreparationGap(prepared, draft, storyId, caseIndex) {
   if (prepared?.status !== 'needs_input') return null;
   const required = list(prepared.missing_parameters).map(parameterReference).filter(Boolean);
   if (!prepared.failure && !required.length) return null;
+  const hasConflictingIntent = list(prepared.missing_parameter_details).some(item => item.reason === 'dataset_ai_intent_conflict');
+  const reason = hasConflictingIntent ? 'A selected Test Data Set column conflicts with the authored AI data request. Choose which source to use for that parameter.'
+    : prepared.source === 'dataset' ? 'The selected Test Data Set does not supply these required parameters in every row.'
+    : 'The authored case needs reviewed test data for these parameters.';
   return automationInputGap({ code: 'AUTOMATION_DEPENDENCY_MISSING', statusCode: 422, blocked_steps: [{
-    reason: prepared.failure?.message || (prepared.source === 'dataset'
-      ? 'The selected Test Data Set does not supply these required parameters in every row.'
-      : 'The authored case needs reviewed test data for these parameters.'),
+    reason: prepared.failure?.message || reason,
     required_parameters: required,
-    required_context: ['Review the Test Data Agent result for parameter sources and affected steps.'],
+    required_context: ['Review the Test Data result for parameter sources and affected steps.'],
   }] }, draft, storyId, caseIndex);
 }
 
@@ -619,8 +624,7 @@ function draftParameterInputGap(draft, steps, storyId, caseIndex, configuredName
     return available.has(key) ? key : available.has(`t.${key.slice(2)}`) ? `t.${key.slice(2)}` : key;
   };
   const unresolved = new Map();
-  for (const start of resolver.referencedParameterNames(steps)) {
-    if (!Object.hasOwn(values, start)) continue;
+  for (const start of Object.keys(values)) {
     const path = [], visited = new Set();
     let current = start, missing = false;
     while (current) {
@@ -670,7 +674,7 @@ function assuranceAutomationInputGap(review, draft, storyId, caseIndex) {
   });
   return automationInputGap({ code: 'AUTOMATION_DEPENDENCY_MISSING', statusCode: 422, blocked_steps: blocked }, draft, storyId, caseIndex);
 }
-async function execute({ run, node, sources, user, signal, onProgress, context, agentPresentation }) {
+async function execute({ run, node, user, signal, onProgress, onEvent = async () => {}, context, agentPresentation }) {
   assertActive(signal);
   const task = node.data.artifactTask;
   if (automationInputs.manualCaseSource(node.data)) return require('./manualAutomationTask').execute({run,node,user,signal,onProgress,access,agentPresentation,
@@ -691,70 +695,16 @@ async function execute({ run, node, sources, user, signal, onProgress, context, 
   if (!Array.isArray(packets) || packets.length > MAX_STORIES) throw fail('Connect For each Story output; native artifact tasks accept up to 100 Story packets.');
   const app = await apps.getAppType(run.app_type_id);
   if (app.project_id !== run.project_id) throw fail('The application must belong to the workflow project.', 403);
-  const core = await metrics();
+  const core = task.endsWith('-assurance') ? await metrics() : null;
   const results = [];
   const checkpointKey = task === 'automation-engineer' ? fingerprint({ node: node.data, builder_contract:UPSTREAM_BUILD_ENGINE,
     input:packets.map(packet=>({story_id:packet?.story_id,story_revision:packet?.story_revision,cases:list(packet?.cases).map(fingerprint),case_assurance:packet?.case_assurance})) }) : null;
-  const savedCheckpoint = run.node_results?.find(item=>item.node_id===node.id)?.progress?.automation_checkpoint;
-  const resumable = savedCheckpoint?.schema_version === 1 && savedCheckpoint.input_fingerprint === checkpointKey ? savedCheckpoint.stories : [];
-  const checkpointStories = new Map(list(resumable).map(item=>[item.story_id,item]));
-  const checkpointProgress = async (packet, storyIndex, caseIndex, totalCases) => {
-    packet.automation_progress = { completed:packet.automation.filter(Boolean).length,failed:list(packet.automation_failures).length,
-      needs_input:list(packet.automation_input_required).length,processed:caseIndex + 1,total:totalCases };
-    const processed = [...results,packet];
-    for (const item of processed) {
-      const previous = checkpointStories.get(item.story_id), automation = [...list(previous?.automation)];
-      for (const [index,value] of item.automation.entries()) automation[index]=value;
-      // Resuming an early failed case must not erase later complete cases
-      // recorded by the original pass, even if this retry is interrupted too.
-      const later = key=>list(previous?.[key]).filter(row=>row.case_index>=item.automation.length);
-      checkpointStories.set(item.story_id,{story_id:item.story_id,story_revision:item.story_revision,automation,
-        automation_input_required:[...item.automation_input_required,...later('automation_input_required')],
-        automation_failures:[...item.automation_failures,...later('automation_failures')],automation_progress:item.automation_progress});
-    }
-    const progress = {percent:Math.round((storyIndex + (caseIndex + 1) / Math.max(1,totalCases)) * 100 / Math.max(1,packets.length)),
-      current_item:storyIndex+1,total_items:packets.length,current_case:caseIndex+1,total_cases:totalCases,
-      completed_items:processed.map(item=>taskResult(task,item)),automation_checkpoint:{schema_version:1,builder_contract:UPSTREAM_BUILD_ENGINE,input_fingerprint:checkpointKey,
-        stories:[...checkpointStories.values()]}};
-    if (Buffer.byteLength(JSON.stringify(progress)) > 4 * 1024 * 1024) throw fail('Automation progress exceeded its checkpoint budget. Reduce cases per Story or split the Sprint; completed checkpoints are retained.',422);
-    await onProgress(progress);
-  };
-  const builderProgress = async ({ packet, storyIndex, caseIndex, totalCases, steps, event }) => {
-    const details = event?.details && typeof event.details === 'object' ? event.details : {};
-    const stepId = details.active_step_id || details.step_id;
-    const activeStepIndex = steps.findIndex(step => step.id === stepId);
-    const activeStepOrder = Number.isInteger(details.step_order) ? details.step_order
-      : activeStepIndex >= 0 ? Number(steps[activeStepIndex].step_order) : null;
-    const completedSections = Number.isInteger(details.completed_sections) ? details.completed_sections : null;
-    const totalSections = Number.isInteger(details.total_sections) ? details.total_sections : steps.length;
-    const activeMessage = previewProgressMessage(event).slice(0, 600);
-    const stepFraction = completedSections != null ? completedSections / Math.max(1, totalSections)
-      : activeStepIndex >= 0 ? (activeStepIndex + 0.5) / Math.max(1, steps.length) : 0;
-    const processed = [...results, packet];
-    packet.automation_progress = {
-      completed: packet.automation.filter(Boolean).length,
-      failed: list(packet.automation_failures).length,
-      needs_input: list(packet.automation_input_required).length,
-      processed: caseIndex,
-      total: totalCases,
-      active_case_index: caseIndex,
-      active_phase: typeof event?.phase === 'string' ? event.phase.slice(0, 120) : 'automation.agent.started',
-      active_message: activeMessage,
-      ...(activeStepOrder != null ? { active_step_order: activeStepOrder } : {}),
-      ...(completedSections != null ? { completed_sections: completedSections } : {}),
-      ...(totalSections > 0 ? { total_sections: totalSections } : {})
-    };
-    const progress = {
-      percent: Math.min(99, Math.round((storyIndex + (caseIndex + Math.min(0.95, stepFraction)) / Math.max(1, totalCases)) * 100 / Math.max(1, packets.length))),
-      current_item: storyIndex + 1, total_items: packets.length, current_case: caseIndex + 1, total_cases: totalCases,
-      completed_items: processed.map(item => taskResult(task, item)),
-      ...(event.phase==='automation.agent.browser.startup_retry' ? {automation_startup_retry:true} : {}),
-      automation_checkpoint: { schema_version: 1, builder_contract: UPSTREAM_BUILD_ENGINE, input_fingerprint: checkpointKey,
-        stories: [...checkpointStories.values()] }
-    };
-    if (Buffer.byteLength(JSON.stringify(progress)) > 4 * 1024 * 1024) throw fail('Automation progress exceeded its checkpoint budget. Reduce cases per Story or split the Sprint; completed checkpoints are retained.', 422);
-    await onProgress(progress);
-  };
+  const checkpoint = checkpointKey == null ? null : createAutomationCheckpointReporter({
+    builderContract: UPSTREAM_BUILD_ENGINE, inputFingerprint: checkpointKey,
+    saved: run.node_results?.find(item => item.node_id === node.id)?.progress?.automation_checkpoint,
+    storyCount: packets.length, results, projectStory: packet => taskResult(task, packet),
+    showProgress: agentPresentation?.progress !== false, onProgress
+  });
   const seenStories = new Set();
   for (let index = 0; index < packets.length; index++) {
     assertActive(signal);
@@ -772,7 +722,7 @@ async function execute({ run, node, sources, user, signal, onProgress, context, 
     if (task === 'test-case-generation') for (const key of ['case_assurance', 'automation', 'automation_input_required', 'automation_failures', 'automation_progress', 'test_data_by_case', 'automation_by_case', 'automation_failures_by_case', 'automation_input_required_by_case']) delete output[key];
     if (task === 'test-case-assurance') for (const key of ['automation', 'automation_input_required', 'automation_failures', 'automation_progress', 'test_data_by_case', 'automation_by_case', 'automation_failures_by_case', 'automation_input_required_by_case']) delete output[key];
     const integrationId = node.data.llmIntegrationId || run.input_payload.integration_id || undefined;
-    const supportingContext = await supportingStoryContext(run, node, user, story, signal);
+    let supportingContext = task === 'automation-engineer' ? undefined : await supportingStoryContext(run, node, user, story, signal);
     if (task !== 'automation-engineer') await onProgress({ percent: Math.round(index * 100 / Math.max(1, packets.length)), current_item: index + 1, total_items: packets.length, completed_items: results.map(packet=>taskResult(task,packet)) });
     // This stage already owns a freshly authorized, revision-pinned Story and
     // the exact case lineage supplied below. The shared gateway must not add a
@@ -812,22 +762,35 @@ async function execute({ run, node, sources, user, signal, onProgress, context, 
       } else {
         assertReview(packet.story_assurance, 'Story assurance');
         if (packet.story_assurance.story_id && packet.story_assurance.story_id !== story.id || packet.story_assurance.story_revision && packet.story_assurance.story_revision !== revision(story)) throw fail('Story assurance belongs to a different Story revision.', 409);
+        const modelRetries = [];
+        const onModelTransport = event => {
+          if (event.event === 'dependency.request_retry' && modelRetries.length < 2) modelRetries.push({
+            event: 'model_transport_retry', level: 'warning', story_id: story.id, attempt: event.attempt,
+            dependency: 'llm-provider', code: event.error_type, retry_delay_ms: event.delay_ms,
+            message: 'Retrying the buffered Test Case design request within its existing deadline.'
+          });
+        };
         try {
           const custom = [generation.instructions, executionConfiguration.current() ? '' : taskGuidance(node)].filter(value => typeof value === 'string' && value.trim()).join('\n\n');
           const contextPack = `${custom}\n\n[HELLOTEST_SMART_CONTEXT_START]\n${JSON.stringify(taskContext(node, run, packet, story,{includeStoryContent:false}))}\n[HELLOTEST_SMART_CONTEXT_END]`;
-          output.test_case_generation = await design.previewRequirementsTestCases({ requirements: [story], appType: app, integration_id: integrationId, user_id: user.id, max_cases: generation.maxCases, additional_context: contextPack, supporting_evidence: supportingContext, authoring_mode: generation.authoringMode, evidence_scope: { sprint_id: run.input_payload.sprint_id, story_id: story.id }, signal });
+          output.test_case_generation = await design.previewRequirementsTestCases({ requirements: [story], appType: app, integration_id: integrationId, user_id: user.id, max_cases: generation.maxCases, additional_context: contextPack, supporting_evidence: supportingContext, authoring_mode: generation.authoringMode, evidence_scope: { sprint_id: run.input_payload.sprint_id, story_id: story.id }, onModelTransport, signal });
           assertActive(signal);
           output.cases = output.test_case_generation.cases;
           assertDrafts(output.cases, story.id, generation.maxCases);
           output.test_case_generation.verification = { status: 'passed', checks: ['native_case_contract', 'selected_story_traceability'], limitations: ['Draft schema validation does not establish complete coverage or observed product behavior.'] };
         } catch (failure) {
           assertActive(signal);
-          if (!recoverableArtifactFailure(failure)) throw failure;
+          const modelUnavailable = unavailableModel(failure);
+          if (!modelUnavailable && !recoverableArtifactFailure(failure)) throw failure;
           const message = artifactFailureSummary(failure, 'Test Case generation needs another review.');
           output.cases = [];
           output.test_case_generation = { cases: [], failure: { code: failure.code || 'TEST_CASE_GENERATION_INCOMPLETE', message },
             verification: { status: 'needs_input', checks: ['story_assurance', 'selected_story_traceability'], limitations: [message] } };
+          if (modelUnavailable) output.test_case_generation.failure = { ...failureInfo(failure), effect_dispatched: false };
+        } finally {
+          if (!signal?.aborted) for (const retry of modelRetries) await onEvent(retry);
         }
+        if (modelRetries.length) output.test_case_generation.model_transport_retries = modelRetries.length;
       }
     } else if (task === 'test-case-assurance') {
       await access(user, run.project_id, ['testcase.ai']);
@@ -866,7 +829,7 @@ async function execute({ run, node, sources, user, signal, onProgress, context, 
       output.automation = [];
       output.automation_input_required = [];
       output.automation_failures = [];
-      const previous = list(resumable).find(item=>item.story_id===story.id && item.story_revision===revision(story));
+      const previous = checkpoint.previous(story.id, output.story_revision);
       for (let caseIndex = 0; caseIndex < packet.cases.length; caseIndex++) {
         activeCaseIndex=caseIndex;
         assertActive(signal);
@@ -880,15 +843,15 @@ async function execute({ run, node, sources, user, signal, onProgress, context, 
             code: stale ? 'TEST_CASE_ASSURANCE_STALE' : assessment.failure?.code || 'TEST_CASE_ASSURANCE_INCOMPLETE',
             message: stale ? 'The Test Case changed after quality assessment. Reassess this case before generating automation.'
               : safeMessage(assessment.failure?.message || 'Test Case quality assessment did not complete. Review or reassess this case before generating automation.') });
-          await checkpointProgress(output,index,caseIndex,packet.cases.length);
+          await checkpoint.completed(output,index,caseIndex,packet.cases.length);
           continue;
         }
         const inputs = await automationInputs.resolveCaseNodeInputs({run,node,user,access,story});
         const previouslyBuilt = previous?.automation?.[caseIndex];
-        if (previouslyBuilt?.case_fingerprint === fingerprint(draft) && previouslyBuilt.validation?.status === 'passed'
+        if (previouslyBuilt?.case_fingerprint === currentFingerprint && previouslyBuilt.validation?.status === 'passed'
           && ['unverified','verified'].includes(previouslyBuilt.verification_status) && list(previouslyBuilt.steps).length) {
           output.automation.push(previouslyBuilt);
-          await checkpointProgress(output,index,caseIndex,packet.cases.length);
+          await checkpoint.completed(output,index,caseIndex,packet.cases.length);
           continue;
         }
         let steps;
@@ -897,7 +860,7 @@ async function execute({ run, node, sources, user, signal, onProgress, context, 
           if (![400,422].includes(error.statusCode) || error.outcome_unknown || signal?.aborted) throw error;
           error.code = 'AUTOMATION_CASE_STEPS_INVALID';
           output.automation.push(null);output.automation_failures.push(automationCaseFailure(error,draft,story.id,caseIndex));
-          await checkpointProgress(output,index,caseIndex,packet.cases.length);
+          await checkpoint.completed(output,index,caseIndex,packet.cases.length);
           continue;
         }
         const { supplied, testDataResult, availableNames } = await automationDataInputs({ run,node,user,signal,draft,steps,inputs,
@@ -909,8 +872,8 @@ async function execute({ run, node, sources, user, signal, onProgress, context, 
           || (readinessPolicy === 'require-ready' ? assuranceAutomationInputGap(packet.case_assurance[caseIndex], draft, story.id, caseIndex) : null);
         if (inputGap) {
           output.automation.push(null);
-          output.automation_input_required.push({...inputGap,case_fingerprint:fingerprint(draft)});
-          await checkpointProgress(output,index,caseIndex,packet.cases.length);
+          output.automation_input_required.push({...inputGap,case_fingerprint:currentFingerprint});
+          await checkpoint.completed(output,index,caseIndex,packet.cases.length);
           continue;
         }
         const automationContext = [executionConfiguration.current() ? '' : taskGuidance(node), JSON.stringify({ ...taskContext(node, run, packet, story),
@@ -920,15 +883,17 @@ async function execute({ run, node, sources, user, signal, onProgress, context, 
         try {
           // Browser visibility and action authority are separate. Existing
           // workflows retain read-only behavior until their saved mode changes.
-          const { inspectBrowser, interactive, verificationMode, verificationDriver, requestedVerification } = automationInputs.caseRuntime(automationDraft, app.kind || app.type || 'web', inputs);
+          const { inspectBrowser, interactive, verificationMode, verificationDriver, requestedVerification, nativeSteps } = automationInputs.caseRuntime(automationDraft, app.kind || app.type || 'web', inputs);
+          if (supportingContext === undefined) supportingContext = await supportingStoryContext(run, node, user, story, signal);
           // The existing durable effect journal prevents a worker retry from
           // repeating submissions after a lost whole-case result/checkpoint.
-          const reportProgress = agentPresentation?.progress === false ? undefined : event => builderProgress({ packet: output, storyIndex: index, caseIndex, totalCases: packet.cases.length,
-            steps: automationDraft.steps, event });
+          const buildProgress = createBuildProgress(nativeSteps, supplied.project);
+          const reportProgress = agentPresentation?.progress === false ? undefined : event => checkpoint.building({ packet: output, storyIndex: index,
+            caseIndex, totalCases: packet.cases.length, buildProgress: buildProgress(event) });
           await reportProgress?.({ phase: 'automation.agent.case.started', message: `Starting automation for case ${caseIndex + 1} of ${packet.cases.length}.`,
-            details: { step_order: automationDraft.steps[0]?.step_order } });
+            details: { step_order: nativeSteps[0]?.step_order } });
           automation = await generateCase({run,node,user,signal,supplied,interactive,requestedVerification,iterationPath:['automation',story.id,caseIndex],
-            identity:{story_id:story.id,story_revision:revision(story),case_fingerprint:fingerprint(draft),browser_mode:inputs.browserMode,
+            identity:{story_id:story.id,story_revision:output.story_revision,case_fingerprint:currentFingerprint,browser_mode:inputs.browserMode,
               ...(testDataResult?.test_data_set_revision ? {test_data_set_revision:testDataResult.test_data_set_revision} : {})},
             builderInput:{test_environment_id:inputs.testEnvironmentId || undefined,test_data_set_id:testDataResult?.test_data_set_id,
               expected_test_data_set_revision:testDataResult?.test_data_set_revision,app_type_kind:app.kind || app.type || 'web',additional_context:automationContext,supporting_evidence:supportingContext,
@@ -945,17 +910,17 @@ async function execute({ run, node, sources, user, signal, onProgress, context, 
           output.automation.push(null);
           if (gap) output.automation_input_required.push(gap);
           else output.automation_failures.push(failed);
-          await checkpointProgress(output,index,caseIndex,packet.cases.length);
+          await checkpoint.completed(output,index,caseIndex,packet.cases.length);
           continue;
         }
         assertActive(signal);
-        output.automation.push(supplied.project({ ...automation, client_id: draft.client_id, case_fingerprint: fingerprint(draft),
+        output.automation.push(supplied.project({ ...automation, client_id: draft.client_id, case_fingerprint: currentFingerprint,
           test_data_options: supplied.draft.test_data_options,
           ...(supplied.draft.test_data_set_ids?.length ? { test_data_set_ids:supplied.draft.test_data_set_ids } : {}),
           ...(inputs.testEnvironmentId ? { test_environment_id: inputs.testEnvironmentId } : {}),
           parameter_values:supplied.publicInputs.parameter_values,parameter_bindings:{...automation.parameter_bindings,...supplied.publicInputs,
             private_parameter_references:[...new Set([...list(automation.parameter_bindings?.private_parameter_references),...supplied.publicInputs.private_parameter_references])] } }));
-        await checkpointProgress(output,index,caseIndex,packet.cases.length);
+        await checkpoint.completed(output,index,caseIndex,packet.cases.length);
       }
     }
     }).catch(failure=>{throw withArtifact(failure,{artifact_task:task,story_id:story.id,
@@ -984,4 +949,4 @@ async function execute({ run, node, sources, user, signal, onProgress, context, 
     verification: { status: needsInput ? 'needs_input' : results.length ? 'passed' : 'not_required', checks: results.length ? ['native_contracts', 'project_and_sprint_scope', 'story_revision', 'stage_input_lineage'] : [], limitations: ['Native output validation does not prove product correctness or that generated automation has passed.'] } };
   return {__workflow_result:{output:{...metadata,data:results.map(packet=>taskResult(task,packet))},context:{...metadata,data:results}}};
 }
-module.exports = { TASKS, taskUsageKey, MAX_STORIES, checkInput, checkSprintInput, execute, access, loadStory, revision, fingerprint, authoredSteps, automationSteps, draftParameterInputGap, _internals: { metrics, storyBaseline, caseBaseline, assertDrafts, taskGuidance, taskResult } };
+module.exports = { TASKS, taskUsageKey, MAX_STORIES, checkInput, checkSprintInput, execute, access, loadStory, revision, fingerprint, authoredSteps, automationSteps, draftParameterInputGap, dataPreparationGap, _internals: { metrics, storyBaseline, caseBaseline, assertDrafts, taskGuidance, taskResult } };

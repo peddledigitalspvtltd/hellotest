@@ -90,12 +90,15 @@ test('Story command canvases preserve evidence, selection and comparison on desk
   }finally{await browser?.close();await Promise.all([rm(new URL(`${name}.tsx`,root),{force:true}),rm(new URL(`${name}.html`,root),{force:true})]);}
 });
 
-test('Production RequirementsPage mounts both Story workbenches with the reference geometry', {timeout:90000}, async()=>{
+test('Production RequirementsPage mounts both Story workbenches, supports early review and carries Sprint scope', {timeout:150000}, async()=>{
   const planningSource=await readFile(new URL('../../../../manual/test/browser/storyPlanningAssignments.test.mjs',import.meta.url),'utf8');
   let actual=runInNewContext(planningSource.match(/const fixture = (`[\s\S]*?`);/)[1]);
   actual=actual.replace("let story=null;", "let story={id:'saved-story',project_id:'project',display_id:'ST-1',title:'Save delivery preferences',description:'Customers can save an eligible address and delivery window.',status:'open',priority:2,iteration_id:'native-sprint',sprint:'Sprint Alpha',release:'Autumn delivery',fix_version:'v2',labels:[],external_references:[],test_case_ids:[],defect_ids:[],gherkin_scenarios:[],revision:1};");
   actual=actual.replace("initialEntries:['/?create=1&sprint_id=native-sprint&release_id=open-release']", "initialEntries:['/']");
   actual=actual.replace("api.requirements.get=async()=>story;", "api.requirements.get=async()=>story;api.integrations.list=async()=>[{id:'llm',name:'Product LLM',type:'llm',is_active:true}];");
+  actual=actual.replace("api.requirements.bulkImport=async input", `api.requirements.previewOptimization=async()=>({suggestion:{title:story.title,description:'A customer can save an eligible address and delivery window and reopen those preferences.',acceptance_criteria:['Reopening the preferences shows the saved address.'],priority:story.priority,status:story.status,external_references:[],risks:[],open_questions:[],change_summary:[]},review_status:'awaiting_review'});
+api.requirements.previewGherkin=async()=>new Promise(resolve=>{window.completeScenarios=()=>resolve({requirements:[{client_id:story.id,gherkin_scenarios:['Scenario: Reopen preferences\\nGiven saved preferences\\nWhen the customer reopens them\\nThen the saved address appears']}],fallback_used:false})});
+api.requirements.bulkImport=async input`);
   const actualName=`${name}-actual`;let browser;
   try{
     await writeFile(new URL(`${actualName}.tsx`,root),actual);
@@ -122,9 +125,28 @@ test('Production RequirementsPage mounts both Story workbenches with the referen
         await page.evaluate(()=>document.documentElement.dataset.theme='dark');const fieldColors=await dialog.getByRole('textbox',{name:'Instructions for Story Architect',exact:true}).evaluate(e=>{let parent=e;while(parent&&getComputedStyle(parent).backgroundColor==='rgba(0, 0, 0, 0)')parent=parent.parentElement;return{foreground:getComputedStyle(e).color,background:getComputedStyle(parent).backgroundColor}});assert.ok(contrastRatio(fieldColors.foreground,fieldColors.background)>=4.5,JSON.stringify(fieldColors));const emptyColors=await dialog.locator('.story-studio-inspector-empty').evaluate(element=>({foreground:getComputedStyle(element.querySelector('h2')).color,background:getComputedStyle(element.parentElement).backgroundColor}));assert.ok(contrastRatio(emptyColors.foreground,emptyColors.background)>=4.5,JSON.stringify(emptyColors));assert.equal(await dialog.locator('.story-studio-inspector-empty > button').isVisible(),false,'Primary generate action has one home');assert.equal(await dialog.locator('.story-studio-rovo-provider').count(),0);assert.equal(await dialog.getByText('HelloTest QA Agent',{exact:true}).count(),0);await page.screenshot({animations:'disabled',path:`/tmp/qaira-v2-story-studio/actual-${mode}-${mobile?'mobile':'desktop'}-dark.png`});await page.evaluate(()=>delete document.documentElement.dataset.theme);
 
         if(mode==='improve'){await dialog.locator('.ai-test-generator-workspace').scrollIntoViewIfNeeded();await dialog.getByRole('heading',{name:'Your Story draft will appear here',exact:true}).waitFor();await dialog.getByRole('button',{name:'Show context',exact:true}).click();assert.match(await context.locator('.story-studio-selected-context').innerText(),/Save delivery preferences/);await page.keyboard.press('Escape');}
-        await dialog.getByRole('button',{name:mode==='create'?'Close AI Story creation':'Close AI Story improvement',exact:true}).click();
+        if(mode==='improve' && !mobile){
+          await dialog.getByRole('button',{name:'Complete Story',exact:true}).click();
+          await dialog.getByText(/Generating optional Gherkin scenarios…/).first().waitFor({timeout:12000});
+          await dialog.getByRole('button',{name:'Apply reviewed fields',exact:true}).click();
+          await dialog.getByText(/Story fields saved\. Generating optional Gherkin/).waitFor();
+          let writes=await page.evaluate(()=>window.calls.filter(item=>item.kind==='update'));
+          assert.equal(writes.length,1); assert.deepEqual(writes[0].input.gherkin_scenarios,[]);
+          await page.evaluate(()=>window.completeScenarios());
+          await dialog.getByRole('button',{name:'Apply scenarios',exact:true}).click();
+          await dialog.waitFor({state:'hidden'});
+          writes=await page.evaluate(()=>window.calls.filter(item=>item.kind==='update'));
+          assert.equal(writes.length,2); assert.equal(writes[1].input.expected_revision,2);
+          assert.match(writes[1].input.gherkin_scenarios.join('\n'),/saved address appears/);
+        }else await dialog.getByRole('button',{name:mode==='create'?'Close AI Story creation':'Close AI Story improvement',exact:true}).click();
       }
       assert.deepEqual(errors,[]);await page.close();
     }
+    const sprintPage=await browser.newPage({viewport:{width:1440,height:1000}});
+    await sprintPage.goto(`${process.env.VITE_TEST_URL||'http://127.0.0.1:5173'}/${actualName}.html?mode=sprints`);
+    await sprintPage.getByRole('button',{name:'Create Stories using AI for Sprint Alpha',exact:true}).first().click();
+    const sprintWorkspace=sprintPage.getByRole('dialog',{name:'Create Stories using AI',exact:true});
+    await sprintWorkspace.getByText('Sprint assignment · Sprint Alpha · No Release assignment',{exact:true}).waitFor();
+    await sprintPage.close();
   }finally{await browser?.close();await Promise.all([rm(new URL(`${actualName}.tsx`,root),{force:true}),rm(new URL(`${actualName}.html`,root),{force:true})]);}
 });

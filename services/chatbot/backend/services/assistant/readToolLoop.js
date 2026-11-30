@@ -1,5 +1,7 @@
 'use strict';
 
+const { projectReadEvidence } = require('./projectReadEvidence');
+
 // Model-directed reads are available only for analytical project questions.
 // Calls use MCP's published Zod contracts, run under the signed-in user's scope,
 // and share a strict per-turn call/deadline budget. This loop cannot prepare or
@@ -34,10 +36,10 @@ function normalizeCalls(values, catalog = require('@hellotest/mcp/backend/server
 
 function classifyIntent(candidate,question) {
   const explicit=String(candidate?.intent_class||'').toLowerCase();
-  if(INTENT_CLASSES.has(explicit))return explicit;
+  if(explicit!=='lookup'&&INTENT_CLASSES.has(explicit))return explicit;
   const text=String(question||'');
   if(/\b(?:compare|comparison|difference|versus|vs\.?|trend|across)\b/i.test(text))return 'comparison';
-  if(/\b(?:how many|number of|count of|total count|total number)\b/i.test(text))return 'aggregate';
+  if(/\b(?:how many|number of|count of|total count|total number|aggregate|average|avg|mean|distribution|breakdown|pie chart|bar chart|group by)\b/i.test(text))return 'aggregate';
   if(/\b(?:trace|traceability|related to|relationship|connected to|linked to|depends on|impact|impacted|which tests? cover|what tests? verify|coverage path)\b/i.test(text))return 'traceability';
   if(/\b(?:why did|why does|root cause|investigat(?:e|ion)|failure chain|what caused|what changed)\b/i.test(text))return 'investigation';
   return 'lookup';
@@ -52,7 +54,10 @@ function summarizeToolResult(name, value) {
     evidence:array(data.evidence).slice(0,12).map(hit=>({evidence_id:hit.citation?.id||hit.evidence_id,source_id:hit.source_id,title:hit.title,content:String(hit.content||'').slice(0,700)})),
     limitations:data.limitations||data.gaps||null
   };
-  if (name === 'hellotest_database_query') return {entity:data.entity,rows:array(data.rows||data.items).slice(0,12),count:data.count??data.total??array(data.rows||data.items).length,observed_at:data.observed_at||null};
+  if (name === 'hellotest_database_query') return {
+    entity: data.entity, rows: array(data.rows).slice(0, 12), rows_returned: array(data.rows).length,
+    next_offset: data.next_offset ?? null, observed_at: data.observed_at || null, result_kind: 'record_page'
+  };
   if (name === 'hellotest_context_graph_list') return {items:array(data.items).slice(0,12).map(item=>({trace_id:item.trace_id,feature_id:item.feature_id,recorded_at:item.recorded_at,evidence_count:item.evidence_count,status:item.status})),next_cursor:data.next_cursor||null};
   if (name === 'hellotest_context_graph_explore') return {
     trace:data.trace||null,nodes:array(data.nodes).slice(0,20).map(node=>({id:node.id,kind:node.kind,title:node.title,source_id:node.source_id,metadata:node.metadata})),
@@ -62,10 +67,14 @@ function summarizeToolResult(name, value) {
   return {};
 }
 
-function evidenceFromResults(results) {
+function evidenceFromResults(results, { projectId, appTypeId } = {}) {
   const evidence = new Map(), relationships = new Map();
   for (const entry of results) {
     const data = object(entry.result);
+    if (entry.name === 'hellotest_database_query') {
+      const hit = projectReadEvidence({ result: data, projectId, appTypeId, args: entry.args });
+      if (hit) evidence.set(hit.citation.id, hit);
+    }
     for (const hit of array(data.evidence)) {
       const citation = object(hit?.citation);
       const id = citation.id || hit?.evidence_id;
@@ -92,7 +101,7 @@ function sourceIdsFromResults(results) {
   return [...ids].slice(0,20);
 }
 
-async function run({ intentClass, proposedCalls, maxCalls = 0, deadlineAt, signal, dispatch, continuePlan } = {}) {
+async function run({ intentClass, proposedCalls, projectId, appTypeId, maxCalls = 0, deadlineAt, signal, dispatch, continuePlan } = {}) {
   if (!ANALYTICAL_INTENTS.has(intentClass)) return { status:'skipped',reason:'non_analytical_intent',calls:[],results:[],tool_calls_used:0,planner_calls:0,rejected_calls:0 };
   const boundedCalls = Math.max(0,Math.min(6,Number(maxCalls)||0));
   if (!boundedCalls) return { status:'skipped',reason:'tool_budget',calls:[],results:[],tool_calls_used:0,planner_calls:0,rejected_calls:0 };
@@ -109,7 +118,7 @@ async function run({ intentClass, proposedCalls, maxCalls = 0, deadlineAt, signa
     for (let index=0;index<current.length;index++) {
       const call=current[index], outcome=settled[index];toolCalls++;calls.push({name:call.name,status:outcome.status==='fulfilled'?'completed':'failed',
         ...(outcome.status==='rejected'?{error_code:String(outcome.reason?.code||'READ_TOOL_FAILED').slice(0,80)}:{})});
-      if(outcome.status==='fulfilled')results.push({name:call.name,result:outcome.value,summary:summarizeToolResult(call.name,outcome.value)});
+      if(outcome.status==='fulfilled')results.push({name:call.name,args:call.arguments,result:outcome.value,summary:summarizeToolResult(call.name,outcome.value)});
       else results.push({name:call.name,error_code:String(outcome.reason?.code||'READ_TOOL_FAILED').slice(0,80)});
     }
     const remaining = boundedCalls-toolCalls-plannerCalls;
@@ -129,7 +138,7 @@ async function run({ intentClass, proposedCalls, maxCalls = 0, deadlineAt, signa
   const successCount=results.filter(item=>item.result).length;
   return {status:successCount===calls.filter(call=>call.name!=='read_tool_planner').length?'completed':successCount?'partial':'failed',
     calls,results,tool_calls_used:toolCalls,planner_calls:plannerCalls,rejected_calls:rejected,
-    ...evidenceFromResults(results),source_ids:sourceIdsFromResults(results),
+    ...evidenceFromResults(results, { projectId, appTypeId }),source_ids:sourceIdsFromResults(results),
     gaps:calls.filter(call=>call.status==='failed').map(call=>`${call.name} did not return a verified read result.`)};
 }
 

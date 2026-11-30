@@ -10,6 +10,7 @@ export function TestDataSetPickerDialog({
   canCreateDataSet,
   dataSets,
   isLoading,
+  isRefreshing = false,
   error,
   onRetry,
   search,
@@ -24,6 +25,7 @@ export function TestDataSetPickerDialog({
   canCreateDataSet: boolean;
   dataSets: TestDataSet[];
   isLoading: boolean;
+  isRefreshing?: boolean;
   error?: string;
   onRetry?: () => void;
   search: string;
@@ -36,8 +38,9 @@ export function TestDataSetPickerDialog({
 }) {
   const dialogRef = useDialogFocus<HTMLFormElement>({ onClose });
   const query = search.trim().toLowerCase();
+  const isBusy = isLoading || isRefreshing;
   const canSelectDataSet = (dataSet: TestDataSet) => !singleIteration || dataSet.mode === "key_value" || dataSet.rows.length === 1;
-  const canConfirm = dataSets.some((dataSet) => dataSet.id === selectedId && canSelectDataSet(dataSet));
+  const canConfirm = !isBusy && dataSets.some((dataSet) => dataSet.id === selectedId && canSelectDataSet(dataSet));
   const filteredDataSets = dataSets.filter((dataSet) => !query || [
     dataSet.name,
     dataSet.description || "",
@@ -81,10 +84,12 @@ export function TestDataSetPickerDialog({
               value={search}
             />
           </label>
-          <span className="count-pill">{filteredDataSets.length} available</span>
+          <span className="count-pill" role={isRefreshing ? "status" : undefined}>
+            {isRefreshing ? "Refreshing data sets…" : `${filteredDataSets.length} available`}
+          </span>
         </div>
 
-        <div className="test-data-set-picker-options" role="radiogroup" aria-label="Available data sets">
+        <div className="test-data-set-picker-options" role="radiogroup" aria-label="Available data sets" aria-busy={isBusy}>
           {filteredDataSets.map((dataSet) => {
             const iterations = dataSet.mode === "key_value" ? 1 : singleIteration ? dataSet.rows.length : Math.max(1, dataSet.rows.length);
             const isSelected = dataSet.id === selectedId;
@@ -109,18 +114,18 @@ export function TestDataSetPickerDialog({
             );
           })}
           {isLoading ? <LoadingState label="Loading data sets" /> : null}
-          {error ? <div className="empty-state compact test-data-set-picker-empty" role="alert">
+          {!isBusy && error ? <div className="empty-state compact test-data-set-picker-empty" role="alert">
             <strong>{error}</strong>
             {onRetry ? <button className="ghost-button" onClick={onRetry} type="button">Retry</button> : null}
           </div> : null}
-          {!isLoading && !error && !dataSets.length ? (
+          {!isBusy && !error && !dataSets.length ? (
             <div className="empty-state compact test-data-set-picker-empty">
               <strong>No reusable data sets exist yet.</strong>
               <span>Create one with the full Test Data editor, then it will be selected automatically.</span>
               {canCreateDataSet ? (<button className="ghost-button" disabled={!canCreateDataSet} onClick={onCreateNew} type="button"><AddIcon /> Create Data Set</button>) : null}
             </div>
           ) : null}
-          {!isLoading && dataSets.length > 0 && !filteredDataSets.length ? (
+          {!isBusy && !error && dataSets.length > 0 && !filteredDataSets.length ? (
             <div className="empty-state compact">No data sets match “{search.trim()}”.</div>
           ) : null}
         </div>

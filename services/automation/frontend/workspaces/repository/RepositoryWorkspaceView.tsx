@@ -376,14 +376,13 @@ return (<div className={`page-content page-content--automation${""}`}>
             void launchInspectBrowser("remote").catch(error => setInspectMessage(error instanceof Error ? error.message : "Unable to start remote inspection browser."));
         } : undefined}/> : null}
       {!caseBindings?<PageHeader className={"object-repository-page-header"} eyebrow={automationPageHeader.eyebrow} title={automationPageHeader.title} description={automationPageHeader.description} actions={canInspectRepository ? <RepositoryAgentStatus connection={inspectAgent}/> : undefined} meta={[{ label: "Repository objects", value: learningCacheQuery.data ? learningCache.length : "—" }]}/>:null}
-      {caseBindings && <h3 className="repository-case-heading">Objects used by this case</h3>}
       <ToastMessage message={message} onDismiss={() => setMessage("")} tone={messageTone}/>
 
 	      {(<div className={[
             "automation-workspace-grid automation-workspace-grid--repository",
             selectedRepositoryEntry && isRepositoryConfigOpen ? "has-config-drawer" : ""
         ].filter(Boolean).join(" ")} style={selectedRepositoryEntry && isRepositoryConfigOpen ? ({ "--object-repository-config-width": `${repositoryConfigDrawerWidth}px` } as CSSProperties) : undefined}>
-          <Panel title={caseBindings?"Objects used by this case":"Screens and fields"} subtitle={caseBindings?"Changes update the shared repository.":undefined} actions={(<div className="testops-action-row repository-toolbar">
+          <Panel title={caseBindings?"Objects used by this case":"Screens and fields"} showHeading={Boolean(caseBindings)} subtitle={caseBindings?"Changes update the shared repository.":undefined} actions={(<div className="testops-action-row repository-toolbar">
                 {!caseBindings && <button className="primary-button" disabled={!canInspectRepository} onClick={() => {
                 setIsAddingRepositoryScreen((current) => !current);
                 setIsAddingRepositoryField(false);

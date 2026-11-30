@@ -1,3 +1,4 @@
+const { randomUUID } = require('node:crypto');
 const { aiInstructionBlock } = require('@hellotest/platform/backend/src/utils/aiInstructionBlocks');
 const { FLOW_PLANNING_READ_TOOLS, createAutomationFlowPlanningProtocol } = require("./automationFlowPlanningProtocol");
 const { parameterReference, referenceKey } = require("../parameters/automationBrowserParameters");
@@ -41,15 +42,48 @@ function assertFlowPlanningFeature(featureKey) {
   if(featureKey==='ai.agentic.automation-repair')throw Object.assign(new Error('Automation Repair needs an existing section plan to repair. Build this empty case with Automation Engineer first.'),{code:'AUTOMATION_REPAIR_PLAN_REQUIRED',statusCode:422,nonRetryable:true});
 }
 
+function resolveAutomationFlowSource({ manualLinkIds, manualCases, brief, allowedTypes, resolveStepType }) {
+  const blocked = (code, message) => Object.assign(new Error(message), { code, statusCode: 422, nonRetryable: true,
+    failure_stage: 'context', generation_provider_requests: 0, browser_actions: 0 });
+  if (!manualLinkIds.length) {
+    if (!brief) throw blocked('AUTOMATION_FLOW_BRIEF_REQUIRED', 'Describe the intended flow and expected outcome in Agent brief before building an empty automation case.');
+    return { kind: 'agent_brief' };
+  }
+
+  const visibleCases = new Map(manualCases.map(item => [item.id, item]));
+  const linkedCases = manualLinkIds.map(id => visibleCases.get(id));
+  if (linkedCases.some(item => !item?.steps?.length || item.steps.some(step => typeof step.action !== 'string' || !step.action.replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ').trim()))) {
+    throw blocked('AUTOMATION_LINKED_MANUAL_SOURCE_REQUIRED', 'Open the linked manual cases and ensure every linked case is accessible and has authored actions before building this empty Plan.');
+  }
+  const authoredSteps = linkedCases.flatMap(item => {
+    const groupIds = new Map();
+    return item.steps.map(step => {
+      if (step.group_id && !groupIds.has(step.group_id)) groupIds.set(step.group_id, randomUUID());
+      return {
+        action: step.action,
+        expected_result: step.expected_result || '',
+        step_type: resolveStepType(step),
+        ...(step.group_id ? { group_id: groupIds.get(step.group_id), group_name: step.group_name, group_kind: 'local' } : {})
+      };
+    });
+  });
+  return { kind: 'linked_manual', steps: normalizeFlowPlan({ flow_steps: authoredSteps }, { allowedTypes, authored: true }) };
+}
+
 /** Observe the entry page through the existing native session before planning
  * an intent-only case. Page text is evidence; no form action is authorized here. */
-async function observeUpstreamEntry({browser,startUrl,redact=value=>value,assertAccess=async()=>{},signal,onNavigation}) {
+async function observeUpstreamEntry({browser,startUrl,redact=value=>value,assertAccess=async()=>{},signal,onNavigation,deadlineMs:buildDeadlineMs}) {
   const observations=[];
-  const deadlineMs=Date.now()+180_000;
+  const deadlineMs = Math.min(Date.now() + 180_000, Number.isFinite(buildDeadlineMs) ? buildDeadlineMs : Infinity);
+  const assertBudget = () => {
+    signal?.throwIfAborted();
+    if (Date.now() >= deadlineMs) throw Object.assign(new Error('The build time allowance ended during entry-page inspection.'),
+      { code: 'AUTOMATION_BUILD_DEADLINE', statusCode: 504, nonRetryable: true });
+  };
   for(const [name,args] of [['browser_navigate',{url:startUrl}],['browser_snapshot',{}]]){
-    signal?.throwIfAborted();await assertAccess();
+    assertBudget();await assertAccess();assertBudget();
     const result=await browser.call(name,args,{deadlineMs});
-    signal?.throwIfAborted();await assertAccess();
+    assertBudget();await assertAccess();assertBudget();
     if(result?.isError)throw Object.assign(new Error('The application entry page could not be inspected. Review its browser connection before planning this flow.'),{code:'AUTOMATION_FLOW_ENTRY_UNAVAILABLE',statusCode:422,nonRetryable:true});
     if(name==='browser_navigate'){
       require("../browser/automationBrowserEntry").assertBrowserEntry(result,require("../upstream/automationUpstreamMcpClient").trustedNavigationHttpStatus(result));
@@ -63,10 +97,10 @@ async function observeUpstreamEntry({browser,startUrl,redact=value=>value,assert
 }
 
 /** This is a proposed manual specification, never executable code or run evidence. */
-function normalizeFlowPlan(payload, { allowedTypes = ['web'] } = {}) {
+function normalizeFlowPlan(payload, { allowedTypes = ['web'], authored = false } = {}) {
   if (payload && ['steps', 'automation_code', 'api_request', 'tool_calls'].some(key => Object.hasOwn(payload, key))) throw failure('Return only the proposed flow_steps. Executable source and inspection requests cannot accompany a completed manual plan.');
   const rows = payload?.flow_steps;
-  if (!Array.isArray(rows) || !rows.length || rows.length > 40) throw failure('Return flow_steps with 1 to 40 ordered manual actions and their observable expected results.');
+  if (!Array.isArray(rows) || !rows.length || (!authored && rows.length > 40)) throw failure('Return flow_steps with 1 to 40 ordered manual actions and their observable expected results.');
   const seen = new Set();
   return rows.map((row, index) => {
     if (!row || typeof row !== 'object' || Array.isArray(row)) throw failure(`Flow step ${index + 1} must be an object.`);
@@ -74,12 +108,13 @@ function normalizeFlowPlan(payload, { allowedTypes = ['web'] } = {}) {
     const action = typeof row.action === 'string' ? row.action.trim() : '';
     const expected = typeof row.expected_result === 'string' ? row.expected_result.trim() : '';
     const stepType = row.step_type || allowedTypes[0];
-    if (!action || !expected || action.length > 3000 || expected.length > 3000) throw failure(`Flow step ${index + 1} needs an action and an observable expected_result, each at most 3000 characters.`);
+    if (!action || (!authored && (!expected || action.length > 3000 || expected.length > 3000))) throw failure(`Flow step ${index + 1} needs an action and an observable expected_result, each at most 3000 characters.`);
     if (!platformTypes.has(stepType) || !allowedTypes.includes(stepType)) throw failure(`Flow step ${index + 1} has a runtime outside this application's allowed types.`);
     const key = JSON.stringify([stepType, action.replace(/\s+/g, ' '), expected.replace(/\s+/g, ' ')]);
-    if (seen.has(key)) throw failure(`Flow step ${index + 1} duplicates an earlier action and expected result.`);
+    if (!authored && seen.has(key)) throw failure(`Flow step ${index + 1} duplicates an earlier action and expected result.`);
     seen.add(key);
-    return { step_order: index + 1, action, expected_result: expected, step_type: stepType };
+    return { step_order: index + 1, action, expected_result: expected, step_type: stepType,
+      ...(authored && row.group_id ? { group_id: row.group_id, group_name: row.group_name, group_kind: 'local' } : {}) };
   });
 }
 
@@ -144,4 +179,4 @@ async function planAutomationFlow({ featureKey, context, allowedTypes = ['web'],
   throw failure('The agent could not produce a complete manual flow from this brief. Add the intended actions, test data and expected outcome, then retry.');
 }
 
-module.exports = { normalizeFlowPlan, planAutomationFlow, observeUpstreamEntry, assertFlowPlanningFeature, projectFlowPlanningBrief };
+module.exports = { normalizeFlowPlan, planAutomationFlow, observeUpstreamEntry, assertFlowPlanningFeature, projectFlowPlanningBrief, resolveAutomationFlowSource };

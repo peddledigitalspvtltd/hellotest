@@ -116,7 +116,7 @@ test('the real single-case outcome retains code compatibility and exposes startu
     saved_sections: 0, automation_test_case_id: 'automation' });
   const workspace = { createTransaction: async () => ({ id: 'activity' }), updateTransaction: async (id, data) => { updates.push(data); return { id }; } };
   new Function('require', 'exports', 'buildFeature', 'normalizeText', 'selectCaseWithScope', 'workspaceTransactionService', 'buildCaseCore', 'appendEvent', single)(
-    name=>{assert.equal(name,'./automationAuthoringAdmission.service');return {withBuild:async(_input,reserve)=>reserve()};}, exported, value => value, value => value || null, { get: async () => ({ id: 'automation', title: 'Journey', app_type_id: 'app', project_id: 'project' }) },
+    name=>{if(name.endsWith('/automationBrowserTransportError'))return require('../../backend/lib/browser/automationBrowserTransportError');assert.equal(name,'./automationAuthoringAdmission.service');return {withBuild:async(_input,reserve)=>reserve()};}, exported, value => value, value => value || null, { get: async () => ({ id: 'automation', title: 'Journey', app_type_id: 'app', project_id: 'project' }) },
     workspace, async () => { throw error; }, async () => {}
   );
   await assert.rejects(exported.buildAutomationForCase({ test_case_id: 'automation', created_by: 'author' }), value => value === error);
@@ -158,7 +158,7 @@ test('real single and batch outcomes retain HTTP 502 without copying the browser
     selectCaseWithScope: { get: async () => ({ id: 'automation', title: 'Journey', app_type_id: 'app', project_id: 'project', app_type_kind: 'web' }) },
     workspaceTransactionService: workspace, selectStepsForCase:{all:async()=>[]},normalizeAutomationStartUrl:value=>value,requiresAutomationStartUrl:()=>false,buildCaseCore: async () => { throw error; },
     appendEvent: async (id, event) => { events.push(event); }, updateTransaction: workspace.updateTransaction,
-    require: name => { if(name.endsWith('/automationAuthoringAdmission.service'))return {withBuild:async(_input,reserve)=>reserve()};assert.equal(name, './automationBuildTargets.service'); return require('../../backend/services/automationBuildTargets.service'); }
+    require: name => { if(name.endsWith('/automationAuthoringAdmission.service'))return {withBuild:async(_input,reserve)=>reserve()};if(name.endsWith('/automationBrowserTransportError'))return require('../../backend/lib/browser/automationBrowserTransportError');assert.equal(name, './automationBuildTargets.service'); return require('../../backend/services/automationBuildTargets.service'); }
   };
   new Function(...Object.keys(context), single + '\n' + batch)(...Object.values(context));
   await assert.rejects(exported.buildAutomationForCase({ test_case_id: 'automation', created_by: 'author' }), value => value === error);

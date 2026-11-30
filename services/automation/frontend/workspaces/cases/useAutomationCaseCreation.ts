@@ -2,7 +2,7 @@ import { admitAutomationBuild } from './admitAutomationBuild';
 import type { AutomationCasesActionPorts as ActionPorts } from './automationCasesTypes';
 import { type ApiAutomationSourceResult } from "../../components/ApiAutomationSourceIntake";
 
-import { automationAgentRequest } from "@hellotest/ai/frontend/components/AutomationAgentSetup";
+import { automationAgentRequest } from "@hellotest/ai/frontend/lib/automationAgentContext";
 import { reviewedAutomationStartUrl } from "../../lib/automationStartUrl";
 import { automationBuildRuntimeRequest } from "../../lib/automationBuildPipeline";
 import { getAutomationBuildRuntimeTypes } from "../../lib/automationRuntime";

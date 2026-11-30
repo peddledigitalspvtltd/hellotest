@@ -1,8 +1,11 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { IconChevronDown, IconX } from "@tabler/icons-react";
+import type { AgenticWorkflowNode } from "@hellotest/platform/frontend/src/types";
 import { agenticApi } from "../api.client";
 import { SprintRepositorySetup } from "./SprintRepositorySetup";
+import { useWorkflowSearch } from './useWorkflowSearch';
+import { workflowAutomationSettings } from './workflowAutomationSettings';
 import "./SprintAutomatorSetup.css";
 
 type Props = {
@@ -15,6 +18,7 @@ type Props = {
   canViewSprints: boolean;
   repositorySource?: { canViewConnections: boolean };
   onConfigureAutomation?: () => void;
+  runPlan?: { nodes: AgenticWorkflowNode[]; publication?: unknown };
 };
 function configuration(input: string): { value: Record<string, unknown> | null; error: string } {
   try {
@@ -26,30 +30,54 @@ function configuration(input: string): { value: Record<string, unknown> | null; 
   }
 }
 
+function SprintRunPlan({ plan, input }: { plan: NonNullable<Props["runPlan"]>; input: Record<string, unknown> }) {
+  const { nodes, publication } = plan;
+  const enabledTask = (task: string) => nodes.find(({ data }) => data.kind === "artifactTask" && data.artifactTask === task && !data.disabled)?.data;
+  const generation = enabledTask("test-case-generation");
+  const automation = enabledTask("automation-engineer");
+  const limitValue = generation && Object.prototype.hasOwnProperty.call(generation, "maxCasesPerStory")
+    ? generation.maxCasesPerStory : input.max_cases_per_story ?? 5;
+  const limit = typeof limitValue === "number" || typeof limitValue === "string" ? Number(limitValue) : NaN;
+  const { apiOnly, browserMode, canVerifyWeb, verificationMode, verificationRequested } = workflowAutomationSettings(automation);
+  return (
+    <details className="sprint-run-plan">
+      <summary>Run plan</summary>
+      <dl>
+        {generation && <div><dt>Test Cases</dt><dd>{Number.isInteger(limit) && limit >= 1 && limit <= 10
+          ? `Up to ${limit} per Story` : "Set a limit of 1–10 per Story in the Test Case Generator"}</dd></div>}
+        {automation && <>
+          <div><dt>Browser during build</dt><dd>{apiOnly ? "API-only build" : browserMode === "perform_steps" ? "Perform authored actions in the test application" : browserMode === "offline" ? "Generate without opening the application" : "Inspect the starting page"}</dd></div>
+          <div><dt>Execution evidence</dt><dd>{verificationRequested && !apiOnly
+            ? canVerifyWeb ? `Replay supported web cases in fresh Chromium with ${verificationMode === "verify_cli" ? "Playwright Test CLI" : "HelloTest"}`
+              : "To replay generated web tests, set Perform the test steps and select a Test Environment on the automation node."
+            : "Generated automation remains unverified until a Test Run passes"}</dd></div>
+        </>}
+        <div><dt>Library</dt><dd>{publication === "automatic" ? "Save eligible drafts for review" : "Approve draft acceptance from the run results"}</dd></div>
+      </dl>
+    </details>
+  );
+}
+
 /** One searchable scope control; task and connection settings belong to their nodes. */
 export function SprintAutomatorSetup(props: Props) {
   const id = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
-  const [query, setQuery] = useState("");
+  const { query, searchPending } = useWorkflowSearch(search);
   const [active, setActive] = useState(0);
   const [selection, setSelection] = useState({ id: "", label: "" });
   const parsed = configuration(props.input);
   const sprintId = typeof parsed.value?.sprint_id === "string" ? parsed.value.sprint_id : "";
   const disabled = (!props.editable && !props.canRun) || props.busy || !parsed.value || !props.projectId || !props.canViewSprints;
-  useEffect(() => { setOpen(false); setSearch(""); setQuery(""); setSelection({ id: "", label: "" }); }, [props.projectId]);
-  useEffect(() => {
-    const timer = window.setTimeout(() => setQuery(search.trim()), search ? 250 : 0);
-    return () => window.clearTimeout(timer);
-  }, [search]);
+  useEffect(() => { setOpen(false); setSearch(""); setSelection({ id: "", label: "" }); }, [props.projectId]);
   const sprints = useQuery({
     queryKey: ["sprint-automator-sprints", props.projectId, query],
     queryFn: ({ signal }) => agenticApi.evidenceScope.options({ project_id: props.projectId, field: "sprint_id", limit: 10, search: query }, { signal }),
-    enabled: Boolean(props.projectId && props.canViewSprints), retry: false, staleTime: 30000,
+    enabled: Boolean(props.projectId && props.canViewSprints) && !searchPending, retry: false, staleTime: 30000,
   });
-  const waiting = sprints.isFetching || search.trim() !== query;
-  const options = search.trim() === query ? (sprints.data?.items || []).slice(0, 10) : [];
+  const waiting = sprints.isFetching || searchPending;
+  const options = searchPending ? [] : (sprints.data?.items || []).slice(0, 10);
   const selected = selection.id === sprintId ? selection.label : sprints.data?.items?.find(item => item.id === sprintId)?.label || sprintId;
   useEffect(() => {
     const option = sprints.data?.items?.find(item => item.id === sprintId);
@@ -102,5 +130,6 @@ export function SprintAutomatorSetup(props: Props) {
     {props.repositorySource && parsed.value && <SprintRepositorySetup projectId={props.projectId} input={parsed.value} onInput={props.onInput}
       disabled={disabled} canViewConnections={props.repositorySource.canViewConnections} />}
     {props.onConfigureAutomation && <p className="sprint-automation-guidance">Choose a Test Environment for the application URL and protected inputs. <button type="button" onClick={props.onConfigureAutomation}>Configure Automation Build Agent</button></p>}
+    {parsed.value && props.runPlan && <SprintRunPlan plan={props.runPlan} input={parsed.value} />}
   </section>;
 }

@@ -93,7 +93,11 @@ exports.fetchLlmWithRetry = async (url, init = {}, options = {}) => {
     // LLM generation uses POST and can incur duplicate work or billing. It is
     // single-attempt unless a caller explicitly supplies a replay-safe contract.
     idempotent: options.idempotent === true,
-    onEvent: (event) => { attempts = Math.max(attempts, Number(event.attempt || 0) + 1); console.warn(JSON.stringify(event)); }
+    onEvent: (event) => {
+      attempts = Math.max(attempts, Number(event.attempt || 0) + 1);
+      try { options.onTransportEvent?.(event); } catch { /* Observers do not change the request outcome. */ }
+      console.warn(JSON.stringify(event));
+    }
     });}catch(error){throw dispatchError||error;}
     if(lastResponse?.ok)receivedGeneration=true;
     if (lastTrace) lastTrace.received = Date.now();

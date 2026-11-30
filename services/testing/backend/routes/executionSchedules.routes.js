@@ -76,9 +76,19 @@ module.exports = async function (fastify) {
       throw error;
     }
 
+    let includeCaseCounts = false;
+    if (scopedProjectId) {
+      try {
+        await fastify.requirePermission("testcase.view", { projectId: scopedProjectId })(req);
+        includeCaseCounts = true;
+      } catch (error) {
+        if (error.statusCode !== 403) throw error;
+      }
+    }
     return service.getExecutionSchedules({
       project_id: scopedProjectId,
       app_type_id: req.query.app_type_id,
+      include_case_counts: includeCaseCounts,
       is_active: req.query.is_active === undefined
         ? undefined
         : req.query.is_active === "true" || req.query.is_active === true

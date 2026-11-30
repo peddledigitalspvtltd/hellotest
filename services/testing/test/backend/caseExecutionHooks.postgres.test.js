@@ -46,8 +46,34 @@ test('saved Before / After sources survive direct and suite snapshots, freeze li
       assert.equal(source.data_policy.case.parameter_overrides.includes('t.username'),true);
       const visible=await runs.getExecution(runId);assert.doesNotMatch(JSON.stringify(visible),/secret-hook-value|private-dataset-value/);
     }
+    const selectedSuite = randomUUID(), otherSuite = randomUUID(), hookModule = randomUUID();
+    await db.prepare('INSERT INTO test_case_modules(id,app_type_id,name) VALUES(?,?,?)').run(hookModule,app,'Module-backed hook');
+    await db.prepare('INSERT INTO test_case_module_cases(module_id,test_case_id,sort_order) VALUES(?,?,1)').run(hookModule,setup.id);
+    await db.prepare(`INSERT INTO test_suites(id,app_type_id,name,parameter_values,module_membership,module_ids)
+      VALUES(?,?,?,?,'live',?)`).run(selectedSuite,app,'Selected suite',{'s.tenant':'selected tenant'},[hookModule]);
+    await db.prepare('INSERT INTO test_suites(id,app_type_id,name,parameter_values) VALUES(?,?,?,?)')
+      .run(otherSuite,app,'Unrelated primary suite',{'s.tenant':'wrong tenant'});
+    await db.prepare('INSERT INTO suite_test_cases(suite_id,test_case_id,sort_order) VALUES(?,?,1)').run(otherSuite,setup.id);
+    const suiteHookOwner=await cases.createTestCase({...input,title:'Suite hook owner',execution_hooks:[
+      {id:'module-setup', scope:'test', phase:'pre', target_kind:'suite', target_id:selectedSuite}
+    ]});
+    const suiteHookRun=await runs.createExecution({project_id:project,app_type_id:app,test_case_ids:[suiteHookOwner.id],created_by:actor});
+    const suiteHooks=(await db.prepare('SELECT execution_hooks FROM execution_case_snapshots WHERE execution_id=? AND test_case_id=?')
+      .get(suiteHookRun.id,suiteHookOwner.id)).execution_hooks;
+    assert.deepEqual(suiteHooks[0].resolved_test_case_ids,[setup.id]);
+    assert.equal(suiteHooks[0].steps[0].source_case_context.suite_id,selectedSuite);
+    assert.equal(suiteHooks[0].steps[0].source_case_context.suite_parameters['s.tenant'],'selected tenant');
+    const revisions=await require('../../backend/services/executionPlanPreconditions.service').capture({projectId:project,appTypeId:app,caseIds:[setup.id]});
+    const explicit=await runs.createExecution({project_id:project,app_type_id:app,test_case_ids:[setup.id],suite_context_id:selectedSuite,
+      expected_case_revisions:revisions,created_by:actor});
+    const frozenSelection=await db.prepare('SELECT test_case_id,suite_id,suite_parameter_values FROM execution_case_snapshots WHERE execution_id=?').all(explicit.id);
+    assert.deepEqual(frozenSelection,[{test_case_id:setup.id,suite_id:selectedSuite,suite_parameter_values:{'s.tenant':'selected tenant'}}]);
+    await assert.rejects(runs.createExecution({project_id:project,app_type_id:app,test_case_ids:[owner.id],suite_context_id:selectedSuite,created_by:actor}),
+      {code:'EXECUTION_SUITE_CONTEXT_CHANGED'});
     const original=(await db.prepare('SELECT execution_hooks FROM execution_case_snapshots WHERE execution_id=? AND test_case_id=?').get(direct.id,owner.id)).execution_hooks;
     await cases.updateTestCase(setup.id,{parameter_values:{'t.username':'changed@example.test'},updated_by:actor,expected_revision:1});
+    await assert.rejects(runs.createExecution({project_id:project,app_type_id:app,test_case_ids:[setup.id],suite_context_id:selectedSuite,
+      expected_case_revisions:revisions,created_by:actor}),{code:'EXECUTION_PLAN_STALE'});
     await db.prepare("UPDATE executions SET status='completed' WHERE id=?").run(direct.id);
     const rerun=await runs.rerunExecution(direct.id,{created_by:actor});
     const frozen=(await db.prepare('SELECT execution_hooks FROM execution_case_snapshots WHERE execution_id=? AND test_case_id=?').get(rerun.id,owner.id)).execution_hooks;

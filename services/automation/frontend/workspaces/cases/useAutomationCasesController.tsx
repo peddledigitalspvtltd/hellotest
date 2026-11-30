@@ -1,5 +1,6 @@
+import { invalidateAutomationWorkspace } from "../../lib/automationQueryKeys";
 import { automationBuildPipelineRequest } from "../../lib/automationBuildPipeline";
-import { automationAgentSelection } from "@hellotest/ai/frontend/components/AutomationAgentSetup";
+import { automationAgentSelection } from "@hellotest/ai/frontend/lib/automationAgentContext";
 import { useAutomationBuildParameters } from "../../hooks/useAutomationBuildParameters";
 import { useCallback, useEffect } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -248,14 +249,7 @@ useEffect(() => {
     }
     return;
 }, [null, projectId, ""]);
-const invalidateAutomationData = () => {
-    for (const key of ["test-cases", "test-case-detail", "global-test-cases", "global-test-case-results", "test-case-metrics",
-        "test-case-picker", "test-case-picker-selected", "design-test-cases", "design-run-scope-cases", "test-steps",
-        "automation-learning-cache", "automation-repository-context", "workspace-transactions", "test-case-suites",
-        "test-case-modules", "test-suites", "execution-results", "execution-history"]) {
-        void queryClient.invalidateQueries({ queryKey: [key] });
-    }
-};
+const invalidateAutomationData = () => invalidateAutomationWorkspace(queryClient);
 const selectAutomationCase = useCallback((testCaseId: string) => {
     selection.openCase(testCaseId);
     const targetCase = automatedCases.find(testCase => testCase.id === testCaseId);
@@ -287,7 +281,6 @@ const {
     createAutomationDialogRef,
 } = creation;const {
     scheduleAiAutomation,
-    batchAgentDialogRef,
 } = batch;const {
     requestAutomationRun,
     runSelectedAutomationCases,
@@ -376,7 +369,6 @@ return {
     setRunReviewError,
     isBatchAgentOpen,
     setIsBatchAgentOpen,
-    batchAgentDialogRef,
     batchBuildTargetIds,
     setAgentMission,
     agentMission,

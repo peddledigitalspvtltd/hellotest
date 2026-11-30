@@ -1,3 +1,4 @@
+const { createHash } = require("node:crypto");
 const authoringLifecycle = require("@hellotest/ai/services/generationLifecycle");
 const service = require("../services/testCase.service");
 const catalogService = require("../services/testCaseCatalog.service");
@@ -28,6 +29,16 @@ const AUTOMATION_STATUS_VALUES = ["not_automated", "ready", "incomplete"];
 const { AUTOMATION_CASE_TYPES, normalizeAutomationCaseType } = require('@hellotest/platform/backend/src/utils/automationCaseType');
 const OBJECT_REPOSITORY_IMPORT_CHUNK_SIZE = 200;
 const resolveTestCaseListProjectId = testCaseScopeService.resolveListProjectId;
+
+const caseRequestKey = value => {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(value)) {
+    throw Object.assign(new Error("Supply a valid Test Case request identifier."), { code: "TEST_CASE_REQUEST_INVALID", statusCode: 400 });
+  }
+  return value;
+};
+const hashCaseRequest = value => createHash("sha256").update(JSON.stringify(value, (_, item) =>
+  item && typeof item === "object" && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item)).digest("hex");
 
 const resolveScopedRequirements = async (requirementIds = [], projectId, allowEmpty = false) => {
   const ids = [...new Set((Array.isArray(requirementIds) ? requirementIds : []).filter(Boolean))];
@@ -138,6 +149,17 @@ const resolveAiParameterValues = (fastify, req, projectId, appTypeId, testCase, 
 };
 
 module.exports = async function (fastify) {
+  fastify.get("/test-cases/create-receipts/:requestId", async (req, reply) => {
+    await fastify.authenticate(req);
+    fastify.validate({ app_type_id: { required: true, type: "string" } }, req.query || {});
+    const requestId = caseRequestKey(req.params.requestId);
+    const app = await appTypeService.getAppType(req.query.app_type_id);
+    await projectService.getProject(app.project_id, req.user.id);
+    await fastify.requirePermission("testcase.create", { projectId: app.project_id })(req);
+    const receipt = await service.findCaseCreationReceipt(app.id, `authoring:${hashCaseRequest([req.user.id, requestId])}`);
+    return reply.header("Cache-Control", "private, no-store").send({ receipt });
+  });
+
   fastify.post("/test-cases", async (req) => {
     await fastify.authenticate(req);
     
@@ -164,6 +186,7 @@ module.exports = async function (fastify) {
       requirement_ids: { required: false, type: "array", items: "string" },
       suite_id: { required: false, type: "string" },
       suite_ids: { required: false, type: "array", items: "string" },
+      module_id: { required: false, type: "string" },
       test_data_set_ids: { required: false, type: "array", items: "string", maxItems: 1 },
       test_data_options: { required: false, type: "object" },
       execution_hooks: { required: false, type: "array", maxItems: 20 },
@@ -207,6 +230,21 @@ module.exports = async function (fastify) {
         payload: req.body.steps
       });
     }
+    const requestKey = req.headers?.["idempotency-key"];
+    let sourceKey = null;
+    let sourceFingerprint = null;
+    if (requestKey !== undefined) {
+      const key = caseRequestKey(requestKey);
+      if (!scopedAppType?.id) throw Object.assign(new Error("Select an application to save this Case with retry protection."), { statusCode: 400 });
+      sourceKey = `authoring:${hashCaseRequest([req.user.id, key])}`;
+      sourceFingerprint = hashCaseRequest([sourceKey, req.body]);
+      const receipt = await service.findCaseCreationReceipt(scopedAppType.id, sourceKey, sourceFingerprint);
+      if (receipt) return receipt;
+    }
+    if (req.body.module_id) {
+      if (!scopedAppType?.id) throw Object.assign(new Error("Select an application before assigning a Module."), { statusCode: 400 });
+      await fastify.requirePermission("testcase.update", { projectId: scopedProjectId })(req);
+    }
     const requirementIds = req.body.requirement_ids || (req.body.requirement_id ? [req.body.requirement_id] : []);
     if (req.body.source_issue_id) {
       if (!scopedProjectId) throw Object.assign(new Error("A project is required to convert a Defect to a Test Case"), { statusCode: 400 });
@@ -246,75 +284,30 @@ module.exports = async function (fastify) {
       throw Object.assign(new Error("Create the test case before submitting a reviewer decision"), { statusCode: 403 });
     }
     const parameterValues = await resolveAiParameterValues(fastify, req, scopedProjectId, scopedAppType?.id || req.body.app_type_id, null, dataSet);
-    return service.createTestCase({
-      ...req.body,
-      parameter_values: parameterValues,
-      ai_generation_source: req.body.ai_generation_source || null,
-      ai_generation_review_status: req.body.ai_generation_source ? "pending" : null,
-      ai_generation_job_id: null,
-      ai_generated_at: req.body.ai_generation_source ? new Date().toISOString() : null,
-      reviewer_id: req.body.reviewer_id || (req.body.ai_generation_source ? req.user.id : null),
-      review_status: req.body.ai_generation_source || req.body.reviewer_id?.trim() ? "pending" : "not_requested",
-      review_history: [],
-      author_id: req.body.author_id || req.user.id,
-      updated_by: req.user.id,
-      created_by: req.user.id
-    });
+    const timings = {};
+    try {
+      return await service.createTestCase({
+        ...req.body,
+        source_idempotency_key: sourceKey,
+        source_request_fingerprint: sourceFingerprint,
+        parameter_values: parameterValues,
+        ai_generation_source: req.body.ai_generation_source || null,
+        ai_generation_review_status: req.body.ai_generation_source ? "pending" : null,
+        ai_generation_job_id: null,
+        ai_generated_at: req.body.ai_generation_source ? new Date().toISOString() : null,
+        reviewer_id: req.body.reviewer_id || (req.body.ai_generation_source ? req.user.id : null),
+        review_status: req.body.ai_generation_source || req.body.reviewer_id?.trim() ? "pending" : "not_requested",
+        review_history: [],
+        author_id: req.body.author_id || req.user.id,
+        updated_by: req.user.id,
+        created_by: req.user.id
+      }, { onTiming: (phase, elapsed) => { timings[phase] = Math.round(elapsed); } });
+    } finally {
+      if (Object.keys(timings).length) req.log?.info?.({ timings }, "Test Case persistence timing");
+    }
   });
 
-  fastify.post("/test-cases/import", async (req) => {
-    await fastify.authenticate(req);
-
-    fastify.validate({
-      app_type_id: { required: true, type: "string" },
-      requirement_id: { required: false, type: "string" },
-      import_source: { required: false, type: "string" },
-      batches: { required: false, type: "array" },
-      rows: { required: false, type: "array" }
-    }, req.body);
-
-    if (!Array.isArray(req.body.rows) && !Array.isArray(req.body.batches)) {
-      throw new Error("Provide rows or batches to import");
-    }
-
-    if (Array.isArray(req.body.rows) && !req.body.rows.every((row) => row && typeof row === "object" && !Array.isArray(row))) {
-      throw new Error("rows must contain import row objects");
-    }
-
-    if (
-      Array.isArray(req.body.batches)
-      && !req.body.batches.every(
-        (batch) =>
-          batch
-          && typeof batch === "object"
-          && !Array.isArray(batch)
-          && Array.isArray(batch.rows)
-          && batch.rows.every((row) => row && typeof row === "object" && !Array.isArray(row))
-      )
-    ) {
-      throw new Error("batches must contain import batches with row objects");
-    }
-
-    const appType = await appTypeService.getAppType(req.body.app_type_id);
-    await projectService.getProject(appType.project_id, req.user.id);
-    await requireMobileAuthoringPermission(fastify, req, appType.project_id, {
-      appType,
-      payload: req.body
-    });
-
-    const importRows = [...(req.body.rows || []), ...(req.body.batches || []).flatMap(batch => batch.rows || [])];
-    if (importRows.some(row => row.shared_groups?.length)) await fastify.requirePermission("shared_step.manage", { projectId: appType.project_id })(req);
-    if (importRows.some(row => row.test_data_references || row.test_data_set_ids?.length || row.test_data_options !== undefined
-      || row.shared_groups?.some(group => group.test_data_set_id || group.test_data_row_index !== undefined))) {
-      await fastify.requirePermission("data.view", { projectId: appType.project_id })(req);
-    }
-    if (importRows.some(row => row.modules || row.module || row.module_id)) await fastify.requirePermission("testcase.update", { projectId: appType.project_id })(req);
-
-    return batchProcessService.queueTestCaseImport({
-      ...req.body,
-      created_by: req.user.id
-    });
-  });
+  require("./testCaseImport.routes")(fastify, requireMobileAuthoringPermission);
 
   fastify.post("/test-cases/export", async (req) => {
     await fastify.authenticate(req);
@@ -1349,6 +1342,14 @@ module.exports = async function (fastify) {
     });
   });
 
+  fastify.post("/test-cases/:id/automation/recorder-session/:reservationId/start-rejected", async (req) => {
+    await fastify.authenticate(req);
+    fastify.validate({ paired_recording_id: { required: true, type: "string", maxLength: 100 } }, req.body || {});
+    const { testCase, projectId } = await ensureTestCasePermission(fastify, req, "automation.recorder");
+    return aiAutomationBuilderService.releaseRejectedPairedRecorderStart({ testCase: { ...testCase, project_id: projectId },
+      transactionId: req.params.reservationId, recordingId: req.body.paired_recording_id, userId: req.user.id });
+  });
+
   fastify.post("/test-cases/:id/automation/recorder-session/:sessionId/finish", async (req) => {
     await fastify.authenticate(req);
 
@@ -1467,6 +1468,65 @@ module.exports = async function (fastify) {
     });
   }));
 
+  // Interactive previews share the existing leased authoring worker. A caller
+  // can poll by its original request identifier even if the admission reply is lost.
+  fastify.post("/test-cases/ai-preview-jobs", async (req, reply) => {
+    await fastify.authenticate(req);
+    fastify.validate({
+      app_type_id: { required: true, type: "string" },
+      kind: { required: true, type: "string", enum: ["design", "authoring"] },
+      requirement_ids: { required: false, type: "array", items: "string", maxItems: 10 },
+      requirement_id: { required: false, type: "string" },
+      integration_id: { required: false, type: "string" },
+      max_cases: { required: false, type: "number" },
+      authoring_mode: { required: false, type: "string", enum: ["structured", "gherkin"] },
+      additional_context: { required: false, type: "string", maxLength: 18000 },
+      external_links: { required: false, type: "array", items: "string", maxItems: 10 },
+      images: { required: false, type: "array", maxItems: 6 },
+      test_case: { required: false, type: "object" }
+    }, req.body || {});
+    const requestId = caseRequestKey(req.headers?.["idempotency-key"]);
+    const body = req.body;
+    if (body.max_cases !== undefined && (!Number.isInteger(body.max_cases) || body.max_cases < 1 || body.max_cases > 10)) {
+      throw Object.assign(new Error("Generate between one and ten Cases per proposal."), { statusCode: 422, code: "AI_CASE_REQUEST_INVALID" });
+    }
+    const appType = await appTypeService.getAppType(body.app_type_id);
+    await projectService.getProject(appType.project_id, req.user.id);
+    await fastify.requirePermission("testcase.ai", { projectId: appType.project_id })(req);
+    const requirements = body.kind === "authoring" ? [body.requirement_id].filter(Boolean) : [...new Set(body.requirement_ids || [])];
+    if (requirements.length) {
+      await fastify.requirePermission("requirement.view", { projectId: appType.project_id })(req);
+      await resolveScopedRequirements(requirements, appType.project_id, true);
+    }
+    await requireMobileAuthoringPermission(fastify, req, appType.project_id, { appType, payload: body.test_case });
+    const { testCaseAiSnapshot } = require("@hellotest/platform/backend/src/utils/aiArtifactContext");
+    const jobs = require("@hellotest/manual/backend/services/requirementGenerationJobs.service");
+    const job = await jobs.createCaseLibraryGenerationJob({
+      kind: `case-library-${body.kind}`,
+      userId: req.user.id,
+      requestId: `library-case:${hashCaseRequest([req.user.id, appType.id, requestId])}`,
+      input: {
+        project_id: appType.project_id, app_type_id: appType.id, requirement_ids: requirements,
+        integration_id: body.integration_id, max_cases: body.max_cases, authoring_mode: body.authoring_mode,
+        additional_context: body.additional_context, external_links: body.external_links, images: body.images,
+        ...(body.kind === "authoring" ? { test_case: testCaseAiSnapshot(body.test_case) } : {})
+      }
+    });
+    return reply.code(202).header("Retry-After", "2").header("Cache-Control", "private, no-store").send(job);
+  });
+
+  fastify.get("/test-cases/ai-preview-jobs/:requestId", async (req, reply) => {
+    await fastify.authenticate(req);
+    fastify.validate({ app_type_id: { required: true, type: "string" } }, req.query || {});
+    const requestId = caseRequestKey(req.params.requestId);
+    const app = await appTypeService.getAppType(req.query.app_type_id);
+    await projectService.getProject(app.project_id, req.user.id);
+    await fastify.requirePermission("testcase.ai", { projectId: app.project_id })(req);
+    const jobs = require("@hellotest/manual/backend/services/requirementGenerationJobs.service");
+    const job = await jobs.getCaseLibraryGenerationJob({ id: `library-case:${hashCaseRequest([req.user.id, app.id, requestId])}`, projectId: app.project_id, appTypeId: app.id, userId: req.user.id });
+    return reply.header("Cache-Control", "private, no-store").send(job);
+  });
+
   fastify.post("/test-cases/ai-step-rephrase", async (req) => {
     await fastify.authenticate(req);
 
@@ -1520,11 +1580,15 @@ module.exports = async function (fastify) {
     await projectService.getProject(appType.project_id, req.user.id);
     const requirements = await resolveScopedRequirements(req.body.requirement_ids, appType.project_id, true);
 
+    const requestKey = req.headers?.["idempotency-key"];
+    const sourceKey = requestKey === undefined ? null : `ai-authoring:${hashCaseRequest([req.user.id, caseRequestKey(requestKey)])}`;
     return requirementDesignService.acceptGeneratedTestCases({
       requirements,
       appType,
       status: req.body.status,
       cases: req.body.cases,
+      source_request_key: sourceKey,
+      source_request_fingerprint: sourceKey ? hashCaseRequest([sourceKey, req.body]) : null,
       created_by: req.user.id
     });
   });

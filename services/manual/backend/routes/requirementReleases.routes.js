@@ -89,6 +89,20 @@ module.exports = async function (fastify) {
     return withVisibleReleaseMutation(fastify, req, await service.createRelease({ ...req.body, created_by: req.user.id }), req.body.project_id);
   });
 
+  fastify.post("/requirement-releases/scope-preview", async (req, reply) => {
+    await fastify.authenticate(req);
+    fastify.validate({
+      project_id: { required: true, type: "string" },
+      sprint_ids: { required: false, type: "array", items: "string", maxItems: 1000 },
+      requirement_ids: { required: false, type: "array", items: "string", maxItems: 5000 }
+    }, req.body || {});
+    const projectId = req.body.project_id;
+    await projectService.getProject(projectId, req.user.id);
+    await fastify.requirePermission("requirement_iteration.view", { projectId })(req);
+    await fastify.requirePermission("requirement.view", { projectId })(req);
+    return reply.header("Cache-Control", "private, no-store").send(await service.previewScope(req.body));
+  });
+
   fastify.get("/requirement-releases/readiness", async (req) => {
     await fastify.authenticate(req);
     fastify.validate({ project_id: { required: true, type: "string" } }, req.query || {});

@@ -80,7 +80,7 @@ test('Failed case, run and suite reports ground editable fields, attachments and
     page.on('pageerror', error => errors.push(error.message));
     page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
     await page.route('**/api/**', route => { errors.push('Unexpected API request: ' + route.request().url()); return route.abort(); });
-    const openRun = (caseId, linked = false) => page.goto(`${process.env.VITE_TEST_URL || 'http://127.0.0.1:5173'}/${name}.html?entry=${encodeURIComponent('/executions?view=suite-runs&execution=failed-run' + (caseId ? '&testCase=' + caseId : ''))}${linked ? '&linked=1' : ''}`);
+    const openRun = (caseId, linked = false) => page.goto(`${process.env.VITE_TEST_URL || 'http://127.0.0.1:5173'}/${name}.html?entry=${encodeURIComponent('/executions?view=suite-runs&execution=failed-run' + (caseId ? '&testCase=' + caseId : ''))}${linked ? '&linked=1' : ''}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     for (const scope of ['case', 'suite', 'run']) {
       await openRun(scope === 'case' ? 'checkout-case' : '');
       if (scope === 'suite') await page.getByRole('button', {name: /^Suite Checkout suite/}).click();
@@ -100,6 +100,8 @@ test('Failed case, run and suite reports ground editable fields, attachments and
       const evidence = form.locator('.issue-form-section--evidence [contenteditable=true]');
       const description = await evidence.nth(0).innerText();
       for (const text of ['Checkout regression run', 'Staging', 'Desktop checks', '2026.09.09', note]) assert.ok(description.includes(text), scope + ' description includes ' + text);
+      assert.match(description, scope === 'run' ? /Test case ID: TC-2/ : /Test case ID: TC-1/);
+      assert.doesNotMatch(description, /Test case (?:ID|title): (?:checkout-case|other-case)/);
       assert.doesNotMatch(description, /never-forward|Passing step was checked/);
       assert.deepEqual(await evidence.nth(1).locator('ol li').allTextContents(), ['Open storefront', action]);
       assert.equal(await evidence.nth(2).innerText(), scope === 'run' ? 'Payment receipt appears.' : 'Order confirmation appears.');

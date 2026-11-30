@@ -61,6 +61,7 @@ const normalizeSteps = (steps = []) => {
     .map((step, index) => ({
       step_order: Number.isFinite(Number(step?.step_order)) ? Number(step.step_order) : index + 1,
       step_type: normalizeTestStepType(step?.step_type || step?.stepType, "web"),
+      ...(step?.phase === 'precondition' ? { phase: 'precondition' } : {}),
       action: normalizeText(step?.action),
       expected_result: normalizeText(step?.expected_result || step?.expectedResult)
     }))
@@ -227,9 +228,28 @@ const normalizeGeneratedCases = (payload, maxCases, requirements, authoringMode)
 
 const buildPrompt = ({ requirements, appType, maxCases, additionalContext, externalLinks, images, knowledge, authoringMode, testCaseTypes, supportingEvidence }) => {
   const stories=buildRequirementReferenceMap(requirements);
-  const items=Array.isArray(knowledge)?knowledge:Array.isArray(knowledge?.knowledge)?knowledge.knowledge:[];
+  const available=Array.isArray(knowledge)?knowledge:Array.isArray(knowledge?.knowledge)?knowledge.knowledge:[];
+  const nativeStories = new Map(stories.map(story => [story.id, story]));
+  const sourceUpdated = new Map(requirements.map(story => [story.id, story.updated_at || story.created_at]));
+  const seen = new Set();
+  const items = available.filter(item => {
+    const citation = item.metadata?.citation;
+    const content = String(item.content || item.description || '').trim();
+    const version = citation?.source_version || citation?.version_hash;
+    if (citation?.source_kind && citation.source_ref_id && version) {
+      const key = JSON.stringify([citation.source_kind, citation.source_ref_id, version, content]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+    }
+    const story = citation?.source_kind === 'requirement' && nativeStories.get(citation.source_ref_id);
+    const current = story && Date.parse(sourceUpdated.get(story.id));
+    const indexed = Date.parse(item.metadata?.source_updated_at);
+    return !story || !content || !Number.isFinite(current) || current !== indexed
+      || ![story.description, story.specification_content, ...story.acceptance_criteria, ...story.gherkin_scenarios].some(text => text.includes(content));
+  });
   return JSON.stringify({
-    application_contract:{output_schema:caseOutputSchema(authoringMode,{count:maxCases,refs:stories.map(item=>item.ref),testCaseTypes}),max_cases:maxCases,authoring_mode:authoringMode},
+    application_contract:{output_schema:caseOutputSchema(authoringMode,{count:maxCases,refs:stories.map(item=>item.ref),testCaseTypes}),max_cases:maxCases,authoring_mode:authoringMode,
+      step_guidance: 'Use a separate step per observable action and expected result. Place required session, fixture, and starting-state checks first as phase precondition (or Background in Gherkin). Treat each missing fixture as required setup; never assume it exists or invent credentials.'},
     generation_request:splitGenerationContext(additionalContext),
     ...(supportingEvidence ? { supporting_evidence: supportingEvidence } : {}),
     application:{id:appType.id,name:appType.name,type:appType.type},
@@ -237,7 +257,7 @@ const buildPrompt = ({ requirements, appType, maxCases, additionalContext, exter
     knowledge:items.slice(0,6).map(item=>({title:boundedText(item.title,180),content:boundedText(item.content||item.description,1200),
       ...(item.metadata?.citation?{citation:Object.fromEntries(['id','source_id','source_kind','source_ref_id','document_id','chunk_id','source_version','version_hash','chunk_hash'].filter(key=>item.metadata.citation[key]!=null).map(key=>[key,item.metadata.citation[key]]))}:{}),
       excerpt_truncated:String(item.content||item.description||'').length>1200})),
-    knowledge_context:{available_count:items.length,provided_count:Math.min(6,items.length),omitted_count:Math.max(0,items.length-6),retrieval_status:knowledge?.retrieval?.status||null,limitations:knowledge?.retrieval?.gaps||[]},
+    knowledge_context:{available_count:available.length,provided_count:Math.min(6,items.length),omitted_count:Math.max(0,items.length-6),deduplicated_count:available.length-items.length,retrieval_status:knowledge?.retrieval?.status||null,limitations:knowledge?.retrieval?.gaps||[]},
     external_references:externalLinks.map(url=>({url,content_retrieved:false})),
     reference_images:images.map(image=>({name:image.name}))
   });
@@ -267,7 +287,12 @@ const resolveIntegration = async (integration_id, { userId, projectId, usageKey 
   return integration;
 };
 
-const requestChatCompletion = async ({ integration, content, fallbackContent, contextState, testCaseTypes, imageNames=[], imageOnly=false, authoringMode="structured", recovery=false, signal }) => {
+// These buffered workflow proposals run without model tools or domain writes.
+// A received, malformed or truncated generation remains terminal here.
+const caseDesignTransport = onModelTransport => typeof onModelTransport === 'function'
+  ? { bufferedProposal: true, idempotent: true, maxAttempts: 2, attemptTimeoutMs: 45_000, onTransportEvent: onModelTransport } : {};
+
+const requestChatCompletion = async ({ integration, content, fallbackContent, contextState, testCaseTypes, imageNames=[], imageOnly=false, authoringMode="structured", recovery=false, signal, onModelTransport }) => {
   const baseUrl = (integration.base_url || "https://api.openai.com/v1").replace(/\/+$/, "");
   const url = /\/chat\/completions$/i.test(baseUrl) ? baseUrl : `${baseUrl}/chat/completions`;
   const response = await fetchLlmWithRetry(url, {
@@ -293,6 +318,7 @@ const requestChatCompletion = async ({ integration, content, fallbackContent, co
       ]
     })
   }, { integration, operation: "requirement-design.generate", featureKey: "ai.test_case.design", persistReferenceImages:true, referenceImageNames:imageNames,
+    ...caseDesignTransport(onModelTransport),
     mcpContextHandled:contextState?.mcpContextHandled,
     onReferenceAttachments: items => { if (contextState) contextState.referenceAttachments = items; },
     nativeArtifactTestCaseTypes:testCaseTypes, contextRetrievalQuery:generationRetrievalQuery(content), contextFallbackContent: fallbackContent, contextFallbackInstructions: aiInstructionBlock("ai.test_case.design","recovery.context_size"), onContextFallback: () => { if (contextState) contextState.reduced = true; } });
@@ -332,7 +358,8 @@ const requestGeneratedCases = async ({
   supportingEvidence,
   contextState,
   signal,
-  onProgress
+  onProgress,
+  onModelTransport
 }) => {
   const prompt = buildPrompt({
     requirements,
@@ -363,7 +390,7 @@ const requestGeneratedCases = async ({
           imageNames:images.map(image=>image.name),
           imageOnly: !splitGenerationContext(additionalContext).user_request,
           fallbackContent,
-          contextState, authoringMode, testCaseTypes, signal,
+          contextState, authoringMode, testCaseTypes, signal, onModelTransport,
           content: [
             { type: "text", text: prompt },
             ...images.map((image) => ({
@@ -374,7 +401,7 @@ const requestGeneratedCases = async ({
             }))
           ]
         })
-      : await requestChatCompletion({ integration, content: prompt, fallbackContent, contextState, authoringMode, testCaseTypes, signal });
+      : await requestChatCompletion({ integration, content: prompt, fallbackContent, contextState, authoringMode, testCaseTypes, signal, onModelTransport });
 
     await onProgress?.("outcome", "Checking returned Test Cases against the native output contract.");
     const parsed = extractJsonPayload(content);
@@ -422,6 +449,7 @@ exports.previewRequirementsTestCases = lifecycle.withLifecycle("case-design", as
   images,
   authoring_mode,
   evidence_scope,
+  onModelTransport,
   signal
 }) => {
   if (signal?.aborted) throw Object.assign(new Error("Workflow cancelled."), { statusCode: 499, publicMessage: "Workflow cancelled." });
@@ -453,7 +481,8 @@ exports.previewRequirementsTestCases = lifecycle.withLifecycle("case-design", as
     usageKey: "ai.test_case.design"
   });
   await validateAuthoringIntent({ featureKey: 'ai.test_case.design', integration, additionalContext,
-    requirements: scopedRequirements, images: normalizedImages, externalLinks, fetchCompletion: (url, init, options) => fetchLlmWithRetry(url, { ...init, signal }, options) });
+    requirements: scopedRequirements, images: normalizedImages, externalLinks,
+    fetchCompletion: (url, init, options) => fetchLlmWithRetry(url, { ...init, signal }, { ...options, ...caseDesignTransport(onModelTransport) }) });
   // A screenshot has no textual retrieval query. An empty query otherwise
   // adds unrelated project knowledge to a request grounded only in that image.
   const knowledgeQuery = splitGenerationContext(additionalContext).user_request
@@ -484,7 +513,8 @@ exports.previewRequirementsTestCases = lifecycle.withLifecycle("case-design", as
     supportingEvidence,
     contextState,
     signal,
-    onProgress
+    onProgress,
+    onModelTransport
   });
   await onProgress("evaluation", "Validating Case mappings, configured types, steps and parameters.");
   for (const candidate of generatedCases) {
@@ -559,6 +589,8 @@ exports.acceptGeneratedTestCases = async ({
   appType,
   status = "draft",
   cases = [],
+  source_request_key,
+  source_request_fingerprint,
   created_by
 }) => {
   const scopedRequirements = uniqueById(requirements);
@@ -569,7 +601,7 @@ exports.acceptGeneratedTestCases = async ({
   for (const candidate of acceptedCases) await referenceEvidence.verifyReferences({ userId:created_by, projectId:appType.project_id, ids:candidate.reference_attachment_ids });
   const created = [];
 
-  for (const candidate of acceptedCases) {
+  for (const [index, candidate] of acceptedCases.entries()) {
     const candidateRequirements = scopedRequirements.filter((requirement) => candidate.requirement_ids.includes(requirement.id));
     const externalReferences = [
       ...new Set(candidateRequirements.flatMap((requirement) => normalizeStoredReferenceList(requirement.external_references)))
@@ -587,6 +619,7 @@ exports.acceptGeneratedTestCases = async ({
       gherkin_document: candidate.gherkin_document,
       parameter_values: candidate.parameter_values,
       steps: candidate.steps,
+      ...(source_request_key ? { source_idempotency_key: `${source_request_key}:${index}`, source_request_fingerprint } : {}),
       // Accepting a generated draft into the library is separate from its
       // formal review. The person saving it owns that review by default.
       ai_generation_source: "interactive",

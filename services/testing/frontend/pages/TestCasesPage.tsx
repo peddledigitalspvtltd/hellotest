@@ -231,6 +231,7 @@ import { readDefaultCatalogViewMode } from "@hellotest/platform/frontend/src/sha
 import { isRovoIntegrationId } from "@hellotest/integration/frontend/lib/rovo";
 import type {
   AiAuthoredTestCasePreview,
+  AiProcessingSnapshot,
   AiDesignImageInput,
   AiDesignedTestCaseCandidate,
   AiTestCaseGenerationJob,
@@ -357,6 +358,7 @@ export function TestCasesPage() {
   const [moduleAssignmentRetry, setModuleAssignmentRetry] = useState<{ id: string; name: string } | null>(null);
   const moduleCreateWorkflowPendingRef = useRef(false);
   const [healthModuleId, setHealthModuleId] = useState<string | null>(null);
+  const [moduleScopeDraft, setModuleScopeDraft] = useState<{ id: string; name: string; requirementIds: string[] } | null>(null);
   useEffect(() => setHealthModuleId(null), [projectId, appTypeId, isReviewQueueOpen]);
   const [deletingModuleId, setDeletingModuleId] = useState("");
   const [renamingModuleId, setRenamingModuleId] = useState("");
@@ -630,11 +632,12 @@ export function TestCasesPage() {
       const nextCursor = getVerifiedNextPageCursor(lastPage);
       return nextCursor && !allPageParams.includes(nextCursor) ? nextCursor : undefined;
     },
-    enabled: (canViewRequirements) && Boolean(projectId && isCreateModuleModalOpen && canViewRequirements),
+    enabled: canViewRequirements && Boolean(projectId && (isCreateModuleModalOpen || moduleScopeDraft)),
     staleTime: 30_000
   });
   useEffect(() => {
     testCaseMoveScopeRef.current = `${projectId}:${appTypeId}`;
+    setModuleScopeDraft(null);
     selectedActionCaseSnapshotsRef.current.clear();
     setExpandedModuleIds([]);
     setIsUnassignedModuleExpanded(true);
@@ -775,6 +778,11 @@ export function TestCasesPage() {
     mutationFn: ({ id, input }: { id: string; input: Parameters<typeof api.testCaseModules.update>[1] }) =>
       api.testCaseModules.update(id, input)
   });
+  const moduleScopeDialogRef = useDialogFocus<HTMLFormElement>({
+    active: Boolean(moduleScopeDraft),
+    closeDisabled: updateTestCaseModule.isPending,
+    onClose: () => setModuleScopeDraft(null)
+  });
   const assignCasesToModule = useMutation({
     mutationFn: ({ id, testCaseIds, append }: { id: string; testCaseIds: string[]; append?: boolean }) =>
       api.testCaseModules.assignCases(id, testCaseIds, append ?? true)
@@ -812,12 +820,17 @@ export function TestCasesPage() {
   const importTestCases = useMutation({ mutationFn: api.testCases.bulkImport });
   const aiCaseAuthoringControllerRef = useRef<AbortController | null>(null);
   const aiDesignControllerRef = useRef<AbortController | null>(null);
+  const aiDesignIntent = useRef<{ key: string; signature: string; promptFiles: Awaited<ReturnType<typeof prepareAiPromptFiles>> } | null>(null);
+  const aiAcceptRequestId = useRef<string | null>(null);
+  const aiAuthoringIntent = useRef<{ key: string; signature: string; promptFiles: Awaited<ReturnType<typeof prepareAiPromptFiles>> } | null>(null);
+  const [aiDesignProgress, setAiDesignProgress] = useState<AiProcessingSnapshot>();
+  const [aiAuthoringProgress, setAiAuthoringProgress] = useState<AiProcessingSnapshot>();
   useEffect(() => () => {
     aiCaseAuthoringControllerRef.current?.abort();
     aiDesignControllerRef.current?.abort();
   }, [projectId, appTypeId]);
   const previewCaseAuthoring = useMutation({
-    mutationFn: ({ input, signal }: { input: Parameters<typeof api.testCases.previewCaseAuthoring>[0]; signal: AbortSignal }) => api.testCases.previewCaseAuthoring(input, { signal })
+    mutationFn: ({ input, options }: { input: Parameters<typeof api.testCases.previewCaseAuthoring>[0]; options: NonNullable<Parameters<typeof api.testCases.previewCaseAuthoring>[1]> }) => api.testCases.previewCaseAuthoring(input, options)
   });
   const previewTestCaseImpact = useMutation({
     mutationFn: ({ testCaseId, input }: { testCaseId: string; input: Parameters<typeof api.testCases.previewImpact>[1] }) =>
@@ -829,7 +842,7 @@ export function TestCasesPage() {
   });
   const rephraseStepWithAi = useMutation({ mutationFn: api.testCases.rephraseStep });
   const previewDesignedCases = useMutation({
-    mutationFn: ({ input, signal }: { input: Parameters<typeof api.testCases.previewDesignedCases>[0]; signal: AbortSignal }) => api.testCases.previewDesignedCases(input, { signal })
+    mutationFn: ({ input, options }: { input: Parameters<typeof api.testCases.previewDesignedCases>[0]; options: NonNullable<Parameters<typeof api.testCases.previewDesignedCases>[1]> }) => api.testCases.previewDesignedCases(input, options)
   });
   const acceptDesignedCases = useMutation({ mutationFn: api.testCases.acceptDesignedCases });
   const buildSingleAutomation = useMutation({
@@ -1841,6 +1854,7 @@ const { historyByCaseId, sharedGroupNameById, stepCountByCaseId, requirementTitl
       parameter_values: visibleTestCaseParameterValues,
       steps: caseDraft.authoring_mode === "gherkin" ? buildGherkinQualitySteps(caseDraft.gherkin_document).map((step, index) => ({ ...step, step_order: index + 1 })) : displaySteps.map((step) => ({
         step_order: step.step_order,
+        ...((step.group_name || "").toLowerCase() === "preconditions" ? { phase: "precondition" as const } : {}),
         step_type: stepDrafts[step.id]?.step_type ?? step.step_type,
         action: stepDrafts[step.id]?.action ?? step.action,
         expected_result: stepDrafts[step.id]?.expected_result ?? step.expected_result
@@ -3964,6 +3978,7 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
 	    }
 
     try {
+      setImportFileWarnings(current => current.filter(message => !message.startsWith("Validation · ")));
       const response = await importTestCases.mutateAsync({
         app_type_id: appTypeId,
         requirement_id: importRequirementId || undefined,
@@ -3989,6 +4004,8 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
       setIsImportModalOpen(false);
       await refreshCases();
     } catch (error) {
+      const validationErrors = (error as { import_validation_errors?: Array<{file_name: string; row: number; message: string}> }).import_validation_errors;
+      if (validationErrors?.length) setImportFileWarnings(current => [...validationErrors.map(item => `Validation · ${item.file_name} · row ${item.row} · ${item.message}`), ...current]);
       const remaining = (error as { remaining_payloads?: Array<{ batches?: Array<{ file_name?: string; import_source: TestCaseImportSourceSelection; row_offset?: number; rows: ImportedTestCaseRow[] }> }> }).remaining_payloads;
       if (remaining?.length) {
         setImportBatches(remaining.flatMap(payload => payload.batches || []).map((batch, index) => ({
@@ -4344,9 +4361,17 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
     aiDesignControllerRef.current?.abort();
     const controller = new AbortController();
     aiDesignControllerRef.current = controller;
+    const signature = JSON.stringify([projectId, appTypeId, authoringMode, aiRequirementIds, integrationId, maxCases, aiAdditionalContext, aiExternalLinksText, aiReferenceImages, aiContextFiles.map(file => [file.name, file.size, file.lastModified])]);
+    const resume = aiDesignIntent.current?.signature === signature;
+    const requestId = resume ? aiDesignIntent.current!.key : crypto.randomUUID();
+    if (!resume) setAiDesignProgress(undefined);
     try {
-      const promptFiles = await prepareAiPromptFiles({ projectId, files:[...aiContextFiles,...aiReferenceImages.flatMap(image=>aiOriginalImagesRef.current.get(image.url)||[])], additionalContext:aiAdditionalContext, signal:controller.signal });
-      const response = await previewDesignedCases.mutateAsync({ signal: controller.signal, input: {
+      const promptFiles = resume ? aiDesignIntent.current!.promptFiles : await prepareAiPromptFiles({ projectId, files:[...aiContextFiles,...aiReferenceImages.flatMap(image=>aiOriginalImagesRef.current.get(image.url)||[])], additionalContext:aiAdditionalContext, signal:controller.signal });
+      aiDesignIntent.current = { key: requestId, signature, promptFiles };
+      const response = await previewDesignedCases.mutateAsync({ options: {
+        signal: controller.signal, requestId, resume,
+        onProgress: (job) => { if (aiDesignControllerRef.current === controller) setAiDesignProgress(job.processing); }
+      }, input: {
         app_type_id: appTypeId,
         requirement_ids: aiRequirementIds,
         integration_id: integrationId || undefined,
@@ -4358,11 +4383,15 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
       } });
       if (controller.signal.aborted || aiDesignControllerRef.current !== controller) return;
 
+      aiDesignIntent.current = null;
+      aiAcceptRequestId.current = null;
       setAiPreviewCases(response.cases.map(candidate=>({...candidate,reference_attachment_ids:promptFiles.attachmentIds.length?promptFiles.attachmentIds:candidate.reference_attachment_ids})));
       setAiPreviewTone("success");
-      setAiPreviewMessage(`${response.context_reduced ? `${response.context_reduction_reason} ` : ""}${response.generated} ${authoringMode === "gherkin" ? "Gherkin" : "structured"} draft case${response.generated === 1 ? "" : "s"} prepared. Review and edit each draft before accepting.`);
+      const contextNotice = response.context_reduced ? `${response.context_reduction_reason || "Reduced context was used. Review the drafts against the original Story."} ` : "";
+      setAiPreviewMessage(`${contextNotice}${response.generated} ${authoringMode === "gherkin" ? "Gherkin" : "structured"} draft case${response.generated === 1 ? "" : "s"} prepared. Review and edit each draft before accepting.`);
     } catch (error) {
       if (controller.signal.aborted || aiDesignControllerRef.current !== controller) return;
+      if (!(error instanceof Error) || (error as Error & { code?: string }).code !== "AI_CASE_PREVIEW_RECONNECT") aiDesignIntent.current = null;
       setAiPreviewTone("error");
       setAiPreviewMessage(formatAiStudioErrorMessage(error, "Unable to preview AI-generated test cases right now."));
     } finally { if (aiDesignControllerRef.current === controller) aiDesignControllerRef.current = null; }
@@ -4408,9 +4437,17 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
     aiCaseAuthoringControllerRef.current?.abort();
     const controller = new AbortController();
     aiCaseAuthoringControllerRef.current = controller;
+    const signature = JSON.stringify([projectId, appTypeId, authoringMode, aiCaseAuthoringRequirementId, integrationId, aiCaseAuthoringAdditionalContext, aiCaseAuthoringExternalLinksText, aiCaseAuthoringReferenceImages, aiCaseAuthoringSourceDraft, aiCaseContextFiles.map(file => [file.name, file.size, file.lastModified])]);
+    const resume = aiAuthoringIntent.current?.signature === signature;
+    const requestId = resume ? aiAuthoringIntent.current!.key : crypto.randomUUID();
+    if (!resume) setAiAuthoringProgress(undefined);
     try {
-      const promptFiles = await prepareAiPromptFiles({projectId,files:[...aiCaseContextFiles,...aiCaseAuthoringReferenceImages.flatMap(image=>aiOriginalImagesRef.current.get(image.url)||[])],additionalContext:aiCaseAuthoringAdditionalContext,signal:controller.signal});
-      const response = await previewCaseAuthoring.mutateAsync({ signal: controller.signal, input: {
+      const promptFiles = resume ? aiAuthoringIntent.current!.promptFiles : await prepareAiPromptFiles({projectId,files:[...aiCaseContextFiles,...aiCaseAuthoringReferenceImages.flatMap(image=>aiOriginalImagesRef.current.get(image.url)||[])],additionalContext:aiCaseAuthoringAdditionalContext,signal:controller.signal});
+      aiAuthoringIntent.current = { key: requestId, signature, promptFiles };
+      const response = await previewCaseAuthoring.mutateAsync({ options: {
+        signal: controller.signal, requestId, resume,
+        onProgress: (job) => { if (aiCaseAuthoringControllerRef.current === controller) setAiAuthoringProgress(job.processing); }
+      }, input: {
         app_type_id: appTypeId,
         requirement_id: aiCaseAuthoringRequirementId || undefined,
         authoring_mode: authoringMode,
@@ -4422,6 +4459,7 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
       } });
       if (controller.signal.aborted || aiCaseAuthoringControllerRef.current !== controller) return;
 
+      aiAuthoringIntent.current = null;
       setAiCaseAuthoringPreview({...response.case,reference_attachment_ids:promptFiles.attachmentIds.length?promptFiles.attachmentIds:response.case.reference_attachment_ids});
       setAiCaseAuthoringTone("success");
       setAiCaseAuthoringMessage(
@@ -4431,6 +4469,7 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
       );
     } catch (error) {
       if (controller.signal.aborted || aiCaseAuthoringControllerRef.current !== controller) return;
+      if (!(error instanceof Error) || (error as Error & { code?: string }).code !== "AI_CASE_PREVIEW_RECONNECT") aiAuthoringIntent.current = null;
       setAiCaseAuthoringTone("error");
       setAiCaseAuthoringMessage(formatAiStudioErrorMessage(error, "Unable to preview AI authoring right now."));
     } finally { if (aiCaseAuthoringControllerRef.current === controller) aiCaseAuthoringControllerRef.current = null; }
@@ -4503,14 +4542,15 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
       return;
     }
 
-    const stepReplacementMessage = aiCaseAuthoringAutomationStepCount
+    const stepReplacementMessage = (aiCaseAuthoringAutomationStepCount
       ? `Replace "${selectedTestCase.title}" with the AI-authored draft? This will overwrite ${displaySteps.length} saved step${displaySteps.length === 1 ? "" : "s"} and remove automation code or API request setup from ${aiCaseAuthoringAutomationStepCount} step${aiCaseAuthoringAutomationStepCount === 1 ? "" : "s"}.`
-      : `Replace "${selectedTestCase.title}" with the AI-authored draft and overwrite its ${displaySteps.length} saved step${displaySteps.length === 1 ? "" : "s"}?`;
+      : `Apply the AI-authored draft to "${selectedTestCase.title}" and overwrite its ${displaySteps.length} saved step${displaySteps.length === 1 ? "" : "s"}?`)
+      + " Applying updates the draft title, description, classification, test parameters and steps. Saved Story links are preserved.";
 
     if (!(await confirmAction({
-      title: "Replace saved steps?",
+      title: "Apply reviewed Case changes?",
       message: stepReplacementMessage,
-      confirmLabel: "Replace steps",
+      confirmLabel: "Apply changes",
       tone: "danger"
     }))) {
       return;
@@ -4527,7 +4567,7 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
           authoring_mode: aiCaseAuthoringPreview.authoring_mode || "structured",
           gherkin_document: aiCaseAuthoringPreview.authoring_mode === "gherkin" ? aiCaseAuthoringPreview.gherkin_document || "" : null,
           parameter_values: normalizedPreviewParameterValues,
-          requirement_ids: aiCaseAuthoringRequirementId ? [aiCaseAuthoringRequirementId] : [],
+          expected_revision: selectedTestCase.revision,
           steps: aiCaseAuthoringPreview.authoring_mode === "gherkin" ? [] : buildPersistedStepsFromAiAuthoringPreview(aiCaseAuthoringPreview)
         }
       });
@@ -4540,8 +4580,7 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
         test_case_type: aiCaseAuthoringPreview.test_case_type ?? current.test_case_type,
         description: aiCaseAuthoringPreview.description || "",
         authoring_mode: aiCaseAuthoringPreview.authoring_mode || "structured",
-        gherkin_document: aiCaseAuthoringPreview.authoring_mode === "gherkin" ? aiCaseAuthoringPreview.gherkin_document || "" : "",
-        requirement_id: aiCaseAuthoringRequirementId || current.requirement_id
+        gherkin_document: aiCaseAuthoringPreview.authoring_mode === "gherkin" ? aiCaseAuthoringPreview.gherkin_document || "" : ""
       }));
       setTestCaseParameterValues(normalizedPreviewParameterValues);
       syncCachedTestCaseParameterValues(selectedTestCase.id, normalizedPreviewParameterValues);
@@ -4584,7 +4623,9 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
     }
 
     try {
+      const requestId = aiAcceptRequestId.current ??= crypto.randomUUID();
       const response = await acceptDesignedCases.mutateAsync({
+        request_id: requestId,
         app_type_id: appTypeId,
         requirement_ids: aiRequirementIds,
         status: "draft",
@@ -4600,6 +4641,7 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
           parameter_values: item.parameter_values,
           steps: item.steps.map((step, index) => ({
             step_order: index + 1,
+            phase: step.phase,
             step_type: step.step_type || "web",
             action: step.action,
             expected_result: step.expected_result
@@ -4608,6 +4650,7 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
       });
 
       for(const item of response.created){if(item.pending_reference_attachment_ids?.length)setPendingAiEvidence(current=>[...current,{projectId,caseId:item.id,ids:item.pending_reference_attachment_ids!}]);}
+      aiAcceptRequestId.current = null;
       setAiPreviewCases([]);
       setAiPreviewMessage("");
       setIsAiStudioOpen(false);
@@ -5704,7 +5747,46 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
         metrics={moduleHealthMetrics(healthModule.health)}
         summary={isReviewQueueOpen ? "Scope: Test Cases assigned to you for review in this module. Metrics include all matching cases, across every page." : "Scope: non-automated Test Cases in this module. Metrics include all pages and remain independent of search and expanded cases."}
         onClose={() => setHealthModuleId(null)}
+        footer={canUpdateTestCases && canViewRequirements && healthModuleId ? <button className="ghost-button" type="button" onClick={() => {
+          const module = testCaseModules.find(item => item.id === healthModuleId);
+          if (!module) return;
+          setHealthModuleId(null);
+          setModuleScopeDraft({ id: module.id, name: module.name, requirementIds: module.requirement_ids || [] });
+        }}>Manage Story scope</button> : null}
       /> : null}
+      {moduleScopeDraft && canUpdateTestCases && canViewRequirements ? <div className="modal-backdrop modal-backdrop--scroll" role="presentation">
+        <form ref={moduleScopeDialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={`Manage Story scope for ${moduleScopeDraft.name}`}
+          className="modal-card test-case-create-module-modal" onSubmit={async event => {
+            event.preventDefault();
+            if (updateTestCaseModule.isPending) return;
+            try {
+              await updateTestCaseModule.mutateAsync({ id: moduleScopeDraft.id, input: { requirement_ids: moduleScopeDraft.requirementIds } });
+              setModuleScopeDraft(null);
+              showSuccess("Module Story scope saved.");
+              await refreshCases();
+            } catch (error) {
+              showError(error, "Module Story scope could not be saved.");
+            }
+          }}>
+          <header><h2>Manage Story scope</h2><p>{moduleScopeDraft.name}</p></header>
+          <ModuleRequirementPicker
+            candidateRequirements={modulePickerRequirements}
+            canSelectRequirements={canViewRequirements}
+            hasMoreRequirements={Boolean(modulePickerRequirementsQuery.hasNextPage)}
+            isLoadingMoreRequirements={modulePickerRequirementsQuery.isFetchingNextPage}
+            isLoadingRequirements={modulePickerRequirementsQuery.isPending}
+            isLocked={false}
+            isSaving={updateTestCaseModule.isPending}
+            onLoadMoreRequirements={() => modulePickerRequirementsQuery.fetchNextPage()}
+            onSelectionChange={requirementIds => setModuleScopeDraft(current => current ? { ...current, requirementIds } : null)}
+            selectedIds={moduleScopeDraft.requirementIds}
+          />
+          <footer className="action-row">
+            <button className="ghost-button" type="button" disabled={updateTestCaseModule.isPending} onClick={() => setModuleScopeDraft(null)}>Cancel</button>
+            <button className="primary-button" type="submit" disabled={updateTestCaseModule.isPending || moduleScopeDraft.requirementIds.length > MAX_CREATE_MODULE_REQUIREMENTS}>{updateTestCaseModule.isPending ? "Saving…" : "Save Story scope"}</button>
+          </footer>
+        </form>
+      </div> : null}
       <PageHeader
         className={["page-header--test-cases", isCaseWorkspaceOpen ? "page-header--workspace-context" : ""].filter(Boolean).join(" ")}
         eyebrow="Test Authoring"
@@ -6070,7 +6152,8 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
           canCreateDataSet={canCreateAndLinkTestData}
           dataSets={testDataSets}
           isLoading={testDataSetsQuery.isLoading}
-          error={testDataSetsQuery.isError ? "Data sets could not be loaded." : undefined}
+          isRefreshing={testDataSetsQuery.isRefetching}
+          error={testDataSetsQuery.isError ? "Data sets could not be refreshed." : undefined}
           onRetry={() => { void testDataSetsQuery.refetch(); }}
           onClose={() => {
             setIsDataSetLinkerOpen(false);
@@ -6559,7 +6642,7 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
               <div className="metric-strip compact">
                 <div className="mini-card">
                   <strong>{importRows.length}</strong>
-                  <span>Cases ready</span>
+                  <span>Rows parsed</span>
                 </div>
                 <div className="mini-card">
                   <strong>{importStepCount}</strong>
@@ -6567,7 +6650,7 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
                 </div>
                 <div className="mini-card">
                   <strong>{importFileCount}</strong>
-                  <span>Files queued</span>
+                  <span>Files staged</span>
                 </div>
               </div>
 
@@ -6607,7 +6690,7 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
 
               {importWarnings.length ? (
                 <div className="empty-state compact">
-                  {importWarnings.slice(0, 4).map((warning) => (
+                  {importWarnings.slice(0, importWarnings.some(warning => warning.startsWith("Validation · ")) ? 100 : 4).map((warning) => (
                     <div key={warning}>{warning}</div>
                   ))}
                 </div>
@@ -6676,7 +6759,7 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
 
       {isAiCaseAuthoringOpen && canUseTestCaseAi ? (
         <AiCaseAuthoringModal
-          processing={previewCaseAuthoring.isPending ? pendingAuthoringProcessing() : previewCaseAuthoring.data?.processing || getAiFailureProcessing(previewCaseAuthoring.error)}
+          processing={previewCaseAuthoring.isPending ? aiAuthoringProgress || pendingAuthoringProcessing() : previewCaseAuthoring.data?.processing || getAiFailureProcessing(previewCaseAuthoring.error)}
           failure={previewCaseAuthoring.error}
           contextFiles={aiCaseContextFiles}
           onContextFilesChange={files=>{setAiCaseContextFiles(files);setAiCaseAuthoringPreview(null);}}
@@ -6749,7 +6832,7 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
 
       {isAiStudioOpen && canUseTestCaseAi ? (
         <AiDesignStudioModal
-          processing={previewDesignedCases.isPending ? pendingAuthoringProcessing() : previewDesignedCases.data?.processing || getAiFailureProcessing(previewDesignedCases.error)}
+          processing={previewDesignedCases.isPending ? aiDesignProgress || pendingAuthoringProcessing() : previewDesignedCases.data?.processing || getAiFailureProcessing(previewDesignedCases.error)}
           failure={previewDesignedCases.error || createGenerationJob.error || undefined}
           imageLimit={AI_REFERENCE_IMAGE_LIMITS.testCaseGeneration}
           contextFiles={aiContextFiles}

@@ -593,6 +593,31 @@ test('native assurance and Test Case generation forward workflow cancellation to
   await assert.rejects(service.previewRequirementsTestCases({requirements:[story],appType,user_id:user.id,signal:controller.signal}),{statusCode:499});
 });
 
+test('native Case design opts into bounded buffered retries and removes only repeated current Story excerpts', async () => {
+  const fixture = providerFixture({ testCases: [validCase] });
+  const current = { ...story, updated_at: '2026-11-30T06:00:00.000Z' };
+  const knowledge = [
+    ['current-description', current.description, current.updated_at, '3'],
+    ['same-excerpt', 'Review requires invoice evidence', current.updated_at, '3'],
+    ['copied-excerpt', 'Review requires invoice evidence', current.updated_at, '3'],
+    ['previous-version', current.description, '2026-11-30T00:00:00.000Z', '2']
+  ].map(([id, content, source_updated_at, source_version]) => ({ id, content, metadata: { source_updated_at,
+    citation: { id, source_kind: 'requirement', source_ref_id: current.id, source_version } } }));
+  const service = load('requirementDesign.service', { ...fixture.overrides,
+    './aiKnowledge.service': { buildKnowledgeContextPackage: async () => ({ knowledge }) } });
+  const onModelTransport = () => {};
+  await service.previewRequirementsTestCases({ requirements: [current], appType, onModelTransport });
+  assert.equal(fixture.calls[0].policy.bufferedProposal, true);
+  assert.equal(fixture.calls[0].policy.idempotent, true);
+  assert.equal(fixture.calls[0].policy.maxAttempts, 2);
+  assert.equal(fixture.calls[0].policy.onTransportEvent, onModelTransport);
+  const prompt = JSON.parse(fixture.calls[0].body.messages[1].content);
+  assert.deepEqual(prompt.knowledge.map(item => item.citation.id), ['same-excerpt', 'previous-version']);
+  assert.equal(prompt.knowledge_context.deduplicated_count, 2);
+  await service.previewRequirementsTestCases({ requirements: [current], appType });
+  assert.equal(fixture.calls[1].policy.bufferedProposal, undefined, 'Interactive authoring keeps its usual single-dispatch policy');
+});
+
 test('authoring prefetch retains chunk identity and avoids a second wider MCP context request',async()=>{
  const knowledge={knowledge:[1,2].map(n=>({id:'same-source',title:'Invoice approval',content:'Reviewers approve submitted invoices.',metadata:{citation:{id:'K-chunk-'+n,source_id:'same-source',source_kind:'text',document_id:'version-3',chunk_id:'chunk-'+n,source_version:'v3',version_hash:'immutable'}}})),retrieval:{context_transport:'mcp',status:'COMPLETE',returned_count:2}};
  const draft={title:'Approve an invoice',description:'Reviewers approve submitted invoices.',priority:3,acceptance_criteria:['A reviewer can approve a submitted invoice.'],field_evidence:{title:['user-guidance:story-brief'],description:['user-guidance:story-brief'],acceptance_criteria:['user-guidance:story-brief']}};

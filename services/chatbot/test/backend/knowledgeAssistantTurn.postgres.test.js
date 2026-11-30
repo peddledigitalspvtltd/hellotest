@@ -54,6 +54,79 @@ test("a chat turn is idempotent, grounded, degrades gracefully and rechecks acce
     assert.ok(response.citations.length>=1,'the final answer still cites only ContextPacket evidence');
   });
 
+  await t.test("current-application tool results reach final synthesis on the same evidence packet", async subtest => {
+    fx.reset();
+    await db.query("INSERT INTO app_types(id,project_id,name,type) VALUES ('other-turn-app','turn-project','Other app','web')");
+    subtest.after(async () => {
+      await db.query("DELETE FROM test_cases WHERE id = 'other-turn-case'");
+      await db.query("DELETE FROM app_types WHERE id = 'other-turn-app'");
+    });
+    await db.query("INSERT INTO test_cases(id,app_type_id,title,status) VALUES ('other-turn-case','other-turn-app','Other application private case','ready')");
+    const session = await assistant.createSession({ projectId: fx.project, appTypeId: 'turn-app', user });
+    fx.script.plan = input => ({ ...fx.defaults.plan(input), intent_class: 'traceability',
+      read_tools: [{ name: 'hellotest_database_query', arguments: { entity: 'test_cases', fields: ['id', 'title'], limit: 5 } }] });
+    let observed;
+    fx.script.synthesize = input => {
+      const packet = JSON.parse(input.messages[1].content).context_packet;
+      observed = packet.evidence.find(row => row.content.includes('"authorized_record_projection"'));
+      const statement = 'The current application includes Checkout card retry.';
+      const evidenceId = observed?.evidence_id;
+      return evidenceId ? { status: "answered", executive_summary: statement, citation_ids: [evidenceId],
+        supported_claims: [{ statement, citation_ids: [evidenceId] }] } : fx.defaults.synthesize(input);
+    };
+    const response = await turn(session.id, { clientTurnId: 'turn-app-read-loop' });
+    assert.ok(observed, 'the final synthesis sees the native record page');
+    assert.deepEqual(JSON.parse(observed.content).rows.map(row => row.id), ['turn-case']);
+    assert.equal(response.assistant_message.status, 'answered');
+    assert.ok(response.answer_contract.claims.some(claim => claim.evidence_ids.includes(observed.evidence_id)));
+    assert.equal(calls.filter(call => call.kind === 'synthesize').length, 1);
+  });
+
+  await t.test("averages and charts use complete selected-application results", async subtest => {
+    fx.reset();
+    await db.query("INSERT INTO app_types(id,project_id,name,type) VALUES ('metric-other-app','turn-project','Other metric application','web')");
+    subtest.after(async () => {
+      await db.query("DELETE FROM executions WHERE id LIKE 'turn-metric-%'");
+      await db.query("DELETE FROM app_types WHERE id = 'metric-other-app'");
+    });
+    await db.query(`INSERT INTO executions(id,project_id,app_type_id,name,status,duration_ms)
+      VALUES ('turn-metric-a','turn-project','turn-app','Passed A','passed',100),
+        ('turn-metric-b','turn-project','turn-app','Passed B','passed',200),
+        ('turn-metric-c','turn-project','turn-app','Failed C','failed',600),
+        ('turn-metric-running','turn-project','turn-app','Running D','running',900),
+        ('turn-metric-other','turn-project','metric-other-app','Other app run','passed',9000)`);
+    await db.query("UPDATE executions SET created_at=CURRENT_TIMESTAMP - INTERVAL '1 day' WHERE id='turn-metric-a'");
+    await db.query("UPDATE executions SET created_at=CURRENT_TIMESTAMP - INTERVAL '2 days' WHERE id='turn-metric-c'");
+    const averageQuestion = 'What is the average duration of test runs?';
+    const metricTurn = async (message, clientTurnId) => {
+      const session = await assistant.createSession({ projectId: fx.project, appTypeId: 'turn-app', user });
+      return assistant.respond({ sessionId: session.id, message, user, clientTurnId });
+    };
+    const average = await metricTurn(averageQuestion, 'turn-metric-avg');
+    const chart = await metricTurn('Show test runs by status as a pie chart', 'turn-metric-chart');
+    const trend = await metricTurn('Show test runs created per day over the last 2 days as a line chart', 'turn-metric-trend');
+    const averageFacts = average.context_packet.evidence.find(item => item.content.includes('"metric":"average"'));
+    assert.ok(averageFacts, `the selected-scope calculation is cited in the turn ${JSON.stringify({
+      sources: average.context_packet.evidence.map(item => item.source_id),
+      route: average.retrieval.context_route, filters: average.context_packet.applied_filters,
+      errors: average.retrieval.errors, status: average.assistant_message.status
+    })}`);
+    assert.equal(JSON.parse(averageFacts.content).value, 300);
+    assert.equal(JSON.parse(averageFacts.content).sample_count, 3);
+    assert.equal(average.retrieval.intent_planning_skipped, 'DETERMINISTIC_AGGREGATE');
+    assert.match(average.assistant_message.content, /300 ms.*3 measured records/);
+    assert.equal(average.assistant_message.status, 'answered');
+    assert.equal(chart.answer_contract.presentation.recommended_type, 'PIE_CHART');
+    assert.deepEqual(Object.fromEntries(chart.answer_contract.presentation.structured_payload.items.map(item => [item.label.toLowerCase(), item.value])),
+      { failed: 1, passed: 2, running: 1 });
+    assert.equal(trend.answer_contract.presentation.recommended_type, 'LINE_CHART');
+    assert.deepEqual(trend.answer_contract.presentation.structured_payload.items.map(item => item.value), [1, 1]);
+    const restored = await assistant.getSession({ id: chart.session.id, user });
+    const savedAnswer = restored.messages.find(message => message.id === chart.assistant_message.id);
+    assert.equal(savedAnswer.retrieval.answer_contract.presentation.recommended_type, 'PIE_CHART');
+    assert.deepEqual(calls, [], 'exact calculations do not require planning or synthesis calls');
+  });
+
   await t.test("a repeated client turn id replays the saved answer without any new model or retrieval work", async () => {
     fx.reset();
     const sessionId = await fx.newSession();
@@ -250,26 +323,23 @@ test("a chat turn is idempotent, grounded, degrades gracefully and rechecks acce
     } finally { delete process.env.KNOWLEDGE_ANSWER_VERIFICATION; }
   });
 
-  await t.test("a count question is answered from a computed fact whose query is its provenance, and it survives the final access check", async () => {
+  await t.test("an exact count is answered without model synthesis and retains its query provenance after the final access check", async () => {
     await db.query(`INSERT INTO feedback(id,project_id,user_id,title,message,status,severity) VALUES
       ('agg-1','turn-project','turn-user','Card retry broken','x','open','high'),
       ('agg-2','turn-project','turn-user','Refund email late','x','open','low'),
       ('agg-3','turn-project','turn-user','Typo on receipt','x','closed','low')`);
     fx.reset();
-    let seen;
-    fx.script.synthesize = (input) => {
-      const evidence = evidenceOf(input);
-      seen = evidence.find((item) => /computed_fact/.test(item.content));
-      return seen ? answer(seen.evidence_id, ["There are 2 open defects."]) : fx.defaults.synthesize(input);
-    };
     const response = await assistant.respond({ sessionId: await fx.newSession(), message: "How many open defects are there?", user, clientTurnId: "turn-aggregate" });
-    assert.ok(seen, "the model was given a computed fact rather than only passages");
+    assert.equal(calls.length, 0, "the server computes exact catalog requests without model calls");
+    const seen = response.context_packet.evidence.find((item) => /computed_fact/.test(item.content));
+    assert.ok(seen, "the reauthorized context retains the computed fact");
     const fact = JSON.parse(seen.content);
     assert.equal(fact.computed_fact, true);
     assert.equal(fact.value, 2, "two of the three defects are open");
     assert.deepEqual(fact.filters, { status: "open" });
     assert.match(fact.query, /COUNT\(\*\).*feedback.*:project_id.*status\) = 'open'/, "the query is its provenance");
     assert.equal(response.assistant_message.status, "answered");
+    assert.equal(response.answer_contract.grounding.verification.status, "deterministic");
     assert.ok(response.citations.some((citation) => /Computed count of defects/.test(citation.label)), "the answer cites the computed fact");
     assert.match(response.assistant_message.content, /2 open defects/);
   });

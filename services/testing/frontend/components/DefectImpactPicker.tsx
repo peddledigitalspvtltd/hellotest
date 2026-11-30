@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useState, type KeyboardEvent } from "react";
 import { SearchIcon, SelectionToggleIcon } from "@hellotest/platform/frontend/src/platform/components/AppIcons";
 
 export type ImpactPickerOption = {
@@ -7,6 +7,15 @@ export type ImpactPickerOption = {
   title: string;
   meta?: string;
 };
+
+export function handleImpactPickerKeyDown(event: KeyboardEvent<HTMLDetailsElement>) {
+  const picker = event.currentTarget;
+  if (event.key !== "Escape" || !picker.open) return;
+  event.preventDefault();
+  event.stopPropagation();
+  picker.open = false;
+  picker.querySelector("summary")?.focus();
+}
 
 export function ImpactCheckboxPicker({
   disabled,
@@ -46,7 +55,7 @@ export function ImpactCheckboxPicker({
   };
 
   return (
-    <details className="form-field impact-checkbox-field impact-select-dropdown">
+    <details className="form-field impact-checkbox-field impact-select-dropdown" data-dialog-escape-disclosure onKeyDown={handleImpactPickerKeyDown}>
       <summary className="impact-select-summary">
         <span className="form-field-label" id={labelId}>{label}</span>
         <span>{selectedIds.length ? `${selectedIds.length} selected` : "Select…"}</span>

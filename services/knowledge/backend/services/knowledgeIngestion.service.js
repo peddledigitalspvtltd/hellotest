@@ -971,19 +971,30 @@ function createKnowledgeIngestionService(ports = {}) {
         }else{
           const indexed=await ingest({projectId:event.project_id,inputs:[{kind:event.source_kind,entity_id:event.source_ref_id}],
             internalPrincipal:NATIVE_OUTBOX_PRINCIPAL,signal:controller.signal});
-          if(indexed.job.status==='failed')throw Object.assign(new Error('Native Knowledge indexing did not produce an active revision.'),{code:'KNOWLEDGE_NATIVE_INDEX_FAILED'});
+          if (indexed.job.status === 'failed') {
+            const failure = asArray(indexed.job.errors)[0];
+            throw Object.assign(new Error('Native Knowledge indexing did not produce an active revision.'), {
+              code: failure?.code || 'KNOWLEDGE_NATIVE_INDEX_FAILED',
+              retryable: failure?.retryable,
+              errorFingerprint: failure?.error_fingerprint
+            });
+          }
         }
         const removed=await db.prepare(`DELETE FROM ai_knowledge_native_outbox WHERE source_kind=? AND source_ref_id=? AND project_id=?
           AND revision=? AND status='running' AND lease_owner=?`).run(event.source_kind,event.source_ref_id,event.project_id,event.revision,KNOWLEDGE_WORKER_ID);
         outcomes.push({kind:event.source_kind,action:event.action,status:removed.changes?'completed':'superseded'});
       }catch(error){
-        const attempt=Number(event.attempts||1),delay=Math.min(3600,15*2**Math.min(Math.max(0,attempt-1),8));
-        const status=attempt>=12?'failed':'queued';
+        const attempt=Number(event.attempts||1);
+        const delay=Math.min(3600,15*2**Math.min(Math.max(0,attempt-1),8)+Math.floor(Math.random()*15));
+        const permanent = error?.retryable === false || error?.code === '23514';
+        const errorCode = error?.code === '23514' ? 'source_constraint_rejected' : normalizeText(error?.code, 120) || null;
+        const status=permanent||attempt>=12?'failed':'queued';
         await db.prepare(`UPDATE ai_knowledge_native_outbox SET status=?,next_attempt_at=CURRENT_TIMESTAMP+(?::INTEGER*INTERVAL '1 second'),
-          lease_owner=NULL,lease_expires_at=NULL,last_error_fingerprint=?,updated_at=CURRENT_TIMESTAMP
+          lease_owner=NULL,lease_expires_at=NULL,last_error_fingerprint=?,last_error_code=?,updated_at=CURRENT_TIMESTAMP
           WHERE source_kind=? AND source_ref_id=? AND revision=? AND status='running' AND lease_owner=?`)
-          .run(status,delay,fingerprint(error instanceof Error?error.message:'native indexing failed'),event.source_kind,event.source_ref_id,event.revision,KNOWLEDGE_WORKER_ID);
-        outcomes.push({kind:event.source_kind,action:event.action,status:status==='failed'?'failed':'retry_scheduled'});
+          .run(status,delay,error?.errorFingerprint || fingerprint(error instanceof Error?error.message:'native indexing failed'),
+            errorCode,event.source_kind,event.source_ref_id,event.revision,KNOWLEDGE_WORKER_ID);
+        outcomes.push({kind:event.source_kind,action:event.action,status:status==='failed'?'failed':'retry_scheduled',error_code:errorCode});
       }finally{clearInterval(heartbeat);}
     }
     const lag=await db.prepare(`SELECT COUNT(*)::INTEGER AS queued,
@@ -1014,8 +1025,10 @@ function createKnowledgeIngestionService(ports = {}) {
       ) INSERT INTO ai_knowledge_native_outbox(source_kind,source_ref_id,project_id,action,status,next_attempt_at)
         SELECT source_kind,source_ref_id,project_id,'upsert','queued',CURRENT_TIMESTAMP FROM missing
         ON CONFLICT(source_kind,source_ref_id) DO UPDATE SET project_id=EXCLUDED.project_id,action='upsert',revision=ai_knowledge_native_outbox.revision+1,
-          status='queued',attempts=0,next_attempt_at=CURRENT_TIMESTAMP,lease_owner=NULL,lease_expires_at=NULL,last_error_fingerprint=NULL,updated_at=CURRENT_TIMESTAMP
-        WHERE ai_knowledge_native_outbox.status='failed' RETURNING source_kind`).all(size);
+          status='queued',attempts=0,next_attempt_at=CURRENT_TIMESTAMP,lease_owner=NULL,lease_expires_at=NULL,
+          last_error_fingerprint=NULL,last_error_code=NULL,updated_at=CURRENT_TIMESTAMP
+        WHERE ai_knowledge_native_outbox.status='failed'
+          AND ai_knowledge_native_outbox.last_error_code IS DISTINCT FROM 'source_constraint_rejected' RETURNING source_kind`).all(size);
     return {queued:inserted.length,scanned_limit:size};
   };
   

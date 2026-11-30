@@ -118,6 +118,7 @@ function testCaseAiSnapshot(testCase = {}, { stepLimit = 30, itemLimit = 500 } =
   const steps = (Array.isArray(testCase.steps) ? testCase.steps : []).slice(0, stepLimit).map((step, index) => ({
     step_order: index + 1,
     step_type: text(step?.step_type, 30) || "web",
+    ...(step?.phase === 'precondition' || (step?.group_kind === 'local' && /^preconditions?$/i.test(String(step.group_name || ''))) ? { phase: 'precondition' } : {}),
     action: text(step?.action, itemLimit), expected_result: text(step?.expected_result ?? step?.expectedResult, itemLimit)
   }));
   const snapshot = {

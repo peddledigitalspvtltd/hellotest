@@ -1,7 +1,7 @@
 import { LoadingState } from "../../shared/components/LoadingState";
 import { createElement, type AriaAttributes, type CSSProperties, type ElementType, type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { IconPaperclip, IconPhoto } from "@tabler/icons-react";
+import { IconPaperclip } from "@tabler/icons-react";
 import { useAuth } from "../../auth/AuthContext";
 import { useCurrentProject } from "../hooks/useCurrentProject";
 import { useFeatureFlags } from "../hooks/useFeatureFlags";
@@ -636,6 +636,8 @@ export function RichTextEditor({
 
   const applyLink = useCallback((event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    // The portal is outside the parent form in the DOM but events bubble through React.
+    event.stopPropagation();
     if (!linkDraft) return;
     const safeUrl = sanitizeUrl(linkDraft.url);
     if (!safeUrl) {
@@ -818,8 +820,7 @@ export function RichTextEditor({
     { group: "format", label: <span className="rich-text-tool-glyph rich-text-tool-glyph--underline">U</span>, title: "Underline", action: () => runCommand("underline") },
     { group: "list", label: <RichTextBulletedListIcon />, title: "Bulleted list", action: () => runCommand("insertUnorderedList") },
     { group: "list", label: <RichTextNumberedListIcon />, title: "Numbered list", action: () => runCommand("insertOrderedList") },
-    { group: "insert", label: <RichTextLinkIcon />, title: "Link", action: createLink },
-    { group: "insert", label: <IconPhoto aria-hidden="true" size={18} stroke={1.8} />, title: "Image", action: () => undefined, disabled: true }
+    { group: "insert", label: <RichTextLinkIcon />, title: "Link", action: createLink }
   ];
   const controls = toolbarPreset === "sprint-goal" ? sprintGoalControls : defaultControls;
 

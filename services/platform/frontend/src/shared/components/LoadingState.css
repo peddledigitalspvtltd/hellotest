@@ -32,13 +32,15 @@
   top: calc(50% + var(--screen-loading-size) / 2 + 16px);
   left: 50%;
   transform: translateX(-50%);
+  width: max-content;
+  max-width: min(28rem, calc(100vw - 2rem));
   margin: 0;
   color: #404040;
   font-family: "Hanken Grotesk", "Inter", sans-serif;
   font-size: clamp(14px, 3.5vmin, 16px);
   font-weight: 600;
   line-height: 1.25;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   text-align: center;
   text-shadow: 0 1px 2px #fff;
 }

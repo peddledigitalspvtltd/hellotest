@@ -5,8 +5,8 @@ import "./LoadingState.css";
 
 type LoadingMessage = { label: string; description?: string };
 
-const SHOW_DELAY_MS = 160;
-const MIN_VISIBLE_MS = 2_000;
+const SHOW_DELAY_MS = 400;
+const MIN_VISIBLE_MS = 400;
 // Keep this in sync with the opacity transition in LoadingState.css.
 const FADE_OUT_MS = 180;
 
@@ -134,8 +134,8 @@ function LoadingIndicator({ label, description, exiting }: LoadingMessage & { ex
   return (
     <div aria-atomic="true" aria-label={label} aria-live="polite" className={`screen-loading-overlay${exiting ? " is-exiting" : ""}`} role="status">
       <LoadingSpinner className="screen-loading-ring" />
-      <span aria-hidden="true" className="screen-loading-label">Loading.....</span>
-      <span className="screen-loading-description">{label}{description ? `. ${description}` : ""}</span>
+      <span aria-hidden="true" className="screen-loading-label">{label}</span>
+      {description && <span className="screen-loading-description">{description}</span>}
     </div>
   );
 }

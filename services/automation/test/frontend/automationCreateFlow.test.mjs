@@ -13,7 +13,7 @@ const planExports = {};
 new Function("require", "exports", ts.transpileModule(readFileSync(new URL("../../frontend/lib/automationPlan.ts", import.meta.url), "utf8"), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText)(() => ({}), planExports);
 const mutationSource = automationMutationProperty('createAutomationCase','mutationFn','workspaces/cases/useAutomationCaseCreation.ts');
 const mutationScript = ts.transpileModule(`const mutation = ${mutationSource};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-const agentSetupSource = ts.createSourceFile('AutomationAgentSetup.tsx', readFileSync(new URL('../../../ai/frontend/components/AutomationAgentSetup.tsx', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const agentSetupSource = ts.createSourceFile('automationAgentContext.ts', readFileSync(new URL('../../../ai/frontend/lib/automationAgentContext.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 const agentRequest = agentSetupSource.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === 'automationAgentRequest');
 assert.ok(agentRequest, 'Creation uses the same production agent context projection as the saved-case builder.');
 const agentRequestScript = ts.transpileModule(agentRequest.getText(agentSetupSource).replace(/^export\s+/, ''), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;

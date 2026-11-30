@@ -4,6 +4,8 @@ test('walkthrough execution boundaries persist layered input, exact provenance, 
  const db=require('@hellotest/platform/backend/src/db'),obs=require('@hellotest/platform/backend/src/obsDb');
  try{
   await db.query(fs.readFileSync(path.resolve(__dirname,'../../../platform/backend/instance-setup-data/schema-setup/schema.sql'),'utf8'));
+  await db.query(`ALTER TABLE execution_schedules DROP CONSTRAINT execution_schedules_cadence_v2_check;
+    ALTER TABLE execution_schedules ADD CONSTRAINT execution_schedules_cadence_check CHECK (cadence IN ('once', 'daily', 'weekly', 'monthly'));`);
   await require('../../../platform/backend/src/db/bootstrap').ensureRuntimeSchema();
   await require('../../../platform/backend/src/obsDb/bootstrap').ensureRuntimeSchema();
   const actor=randomUUID(),project=randomUUID(),app=randomUUID();
@@ -29,6 +31,27 @@ test('walkthrough execution boundaries persist layered input, exact provenance, 
    await cases.updateTestCase(partial.id,{automated:'yes',title:'Partial remains incomplete',updated_by:actor});assert.equal((await cases.getTestCase(partial.id)).automation_status,'incomplete');
   });
   const env=await require('../../backend/services/testEnvironment.service').createTestEnvironment({project_id:project,app_type_id:app,name:'Private context',variables:[{key:'password',value:'DO_NOT_EXPORT',is_secret:true},{key:'base_url',value:'https://fixture.test'}]});
+  await t.test('environment and application names reject normalized duplicates and preserve existing records',async()=>{
+   const environments=require('../../backend/services/testEnvironment.service');
+   await assert.rejects(environments.createTestEnvironment({project_id:project,name:' PRIVATE context '}),{code:'TEST_ENVIRONMENT_NAME_EXISTS'});
+   const contenders=await Promise.allSettled([' Concurrent ', 'concurrent'].map(name=>environments.createTestEnvironment({project_id:project,name})));
+   assert.equal(contenders.filter(row=>row.status==='fulfilled').length,1);
+   assert.equal(contenders.find(row=>row.status==='rejected').reason.statusCode,409);
+   await assert.rejects(environments.updateTestEnvironment(contenders.find(row=>row.status==='fulfilled').value.id,{name:'private context'}),{statusCode:409});
+   const applications=require('../../../platform/backend/services/appType.service');
+   await assert.rejects(applications.createAppType({project_id:project,name:' fixture ',type:'web'}),{code:'APPLICATION_NAME_INVALID',statusCode:409});
+   await assert.rejects(applications.updateAppType(app,{name:'   '}),{statusCode:400});
+   await assert.rejects(applications.updateAppType(app,{name:'a'.repeat(161)}),{statusCode:400});
+   const newApp=await applications.createAppType({project_id:project,name:'  Payments  ',type:'web'});
+   assert.equal((await applications.getAppType(newApp.id)).name,'Payments');
+   const projects=require('../../../platform/backend/services/project.service');
+   const draft={name:'Unique owner name',created_by:actor,app_types:[{name:'Fixture',type:'web'}]};
+   const saved=await projects.createProject(draft);
+   await assert.rejects(projects.createProject({...draft,name:' unique OWNER name '}),{code:'PROJECT_NAME_INVALID',statusCode:409});
+   await assert.rejects(projects.createProject({...draft,app_types:[...draft.app_types,{name:' fixture ',type:'web'}]}),{code:'APPLICATION_NAME_INVALID',statusCode:409});
+   await projects.updateProject(saved.id,{name:saved.name,description:'Unchanged name can save other fields'});
+   await assert.rejects(projects.updateProject(saved.id,{name:'   '}),{code:'PROJECT_NAME_INVALID',statusCode:400});
+  });
   const dataset=await data.createTestDataSet({project_id:project,app_type_id:app,name:'Public inputs',mode:'table',columns:['r.email'],rows:[{'r.email':''}]});
   const run=await runs.createExecution({project_id:project,app_type_id:app,created_by:actor,test_case_ids:[manual.id],test_environment_id:env.id,test_data_set_id:dataset.id});
   await t.test('a blank negative row persists and private context satisfies missing override columns',async()=>{
@@ -50,9 +73,11 @@ test('walkthrough execution boundaries persist layered input, exact provenance, 
   await t.test('run, case and export deduplicate real defect identities, enforce ACL and validate exact origin',async()=>{
    const projection=require('../../backend/services/executionEvidenceProjection.service');
    const found=(await projection.loadRunDefects([run.id])).get(run.id);assert.equal(found.length,1);assert.ok(found[0].provenance.some(row=>row.source==='step'));
-   const visible=await runs.projectExecutionForUser(await runs.getExecution(run.id,true),{id:actor,role:'admin'});assert.equal(visible.metrics.defect_count,1);
+   const visible=await runs.projectExecutionForUser(await runs.getExecution(run.id,true),{id:actor,role:'admin'},{includeCaseDisplayIds:true});assert.equal(visible.metrics.defect_count,1);
+   assert.equal(visible.case_snapshots[0].test_case_display_id, (await cases.getTestCase(manual.id)).display_id);
    assert.equal(await require('../../../platform/backend/services/permission.service').hasPermission({id:limitedUser,role:'member'},'run.view',project),true);
    const denied=await runs.projectExecutionForUser(visible,{id:limitedUser,role:'member'});assert.equal(denied.metrics.defect_count,null);assert.equal(denied.linked_defects,undefined);
+   assert.equal(denied.case_snapshots[0].test_case_display_id, undefined);
    assert.equal((await require('../../backend/services/testCaseDefect.service').getDefectsForTestCase(manual.id)).length,1);
    const report=await require('../../backend/services/executionReport.service').renderReportHtml(run.id,{user:{id:actor,role:'admin'}});assert.match(report,/Trace fixture/);assert.doesNotMatch(report,/DO_NOT_EXPORT/);
    const deniedHtml=await require('../../backend/services/executionReport.service').renderReportHtml(run.id,{user:{id:limitedUser,role:'member'}});assert.doesNotMatch(deniedHtml,/Trace fixture|BUG-/);
@@ -69,6 +94,39 @@ test('walkthrough execution boundaries persist layered input, exact provenance, 
    await db.prepare('UPDATE execution_results SET case_defects=?,step_defects=? WHERE id=?').run([],{},result);await caseDefects.syncAutomaticDefectsForTestCase(manual.id);
    assert.equal((await caseDefects.getDefectsForTestCase(manual.id)).length,0,'Removing the last evidence reference clears automatic case links.');await issueService.deleteIssue(resultOnly.id);
    assert.ok(await db.prepare("SELECT indexname FROM pg_indexes WHERE indexname='idx_feedback_linked_test_run_id'").get());
+  });
+  await t.test('a removed catalog case can still report from its frozen run with or without a result', async () => {
+   const archived = await cases.createTestCase({app_type_id: app, title: 'Frozen report case', created_by: actor, steps: [{action: 'Review account'}]});
+   const source = await runs.createExecution({project_id: project, app_type_id: app, created_by: actor, test_case_ids: [archived.id]});
+   await cases.deleteTestCase(archived.id, {deleted_by: actor});
+   const frozenContext = {project_id: project, user_id: actor, title: 'Frozen report defect', message: 'Report from frozen case',
+    linked_test_run_id: source.id, linked_test_case_ids: [archived.id]};
+   assert.equal(await db.prepare('SELECT id FROM execution_results WHERE execution_id = ?').get(source.id), undefined);
+   await assert.rejects(issueService.createIssue({...frozenContext, linked_test_run_id: run.id}), {statusCode: 404});
+   const runOnly = await issueService.createIssue(frozenContext);
+   try {
+    const item = await issueService.getIssueItem(runOnly.id);
+    assert.equal(item.linked_test_run_id, source.id);
+    assert.deepEqual(item.linked_test_case_ids, []);
+    assert.equal(item.linked_execution_result_id, null);
+   } finally {
+    await issueService.deleteIssue(runOnly.id);
+   }
+   const resultId = randomUUID();
+   const {snapshot_step_id: stepId} = await db.prepare('SELECT snapshot_step_id FROM execution_step_snapshots WHERE execution_id = ?').get(source.id);
+   await db.prepare("INSERT INTO execution_results(id,execution_id,test_case_id,app_type_id,status) VALUES(?,?,?,?,'failed')").run(resultId, source.id, archived.id, app);
+   const payload = {...frozenContext, linked_execution_result_id: resultId, linked_step_id: stepId};
+   await assert.rejects(issueService.createIssue({...payload, linked_test_run_id: run.id}), {code: 'DEFECT_ORIGIN_INVALID'});
+   const saved = await issueService.createIssue(payload);
+   try {
+    const item = await issueService.getIssueItem(saved.id);
+    assert.deepEqual(item.linked_test_case_ids, []);
+    assert.equal(item.linked_execution_result_id, resultId);
+    assert.equal(item.linked_step_id, stepId);
+    await issueService.updateIssue(saved.id, {title: 'Updated frozen report defect'}, {actorId: actor});
+   } finally {
+    await issueService.deleteIssue(saved.id);
+   }
   });
   await t.test('failure references share persisted run/case/step projection, frozen instance identity and ACL with the real frontend assessment',async()=>{
    const createdIssues=[];
@@ -159,6 +217,22 @@ test('walkthrough execution boundaries persist layered input, exact provenance, 
    assert.ok((await members(live.id)).includes(added.id));assert.ok(!(await members(snapshot.id)).includes(added.id));
    assert.ok(!(await runs.getExecution(prior.id,true)).test_case_ids.includes(added.id));
    const after=await runs.createExecution({project_id:project,app_type_id:app,created_by:actor,suite_ids:[live.id]});assert.ok((await runs.getExecution(after.id,true)).test_case_ids.includes(added.id));
+   const schedules = require('../../backend/services/executionSchedule.service');
+   const schedule = await schedules.createExecutionSchedule({project_id: project, app_type_id: app, created_by: actor,
+    name: 'Suite scope count', suite_ids: [snapshot.id, live.id], test_case_ids: [added.id]});
+   const counts = (await schedules.getExecutionSchedules({project_id: project, app_type_id: app, include_case_counts: true})).find(row => row.id === schedule.id);
+   assert.equal(counts.suite_case_count, 2);
+   assert.equal(counts.total_case_count, 2, 'A direct case already scheduled through a suite is counted once.');
+   assert.equal((await schedules.getExecutionSchedules({project_id: project})).find(row => row.id === schedule.id).suite_case_count, undefined);
+   const firstRunAt=new Date(Math.floor(Date.now()/1000)*1000-60_000).toISOString();
+   const interval=await schedules.createExecutionSchedule({project_id:project,app_type_id:app,created_by:actor,suite_ids:[snapshot.id],cadence:'every:15:minutes',next_run_at:firstRunAt});
+   await assert.rejects(schedules.updateExecutionSchedule(interval.id,{cadence:'every:1441:minutes'},actor),{statusCode:400});
+   await schedules.updateExecutionSchedule(interval.id,{cadence:'every:10:minutes'},actor);
+   const scheduled=await schedules.getExecutionSchedule(interval.id);
+   await schedules.processDueSchedules();
+   const advanced=await schedules.getExecutionSchedule(interval.id);
+   assert.equal(advanced.cadence,'every:10:minutes');
+   assert.equal(Date.parse(advanced.next_run_at)-Date.parse(scheduled.next_run_at),10*60_000);
    await db.prepare('DELETE FROM test_case_module_cases WHERE module_id=? AND test_case_id=?').run(moduleId,added.id);assert.ok(!(await members(live.id)).includes(added.id));
   });
   await t.test('shared case latest outcomes stay inside each Sprint and Release scope',async()=>{

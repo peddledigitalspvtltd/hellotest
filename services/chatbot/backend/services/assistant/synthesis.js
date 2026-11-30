@@ -16,6 +16,7 @@
 
 const { auditedClaimVerifier, specificsVerifier, verificationMode, verifyWithModel } = require("./claimVerification");
 const { applyAccessRecheck } = require("./validation");
+const { computedAnswer } = require("./computedAnswer");
 
 const createSynthesis = (deps) => {
   const { execution, createDeterministicLiveAnswer, createGroundedExtractiveFallback, respondWithoutModel, requestGroundedAnswer,
@@ -63,6 +64,10 @@ const createSynthesis = (deps) => {
       if (!hits.length) {
         outcome = respondWithoutModel({ status: "insufficient_context", reason: "The selected evidence is no longer available under your current permissions." });
         return { outcome, provider, model, trustedDeterministic, claimVerifier, verificationMethod };
+      }
+      const exactCalculation = computedAnswer(hits, contextPacket?.project_id);
+      if (exactCalculation) {
+        return { outcome: exactCalculation, provider, model, trustedDeterministic: true, claimVerifier, verificationMethod };
       }
       provider = integration.name || "Configured LLM";
       model = integration.model;

@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { IconArrowDown, IconArrowUp, IconPlus, IconTrash } from '@tabler/icons-react';
 import './TestCaseAiStudioModal.css';
 
-type Step = { action?: string | null; expected_result?: string | null; step_order?: number };
+type Step = { action?: string | null; expected_result?: string | null; step_order?: number; phase?: "precondition" | "action" };
 /** Shared by Test Case Generator and Agent Studio so drafts have the same editor. */
 export function AiTestCaseStepTable<T extends Step>({ steps, editing, onChange, newStep, disabled = false }: {
   steps: T[]; editing: boolean; disabled?: boolean; onChange: (steps: T[]) => void; newStep: () => T;
@@ -24,7 +24,7 @@ export function AiTestCaseStepTable<T extends Step>({ steps, editing, onChange, 
     <div className="ai-test-generator-step-table__head" aria-hidden="true"><span>Step</span><span>Action</span><span>Expected result</span><span>{editing ? 'Order / remove' : ''}</span></div>
     <span className="sr-only" role="status" aria-live="polite">{announcement}</span>
     {steps.map((step, index) => <div className="ai-test-generator-step-row" role="group" aria-label={`Step ${index + 1}`} data-step-index={index} key={index}><span className="ai-test-case-step-number" aria-hidden="true">{index + 1}</span>
-      <label className="ai-test-case-step-field"><span>Action</span>{editing ? <textarea data-ai-auto-size disabled={disabled} aria-label={`Step ${index + 1} action`} rows={2} value={step.action || ''} onChange={event => commit(steps.map((item, i) => i === index ? { ...item, action: event.target.value } : item))} /> : <p>{step.action || 'Add an action'}</p>}</label>
+      <label className="ai-test-case-step-field"><span>{step.phase === "precondition" ? "Precondition" : "Action"}</span>{editing ? <textarea data-ai-auto-size disabled={disabled} aria-label={`Step ${index + 1} action`} rows={2} value={step.action || ''} onChange={event => commit(steps.map((item, i) => i === index ? { ...item, action: event.target.value } : item))} /> : <p>{step.action || 'Add an action'}</p>}</label>
       <label className="ai-test-case-step-field"><span>Expected result</span>{editing ? <textarea data-ai-auto-size disabled={disabled} aria-label={`Step ${index + 1} expected result`} rows={2} value={step.expected_result || ''} onChange={event => commit(steps.map((item, i) => i === index ? { ...item, expected_result: event.target.value } : item))} /> : <p>{step.expected_result || 'Add an expected result'}</p>}</label>
       {editing ? <div className="ai-test-case-step-actions" role="group" aria-label={`Step ${index + 1} actions`}>
         <button disabled={disabled || index === 0} aria-label={`Move step ${index + 1} up`} title="Move step up" type="button" onClick={() => moveStep(index, -1)}><IconArrowUp size={16} /></button>

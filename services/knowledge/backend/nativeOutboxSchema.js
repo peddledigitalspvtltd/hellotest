@@ -16,10 +16,12 @@ module.exports = [
     lease_owner TEXT,
     lease_expires_at TIMESTAMPTZ,
     last_error_fingerprint TEXT,
+    last_error_code TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (source_kind,source_ref_id)
   )`,
+  `ALTER TABLE ai_knowledge_native_outbox ADD COLUMN IF NOT EXISTS last_error_code TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_knowledge_native_outbox_due
     ON ai_knowledge_native_outbox (status,next_attempt_at,created_at,project_id)
     WHERE status IN ('queued','running')`,
@@ -41,7 +43,7 @@ module.exports = [
       VALUES(p_kind,p_ref,p_project,p_action,'queued',0,CURRENT_TIMESTAMP,NULL,NULL,NULL)
       ON CONFLICT(source_kind,source_ref_id) DO UPDATE SET project_id=EXCLUDED.project_id,action=EXCLUDED.action,
         revision=ai_knowledge_native_outbox.revision+1,status='queued',attempts=0,next_attempt_at=CURRENT_TIMESTAMP,
-        lease_owner=NULL,lease_expires_at=NULL,last_error_fingerprint=NULL,updated_at=CURRENT_TIMESTAMP;
+        lease_owner=NULL,lease_expires_at=NULL,last_error_fingerprint=NULL,last_error_code=NULL,updated_at=CURRENT_TIMESTAMP;
     END
   $function$`,
   `CREATE OR REPLACE FUNCTION ai_knowledge_native_change_trigger() RETURNS trigger LANGUAGE plpgsql AS $function$

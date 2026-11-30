@@ -89,6 +89,23 @@ test('an unresolved authored AI data request needs review even when a dataset su
   assert.doesNotMatch(JSON.stringify(result), /registrant email|data@example/);
 });
 
+test('an authored AI data utility calls the model once using its intent and preserves supplied Case values', async t => {
+  const model = t.mock.method(synthetic, 'preview', async () => ({ suggestions: [{ value: 'customer-17@example.test' }] }));
+  const access = t.mock.fn(async () => {});
+  const draft = { title: 'Enter customer contact details', parameter_values: { email: '{{aiData:customer email}}', 't.department': 'Operations' },
+    steps: [{ action: 'Enter @t.email and @t.department', expected_result: 'The supplied contact details are accepted.' }] };
+  const result = await generator.prepareCase({ run: run(), node: { data: {} }, user: { id: 'actor-1' }, access, story, draft, steps: draft.steps });
+  assert.equal(result.status, 'ready');
+  assert.equal(result.model_calls_attempted, 1);
+  assert.equal(model.mock.callCount(), 1);
+  assert.match(model.mock.calls[0].arguments[0].prompt, /test-data intent: "customer email"/);
+  assert.ok(access.mock.calls.some(call => call.arguments[2].includes('data.ai')));
+  assert.equal(result.parameter_sources['t.department'].source, 'case');
+  assert.deepEqual(result.parameter_sources['t.email'], { source: 'llm', authored_intent: true });
+  const prepared = generator.automationDraftWithData(draft, result);
+  assert.deepEqual(prepared.parameter_values, { 't.department': 'Operations', 't.email': 'customer-17@example.test' });
+});
+
 test('Automation Engineer takes a unique safe application URL from the pinned Story when no URL was configured', () => {
   assert.equal(automationInputs.storyStartUrl({ description: '<p>Use https://hr.example.test/client/ for this flow.</p>' }),
     'https://hr.example.test/client/');
@@ -182,12 +199,13 @@ test('generation uses only referenced case inputs, with bounded and private-valu
   assert.equal(generator.automationDraftWithData(draft, result).steps[1].action.includes('@t.department'), true);
 });
 
-test('model-free analysis recognizes prior captured parameters and ignores unused declarations', () => {
+test('model-free analysis recognizes prior captured parameters and ignores unused declarations', async () => {
   const draft = { title: 'Read the created record', parameter_values: { unused: '[missing: ignored]', name: '' }, steps: [
     { step_order: 1, action: 'Create @t.name', api_request: { method: 'POST', url: 'https://example.test/orders', captures: [{ parameter: 'r.order_id', path: '$.id' }] } },
     { step_order: 2, action: 'Read @order_id in @t.region', expected_result: 'The record is visible.' },
   ] };
-  const result = generator.analyzeCase({ draft, steps: draft.steps });
+  const result = await generator.prepareCase({ run: run(), node: { data: {} }, user: { id: 'actor-1' },
+    access: async () => {}, draft, steps: draft.steps, configured: new Set(), authoredIntentMode: 'inspect' });
   assert.equal(result.source, 'manual_case');
   assert.equal(result.referenced_parameter_count, 3);
   assert.equal(result.model_calls_attempted, 0);

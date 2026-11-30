@@ -3,7 +3,7 @@ const { resolveTestEngineSecret } = require('@hellotest/platform/backend/src/sec
 const { readBoundedResponseJson } = require('@hellotest/platform/backend/src/utils/boundedResponse');
 const { normalizeAutomationStartUrl } = require('@hellotest/platform/backend/src/utils/automationStartUrl');
 const { configuredAssertionTimeoutMs, configuredNavigationTimeoutMs } = require("../build/automationAssertionTimeout");
-const { browserTransportError } = require("../browser/automationBrowserTransportError");
+const { browserTransportError, browserStartupRejection } = require("../browser/automationBrowserTransportError");
 const { UPSTREAM_BROWSER_DRIVER } = require("../build/automationBuildPipelineOptions");
 const diagnostics = require("../build/automationProgressDiagnostics");
 const browserContextEvidence = new WeakMap();
@@ -68,7 +68,16 @@ async function connectUpstreamPlaywright({integration,startUrl,buildId=randomUUI
     let response;
     try{
       response=await transport(endpoint,{method:'POST',redirect:'error',headers:requestHeaders(),body,signal:requestSignal});
-      if(!response.ok){await response.body?.cancel().catch(()=>undefined);throw browserTransportError(response.status,{method,tool:params?.name});}
+      const contentType=response.headers.get('content-type');
+      if(!response.ok){
+        if(method==='initialize'&&[400,422,503].includes(response.status)&&/^application\/json(?:;|$)/i.test(contentType||'')){
+          const rejected=await readBoundedResponseJson(response,{maxBytes:8192,label:'Playwright startup rejection'}).catch(()=>null);
+          requestSignal.throwIfAborted();
+          const reason=browserStartupRejection(rejected,id,response.status);
+          if(reason)throw reason;
+        }else await response.body?.cancel().catch(()=>undefined);
+        throw browserTransportError(response.status,{method,tool:params?.name,contentType});
+      }
       if(method==='initialize'){
         sessionId=response.headers.get('mcp-session-id');
         const affinity=response.headers.get('set-cookie')?.match(/(?:^|,\s*)HELLOTEST_ENGINE=([^;,\s]+)/);
@@ -77,7 +86,11 @@ async function connectUpstreamPlaywright({integration,startUrl,buildId=randomUUI
       if(notification){await response.body?.cancel().catch(()=>undefined);return;}
       const payload=await readBoundedResponseJson(response,{maxBytes:MAX_RESPONSE_BYTES,label:'Upstream Playwright MCP response'});
       requestSignal.throwIfAborted();
-      if(!payload||payload.jsonrpc!=='2.0'||payload.id!==id||!Object.hasOwn(payload,'result')||payload.error)throw browserTransportError(response.status,{method,tool:params?.name,protocol:true});
+      if(method==='initialize'){
+        const reason=browserStartupRejection(payload,id,response.status);
+        if(reason)throw reason;
+      }
+      if(!payload||payload.jsonrpc!=='2.0'||payload.id!==id||!Object.hasOwn(payload,'result')||payload.error)throw browserTransportError(response.status,{method,tool:params?.name,protocol:true,contentType});
       // Lifecycle metadata comes from the authenticated host transport, never
       // native page/tool text or caller-supplied browser properties. Initialize
       // can precede lazy context creation, so only completed tool calls qualify.
@@ -122,7 +135,7 @@ async function connectUpstreamPlaywright({integration,startUrl,buildId=randomUUI
       if(signal?.aborted)throw signal.reason||error;
       if(timeout.aborted)throw browserTransportError(response?.status,{method,tool:params?.name,timeout:true});
       if(diagnostics.isCriticalAutomationError(error)||error.statusCode||/^(?:AUTOMATION_|PAIRED_BROWSER_|DEPENDENCY_RESPONSE_TOO_LARGE|BROWSER_)/.test(error.code||''))throw error;
-      if(error instanceof SyntaxError)throw browserTransportError(response?.status,{method,tool:params?.name,protocol:true});
+      if(error instanceof SyntaxError)throw browserTransportError(response?.status,{method,tool:params?.name,protocol:true,contentType:response?.headers.get('content-type')});
       throw browserTransportError(response?.status,{method,tool:params?.name,cause:error});
     }
   };
@@ -143,9 +156,22 @@ async function connectUpstreamPlaywright({integration,startUrl,buildId=randomUUI
     if(!sessionId||initialized?.protocolVersion!==MCP_PROTOCOL||!initialized.capabilities?.tools||provider?.provider!==UPSTREAM_BROWSER_DRIVER||provider.upstream_package!=='@playwright/mcp'||typeof provider.upstream_version!=='string')throw unsupported();
     if((assertionTimeoutMs!==undefined&&provider.assertion_timeout_ms!==assertionTimeoutMs)||(navigationTimeoutMs!==undefined&&provider.navigation_timeout_ms!==navigationTimeoutMs))throw unsupported();
     await post('notifications/initialized',undefined,{deadlineMs:connectionDeadlineMs});
-    const catalog=await post('tools/list',undefined,{deadlineMs:connectionDeadlineMs});
-    if(!Array.isArray(catalog?.tools)||catalog.tools.length>100||catalog.tools.some(tool=>!tool||typeof tool.name!=='string'||!tool.inputSchema||typeof tool.inputSchema!=='object'))throw unsupported();
-    browser={tools:catalog.tools,startUrl:entryUrl,provider,modelImagesEnabled:captureModelImages===true,call:(name,args,options)=>post('tools/call',{name,arguments:args},options),close};
+    const tools=[],names=new Set(),seenCursors=new Set();
+    let cursor;
+    do {
+      const page=await post('tools/list',cursor?{cursor}:undefined,{deadlineMs:connectionDeadlineMs});
+      if(!Array.isArray(page?.tools)||tools.length+page.tools.length>100)throw unsupported();
+      for(const tool of page.tools){
+        if(!tool||typeof tool.name!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(tool.name)||names.has(tool.name)
+          ||!tool.inputSchema||typeof tool.inputSchema!=='object'||Array.isArray(tool.inputSchema))throw unsupported();
+        names.add(tool.name);
+        tools.push(tool);
+      }
+      cursor=page.nextCursor;
+      if(cursor!=null&&(typeof cursor!=='string'||!cursor||cursor.length>1024||seenCursors.has(cursor)||seenCursors.size>=4))throw unsupported();
+      if(cursor)seenCursors.add(cursor);
+    } while(cursor);
+    browser={tools,startUrl:entryUrl,provider,modelImagesEnabled:captureModelImages===true,call:(name,args,options)=>post('tools/call',{name,arguments:args},options),close};
     return browser;
   }catch(error){await close();throw error;}
 }

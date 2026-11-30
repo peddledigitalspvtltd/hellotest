@@ -193,10 +193,14 @@ exports.createIssue = async ({ project_id, user_id, title, message, status, regr
 
   const project = await db.prepare("SELECT id FROM projects WHERE id = ?").get(project_id);
   if (!project) throw new Error("Project not found");
-  if (Array.isArray(linked_test_case_ids) && linked_test_case_ids.length) {
+  const resolvedTestCaseIds = await require('./executionEvidenceProjection.service').assertOrigin({
+    projectId: project_id, runId: details.linked_test_run_id, resultId: details.linked_execution_result_id,
+    stepId: details.linked_step_id, testCaseIds: normalizeList(linked_test_case_ids)
+  });
+  if (resolvedTestCaseIds.length) {
     const reproduction = defectReproduction.buildReproduction(await defectReproduction.loadCaseReproduction({
       projectId: project_id,
-      testCaseIds: linked_test_case_ids
+      testCaseIds: resolvedTestCaseIds
     }));
     details = {
       ...details,
@@ -204,8 +208,7 @@ exports.createIssue = async ({ project_id, user_id, title, message, status, regr
       expected_result: normalizeText(details.expected_result) || reproduction.expected_result
     };
   }
-  await require('./executionEvidenceProjection.service').assertOrigin({projectId:project_id,runId:details.linked_test_run_id,resultId:details.linked_execution_result_id,stepId:details.linked_step_id,testCaseIds:normalizeList(linked_test_case_ids)});
-  const derivedImpact = await deriveTestCaseImpactScope({ projectId: project_id, testCaseIds: linked_test_case_ids });
+  const derivedImpact = await deriveTestCaseImpactScope({ projectId: project_id, testCaseIds: resolvedTestCaseIds });
   const resolvedModuleIds = normalizeList([...normalizeList(linked_module_ids), ...derivedImpact.moduleIds]);
   const resolvedRequirementIds = normalizeList([...normalizeList(linked_requirement_ids), ...derivedImpact.requirementIds]);
 
@@ -251,7 +254,7 @@ exports.createIssue = async ({ project_id, user_id, title, message, status, regr
       title,
       message,
       ...buildDetailValues(details).slice(0, 9),
-      normalizeList(linked_test_case_ids),
+      resolvedTestCaseIds,
       normalizeList(linked_test_suite_ids),
       resolvedModuleIds,
       resolvedRequirementIds,
@@ -262,7 +265,7 @@ exports.createIssue = async ({ project_id, user_id, title, message, status, regr
     );
 
     await db.prepare("UPDATE feedback SET linked_execution_result_id=?,linked_step_id=? WHERE id=?").run(normalizeText(details.linked_execution_result_id),normalizeText(details.linked_step_id),id);
-    await issueLinks.replaceManualLinks({ issueId: id, projectId: project_id, testCaseIds: linked_test_case_ids, requirementIds: resolvedRequirementIds });
+    await issueLinks.replaceManualLinks({ issueId: id, projectId: project_id, testCaseIds: resolvedTestCaseIds, requirementIds: resolvedRequirementIds });
     await issueHistory.record({ issueId: id, actorId, after: await exports.getIssueItem(id) });
   });
   await transaction();
@@ -427,9 +430,12 @@ exports.updateIssue = async (id, data, { actorId } = {}) => db.transaction(async
     await validateUser(data.assignee_id, "Assignee not found");
   }
   const resolvedProjectId = data.project_id ?? existing.project_id;
-  const resolvedTestCaseIds = Object.prototype.hasOwnProperty.call(data, "linked_test_case_ids") ? normalizeList(data.linked_test_case_ids) : normalizeList(existing.linked_test_case_ids);
+  const requestedTestCaseIds = Object.prototype.hasOwnProperty.call(data, "linked_test_case_ids") ? normalizeList(data.linked_test_case_ids) : normalizeList(existing.linked_test_case_ids);
   const origin={...existing,...data};
-  await require('./executionEvidenceProjection.service').assertOrigin({projectId:data.project_id||existing.project_id,runId:origin.linked_test_run_id,resultId:origin.linked_execution_result_id,stepId:origin.linked_step_id,testCaseIds:resolvedTestCaseIds});
+  const resolvedTestCaseIds = await require('./executionEvidenceProjection.service').assertOrigin({
+    projectId: resolvedProjectId, runId: origin.linked_test_run_id, resultId: origin.linked_execution_result_id,
+    stepId: origin.linked_step_id, testCaseIds: requestedTestCaseIds
+  });
   await db.prepare('UPDATE feedback SET linked_execution_result_id=?,linked_step_id=? WHERE id=?').run(normalizeText(origin.linked_execution_result_id),normalizeText(origin.linked_step_id),id);
   const derivedImpact = await deriveTestCaseImpactScope({ projectId: resolvedProjectId, testCaseIds: resolvedTestCaseIds });
   const resolvedModuleIds = normalizeList([

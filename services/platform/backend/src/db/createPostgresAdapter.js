@@ -326,17 +326,24 @@ function createPostgresAdapter({
     }
   };
 
-  const transaction = (callback) => async (...args) => {
+  const transaction = (callback, { onPoolWait } = {}) => async (...args) => {
     const guard = getDatabaseOperationGuard();
     assertDatabaseOperationActive(guard);
     const cancellationError = transactionContext.getStore()?.cancellationError;
     if (cancellationError) throw cancellationError;
     const activeTransaction = getActiveTransaction();
     if (activeTransaction?.client) {
+      onPoolWait?.(0);
       return runNestedTransaction(activeTransaction, callback, args, guard);
     }
 
-    const client = await pool.connect();
+    const waitStarted = onPoolWait ? performance.now() : 0;
+    let client;
+    try {
+      client = await pool.connect();
+    } finally {
+      onPoolWait?.(performance.now() - waitStarted);
+    }
     let transactionStarted = false;
     let commitAttempted = false;
     let destroyClient = false;

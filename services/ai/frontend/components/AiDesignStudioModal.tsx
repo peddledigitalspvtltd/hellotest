@@ -365,6 +365,7 @@ export function AiDesignStudioModal(props: AiDesignStudioModalProps) {
         <footer className="ai-test-generator-status-footer">
           <span>{isPreviewing ? "Waiting for the model" : isAccepting ? "Saving reviewed drafts…" : previewCases.length ? "Proposal ready for review" : "Ready to generate"}</span>
           <div>
+            {!sourceCase ? <span>Up to {maxCases} {maxCases === 1 ? "draft" : "drafts"} per generation</span> : null}
             <span>Model: {currentIntegration?.model || integrationLabel}</span>
             <span>Review before saving</span>
           </div>

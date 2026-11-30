@@ -13,7 +13,7 @@ const {browserEvidence}=localRequire("../../backend/lib/build/automationWorkspac
 const component=readFileSync(new URL('../../frontend/components/AutomationEngineerWorkspace.tsx',import.meta.url),'utf8');
 const compiled=ts.transpileModule(component,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText;
 
-function render({evidence,screenshot,allowed=true,steps,manualSteps=[],preview,application,stepErrors=[],working=true,incomplete=false,stopped=false}={}){
+function render({evidence,screenshot,allowed=true,steps,manualSteps=[],preview,application,stepErrors=[],working=true,incomplete=false,stopped=false,verificationByCase}={}){
   const exports={};
   const icon=props=>createElement('svg',{'aria-hidden':props['aria-hidden']});
   const dependencies={
@@ -35,7 +35,7 @@ function render({evidence,screenshot,allowed=true,steps,manualSteps=[],preview,a
   return renderToStaticMarkup(createElement(exports.AutomationEngineerWorkspace,{
     projectId:'project',appTypeId:'app',activityId:'activity',caseId:'case',caseTitle:'Account',
     steps:steps||[{test_case_id:'case',step_id:'login',step_order:1,action:'Sign in',status:'in_progress',instruction_status:'requested'}],
-    manualSteps,cases:[],working,incomplete,stopped,stepErrors,
+    manualSteps,cases:[],working,incomplete,stopped,stepErrors,verificationByCase,
     application:application||{test_case_id:'case',active_step_id:'login',snapshot_artifact_id:'native-snapshot',url:evidence?.url,observed_at:'2026-11-06T10:01:00.000Z'}
   }));
 }
@@ -55,7 +55,7 @@ test('native session preview is visible as a case browser capture and stays hidd
   const application={test_case_id:'case',active_step_id:'login',screenshot_artifact_id:'protected-native-preview',snapshot_artifact_id:'native-snapshot',url:'https://app.test/login',observed_at:'2026-11-09T10:01:00.000Z'};
   const visible=render({application,screenshot});
   assert.match(visible,/role="tab" aria-selected="true"[^>]*>.*?Browser capture/);
-  assert.match(visible,/<img src="data:image\/jpeg;base64,\/9j\/AQID" alt="Captured application for Account\. Execution is unverified\."/);
+  assert.match(visible,/<img src="data:image\/jpeg;base64,\/9j\/AQID" alt="Captured application for Account"/);
   assert.doesNotMatch(visible,/Waiting for browser evidence/);
   const hidden=render({application,screenshot,allowed:false});
   assert.match(hidden,/Application evidence is hidden by your role/);
@@ -85,6 +85,17 @@ test('a stopped workspace retains saved sections and page evidence without showi
   ]});
   assert.match(html,/Saved · Not run/);assert.match(html,/Stopped/);assert.match(html,/RETAINED_NATIVE_EVIDENCE/);
   assert.match(html,/data-progress-paused="true"/);assert.doesNotMatch(html,/Developing|aria-busy="true"/);
+});
+
+test('saved sections display a passed replay only with evidence for their own build case',()=>{
+  const steps=[{test_case_id:'case',step_id:'login',step_order:1,action:'Sign in',status:'completed',instruction_status:'saved'}];
+  const receipt={status:'passed',verification_id:'replay-1',source_fingerprint:'a'.repeat(64)};
+  const passed=render({steps,working:false,verificationByCase:{case:receipt}});
+  assert.match(passed,/Saved · Replay passed/);
+  assert.doesNotMatch(passed,/Saved · Not run/);
+  for(const verificationByCase of [{ other:receipt },{ case:{status:'passed'} }]) {
+    assert.match(render({steps,working:false,verificationByCase}),/Saved · Not run/);
+  }
 });
 
 test('linked manual rows select their native section preview and observation after a durable saved event',()=>{

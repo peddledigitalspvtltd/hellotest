@@ -1,6 +1,5 @@
 import { type AutomationBuildVerificationChoice } from "../../lib/automationBuildPipeline";
-import { automationAgentSelection } from "@hellotest/ai/frontend/components/AutomationAgentSetup";
-import type { AutomationBuildChange } from "../../components/AutomationBuildEvidence";
+import { automationAgentSelection } from "@hellotest/ai/frontend/lib/automationAgentContext";
 import { type AutomationRunReviewRequest } from "../../components/AutomationRunReviewDialog";
 import { type PendingAutomationRun } from "../../lib/automationRunDispatch";
 import { useCallback, useRef, useState } from "react";
@@ -32,9 +31,6 @@ const automationCreateTouchedMetadataRef = useRef(new Set<keyof AutomationMetada
 const [buildAgentSelection, setBuildAgentSelection] = useState(automationAgentSelection);
 const [isExecutionContextOpen, setIsExecutionContextOpen] = useState(false);
 const [agentScheduledAt, setAgentScheduledAt] = useState("");
-const [agentBuildChanges, setAgentBuildChanges] = useState<AutomationBuildChange[]>([]);
-const [agentBuildRetryIds, setAgentBuildRetryIds] = useState<string[]>([]);
-const [agentBuildOutputIds, setAgentBuildOutputIds] = useState<string[]>([]);
 const [runReviewRequest, setRunReviewRequest] = useState<AutomationRunReviewRequest | null>(null);
 const [pendingRemoteRun, setPendingRemoteRun] = useState<PendingAutomationRun | null>(null);
 const [runReviewError, setRunReviewError] = useState("");
@@ -47,7 +43,7 @@ const lastAutomationCaseDraftSeedRef = useRef<{
 const [automationCreateStartUrl, setAutomationCreateStartUrl] = useState("");
 const [batchStartUrl, setBatchStartUrl] = useState("");
 const [builderContext, setBuilderContext] = useState("");
-const [allowBrowserActions, setAllowBrowserActions] = useState(true);
+const [allowBrowserActions, setAllowBrowserActions] = useState(false);
 const [buildBrowserLocation, setBuildBrowserLocation] = useState<"local" | "remote">("remote");
 const [buildVerificationMode, setBuildVerificationMode] = useState<AutomationBuildVerificationChoice>("auto");
 const [selectedExecutionEnvironmentId, setSelectedExecutionEnvironmentId] = useState("");
@@ -55,6 +51,6 @@ const [selectedExecutionConfigurationId, setSelectedExecutionConfigurationId] = 
 const [selectedExecutionDataSetId, setSelectedExecutionDataSetId] = useState("");
 const [message, setMessage] = useState("");
 const [messageTone, setMessageTone] = useState<"success" | "error" | "info">("success");
-return {consumedAutomationCreateRouteRef,automationCatalogViewMode,setAutomationCatalogViewMode,catalogFilters,filterCatalog,selectedAutomationCaseIds,setSelectedAutomationCaseIds,isCreateAutomationOpen,setIsCreateAutomationOpen,requestedCreationMode,setAutomationCreationMode,automationCreateManualCaseIds,setAutomationCreateManualCaseIds,agentMission,setAgentMission,automationCreateMetadata,setAutomationCreateMetadata,automationCreateSteps,setAutomationCreateSteps,automationApiSourceParameters,setAutomationApiSourceParameters,automationApiSourcePrivateNames,setAutomationApiSourcePrivateNames,automationCreateTouchedMetadataRef,buildAgentSelection,setBuildAgentSelection,isExecutionContextOpen,setIsExecutionContextOpen,agentScheduledAt,setAgentScheduledAt,agentBuildChanges,setAgentBuildChanges,agentBuildRetryIds,setAgentBuildRetryIds,agentBuildOutputIds,setAgentBuildOutputIds,runReviewRequest,setRunReviewRequest,pendingRemoteRun,setPendingRemoteRun,runReviewError,setRunReviewError,batchBuildTargetIds,setBatchBuildTargetIds,isBatchAgentOpen,setIsBatchAgentOpen,lastAutomationCaseDraftSeedRef,automationCreateStartUrl,setAutomationCreateStartUrl,batchStartUrl,setBatchStartUrl,builderContext,setBuilderContext,allowBrowserActions,setAllowBrowserActions,buildBrowserLocation,setBuildBrowserLocation,buildVerificationMode,setBuildVerificationMode,selectedExecutionEnvironmentId,setSelectedExecutionEnvironmentId,selectedExecutionConfigurationId,setSelectedExecutionConfigurationId,selectedExecutionDataSetId,setSelectedExecutionDataSetId,message,setMessage,messageTone,setMessageTone,authoring,selection};
+return {consumedAutomationCreateRouteRef,automationCatalogViewMode,setAutomationCatalogViewMode,catalogFilters,filterCatalog,selectedAutomationCaseIds,setSelectedAutomationCaseIds,isCreateAutomationOpen,setIsCreateAutomationOpen,requestedCreationMode,setAutomationCreationMode,automationCreateManualCaseIds,setAutomationCreateManualCaseIds,agentMission,setAgentMission,automationCreateMetadata,setAutomationCreateMetadata,automationCreateSteps,setAutomationCreateSteps,automationApiSourceParameters,setAutomationApiSourceParameters,automationApiSourcePrivateNames,setAutomationApiSourcePrivateNames,automationCreateTouchedMetadataRef,buildAgentSelection,setBuildAgentSelection,isExecutionContextOpen,setIsExecutionContextOpen,agentScheduledAt,setAgentScheduledAt,runReviewRequest,setRunReviewRequest,pendingRemoteRun,setPendingRemoteRun,runReviewError,setRunReviewError,batchBuildTargetIds,setBatchBuildTargetIds,isBatchAgentOpen,setIsBatchAgentOpen,lastAutomationCaseDraftSeedRef,automationCreateStartUrl,setAutomationCreateStartUrl,batchStartUrl,setBatchStartUrl,builderContext,setBuilderContext,allowBrowserActions,setAllowBrowserActions,buildBrowserLocation,setBuildBrowserLocation,buildVerificationMode,setBuildVerificationMode,selectedExecutionEnvironmentId,setSelectedExecutionEnvironmentId,selectedExecutionConfigurationId,setSelectedExecutionConfigurationId,selectedExecutionDataSetId,setSelectedExecutionDataSetId,message,setMessage,messageTone,setMessageTone,authoring,selection};
 }
 export type AutomationCasesState=ReturnType<typeof useAutomationCasesState>;

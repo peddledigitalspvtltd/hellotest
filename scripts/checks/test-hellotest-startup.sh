@@ -50,9 +50,18 @@ if [ "${MOCK_REQUIRE_OPS_NETWORK:-0}" = 1 ] && [ "$MOCK_IS_OPS" = 0 ] && [ "$MOC
 fi
 
 if [ "$1" = config ]; then
-  [ "$2" = --services ] || exit 93
-  [ "${MOCK_STORAGE_REQUIRED:-1}" = 0 ] || printf '%s\n' minio
-  printf '%s\n' api frontend
+  [ "$2" = --format ] && [ "$3" = yaml ] || exit 93
+  shift 3
+  printf '%s\n' 'name: local-run' services:
+  case "$*" in
+    redis) printf '  %s:\n' redis ;;
+    schema-migrate) printf '  %s:\n' postgres schema-migrate ;;
+    *)
+      [ "${MOCK_STORAGE_REQUIRED:-1}" = 0 ] || printf '  %s:\n' minio
+      printf '  %s:\n' postgres schema-migrate api
+      [ "$*" = api ] || printf '  %s:\n' frontend
+      ;;
+  esac
   exit 0
 fi
 
@@ -65,7 +74,13 @@ case "$1" in
     fi
     ;;
   build) exit "${MOCK_BUILD_STATUS:-0}" ;;
-  up|ps) ;;
+  up)
+    if [ "${MOCK_UP_STATUS:-0}" != 0 ]; then
+      echo 'schema-migrate exited with a migration error' >&2
+      exit "$MOCK_UP_STATUS"
+    fi
+    ;;
+  ps) ;;
   *) echo "Unexpected Compose command: $*" >&2; exit 91 ;;
 esac
 EOF
@@ -90,7 +105,7 @@ fail() {
 
 reset_case() {
   : > "$MOCK_DOCKER_TRACE"
-  export MOCK_PULL_STATUS=0 MOCK_BUILD_STATUS=0 MOCK_OPS_STATUS=0
+  export MOCK_PULL_STATUS=0 MOCK_BUILD_STATUS=0 MOCK_OPS_STATUS=0 MOCK_UP_STATUS=0
   export MOCK_MINIO_PRESENT=1 MOCK_MINIO_BUILD_STATUS=0 MOCK_STORAGE_REQUIRED=1
 }
 
@@ -103,18 +118,21 @@ assert_trace() {
   printf 'PASS: %s\n' "$2"
 }
 
+full_pull='pull --ignore-buildable --policy missing minio postgres api frontend'
+api_pull='pull --ignore-buildable --policy missing minio postgres api'
+
 reset_case
 TESTENGINE_WEB_REPLICAS=1 "$ROOT_DIR/hellotest.sh" up --build --stack local --no-cache > "$TEST_DIR/output" 2>&1
-assert_trace 'pull --ignore-buildable --include-deps --policy missing
+assert_trace "$full_pull
 build --no-cache
-up -d' 'runtime images are ready before an uncached build and startup'
+up -d" 'runtime images are ready before an uncached build and the local migration image is never pulled'
 
 reset_case
 export MOCK_MINIO_PRESENT=0
 "$ROOT_DIR/hellotest.sh" up --build --stack local > "$TEST_DIR/output" 2>&1
-assert_trace 'minio source build
-pull --ignore-buildable --include-deps --policy missing
-up -d --build' 'missing default MinIO is built before runtime pulls and application startup'
+assert_trace "minio source build
+$full_pull
+up -d --build" 'missing default MinIO is built before runtime pulls and application startup'
 
 reset_case
 export MOCK_MINIO_PRESENT=0 MOCK_MINIO_BUILD_STATUS=18
@@ -134,26 +152,26 @@ grep -F 'npm run build:minio' "$TEST_DIR/output" >/dev/null || fail 'offline fai
 reset_case
 export MOCK_MINIO_PRESENT=0 MOCK_STORAGE_REQUIRED=0
 "$ROOT_DIR/hellotest.sh" up --build --stack local redis > "$TEST_DIR/output" 2>&1
-assert_trace 'pull --ignore-buildable --include-deps --policy missing redis
+assert_trace 'pull --ignore-buildable --policy missing redis
 up -d --build redis' 'a scoped service without MinIO does not build it'
 
 reset_case
 export MOCK_MINIO_PRESENT=0
 MINIO_IMAGE=registry.example.test/minio:custom "$ROOT_DIR/hellotest.sh" up --build --stack local > "$TEST_DIR/output" 2>&1
-assert_trace 'pull --ignore-buildable --include-deps --policy missing
-up -d --build' 'custom MinIO registry images are never replaced by a source build'
+assert_trace "$full_pull
+up -d --build" 'custom MinIO registry images are never replaced by a source build'
 
 reset_case
 "$ROOT_DIR/hellotest.sh" up --build --stack local frontend > "$TEST_DIR/output" 2>&1
-assert_trace 'pull --ignore-buildable --include-deps --policy missing frontend
-up -d --build frontend' 'cached builds preserve service scope and include dependencies in preflight'
+assert_trace "$full_pull
+up -d --build frontend" 'cached builds preserve service scope and include dependencies in preflight'
 
 reset_case
 export MOCK_PULL_STATUS=17
 if "$ROOT_DIR/hellotest.sh" up --build --stack local --no-cache > "$TEST_DIR/output" 2>&1; then
   fail 'failed dependency pull must return failure'
 fi
-assert_trace 'pull --ignore-buildable --include-deps --policy missing' 'failed dependency pull prevents build and startup'
+assert_trace "$full_pull" 'failed dependency pull prevents build and startup'
 grep -F 'Registry unavailable for runtime image' "$TEST_DIR/output" >/dev/null \
   || fail 'the original pull error must remain visible'
 grep -F 'no application build or startup was attempted' "$TEST_DIR/output" >/dev/null \
@@ -167,34 +185,48 @@ export MOCK_BUILD_STATUS=18
 if "$ROOT_DIR/hellotest.sh" up --build --stack local --no-cache > "$TEST_DIR/output" 2>&1; then
   fail 'failed source build must return failure'
 fi
-assert_trace 'pull --ignore-buildable --include-deps --policy missing
-build --no-cache' 'failed source build still prevents startup'
+assert_trace "$full_pull
+build --no-cache" 'failed source build still prevents startup'
+
+reset_case
+export MOCK_UP_STATUS=20
+if HELLOTEST_OPS_ENABLED=true "$ROOT_DIR/hellotest.sh" up --stack local > "$TEST_DIR/output" 2>&1; then
+  fail 'failed migration must fail the startup command'
+else
+  [ "$?" = 20 ] || fail 'startup must preserve the Compose exit code'
+fi
+assert_trace 'up -d' 'application startup failure stops before monitoring startup'
+grep -F 'schema-migrate exited with a migration error' "$TEST_DIR/output" >/dev/null || fail 'startup must retain the original Compose error'
+grep -F './hellotest.sh logs --stack local schema-migrate api' "$TEST_DIR/output" >/dev/null || fail 'startup must point to migration and API logs'
+if grep -F 'HelloTest is starting' "$TEST_DIR/output" >/dev/null; then
+  fail 'failed migration must not report success'
+fi
 
 reset_case
 export MOCK_PULL_STATUS=17
 "$ROOT_DIR/hellotest.sh" up --build --stack local --no-cache --skip-image-pull --service api > "$TEST_DIR/output" 2>&1
-assert_trace 'build --no-cache api
+assert_trace 'build --no-cache --with-dependencies api
 up -d api' 'skip-image-pull bypasses preflight and forwards explicit service targets'
 
 reset_case
 "$ROOT_DIR/hellotest.sh" deploy --build --stack local --no-cache --skip-git-pull --yes frontend > "$TEST_DIR/output" 2>&1
-assert_trace 'pull --ignore-buildable --include-deps --policy missing frontend
-build --no-cache frontend
+assert_trace "$full_pull
+build --no-cache --with-dependencies frontend
 up -d --force-recreate frontend
-ps' 'deployment prepares dependencies before uncached build and recreation'
+ps" 'scoped deployment prepares and builds dependencies before uncached recreation'
 
 reset_case
 "$ROOT_DIR/hellotest.sh" deploy --build --stack local --skip-git-pull --yes api > "$TEST_DIR/output" 2>&1
-assert_trace 'pull --ignore-buildable --include-deps --policy missing api
+assert_trace "$api_pull
 up -d --build --force-recreate api
-ps' 'deployment prepares dependencies before cached build and recreation'
+ps" 'deployment prepares dependencies before cached build and recreation'
 
 reset_case
 export MOCK_PULL_STATUS=17
 if "$ROOT_DIR/hellotest.sh" deploy --build --stack local --no-cache --skip-git-pull --yes > "$TEST_DIR/output" 2>&1; then
   fail 'deployment must fail when a dependency cannot be pulled'
 fi
-assert_trace 'pull --ignore-buildable --include-deps --policy missing' 'failed deployment preflight prevents build and recreation'
+assert_trace "$full_pull" 'failed deployment preflight prevents build and recreation'
 
 reset_case
 export MOCK_PULL_STATUS=17
@@ -222,16 +254,34 @@ grep -Fx 'HELLOTEST_SCHEMA_MODE=verify' "$HELLOTEST_ENV_DIR/local.env" >/dev/nul
 if HELLOTEST_SCHEMA_MODE=skip "$ROOT_DIR/hellotest.sh" config --stack local > "$TEST_DIR/output" 2>&1; then fail 'invalid schema modes must fail closed'; fi
 printf 'PASS: schema mode is validated, propagated and preserved across restarts\n'
 
+reset_case
+export MOCK_UP_STATUS=21
+if (unset HELLOTEST_SCHEMA_MODE; "$ROOT_DIR/hellotest.sh" up --stack local) > "$TEST_DIR/output" 2>&1; then
+  fail 'failed schema verification must fail startup'
+else
+  [ "$?" = 21 ] || fail 'schema verification failure must preserve the Compose exit code'
+fi
+assert_trace 'up -d' 'saved verify mode has no automatic migration fallback'
+grep -F 'HELLOTEST_SCHEMA_MODE=migrate ./hellotest.sh up --stack local' "$TEST_DIR/output" >/dev/null \
+  || fail 'saved verify mode failure must explain how to migrate through Docker'
+grep -Fx 'HELLOTEST_SCHEMA_MODE=verify' "$HELLOTEST_ENV_DIR/local.env" >/dev/null \
+  || fail 'failed verification must preserve the selected mode'
+
+reset_case
+HELLOTEST_SCHEMA_MODE=migrate "$ROOT_DIR/hellotest.sh" up --stack local > "$TEST_DIR/output" 2>&1
+assert_trace 'up -d' 'explicit migrate mode reuses the built API image'
+grep -Fx 'HELLOTEST_SCHEMA_MODE=migrate' "$HELLOTEST_ENV_DIR/local.env" >/dev/null \
+  || fail 'explicit migrate mode must replace saved verify mode'
 
 
 reset_case
 unset HELLOTEST_OPS_ENABLED
 MOCK_REQUIRE_OPS_NETWORK=1 TESTENGINE_WEB_REPLICAS=1 "$ROOT_DIR/hellotest.sh" up --build --stack local --no-cache > "$TEST_DIR/output" 2>&1
-assert_trace 'pull --ignore-buildable --include-deps --policy missing
+assert_trace "$full_pull
 build --no-cache
 up -d
 ops up -d
-ops ps' 'the exact local startup command includes ops without host Node'
+ops ps" 'the exact local startup command includes ops without host Node'
 
 grep -E '^GRAFANA_ADMIN_PASSWORD=[0-9a-f]{64}$' "$HELLOTEST_ENV_DIR/ops.env" >/dev/null || fail 'ops must prepare random credentials without Node'
 prepared_ops_password=$(sed -n 's/^GRAFANA_ADMIN_PASSWORD=//p' "$HELLOTEST_ENV_DIR/ops.env")
@@ -278,9 +328,9 @@ HELLOTEST_ENV_DIR="$TEST_DIR/cloud-local" HELLOTEST_OPS_ENABLED=false HELLOTEST_
   CORS_ORIGIN=https://app.hellotest.ai,https://client.example.test \
   HELLOTEST_LOCAL_RUN_ENGINE_URL=https://runner.example.test \
   TESTENGINE_WEB_REPLICAS=1 "$ROOT_DIR/hellotest.sh" up --build --stack local --no-cache > "$TEST_DIR/output" 2>&1
-assert_trace 'pull --ignore-buildable --include-deps --policy missing
+assert_trace "$full_pull
 build --no-cache
-up -d' 'cloud local stack uses the exact uncached build command'
+up -d" 'cloud local stack uses the exact uncached build command'
 HELLOTEST_ENV_DIR="$TEST_DIR/cloud-local" HELLOTEST_OPS_ENABLED=false \
   TESTENGINE_WEB_REPLICAS=1 "$ROOT_DIR/hellotest.sh" up --build --stack local --no-cache > "$TEST_DIR/output" 2>&1
 for expected_setting in \

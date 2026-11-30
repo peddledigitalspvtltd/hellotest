@@ -50,6 +50,7 @@ const metrics={all:{...base,total:60,backlog:30,sprintCommitted:30,releaseScoped
 api.requirements.metrics=async input=>{window.calls.push({path:'requirements.metrics',args:[input]});if(hold)await new Promise(resolve=>window.releaseMetrics=resolve);if(new URLSearchParams(location.search).has('empty'))return {...metrics,all:{...metrics.all,devCompleted:0,devTotal:0,devCompletionPercent:0,completed:0,qaTotal:0,completionPercent:0}};return metrics};
 api.requirements.listPage=async input=>{window.calls.push({path:'requirements.listPage',args:[input]});const scoped=input.unassigned?rows.filter(row=>!row.iteration_id):rows;const offset=Number(input.cursor||0),items=scoped.slice(offset,offset+25);return {items,is_last:offset+items.length>=scoped.length,next_cursor:offset+items.length<scoped.length?String(offset+items.length):null}};
 api.requirementIterations.list=async()=>[{id:'metric-sprint',project_id:'metric-project',name:'Metric Sprint',state:'active',status:'active',requirement_count:30,requirement_ids:rows.slice(0,30).map(row=>row.id),start_date:'2026-09-01',end_date:'2026-09-30'}];
+api.requirementIterations.listRequirements=async(id,input)=>{const scoped=rows.filter(row=>row.iteration_id===id);const offset=Number(input.cursor||0),items=scoped.slice(offset,offset+25);return {items,total:scoped.length,is_last:offset+items.length>=scoped.length,next_cursor:offset+items.length<scoped.length?String(offset+items.length):null}};
 const completed={...rows[0],status:' QA--Done '};
 const releases=[
  {id:'active-release',name:'Overdue launch',project_id:'metric-project',fix_version:'1.0',state:'overdue',persisted_state:'in_progress',sprint_ids:[],requirement_count:2,requirements:[completed,rows[1]]},
@@ -199,4 +200,46 @@ test('Product Management cards use complete record evidence and accurate scope d
   await releaseContext.close();
 
  }finally{await browser?.close();await Promise.allSettled([unlink(html),unlink(tsx)])}
+});
+
+test("Story readiness tiles show the governed methodology and preserve unverified evidence", { timeout: 120_000 }, async () => {
+  const name = `story-readiness-metrics-${randomUUID()}`;
+  const html = new URL(`${name}.html`, root);
+  const tsx = new URL(`${name}.tsx`, root);
+  let browser;
+  try {
+    await writeFile(html, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/${name}.tsx"></script></body></html>`);
+    await writeFile(tsx, fixture);
+    browser = await chromium.launch({ headless: true, ...(process.env.CHROME_EXECUTABLE ? { executablePath: process.env.CHROME_EXECUTABLE } : {}) });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 950 }, reducedMotion: "reduce" });
+    page.setDefaultTimeout(12_000);
+    const base = `${process.env.VITE_TEST_URL || "http://127.0.0.1:5186"}/${name}.html`;
+
+    for (const { mode, storyName, expected, label } of [
+      { mode: "backlog", storyName: "Metric Story 30", expected: "40%", label: "Story Readiness" },
+      { mode: "sprints", storyName: "Metric Story 1", expected: "Unverified", label: "Story Release Readiness" },
+      { mode: "releases", storyName: "Metric Story 1", expected: "Unverified", label: "Story Release Readiness" }
+    ]) {
+      await page.goto(`${base}?mode=${mode}`);
+      if (mode === "sprints") await page.getByRole("button", { name: "Expand sprint", exact: true }).click();
+      if (mode === "releases") await page.getByRole("button", { name: "Expand release Overdue launch", exact: true }).click();
+      const metricScope = mode === "backlog" ? "backlog" : "release";
+      const story = page.locator(".requirement-catalog-card").filter({ has: page.getByText(storyName, { exact: true }) });
+      const metric = story.locator(`[data-metric-id="metric.story.${metricScope}_readiness"]`);
+      assert.equal(await metric.locator("strong").innerText(), expected);
+      assert.equal(await metric.getAttribute("data-population"), `story_${metricScope}_readiness_scope`);
+      assert.equal(await metric.getAttribute("data-unit"), "percent");
+      const methodology = metric.getByRole("button", { name: `${label} methodology`, exact: true });
+      if (mode === "releases") await methodology.press("Enter");
+      else await methodology.click();
+      const tooltip = page.getByRole("tooltip").filter({ hasText: /Current checks marked met/ });
+      await tooltip.waitFor();
+      assert.doesNotMatch(await tooltip.innerText(), /Methodology unavailable/);
+      assert.equal(await story.count(), 1);
+      await page.keyboard.press("Escape");
+    }
+  } finally {
+    await browser?.close();
+    await Promise.allSettled([unlink(html), unlink(tsx)]);
+  }
 });

@@ -29,6 +29,31 @@ test('workspace Sprint reader authorizes the selected Sprint, pins revisions and
   assert.equal(catalog.mock.callCount(), 2, 'The foreign Sprint never reaches the Story catalog');
 });
 
+test('workspace Sprint preflight checks actual Story scope without generation or loading drafts', async t => {
+  t.mock.method(native, 'access', async () => {});
+  t.mock.method(sprints, 'getIterationSummary', async id => ({ id, project_id: id === 'foreign' ? 'other-project' : 'project' }));
+  const catalog = require('@hellotest/manual/backend/services/requirementCatalog.service');
+  let total = 2;
+  const count = t.mock.method(catalog, 'count', async scope => {
+    assert.deepEqual(scope, { project_id: 'project', sprint_id: 'sprint' });
+    return total;
+  });
+  const warnings = [];
+  const context = { workflow: { project_id: 'project' }, user, payload: { sprint_id: 'sprint' }, hasInput: true, warnOnce: value => warnings.push(value) };
+  const node = { id: 'stories', data: { kind: 'apiTool', apiResource: pipeline.WORKSPACE_SPRINT_STORIES } };
+  const check = options => registry.get('apiTool').preflight.connection({ ...context, node, ...options });
+
+  await check();
+  assert.match(warnings[0], /contains 2 Stories.*100 Stories/);
+  total = 0;
+  await assert.rejects(check(), /Sprint has no Stories/);
+  total = 101;
+  await assert.rejects(check(), /101 Stories, exceeding.*100-Story capacity/);
+  await assert.rejects(check({ payload: { sprint_id: 'foreign' } }), { statusCode: 404 });
+  await check({ hasInput: false });
+  assert.equal(count.mock.callCount(), 3, 'Foreign scope and graph-only readiness do not access the Story catalog');
+});
+
 test('native Story lineage accepts a legacy Sprint label only when the scoped catalog confirms membership', async t => {
   t.mock.method(permissions, 'hasPermission', async () => true);
   t.mock.method(flags, 'areEnabled', async () => true);
@@ -118,6 +143,45 @@ test('optional repository workers and curator complete without a model or job wh
   assert.deepEqual(await registry.get('agent').execute({ run, node: curatorNode, sources: [{ status: 'completed', output }], user }),
     { specialist_id: 'repository-curator', status: 'not_supplied' });
   assert.equal(create.mock.callCount(), 0);
+});
+
+test('a read-only Case design outage preserves the exact Story failure and other drafts', async t => {
+  t.mock.method(permissions, 'hasPermission', async () => true);
+  t.mock.method(flags, 'areEnabled', async () => true);
+  const stories = [sprintStory('unavailable', 'Unavailable Story'), sprintStory('available', 'Available Story')];
+  t.mock.method(requirements, 'getRequirement', async id => stories.find(story => story.id === id));
+  t.mock.method(require('@hellotest/platform/backend/public/applicationAccess'), 'getAppType', async () => ({ id: 'app', project_id: 'project' }));
+  const design = require('@hellotest/manual/backend/services/requirementDesign.service');
+  let receivedGeneration = false;
+  t.mock.method(design, 'previewRequirementsTestCases', async input => {
+    const id = input.requirements[0].id;
+    if (id === 'unavailable') {
+      input.onModelTransport({ event: 'dependency.request_retry', attempt: 1, error_type: 'DEPENDENCY_NETWORK_ERROR', delay_ms: 100 });
+      throw Object.assign(new Error('Private transport exception'), { code: 'DEPENDENCY_NETWORK_ERROR', statusCode: 503,
+        retryable: true, dependency: 'llm-provider', generation_received: receivedGeneration });
+    }
+    return { cases: [{ client_id: 'case-1', requirement_ids: [id], title: 'Verify behavior', description: 'A scoped case',
+      steps: [{ action: 'Exercise the requested action', expected_result: 'The expected result appears' }] }] };
+  });
+  const recorded = [];
+  const args = {
+    run: { id: 'flow', project_id: 'project', app_type_id: 'app', input_payload: { sprint_id: 'sprint' } },
+    node: { id: 'generate', data: { artifactTask: 'test-case-generation' } }, user,
+    onProgress: async () => {}, onEvent: async event => recorded.push(event),
+    context: { input: stories.map(story => ({ story_id: story.id, story_revision: native.revision(story),
+      story_assurance: { assurance_review: { summary: 'Ready for Case design' }, verification: { status: 'passed' } } })) }
+  };
+  const output = (await native.execute(args)).__workflow_result.output;
+  assert.equal(output.verification.status, 'needs_input');
+  assert.deepEqual(output.data[0].cases, []);
+  assert.deepEqual(output.data[0].test_case_generation.failure, { code: 'DEPENDENCY_NETWORK_ERROR', category: 'dependency_unavailable',
+    dependency: 'llm-provider', status_code: 503, message: 'The configured model provider was unavailable for this step. Check Model calls for the affected request.',
+    retryable: true, effect_dispatched: false });
+  assert.equal(output.data[0].test_case_generation.model_transport_retries, 1);
+  assert.equal(output.data[1].cases[0].requirement_ids[0], 'available');
+  assert.deepEqual(recorded.map(({ event, story_id }) => [event, story_id]), [['model_transport_retry', 'unavailable']]);
+  receivedGeneration = true;
+  await assert.rejects(native.execute(args), error => error.generation_received === true && error.code === 'DEPENDENCY_NETWORK_ERROR');
 });
 
 test('an acknowledged source-analysis failure remains inspectable without blocking Story work', async t => {

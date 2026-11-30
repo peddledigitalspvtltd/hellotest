@@ -16,15 +16,14 @@ async function applyCaseLifecycle(input, actorId, ensureOnly = false) {
     const execution = await db.prepare(`SELECT * FROM executions WHERE id = ? FOR UPDATE`).get(input.execution_id);
     if (!execution) throw lifecycleError("Execution not found", "EXECUTION_NOT_FOUND", 404);
     if (!ensureOnly) assertMutableRun(execution);
-    const frozenExecution = await executionService.getExecution(input.execution_id, true);
-    const snapshot = frozenExecution.case_snapshots?.find(row => row.test_case_id === input.test_case_id);
+    const { snapshot, dataContext } = await executionService.loadFrozenCaseAttemptScope(execution, input.test_case_id);
     if (!snapshot) throw lifecycleError("The case is not part of this run's frozen scope.", "CASE_NOT_IN_RUN", 404);
     if (!ensureOnly && snapshot.automated === 'yes') {
       throw lifecycleError('TestEngine owns this automated case. Inspect its queued job or engine result instead of starting or marking it manually.', 'AUTOMATED_CASE_ENGINE_OWNED');
     }
     const keyIndex = typeof input.data_set_iteration_key === "string" ? Number(input.data_set_iteration_key.match(/:(\d+)$/)?.[1]) - 1 : null;
     const requestedIndex = input.data_set_iteration_index ?? (Number.isInteger(keyIndex) && keyIndex >= 0 ? keyIndex : null);
-    const iteration = executionService.resolveExecutionCaseDataSetIteration(frozenExecution, snapshot, requestedIndex);
+    const iteration = executionService.resolveExecutionCaseDataSetIteration(dataContext, snapshot, requestedIndex);
     const metadata = iteration.result_metadata;
     if (input.data_set_iteration_key != null && input.data_set_iteration_key !== metadata.data_set_iteration_key) {
       throw lifecycleError("The requested data row does not match the frozen case iteration.", "CASE_ITERATION_MISMATCH", 400);

@@ -1,6 +1,7 @@
 const { reportText } = require('./reportText');
 const runtime = require("@hellotest/platform/backend/src/domain/executionStepEvidence");
 const { getExecutionResultDurationMs } = require("@hellotest/platform/backend/src/utils/executionCaseLifecycle");
+const { normalizeParameterKey } = require("@hellotest/platform/backend/src/utils/stepParameterResolution");
 
 const parse = (value, fallback = {}) => {
   try { return typeof value === "string" ? JSON.parse(value) : value ?? fallback; } catch { return fallback; }
@@ -12,6 +13,16 @@ const counts = cases => cases.reduce((total, item) => { total.total++; total[sta
 const rowIndex = value => value !== null && value !== undefined && value !== "" && Number.isInteger(Number(value)) && Number(value) >= 0 ? Number(value) : null;
 const keyOf = result => rowIndex(result.data_set_iteration_index) !== null ? `row:${rowIndex(result.data_set_iteration_index)}` : result.data_set_iteration_key ? `key:${result.data_set_iteration_key}` : "single";
 const time = value => { const n = new Date(value || 0).getTime(); return Number.isFinite(n) ? n : 0; };
+function projectFrozenRow(row, data, snapshot) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
+  const sensitive = new Set([
+    ...array(data?.sensitive_names).map(name => normalizeParameterKey(name, 'r')),
+    ...array(data?.columns).filter(column => column?.is_secret || column?.sensitive).map(column => normalizeParameterKey(column.key || column.name, 'r')),
+    ...array(snapshot.test_data_options?.private_parameter_names).map(name => normalizeParameterKey(name, 't'))
+  ].filter(Boolean));
+  return Object.fromEntries(Object.entries(row).map(([key, value]) => [key,
+    sensitive.has(normalizeParameterKey(key, 'r')) || sensitive.has(normalizeParameterKey(key, 't')) ? '[redacted]' : value]));
+}
 const deriveSteps = (snapshots, logs) => snapshots.map(step => {
   const id = step.snapshot_step_id || step.id;
   const web = logs.stepWebDetails[id] || {};
@@ -90,7 +101,7 @@ function buildExecutionReportModel(execution, results = [], now = Date.now()) {
         error: result?.error || "", result_id: result?.id || null, steps: stepRows, attempts,
         data_set_iteration_index: index, data_set_iteration_key: result?.data_set_iteration_key || null,
         test_data_set_name: result?.test_data_set_name || dataName || "", test_data_set_id: result?.test_data_set_id || dataId || null,
-        data_set_row: row, data_iteration_ambiguous: Boolean(instanceKey === "single" && data && rows.length > 1 && data.mode !== "key_value"), data_set_source: snapshot.data_set_source || (data ? "run" : null), parameter_values: parse(snapshot.parameter_values), suite_parameter_values: parse(snapshot.suite_parameter_values),
+        data_set_row: projectFrozenRow(row, data, snapshot), data_iteration_ambiguous: Boolean(instanceKey === "single" && data && rows.length > 1 && data.mode !== "key_value"), data_set_source: snapshot.data_set_source || (data ? "run" : null), parameter_values: parse(snapshot.parameter_values), suite_parameter_values: parse(snapshot.suite_parameter_values),
         defects: execution.defects_available === false ? [] : execution.linked_defects
           ? execution.linked_defects.filter(defect => defect.test_case_ids.includes(snapshot.test_case_id)
             && defect.provenance.some(origin => origin.source === 'run' && !origin.result_id || origin.result_id === result?.id)).map(defect=>defect.display_id||defect.id)
@@ -126,9 +137,13 @@ const scopeReportToCase = (report, testCaseId) => {
   );
   return {
     ...scoped,
-    execution: { ...report.execution, name: `${report.execution.name || "HelloTest run"} · ${cases[0].title}` },
+    scope: 'case',
+    parent_run: { id: report.execution.id, display_id: report.execution.display_id, name: report.execution.name },
+    execution: { ...report.execution, name: cases[0].title },
     ai_analysis: undefined
   };
 };
 
-module.exports = { buildExecutionReportModel, scopeReportToCase };
+const executionReportTransport = execution => execution.run_mode !== 'manual' && ['remote', 'local'].includes(execution.execution_mode) ? execution.execution_mode : null;
+
+module.exports = { buildExecutionReportModel, scopeReportToCase, executionReportTransport };

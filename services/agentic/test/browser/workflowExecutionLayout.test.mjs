@@ -144,7 +144,8 @@ async function verifyInteractions(page,dialog){
  measurements.mobileInitial=await capture(page,'after-mobile-initial');
  measurements.mobileGraphControls=await graph.evaluate(element=>{const controls=element.querySelector('.react-flow__controls');const box=target=>{if(!target)return null;const r=target.getBoundingClientRect(),s=getComputedStyle(target);return {x:r.x,y:r.y,width:r.width,height:r.height,bottom:r.bottom,display:s.display,visibility:s.visibility,overflow:s.overflow};};return {canvas:box(element),flow:box(element.querySelector('.react-flow')),controls:box(controls),buttons:controls?.querySelectorAll('button').length};});
  console.log(JSON.stringify({mobile_graph_controls:measurements.mobileGraphControls}));
- assert.equal(measurements.mobileGraphControls.buttons,4);
+ assert.equal(measurements.mobileGraphControls.buttons,5);
+ assert.equal(await graph.getByRole('button',{name:'Fit at readable zoom',exact:true}).isVisible(),true,'long workflows retain the readable-fit control on mobile');
  assert.equal(await graph.getByRole('button',{name:'Focus selected step',exact:true}).isVisible(),true,'mobile retains graph zoom and focus controls');
  assert.ok(measurements.mobileGraphControls.controls.height>100);
  assert.ok(measurements.mobileGraphControls.controls.bottom<=measurements.mobileGraphControls.canvas.bottom+1);

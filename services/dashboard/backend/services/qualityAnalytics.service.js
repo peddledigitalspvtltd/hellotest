@@ -354,7 +354,7 @@ const evaluateContextGadget = ({ context, metrics, gadget, evaluatedAt = nowIso(
     } else series = groupRecords(records, metric === "moduleCaseCount" && groupBy === "status" ? "module" : groupBy, context.modules);
   }
   const rows = type === "table" ? records.slice(0, 100).map((item) => ({
-    id: item.id, key: item.display_id || item.id,
+    id: item.id, key: item.display_id || (recordType === "test-run" ? normalizeText(item.name) || "Unnamed run" : item.id),
     title: item.title || item.name || "Untitled", status: item.status || null,
     priority: item.priority == null ? item.severity || null : String(item.priority),
     type: recordType, assignee: item.assignee_name || null,

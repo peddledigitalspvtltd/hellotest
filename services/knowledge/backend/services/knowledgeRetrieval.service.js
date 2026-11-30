@@ -38,7 +38,7 @@ const authorizeFreshEvidence = async ({ projectId, user, hits, asOf, signal = ex
     "run-failures": ["run.view", "result.view", "testcase.view", "comment.view", "attachment.view"],
     "execution-context": ["environment.view", "configuration.view"],
     "object-repository": ["automation.view"], bugs: ["feedback.view"],
-    // Computed counts need the same permission as the records they count.
+    // Computed metrics need the same permission as their underlying records.
     ...require("./knowledgeAggregates.service").SCOPE_PERMISSIONS
   };
   const corePermissions = { stories: ["requirement.view"], "test-cases": ["testcase.view"], runs: ["run.view"], "run-failures": ["run.view", "result.view", "testcase.view"], "execution-context": [] };
@@ -284,7 +284,7 @@ const retrieveContext = ({ request, user, history, smartContext, integration, in
     authorize: (hits, { signal } = {}) => authorizeFreshEvidence({ projectId: request.project_id, user, hits, asOf: request.filters?.as_of, signal }),
     expandParents: knowledgeRagService.expandEvidence, expandRelationships: knowledgeRagService.expandRelationships,
     rerank: ({ query, hits, signal }) => require("./knowledgeReranker").rerank({ query, hits, signal }),
-    aggregates: ({ projectId, user, question }) => require("./knowledgeAggregates.service").hits({ projectId, user, question })
+    aggregates: (input) => require("./knowledgeAggregates.service").hits(input)
   }
 }));
 
@@ -305,6 +305,8 @@ const runRagSearchBatch = async ({ queries, projectId, filters, integrationId, u
     return { results: [], errors: [error], query_count: asArray(queries).length, embedding_batch_count: 0 };
   }
 };
+
+const matchAggregateRequest = input => require('./knowledgeAggregates.service').matchRequest(input);
 
 // Inherits the calling turn's execution context (trace id, event log, progress
 // stream) when there is one, so retrieval stages stay in the caller's processing
@@ -330,6 +332,7 @@ const retrieveDirect = (input) => execution.run({ ...execution.current(), signal
   // second model must not delay or erase that authoritative evidence packet.
   const scopedNativeRead = Object.keys(filters.evidence_scope || {}).length > 0 && Array.isArray(filters.requested_scopes)
     && filters.requested_scopes.length > 0;
+  const exactAggregate = matchAggregateRequest({ question: request.query, history, filters });
   const suppliedPlan=()=>{
     try{return require('./knowledgeIntentPlanning.service').normalizePlan(input.intentPlan,request.query);}
     catch{throw createError('The supplied retrieval hint must be bounded and related to the original question.',400,'RETRIEVAL_PLAN_INVALID');}
@@ -339,6 +342,7 @@ const retrieveDirect = (input) => execution.run({ ...execution.current(), signal
     : input.intentPlan ? {mode:'caller_supplied',plan:suppliedPlan(),reason:null}
     : input.planningMode==='deterministic' ? {mode:'deterministic',plan:null,reason:null}
     : scopedNativeRead ? {mode:"scoped_native",plan:null,reason:null}
+    : exactAggregate ? {mode:"deterministic_aggregate",plan:null,reason:null}
     : input.planningMode!=='model' && deterministicIntent.route_confidence!=='low' ? {mode:'deterministic_resolved',plan:null,reason:null} : await require("./knowledgeIntentPlanning.service").planIntent({ request, user: input.user,
     integration: input.integration, integrationId: input.integrationId, history: input.history, signal: input.signal || execution.current()?.signal });
   const intentModelCalls = Number(execution.current().modelStats.calls || 0);
@@ -389,4 +393,4 @@ const retrieveSearch = async input => {
     guardrails: knowledgeRagService.ASSISTANT_GUARDRAILS };
 };
 
-module.exports = { fetchEvidence: input => require('./knowledgeEvidence.service').fetchEvidence(input), retrieveSearch, retrieveDirect, retrieveContextDirect: retrieveContext, authorizeFreshEvidence, MAX_GROUNDED_HITS, MAX_HITS_PER_SOURCE, asArray, asObject, assessEvidenceSufficiency, buildDeterministicRetrievalQueries, createError, mergeRetrievalResults, normalizeAssistantFilters, normalizeId, retrieve, retrieveContext, runRagSearchBatch };
+module.exports = { fetchEvidence: input => require('./knowledgeEvidence.service').fetchEvidence(input), matchAggregateRequest, retrieveSearch, retrieveDirect, retrieveContextDirect: retrieveContext, authorizeFreshEvidence, MAX_GROUNDED_HITS, MAX_HITS_PER_SOURCE, asArray, asObject, assessEvidenceSufficiency, buildDeterministicRetrievalQueries, createError, mergeRetrievalResults, normalizeAssistantFilters, normalizeId, retrieve, retrieveContext, runRagSearchBatch };

@@ -1,10 +1,10 @@
 import { AgentEvidenceScope } from "../components/AgentEvidenceScope";
 import { createPortal } from "react-dom";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { IconArrowLeft, IconArrowRight, IconClock, IconHistory, IconLayoutGrid, IconRoute, IconShieldCheck } from "@tabler/icons-react";
-import { MarkerType, addEdge, type Connection, useEdgesState, useNodesState } from "@xyflow/react";
+import { MarkerType, addEdge, type Connection } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { useAuth } from "@hellotest/platform/frontend/src/auth/AuthContext";
 import { useLocalization } from "@hellotest/platform/frontend/src/context/LocalizationContext";
@@ -46,12 +46,11 @@ import { asArray } from "@hellotest/platform/frontend/src/shared/lib/collectionG
 import { areFeatureFlagsEnabled, requiredFeatureFlagsForPath } from "@hellotest/platform/frontend/src/platform/lib/featureFlags";
 import { isRovoIntegrationId } from "@hellotest/integration/frontend/lib/rovo";
 import { readDefaultCatalogViewMode } from "@hellotest/platform/frontend/src/shared/lib/viewPreferences";
-import type { AgenticWorkflow, AgenticAssistantSessionResponse, AgenticWorkflowEdge, AgenticWorkflowNode, AgenticWorkflowNodeData, AgenticWorkflowRun, AgenticWorkflowReadiness, Integration, WorkspaceTransaction } from "@hellotest/platform/frontend/src/types";
+import type { AgenticWorkflow, AgenticAssistantSessionResponse, AgenticWorkflowNode, AgenticWorkflowNodeData, AgenticWorkflowRun, AgenticWorkflowReadiness, Integration, WorkspaceTransaction } from "@hellotest/platform/frontend/src/types";
 import "./AgenticWorkflowsPage.css";
 import { SprintAutomatorSetup } from "../workflows/SprintAutomatorSetup";
 import { isSprintAutomator, sprintInputDefaults, restoredSprintInput, migrateSprintConfiguration } from "../workflows/sprintAutomatorInput";
 import { WorkflowStudio } from "../workflows/WorkflowStudio";
-import { WorkflowExecutionView } from "../workflows/WorkflowExecutionView";
 import { draftFromTemplate, type WorkflowTemplate } from "../workflows/workflowTemplates";
 import { WorkflowTemplateGallery } from "../workflows/WorkflowTemplateGallery";
 import { isQualityAgentKind } from "../lib/qualityAgentExperience";
@@ -65,12 +64,15 @@ type WorkflowViewMode = "tile" | "list";
 type WorkflowTab = "workflows" | "runs";
 type AgenticPageSurface = "quality" | "agents" | "workbench" | "repository" | WorkflowTab;
 import { WorkflowNodeKind, WorkflowDraft, AgenticCredential, AgenticApiResponseStyle, DEFAULT_RUN_INPUT, runMatchesDraft, layoutWorkflow, compactCount, safeJsonParse, prettyJson, buildNodeDefaults, createNodeId, createFlowEdge, insertWorkflowNode, defaultSourceHandle, isLoopReturnEdge, canConnectWorkflow, type NodeInsertion, decorateFlowEdge, reviewDefinitionKey, normalizeWorkflowNodeDirectLlm, createWorkflowDraft, buildN8nPayload } from "../workflows/workflowGraph";
+import { useWorkflowDraftState } from "../workflows/useWorkflowDraftState";
+
+const WorkflowExecutionView = lazy(() => import("../workflows/WorkflowExecutionView").then(module => ({ default: module.WorkflowExecutionView })));
 
 export function AgenticWorkflowsPage() {
   const { formatDate } = useLocalization();
   const formatTimestamp = useCallback((value?: string | null, fallback = "Not recorded") => !value || Number.isNaN(new Date(value).getTime()) ? fallback : formatDate(value, { dateStyle: "medium", timeStyle: "short" }), [formatDate]);
   const queryClient = useQueryClient();
-  const { confirmDelete, confirmationDialog } = useDeleteConfirmation();
+  const { confirmAction, confirmDelete, confirmationDialog } = useDeleteConfirmation();
   const [searchParams, setSearchParams] = useSearchParams();
   const { session } = useAuth();
   const [projectId, setProjectId] = useCurrentProject();
@@ -134,13 +136,12 @@ export function AgenticWorkflowsPage() {
   const [viewMode, setViewMode] = useState<WorkflowViewMode>(() => readDefaultCatalogViewMode());
   const [selectedActionWorkflowIds, setSelectedActionWorkflowIds] = useState<string[]>([]);
   const [selectedActionRunIds, setSelectedActionRunIds] = useState<string[]>([]);
-  const [draft, setDraft] = useState<WorkflowDraft | null>(null);
+  const { draft, setDraft, nodes, setNodes, onNodesChange, edges, setEdges, onEdgesChange, runInput, setRunInput, hasDraftChanges, restoreDraft } = useWorkflowDraftState();
   const [inspectedRun, setInspectedRun] = useState<AgenticWorkflowRun | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState("");
   const [selectedRunId, setSelectedRunId] = useState(() => searchParams.get("view") === "runs" ? searchParams.get("workflow_run") || "" : "");
   const [runPresentation, setRunPresentation] = useState<"history" | "live">("history");
   const [testingApiNodeId, setTestingApiNodeId] = useState("");
-  const [runInput, setRunInput] = useState(DEFAULT_RUN_INPUT);
   const [reviewReadiness, setReviewReadiness] = useState<{ definition: string; input: string; workflow: AgenticWorkflow; report: AgenticWorkflowReadiness } | null>(null);
   const [checkingReview, setCheckingReview] = useState(false);
   const [reviewStartError, setReviewStartError] = useState("");
@@ -173,8 +174,6 @@ export function AgenticWorkflowsPage() {
   activeAssistantScope.current = assistantScopeKey;
   const [toastMessage, setToastMessage] = useState("");
   const [toastTone, setToastTone] = useState<"success" | "error" | "info">("success");
-  const [nodes, setNodes, onNodesChange] = useNodesState<AgenticWorkflowNode>([]);
-  const [edges, setEdges, onEdgesChange] = useEdgesState<AgenticWorkflowEdge>([]);
 
   useEffect(() => {
     if (activeSurface !== "workbench") return;
@@ -449,7 +448,6 @@ export function AgenticWorkflowsPage() {
       if (!projectId) {
         throw new Error("Select a project first.");
       }
-
       const migrated = migrateSprintConfiguration(nextDraft.nodes, safeJsonParse(nextDraft.initialInput ?? runInput));
       const directLlmNodes = migrated.nodes.map(normalizeWorkflowNodeDirectLlm);
       const settings = isSprintAutomator(directLlmNodes)
@@ -476,12 +474,9 @@ export function AgenticWorkflowsPage() {
       invalidateWorkflowData();
       if (`${workflow.project_id}:${workflow.app_type_id || ""}` !== currentWorkspaceScope.current) return;
       if (submitted.initialInput !== undefined) {
-        openDraft(workflow);
-        setRunInput(prettyJson(migrateSprintConfiguration(workflow.nodes, safeJsonParse(submitted.initialInput)).input));
+        openDraft(workflow, undefined, safeJsonParse(submitted.initialInput));
       } else {
-        setDraft(createWorkflowDraft(workflow));
-        setNodes(workflow.nodes.map(normalizeWorkflowNodeDirectLlm));
-        setEdges(workflow.edges.map(decorateFlowEdge));
+        restoreDraft(createWorkflowDraft(workflow), workflow.nodes.map(normalizeWorkflowNodeDirectLlm), workflow.edges.map(decorateFlowEdge));
       }
       setToastTone("success");
       setToastMessage(submitted.id ? "Workflow changes saved." : "Workflow created. You can now configure and modify it.");
@@ -698,18 +693,18 @@ export function AgenticWorkflowsPage() {
     }
   ], [formatTimestamp]);
 
-  const openDraft = (workflow?: AgenticWorkflow, inspection?: AgenticWorkflowRun) => {
+  const openDraft = (workflow?: AgenticWorkflow, inspection?: AgenticWorkflowRun, inputOverride?: Record<string, unknown>) => {
     setInspectedRun(inspection || null);
     setSearchParams(current => { const next = new URLSearchParams(current); next.set("view", "workflows"); next.delete("workflow_run"); next.delete("agent"); next.delete("session"); next.delete("run"); return next; });
     const nextDraft = createWorkflowDraft(workflow);
     setSelectedRunId("");
     setReviewReadiness(null); setReviewStartError(""); reviewRequest.current = null;
-    const initialInput = inspection ? inspection.input_payload : isSprintAutomator(nextDraft.nodes) ? safeJsonParse(restoredSprintInput(nextDraft.settings)) : safeJsonParse(DEFAULT_RUN_INPUT);
+    const initialInput = inputOverride ?? (inspection ? inspection.input_payload : isSprintAutomator(nextDraft.nodes) ? safeJsonParse(restoredSprintInput(nextDraft.settings)) : safeJsonParse(DEFAULT_RUN_INPUT));
     const migrated = migrateSprintConfiguration(nextDraft.nodes, initialInput);
-    setDraft({ ...nextDraft, nodes: migrated.nodes });
-    setRunInput(prettyJson(migrated.input));
-    setNodes(migrated.nodes.map((node) => ({ ...node, type: node.type || "agenticStep" })));
-    setEdges(nextDraft.edges.map(decorateFlowEdge));
+    const nextInput = prettyJson(migrated.input);
+    const nextNodes = migrated.nodes.map(node => ({ ...node, type: node.type || "agenticStep" }));
+    const nextEdges = nextDraft.edges.map(decorateFlowEdge);
+    restoreDraft({ ...nextDraft, nodes: migrated.nodes }, nextNodes, nextEdges, nextInput);
     setSelectedNodeId(nextDraft.nodes[0]?.id || "");
   };
 
@@ -874,11 +869,17 @@ export function AgenticWorkflowsPage() {
     setSearchParams(current => { const next = new URLSearchParams(current); next.delete("workflow_run"); next.delete("quality_run"); next.set("view", draft ? "workflows" : "runs"); return next; }, { replace: true });
   };
 
-  const closeDraft = () => {
+  const closeDraft = async () => {
+    if (hasDraftChanges) {
+      const scope = currentWorkspaceScope.current;
+      const discard = await confirmAction({ title: "Discard workflow changes?", message: "Your unsaved edits to this workflow and its input will be lost.", confirmLabel: "Discard changes", tone: "danger" });
+      if (!discard || scope !== currentWorkspaceScope.current) return false;
+    }
     setDraft(null);
     setSelectedNodeId("");
     setNodes([]);
     setEdges([]);
+    return true;
   };
 
   const deleteSelectedWorkflows = async () => {
@@ -1414,6 +1415,7 @@ export function AgenticWorkflowsPage() {
         inputSetup={isSprintAutomator(nodes) ? <SprintAutomatorSetup projectId={projectId} input={runInput} onInput={setRunInput}
           editable={canManageAgenticWorkflows} canRun={canRunAgenticWorkflows} busy={saveMutation.isPending || checkingReview || executeReviewMutation.isPending}
           repositorySource={draft.settings.template_id === "spec-to-script" ? { canViewConnections: can("integration.view") } : undefined}
+          runPlan={{ nodes, publication: draft.settings.library_publication_mode }}
           canViewSprints={can("requirement_iteration.view")} onConfigureAutomation={() => { const automation = nodes.find(node => node.data.kind === "artifactTask" && node.data.artifactTask === "automation-engineer"); if (automation) setSelectedNodeId(automation.id); }} /> : undefined}
         onDraft={patch => setDraft(current => current ? { ...current, ...patch } : null)}
         onBack={closeDraft} onSave={() => void checkReviewReadiness()} onPreview={() => void runCurrentDraft()}
@@ -1427,30 +1429,36 @@ export function AgenticWorkflowsPage() {
         onRetryHistory={() => void workflowHistoryQuery.refetch()}
         inspector={{ projectId, appTypeId, run: inspectedRun, result: inspectedRun?.node_results.find(result => result.node_id === selectedNodeId),
           stale: Boolean(inspectedRun && !runMatchesDraft(inspectedRun, draft, nodes, edges, runInput)),
-          onOpenReview: (agent, session) => { closeDraft(); openAssistantSession(agent, session); },
-          onOpenSource: (agent, run) => { if (isRepositoryAgentType(agent)) { closeDraft(); openRepositoryAgent(agent, run); } },
+          onOpenReview: async (agent, session) => { if (await closeDraft()) openAssistantSession(agent, session); },
+          onOpenSource: async (agent, run) => { if (isRepositoryAgentType(agent) && await closeDraft()) openRepositoryAgent(agent, run); },
           canKnowledge: canUseKnowledge, providers: llmProviderOptions, projectAgents: projectAgents.filter(agent => agent.active_version && !agent.archived),
           onChange: updateSelectedNodeFields, onDelete: deleteSelectedNode, onTestApi: selectedNode?.data.apiResource === "workspaceSprintStories" ? undefined : testSelectedApiAgent, testingApi: Boolean(testingApiNodeId) }}
       />}
 
       {draft && selectedRunId && !selectedRun && createPortal(<div className="modal-backdrop"><div className="modal-card workflow-history-dialog" role="dialog" aria-modal="true" aria-label="Workflow execution details"><p role={selectedRunQuery.isError ? "alert" : "status"}>{selectedRunQuery.isError ? "Execution details could not be loaded." : "Loading execution…"}</p>{selectedRunQuery.isError ? <button className="ghost-button" type="button" onClick={() => void selectedRunQuery.refetch()}>Retry</button> : null}<button className="ghost-button" type="button" onClick={closeRun}>Back to workflow</button></div></div>, document.body)}
 
-      {selectedRun && runPresentation === "live" && <WorkflowExecutionView onResumed={openRun} key={selectedRun.id} run={selectedRun} presentation="live" onBack={closeRun} canRun={canRunAgenticWorkflows} canViewTraces={can("ops.view")}
-        stopping={cancelReviewMutation.isPending} onStop={() => cancelReviewMutation.mutate(selectedRun.id)}
-        error={selectedRunQuery.error instanceof Error ? selectedRunQuery.error.message : undefined}
-        onRefresh={() => void selectedRunQuery.refetch()}
-        onOpenReview={(agent, session) => { closeRun(); closeDraft(); openAssistantSession(agent, session); }}
-        onOpenSource={(agent, run) => { if (isRepositoryAgentType(agent)) { closeRun(); closeDraft(); openRepositoryAgent(agent, run); } }}
-      />}
+      {selectedRun && runPresentation === "live" && <Suspense fallback={<section className="workflow-studio studio-execution is-live" aria-label="Workflow execution">
+        <p className="studio-notice" role="status">Loading execution view…</p><button className="ghost-button" type="button" onClick={closeRun}>Back to workflow</button>
+      </section>}><WorkflowExecutionView onResumed={openRun} key={selectedRun.id} run={selectedRun} presentation="live" onBack={closeRun} canRun={canRunAgenticWorkflows} canViewTraces={can("ops.view")}
+          stopping={cancelReviewMutation.isPending} onStop={() => cancelReviewMutation.mutate(selectedRun.id)}
+          error={selectedRunQuery.error instanceof Error ? selectedRunQuery.error.message : undefined}
+          onRefresh={() => void selectedRunQuery.refetch()}
+          onOpenReview={(agent, session) => { closeRun(); closeDraft(); openAssistantSession(agent, session); }}
+          onOpenSource={(agent, run) => { if (isRepositoryAgentType(agent)) { closeRun(); closeDraft(); openRepositoryAgent(agent, run); } }}
+        /></Suspense>}
 
-      {selectedRun && runPresentation === "history" && createPortal(<div className="modal-backdrop"><div className="modal-card workflow-history-dialog workflow-execution-dialog page-agentic-workflows" role="dialog" aria-modal="true" aria-label="Workflow execution details" ref={workflowRunRef} tabIndex={-1}><WorkflowExecutionView onResumed={openRun} key={selectedRun.id} run={selectedRun} onBack={closeRun} canRun={canRunAgenticWorkflows} canViewTraces={can("ops.view")}
-        stopping={cancelReviewMutation.isPending} onStop={() => cancelReviewMutation.mutate(selectedRun.id)}
-        error={selectedRunQuery.error instanceof Error ? selectedRunQuery.error.message : undefined}
-        onRefresh={() => void selectedRunQuery.refetch()}
-        onRetry={selectedRun.workflow_id ? () => { const workflow = workflows.find(item => item.id === selectedRun.workflow_id); if (workflow) { setRunInput(prettyJson(selectedRun.input_payload)); openDraft(workflow, selectedRun); } else { setToastTone("error"); setToastMessage("The original workflow is no longer available in this workspace."); } } : undefined}
-        onOpenReview={(agent, session) => { closeRun(); openAssistantSession(agent, session); }}
-        onOpenSource={(agent, run) => { if (isRepositoryAgentType(agent)) { closeRun(); setSearchParams(current => { const next = new URLSearchParams(current); next.set("view", "repository"); next.set("agent", agent); next.set("run", run); return next; }); } }}
-      /></div></div>, document.body)}
+      {selectedRun && runPresentation === "history" && createPortal(<div className="modal-backdrop"><div className="modal-card workflow-history-dialog workflow-execution-dialog page-agentic-workflows" role="dialog" aria-modal="true" aria-label="Workflow execution details" ref={workflowRunRef} tabIndex={-1}>
+        <Suspense fallback={<p className="studio-notice" role="status">Loading execution view…</p>}>
+          <WorkflowExecutionView onResumed={openRun} key={selectedRun.id} run={selectedRun} onBack={closeRun} canRun={canRunAgenticWorkflows} canViewTraces={can("ops.view")}
+            stopping={cancelReviewMutation.isPending} onStop={() => cancelReviewMutation.mutate(selectedRun.id)}
+            error={selectedRunQuery.error instanceof Error ? selectedRunQuery.error.message : undefined}
+            onRefresh={() => void selectedRunQuery.refetch()}
+            onRetry={selectedRun.workflow_id ? () => { const workflow = workflows.find(item => item.id === selectedRun.workflow_id); if (workflow) { setRunInput(prettyJson(selectedRun.input_payload)); openDraft(workflow, selectedRun); } else { setToastTone("error"); setToastMessage("The original workflow is no longer available in this workspace."); } } : undefined}
+            onOpenReview={(agent, session) => { closeRun(); openAssistantSession(agent, session); }}
+            onOpenSource={(agent, run) => { if (isRepositoryAgentType(agent)) { closeRun(); setSearchParams(current => { const next = new URLSearchParams(current); next.set("view", "repository"); next.set("agent", agent); next.set("run", run); return next; }); } }}
+          />
+        </Suspense>
+      </div></div>, document.body)}
       </div>
 
       {agentEditor && <AgentDefinitionEditor key={`${projectId}:${agentEditor.agent?.id || "new"}`} agent={agentEditor.agent} initial={agentEditor.initial} projectId={projectId} appTypeId={appTypeId} providers={llmProviderOptions} busy={saveAgentMutation.isPending} error={agentEditorError}

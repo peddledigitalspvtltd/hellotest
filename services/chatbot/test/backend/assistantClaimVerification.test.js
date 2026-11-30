@@ -28,6 +28,20 @@ test("a figure the evidence does not contain is kept but annotated, never silent
   assert.equal(verification.specificsVerifier({ statement: "3 failed runs shipped with 4.2", evidence }).notes, undefined);
 });
 
+test("numerical claims from typed calculations must use recorded figures rather than rounded or invented totals", () => {
+  const computed = [{ source_kind: "live_project", source_id: "live-project-qa-aggregate-runs", source_ref_id: "qa", content: JSON.stringify({
+    computed_fact: true, metric: "average", value: 1_250.5, sample_count: 2, unit: "milliseconds",
+    difference: { value: 100 }
+  }) }];
+  assert.notEqual(verification.specificsVerifier({ statement: "Average duration was 1,250.5 milliseconds across 2 records.", evidence: computed }), false);
+  assert.notEqual(verification.specificsVerifier({ statement: "The computed difference is 100 milliseconds.", evidence: computed }), false);
+  assert.equal(verification.specificsVerifier({ statement: "Average duration was 250.5 milliseconds.", evidence: computed }), false);
+  assert.equal(verification.specificsVerifier({ statement: "The count was 3 records.", evidence: computed }), false);
+  assert.equal(verification.specificsVerifier({ statement: "Duration rose 100%.", evidence: computed }), false);
+  assert.equal(verification.specificsVerifier({ statement: "Duration rose 100 percent.", evidence: computed }), false);
+  assert.equal(verification.specificsVerifier({ statement: "Average duration was 250.5ms.", evidence: computed }), false);
+});
+
 test("bracketed citation ids and short numbers are not mistaken for specifics", () => {
   const result = verification.specificsVerifier({ statement: "See step 2 [K-3f2a9c1e-7b44-4c1d-9a55-0d1e2f3a4b5c]", evidence });
   assert.notEqual(result, false);

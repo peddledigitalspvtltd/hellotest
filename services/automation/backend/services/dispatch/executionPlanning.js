@@ -231,6 +231,7 @@ async function queueExecutionDispatch({ plan, integration, initiatedBy }) {
 
   const concurrencyLimit = Math.max(1, Math.min(32, ports.normalizeInteger(process.env.TESTENGINE_DISPATCH_CONCURRENCY, 5) || 5));
   const repositories = new Map();
+  const repositoryCache = new Map();
   const environmentCache = new Map();
   const prepared = [];
   for (let i = 0; i < plan.eligibleCases.length; i += concurrencyLimit) {
@@ -238,7 +239,7 @@ async function queueExecutionDispatch({ plan, integration, initiatedBy }) {
     prepared.push(...await Promise.all(chunk.map(async (item) => {
       const caseId = item.case_snapshot.test_case_id;
       if (!repositories.has(caseId)) repositories.set(caseId, ports.listObjectRepositoryForEnvelope({
-        projectId: plan.execution.project_id, appTypeId: plan.execution.app_type_id, testCaseId: caseId
+        projectId: plan.execution.project_id, appTypeId: plan.execution.app_type_id, testCaseId: caseId, cache: repositoryCache
       }));
       const objectRepository = await repositories.get(caseId);
       const envelope = await ports.buildEngineEnvelope({
@@ -391,13 +392,15 @@ async function preparePairedLocalDispatch({ plan, integration, initiatedBy, call
   const directIntegration = localPlaywrightIntegration(integration, engineHost);
   const envelopes = [];
   const repositories = new Map();
+  const repositoryCache = new Map();
   const environmentCache = new Map();
   for (const item of plan?.eligibleCases || []) {
     const caseId = item.case_snapshot.test_case_id;
     if (!repositories.has(caseId)) repositories.set(caseId, await ports.listObjectRepositoryForEnvelope({
       projectId: plan.execution.project_id,
       appTypeId: plan.execution.app_type_id,
-      testCaseId: caseId
+      testCaseId: caseId,
+      cache: repositoryCache
     }));
     const envelope = await ports.buildEngineEnvelope({
       engineRunId: item.engine_run_id,

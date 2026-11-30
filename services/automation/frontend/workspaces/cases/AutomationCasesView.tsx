@@ -1,8 +1,6 @@
-import { AutomationBuildVerificationSettings } from "../../components/AutomationBuildVerificationSettings";
-import { AiLlmSelect } from "@hellotest/ai/frontend/components/AiLlmSelect";
+import { AutomationBatchBuildDialog } from "../../components/AutomationBatchBuildDialog";
 import { QualityMetricStrip } from "@hellotest/dashboard/frontend/components/QualityMetricStrip";
 import { AutomationOverlay } from "../../components/AutomationOverlay";
-import { AutomationBrowserBuildMode } from "../../components/AutomationBrowserBuildMode";
 import { AutomationRunReviewDialog } from "../../components/AutomationRunReviewDialog";
 import { AutomationCreateSuiteAction } from "../../components/AutomationCreateSuiteAction";
 import "../../components/AutomationWorkspace.css";
@@ -17,7 +15,6 @@ import { CatalogSearchFilter } from "@hellotest/platform/frontend/src/shared/com
 import { CatalogSelectionControls } from "@hellotest/platform/frontend/src/shared/components/CatalogSelectionControls";
 import { CatalogViewToggle } from "@hellotest/platform/frontend/src/shared/components/CatalogViewToggle";
 import { DataTable } from "@hellotest/platform/frontend/src/shared/components/DataTable";
-import { DialogCloseButton } from "@hellotest/platform/frontend/src/shared/components/DialogCloseButton";
 import { DisplayIdBadge } from "@hellotest/platform/frontend/src/shared/components/DisplayIdBadge";
 import { ExecutionContextSelector } from "@hellotest/testing/frontend/components/ExecutionContextSelector";
 import { LoadingState } from "@hellotest/platform/frontend/src/shared/components/LoadingState";
@@ -94,32 +91,8 @@ const {
     setRunReviewRequest,
     setRunReviewError,
     isBatchAgentOpen,
-    setIsBatchAgentOpen,
-    batchAgentDialogRef,
     batchBuildTargetIds,
-    setAgentMission,
-    agentMission,
-    batchHasUrlRuntime,
-    batchStartUrlRequired,
-    setBatchStartUrl,
-    batchStartUrl,
-    batchStartUrlValidation,
-    setAgentScheduledAt,
-    agentScheduledAt,
-    automationLlmIntegrationsQuery,
-    buildAgentSelection,
-    setBuildAgentSelection,
-    setBuilderContext,
-    builderContext,
-    buildBrowserLocation,
-    setBuildBrowserLocation,
-    allowBrowserActions,
-    setAllowBrowserActions,
-    buildVerificationMode,
-    setBuildVerificationMode,
-    canVerifyBuild,
     createAutomationCase,
-    batchBuildReadinessQuery,
     isCreateAutomationOpen,
     parameterReviewDialog,
 }=controller;
@@ -263,34 +236,14 @@ return (<div className={`page-content page-content--automation${""}`}>
         <ExecutionContextSelector appTypeId={appTypeId} projectId={projectId} onConfigurationChange={setSelectedExecutionConfigurationId} onDataSetChange={setSelectedExecutionDataSetId} onEnvironmentChange={setSelectedExecutionEnvironmentId} selectedConfigurationId={selectedExecutionConfigurationId} selectedDataSetId={selectedExecutionDataSetId} selectedEnvironmentId={selectedExecutionEnvironmentId}/>
         <div className="automation-overlay-footer"><button className="primary-button" onClick={() => setIsExecutionContextOpen(false)} type="button">Done</button></div>
       </AutomationOverlay> : null}
-      {runReviewRequest ? <AutomationRunReviewDialog request={runReviewRequest} unsavedStepIds={[]} verifySource={canViewAutomationCode} busy={runSelectedAutomationCases.isPending || retryRemoteAutomationStart.isPending} error={runReviewError} pendingRunId={pendingRemoteRun?.id} retryAllowed={pendingRemoteRun?.retryAllowed} executionProfile={<ExecutionContextSelector appTypeId={runReviewRequest.appTypeId} projectId={runReviewRequest.projectId} onConfigurationChange={setSelectedExecutionConfigurationId} onDataSetChange={setSelectedExecutionDataSetId} onEnvironmentChange={setSelectedExecutionEnvironmentId} selectedConfigurationId={selectedExecutionConfigurationId} selectedDataSetId={selectedExecutionDataSetId} selectedEnvironmentId={selectedExecutionEnvironmentId}/>} onClose={() => setRunReviewRequest(null)} onOpenCase={id => { setRunReviewRequest(null); selectAutomationCase(id); }} onRun={reviewed => { setRunReviewError(""); runSelectedAutomationCases.mutate({ request: runReviewRequest, reviewed }); }} onRetryStart={() => { setRunReviewError(""); retryRemoteAutomationStart.mutate(); }} onOpenRun={() => {
+      {runReviewRequest ? <AutomationRunReviewDialog request={runReviewRequest} unsavedStepIds={[]} verifySource={canViewAutomationCode} busy={runSelectedAutomationCases.isPending || retryRemoteAutomationStart.isPending} error={runReviewError} pendingRunId={pendingRemoteRun?.id} retryAllowed={pendingRemoteRun?.retryAllowed} onClose={() => setRunReviewRequest(null)} onOpenCase={id => { setRunReviewRequest(null); selectAutomationCase(id); }} onRun={(reviewed, profile, receipt) => { setRunReviewError(""); runSelectedAutomationCases.mutate({ request: runReviewRequest, reviewed, profile, receipt }); }} onRetryStart={() => { setRunReviewError(""); retryRemoteAutomationStart.mutate(); }} onOpenRun={() => {
             if (pendingRemoteRun)
                 navigate(`/executions?view=${pendingRemoteRun.mode === "local" ? "local-runs" : "suite-runs"}&execution=${pendingRemoteRun.id}`);
             setRunReviewRequest(null);
         }}/> : null}
 
-      {isBatchAgentOpen ? <div className="modal-backdrop" onClick={() => {
-            if (!scheduleAiAutomation.isPending)
-                setIsBatchAgentOpen(false);
-        }}>
-        <div aria-label="Build with automation agent" aria-modal="true" className="modal-card resource-modal-card automation-batch-agent-dialog" onClick={(event) => event.stopPropagation()} ref={batchAgentDialogRef} role="dialog" tabIndex={-1}>
-          <div className="modal-header"><div><h2>Build with automation agent</h2><p>{batchBuildTargetIds.length} selected cases · Saved plans are checked before building.</p></div><DialogCloseButton disabled={scheduleAiAutomation.isPending} onClick={() => setIsBatchAgentOpen(false)}/></div>
-          <div className="resource-form"><div className="resource-form-body automation-agent-brief">
-            <label className="form-field"><span>Build instructions (optional)</span><textarea aria-label="Build instructions (optional)" onChange={(event) => setAgentMission(event.target.value)} rows={4} value={agentMission} placeholder="Each agent uses its case’s saved plan. Add instructions that apply to all selected cases."/></label>
-            <div className="automation-plan-behavior-fields">{batchHasUrlRuntime ? <label className="form-field"><span>{batchStartUrlRequired ? "Start URL (required)" : "API base URL (optional)"}</span><input aria-label={batchStartUrlRequired ? "Build start URL" : "API base URL"} type="url" required={batchStartUrlRequired} onChange={(event) => setBatchStartUrl(event.target.value)} placeholder="https://your-application.example.com" value={batchStartUrl}/><small className="muted">{batchStartUrlRequired ? "Review the application URL for this build, including retries." : "API-only plans may use their configured request URLs."}</small>{batchStartUrl.trim() && batchStartUrlValidation ? <small role="alert">{batchStartUrlValidation}</small> : null}</label> : null}<label className="form-field"><span>Build time</span><input onChange={(event) => setAgentScheduledAt(event.target.value)} type="datetime-local" value={agentScheduledAt}/><small className="muted">Leave empty to queue now.</small></label></div>
-            <details><summary>Additional guidance & execution context</summary><div className="stack-list"><AiLlmSelect integrations={asArray(automationLlmIntegrationsQuery.data)} value={buildAgentSelection.integrationId} onChange={integrationId => setBuildAgentSelection(current => ({ ...current, integrationId }))} disabled={scheduleAiAutomation.isPending} scopeKey={projectId}/><label className="form-field"><span>Guidance</span><textarea onChange={(event) => setBuilderContext(event.target.value)} rows={3} value={builderContext}/></label><ExecutionContextSelector appTypeId={appTypeId} projectId={projectId} onConfigurationChange={setSelectedExecutionConfigurationId} onDataSetChange={setSelectedExecutionDataSetId} onEnvironmentChange={setSelectedExecutionEnvironmentId} selectedConfigurationId={selectedExecutionConfigurationId} selectedDataSetId={selectedExecutionDataSetId} selectedEnvironmentId={selectedExecutionEnvironmentId}/></div></details>
-            {batchStartUrlRequired ? <AutomationBrowserBuildMode location={buildBrowserLocation} onLocationChange={setBuildBrowserLocation} interactive={allowBrowserActions} onChange={setAllowBrowserActions} disabled={scheduleAiAutomation.isPending}/> : null}
-            {batchStartUrlRequired && batchBuildReadinessQuery.data?.every(plan => plan.runtimes.every(runtime => runtime === "web")) ? <AutomationBuildVerificationSettings browserLocation={buildBrowserLocation} mode={buildVerificationMode} onModeChange={setBuildVerificationMode} canVerify={canVerifyBuild} interactive={allowBrowserActions} hasEnvironment={Boolean(selectedExecutionEnvironmentId)} disabled={scheduleAiAutomation.isPending || createAutomationCase.isPending}/> : null}
-            <p className="muted">Each build includes its saved steps, expected results, accessible stories, reusable objects and selected execution context.</p>
-            {batchBusy?<p role="status">Finish or reconcile the selected case’s current authoring operation before starting another build.</p>:null}
-            <section className="automation-batch-readiness" aria-label="Selected build plans">
-              {batchBuildReadinessQuery.isPending ? <p role="status">Checking saved behavior…</p> : null}
-              {batchBuildReadinessQuery.isError ? <div role="alert"><p>{batchBuildReadinessQuery.error instanceof Error ? batchBuildReadinessQuery.error.message : "Saved plans could not be checked."}</p><button className="ghost-button compact" type="button" onClick={() => void batchBuildReadinessQuery.refetch()}>Recheck plans</button></div> : null}
-              {batchBuildReadinessQuery.data?.map(result => <div key={result.id}><strong>{result.title}</strong><span>{result.runtimes.map(runtime => runtime === "web" ? "Web" : runtime === "ios" ? "iOS" : runtime.toUpperCase()).join(" + ")} · {result.stepCount} steps · {result.ready ? result.stepCount ? "Ready to build" : "Plan from instructions" : "Needs attention"}</span>{result.issues.filter(issue => issue.severity === "blocker").map((issue, index) => <p className="automation-validation-error" key={index}>{issue.order ? `Step ${issue.order} · ` : ""}{issue.message}</p>)}</div>)}
-            </section>
-          </div><div className="modal-footer"><button className="ghost-button" disabled={scheduleAiAutomation.isPending} onClick={() => setIsBatchAgentOpen(false)} type="button">Cancel</button>{canUseAutomationAi ? (<button className="primary-button" disabled={batchBusy || !batchBuildTargetIds.length || !canUseAutomationAi || scheduleAiAutomation.isPending || Boolean(batchStartUrlValidation) || batchBuildReadinessQuery.isPending || batchBuildReadinessQuery.isError || Boolean(batchBuildReadinessQuery.data?.some(result => !result.ready))} onClick={() => scheduleAiAutomation.mutate()} type="button"><SparkIcon />{scheduleAiAutomation.isPending ? "Queueing…" : agentScheduledAt ? "Schedule builds" : "Build selected cases"}</button>) : null}</div></div>
-        </div>
-      </div> : null}
+      {isBatchAgentOpen ? <AutomationBatchBuildDialog settings={controller} pending={scheduleAiAutomation.isPending} busy={batchBusy}
+        verificationDisabled={createAutomationCase.isPending} onSubmit={() => scheduleAiAutomation.mutate()}/> : null}
 
       {isCreateAutomationOpen && canCreateAutomationDraft ? <AutomationCreateCaseDialog controller={controller} engineer={engineer} /> : null}
       {parameterReviewDialog}

@@ -181,7 +181,8 @@ exports.createExecutionResult = async (data) => {
 
 
 // Get Results (with filters)
-exports.getExecutionResults = async ({ project_id, execution_id, test_case_id, app_type_id, run_limit, limit, projection }) => {
+exports.getExecutionResults = async ({ project_id, execution_id, test_case_id, suite_id, app_type_id, run_limit, limit, projection }) => {
+  if (suite_id && (!project_id || !app_type_id)) throw Object.assign(new Error("Suite history requires a project and application scope."), { statusCode: 400 });
   // Library history needs status and timing, not potentially megabytes of logs,
   // screenshots, captured response bodies or data-row snapshots per result.
   const summaryColumns = [
@@ -196,7 +197,7 @@ exports.getExecutionResults = async ({ project_id, execution_id, test_case_id, a
     : "execution_results.*";
 
   let query = `
-    SELECT ${selectedColumns}
+    SELECT ${selectedColumns}${suite_id ? ", executions.status AS execution_status" : ""}
     FROM test_case_effective_results AS execution_results
     ${project_id ? "JOIN executions ON executions.id = execution_results.execution_id" : ""}
     WHERE 1=1
@@ -223,6 +224,13 @@ exports.getExecutionResults = async ({ project_id, execution_id, test_case_id, a
     params.push(app_type_id);
   }
 
+  if (suite_id) {
+    query += ` AND execution_results.suite_id = ?
+      AND EXISTS (SELECT 1 FROM execution_suites scope_suite WHERE scope_suite.execution_id = executions.id AND scope_suite.suite_id = execution_results.suite_id)
+      AND NOT (COALESCE(executions.direct_test_case_ids, '[]'::jsonb) @> jsonb_build_array(execution_results.test_case_id))`;
+    params.push(suite_id);
+  }
+
   if (run_limit && !execution_id) {
     const recentRunConditions = [];
     const recentRunParams = [];
@@ -233,6 +241,14 @@ exports.getExecutionResults = async ({ project_id, execution_id, test_case_id, a
     if (app_type_id) {
       recentRunConditions.push("recent_executions.app_type_id = ?");
       recentRunParams.push(app_type_id);
+    }
+    if (suite_id) {
+      recentRunConditions.push("EXISTS (SELECT 1 FROM execution_suites recent_suite WHERE recent_suite.execution_id = recent_executions.id AND recent_suite.suite_id = ?)");
+      recentRunParams.push(suite_id);
+    }
+    if (test_case_id) {
+      recentRunConditions.push("EXISTS (SELECT 1 FROM test_case_effective_results recent_result WHERE recent_result.execution_id = recent_executions.id AND recent_result.test_case_id = ?)");
+      recentRunParams.push(test_case_id);
     }
     query += `
       AND execution_results.execution_id IN (

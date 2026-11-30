@@ -154,6 +154,8 @@ export function deriveModuleHealth(items: ModuleHealthInput[]) {
     traceabilityPercent: percent(traceabilityKnownItems.filter((item) => item.linkedRequirement).length, traceabilityKnownItems.length),
     executablePercent: percent(executableKnownItems.filter((item) => Number(item.stepCount) > 0).length, executableKnownItems.length),
     automationPercent: percent(automationKnownItems.filter((item) => item.automated).length, automationKnownItems.length),
+    automatedCount: automationKnownItems.filter((item) => item.automated).length,
+    automationKnownCount: automationKnownItems.length,
     summaryComplete: unknownSummaryCount === 0,
     unknownSummaryCount,
     executionPercent: percent(latestExecutableStatuses.length, items.length),

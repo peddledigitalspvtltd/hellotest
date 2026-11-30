@@ -24,7 +24,7 @@ import { EntityHealthButton, EntityHealthDialog } from "../components/EntityHeal
 import { RichTextEditor, richTextToPlainText } from "@hellotest/platform/frontend/src/platform/components/RichTextEditor";
 import { StatusBadge } from "@hellotest/platform/frontend/src/shared/components/StatusBadge";
 import { TileBrowserPane } from "@hellotest/platform/frontend/src/shared/components/TileBrowserPane";
-import { TileCardMetric, TileCardProgress } from "@hellotest/platform/frontend/src/shared/components/TileCardPrimitives";
+import { TileCardMetric, TileCardProgress, TileCardValue } from "@hellotest/platform/frontend/src/shared/components/TileCardPrimitives";
 import { ToastMessage } from "@hellotest/platform/frontend/src/shared/components/ToastMessage";
 import { useCurrentProject } from "@hellotest/platform/frontend/src/platform/hooks/useCurrentProject";
 import { useDialogFocus } from "@hellotest/platform/frontend/src/shared/hooks/useDialogFocus";
@@ -33,8 +33,8 @@ import { asArray } from "@hellotest/platform/frontend/src/shared/lib/collectionG
 import { isDeliveryStatusComplete } from "../lib/deliveryStatus";
 import { releaseLifecycleCounts, releasePortfolioHealth, releaseStoryCompletion as storyCompletionFor, type ReleaseCatalogReadiness } from "../lib/releaseCatalogMetrics";
 import { hasPermission } from "@hellotest/platform/frontend/src/platform/lib/permissions";
-import { deriveStoryReadiness, storyReadinessMethodology } from "../lib/storyReadiness";
-import { storyCoverageBreakdown } from "../lib/storyMetrics";
+import { deriveStoryReadiness, storyReadinessMetricIdentity } from "../lib/storyReadiness";
+import { storyCoverageBreakdown, storyCoverageMetricIdentity, storyDefectDensityMetricIdentity } from "../lib/storyMetrics";
 import type { Requirement, RequirementIteration, RequirementRelease, RequirementReleaseNotes } from "@hellotest/platform/frontend/src/types";
 import "./ReleasesPage.css";
 
@@ -157,6 +157,15 @@ export function ReleasesPage() {
     queryFn: () => manualApi.requirements.list({ project_id: projectId, limit: 5000, projection: "summary" }),
     enabled: Boolean(projectId && isCreateOpen && canReadStories)
   });
+  const requireScopePreview = Boolean(projectId && isCreateOpen && canReadStories && draft.sprintIds.length);
+  const scopePreview = useQuery({
+    queryKey: ["requirement-release-scope-preview", projectId, readinessAccessKey, draft.sprintIds, draft.requirementIds],
+    queryFn: ({ signal }) => manualApi.requirementReleases.previewScope({
+      project_id: projectId, sprint_ids: draft.sprintIds, requirement_ids: draft.requirementIds
+    }, signal),
+    enabled: requireScopePreview,
+    retry: 1
+  });
   const createRelease = useMutation({ mutationFn: manualApi.requirementReleases.create });
   const updateRelease = useMutation({ mutationFn: ({ id, state }: { id: string; state: "in_progress" | "released" }) => manualApi.requirementReleases.update(id, { state }) });
   const editRelease = useMutation({
@@ -189,7 +198,12 @@ export function ReleasesPage() {
     setSelectedReleaseIds((current) => current.filter((id) => availableIds.has(id)));
   }, [releases]);
   const sprintStoryIds = useMemo(() => new Set(stories.filter((story) => draft.sprintIds.includes(String(story.iteration_id || ""))).map((story) => story.id)), [draft.sprintIds, stories]);
-  const selectedStoryCount = new Set([...draft.requirementIds, ...sprintStoryIds]).size;
+  const selectedStoryCount = !canReadStories ? null : requireScopePreview
+    ? scopePreview.data?.story_count ?? null
+    : draft.requirementIds.length;
+  const scopeUnconfirmed = requireScopePreview && !scopePreview.isSuccess;
+  const selectedStoryLabel = !canReadStories ? "Story scope restricted" : scopePreview.isError ? "Story count unavailable"
+    : selectedStoryCount == null ? "Checking Story scope…" : `${selectedStoryCount} ${selectedStoryCount === 1 ? "Story" : "Stories"}`;
   const portfolioHealth = releasePortfolioHealth(releases, readinessByReleaseId);
   const isReadinessLoading = canReadReadiness && releaseReadinessQuery.isLoading;
   const hasMissingReleaseEvidence = releaseReadinessQuery.isSuccess && portfolioHealth.missingEvidence.length > 0;
@@ -316,7 +330,7 @@ export function ReleasesPage() {
   });
   const saveRelease = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!projectId || !draft.name.trim() || !draft.fixVersion.trim()) return;
+    if (!projectId || !draft.name.trim() || !draft.fixVersion.trim() || scopeUnconfirmed) return;
     try {
       if (editingRelease) {
         await editRelease.mutateAsync({
@@ -613,7 +627,7 @@ export function ReleasesPage() {
     const automationPercent = metrics?.linked_cases ? metrics.automation_coverage_percent : null;
     const storyReadiness = deriveStoryReadiness(story, { forceRelease: true });
     const readinessScore = storyReadiness.score;
-    const readinessEvidence = `${storyReadiness.met}/${storyReadiness.total} checks met; ${storyReadiness.known}/${storyReadiness.total} verified. ${storyReadinessMethodology}\n${storyReadiness.checks.map(check => `${check.label}: ${check.status.replace(/_/g, " ")} — ${check.evidence}`).join("\n")}`;
+    const readinessEvidence = `${storyReadiness.met}/${storyReadiness.total} checks met; ${storyReadiness.known}/${storyReadiness.total} verified.\n${storyReadiness.checks.map(check => `${check.label}: ${check.status.replace(/_/g, " ")} — ${check.evidence}`).join("\n")}`;
     const passCoverageTitle = !metrics
       ? isReadinessLoading ? "Loading this Release's execution evidence" : readinessUnavailableReason
       : metrics.executed_cases
@@ -629,7 +643,7 @@ export function ReleasesPage() {
         key={story.id}
         onClick={() => openReleaseStory(story)}
         onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
+          if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
             event.preventDefault();
             openReleaseStory(story);
           }
@@ -647,6 +661,7 @@ export function ReleasesPage() {
           <CatalogCardDescription fallback="No Story description captured yet." profile="story" value={evidenceStory.description} />
           <div className="requirement-progress-stack release-story-progress-stack">
             <TileCardProgress
+              {...storyCoverageMetricIdentity.pass}
               breakdown={storyCoverageBreakdown(metrics ? { total: metrics.executed_cases, covered: metrics.passed_cases } : undefined, "pass")}
               displayValue={metrics ? passPercent === null ? "No runs" : `${Math.round(passPercent)}%` : "—"}
               label="Pass rate"
@@ -655,6 +670,7 @@ export function ReleasesPage() {
               value={passPercent}
             />
             <TileCardProgress
+              {...storyCoverageMetricIdentity.automation}
               breakdown={storyCoverageBreakdown(metrics ? { total: metrics.linked_cases, covered: metrics.automated_cases } : undefined, "automation")}
               displayValue={automationPercent === null ? "—" : `${Math.round(automationPercent)}%`}
               label="Automation coverage"
@@ -664,10 +680,10 @@ export function ReleasesPage() {
             />
           </div>
           <div className="tile-card-facts story-tile-metrics" aria-label={`${evidenceStory.title} health metrics`}>
-            <TileCardMetric className="story-tile-metric" label="Priority" tone={(evidenceStory.priority ?? 3) <= 2 ? "danger" : "info"} value={`P${evidenceStory.priority ?? 3}`} />
-            <TileCardMetric className="story-tile-metric" label="Linked cases" tone={linkedCaseCount ? "success" : "neutral"} value={linkedCaseCount === undefined ? "—" : String(linkedCaseCount)} />
-            <TileCardMetric className="story-tile-metric" label="Defect density" tone={linkedBugCount === undefined ? "neutral" : linkedBugCount ? "danger" : "success"} value={linkedBugCount === undefined ? "—" : linkedBugCount.toFixed(2)} />
-            <TileCardMetric className="story-tile-metric" label={storyReadiness.label} title={readinessEvidence} tone={readinessScore === null ? "neutral" : readinessScore === 100 ? "success" : "warning"} value={readinessScore === null ? "Unverified" : `${readinessScore}%`} />
+            <TileCardValue label="Priority" title="Story priority" tone={(evidenceStory.priority ?? 3) <= 2 ? "danger" : "info"} value={`P${evidenceStory.priority ?? 3}`} />
+            <TileCardValue label="Linked cases" title="Distinct Test Cases linked to this Story" tone={linkedCaseCount ? "success" : "neutral"} value={linkedCaseCount === undefined ? "—" : String(linkedCaseCount)} />
+            <TileCardMetric {...storyDefectDensityMetricIdentity} className="story-tile-metric" label="Defect density" title="Distinct Defects linked to this Story, including closed Defects" tone={linkedBugCount === undefined ? "neutral" : linkedBugCount ? "danger" : "success"} value={linkedBugCount === undefined ? "—" : linkedBugCount.toFixed(2)} />
+            <TileCardMetric {...storyReadinessMetricIdentity(storyReadiness.mode)} className="story-tile-metric" label={storyReadiness.label} title={readinessEvidence} tone={readinessScore === null ? "neutral" : readinessScore === 100 ? "success" : "warning"} value={readinessScore === null ? "Unverified" : `${readinessScore}%`} />
           </div>
         </div>
       </article>
@@ -835,28 +851,29 @@ export function ReleasesPage() {
                   </div>
                 </section>
                 <section className="iteration-requirement-picker sprint-story-picker release-scope-picker">
-                  <div className="sprint-create-section-heading sprint-story-picker-heading"><h3>Release scope</h3><span>{selectedStoryCount} Stories selected</span></div>
+                  <div className="sprint-create-section-heading sprint-story-picker-heading"><h3>Release scope</h3><span role="status">{selectedStoryLabel}</span></div>
                   <div className="release-scope-picker-stack">
                     <div className="sprint-story-picker-panel release-sprint-picker-panel">
                       <div className="release-picker-head"><div><strong>Sprints</strong><small>Selecting a Sprint keeps all of its current and future Stories in scope.</small></div><span>{draft.sprintIds.length} selected</span></div>
                       <div className="sprint-story-picker-list release-picker-list" role="group" aria-label="Sprints for this Release">
                         {sprints.map((sprint: RequirementIteration) => { const checked = draft.sprintIds.includes(sprint.id); return <label className={`iteration-requirement-option${checked ? " is-selected" : ""}`} key={sprint.id}><input aria-label={`${checked ? "Remove" : "Add"} Sprint ${sprint.name} ${checked ? "from" : "to"} this Release`} checked={checked} className="sprint-story-checkbox-input" onChange={(event) => setDraft((current) => ({ ...current, sprintIds: event.target.checked ? [...current.sprintIds, sprint.id] : current.sprintIds.filter((id) => id !== sprint.id) }))} type="checkbox" /><span aria-hidden="true" className={`sprint-story-checkbox-indicator${checked ? " is-checked" : ""}`}>{checked ? <IconCheck size={12} stroke={3} /> : null}</span><span className="sprint-story-option-content"><small className="sprint-story-id"><SprintIcon size={14} /><span>{sprint.state || "planned"} · {sprint.requirement_count || 0} Stories</span></small><strong>{sprint.name}</strong></span></label>; })}
-                        {!sprints.length ? <div className="empty-state compact">No Sprints are available in this project.</div> : null}
+                        {!sprints.length ? <div className="empty-state compact">{sprintsQuery.isError ? "Sprints could not be loaded." : sprintsQuery.isPending ? "Loading Sprints…" : "No Sprints are available in this project."}</div> : null}
                       </div>
                     </div>
                     <div className="sprint-story-picker-panel release-story-picker-panel">
                       <div className="iteration-requirement-picker-toolbar"><FormField className="sprint-story-search-field" composite inputId="release-story-search" label="Add direct Stories"><div className="search-input-with-icon"><SearchIcon size={18} /><input id="release-story-search" placeholder="Search Stories" type="search" value={storySearch} onChange={(event) => setStorySearch(event.target.value)} /></div></FormField></div>
                       <div className="sprint-story-picker-list release-picker-list" role="group" aria-label="Direct Stories for this Release">
                         {visibleStories.map((story: Requirement) => { const inherited = sprintStoryIds.has(story.id); const checked = inherited || draft.requirementIds.includes(story.id); return <label aria-disabled={inherited} className={`iteration-requirement-option${checked ? " is-selected" : ""}${inherited ? " is-disabled is-inherited" : ""}`} key={story.id}><input aria-label={`${checked ? "Remove" : "Add"} ${story.display_id || story.id}: ${story.title} ${checked ? "from" : "to"} this Release`} checked={checked} className="sprint-story-checkbox-input" disabled={inherited} onChange={(event) => setDraft((current) => ({ ...current, requirementIds: event.target.checked ? [...current.requirementIds, story.id] : current.requirementIds.filter((id) => id !== story.id) }))} type="checkbox" /><span aria-hidden="true" className={`sprint-story-checkbox-indicator${checked ? " is-checked" : ""}`}>{checked ? <IconCheck size={12} stroke={3} /> : null}</span><span className="sprint-story-option-content"><small className="sprint-story-id"><StoryIcon size={14} /><span>{story.display_id || story.id}{inherited ? " · included by Sprint" : ""}</span></small><strong>{story.title}</strong></span></label>; })}
-                        {!visibleStories.length ? <div className="empty-state compact">No Stories match this search.</div> : null}
+                        {!visibleStories.length ? <div className="empty-state compact">{!canReadStories ? "Story access is required." : storiesQuery.isError ? "Stories could not be loaded." : storiesQuery.isPending ? "Loading Stories…" : "No Stories match this search."}</div> : null}
                       </div>
-                      <p className="sprint-story-selection-summary">{selectedStoryCount} {selectedStoryCount === 1 ? "Story" : "Stories"} selected. Sprint-inherited Stories remain synchronized with their selected Sprint.</p>
+                      {scopePreview.isError ? <button type="button" className="ghost-button compact" disabled={scopePreview.isFetching} onClick={() => void scopePreview.refetch()}>Retry Story scope check</button> : null}
+                      <p className="sprint-story-selection-summary">Sprint-inherited Stories remain synchronized with their selected Sprint.</p>
                     </div>
                   </div>
                 </section>
               </div>
             </div>
-            <div className="action-row requirement-create-modal-actions sprint-create-dialog-footer"><button className="ghost-button sprint-create-cancel-button" disabled={createRelease.isPending || editRelease.isPending} onClick={closeReleaseDialog} type="button">Cancel</button><button className="primary-button sprint-create-submit-button" disabled={createRelease.isPending || editRelease.isPending || !draft.name.trim() || !draft.fixVersion.trim()} type="submit">{createRelease.isPending || editRelease.isPending ? `${editingRelease ? "Updating" : "Creating"} Release…` : editingRelease ? "Update Release" : <><AddIcon size={16} strokeWidth={2} /><span>Create release · {selectedStoryCount} Stories</span></>}</button></div>
+            <div className="action-row requirement-create-modal-actions sprint-create-dialog-footer"><button className="ghost-button sprint-create-cancel-button" disabled={createRelease.isPending || editRelease.isPending} onClick={closeReleaseDialog} type="button">Cancel</button><button className="primary-button sprint-create-submit-button" disabled={createRelease.isPending || editRelease.isPending || scopeUnconfirmed || !draft.name.trim() || !draft.fixVersion.trim()} type="submit">{createRelease.isPending || editRelease.isPending ? `${editingRelease ? "Updating" : "Creating"} Release…` : editingRelease ? "Update Release" : <><AddIcon size={16} strokeWidth={2} /><span>Create release{selectedStoryCount == null ? "" : ` · ${selectedStoryLabel}`}</span></>}</button></div>
           </form>
         </div>
       ) : null}

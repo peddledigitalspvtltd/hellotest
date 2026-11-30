@@ -7,7 +7,7 @@ export function CaseRunParameterContext(props: Parameters<typeof resolveExecutio
   const context = useMemo(() => resolveExecutionParameterContext(props), [props.execution, props.caseSnapshot, props.steps, props.caseTitle, props.dataSetRow, props.rowIndex, props.capturedValues]);
   const [expandedCaseKey, setExpandedCaseKey] = useState("");
   const [openCaseKey, setOpenCaseKey] = useState("");
-  const caseKey = `${props.execution?.id || ""}:${props.caseSnapshot?.test_case_id || ""}`;
+  const caseKey = `${props.execution?.id || ""}:${props.caseSnapshot?.test_case_id || ""}:${props.rowIndex ?? "single"}`;
   const isOpen = !props.collapsible || openCaseKey === caseKey;
   const isExpanded = expandedCaseKey === caseKey;
   const visibleEntries = isExpanded ? context.entries : context.entries.slice(0, 6);
@@ -23,10 +23,10 @@ export function CaseRunParameterContext(props: Parameters<typeof resolveExecutio
     <div className="case-run-parameter-entries">
       {visibleEntries.map((entry) => <article className={!entry.resolved ? "is-unresolved" : ""} key={entry.name}>
         <code>{entry.token}</code>
-        <div className="case-run-parameter-value">{entry.sensitive ? <em>Hidden value</em> : !entry.resolved ? <em>Not supplied</em> : entry.value === "" ? <em>Empty string</em> : entry.value}
+        <div className="case-run-parameter-value">{!entry.resolved ? <em>Not supplied</em> : entry.sensitive ? <em>Hidden value</em> : entry.value === "" ? <em>Empty string</em> : entry.value}
           {entry.template && entry.template !== entry.value ? <details><summary>Frozen template</summary><code>{entry.template}</code></details> : null}
         </div>
-        <small>{entry.sourceLabel}</small>
+        <small>{entry.name.startsWith("t.") ? "Case" : entry.name.startsWith("s.") ? "Suite" : "Run"} scope · {entry.sourceLabel}</small>
       </article>)}
     </div>
     {context.entries.length > 6 ? <button className="ghost-button" type="button" aria-expanded={isExpanded} onClick={() => setExpandedCaseKey(isExpanded ? "" : caseKey)}>{isExpanded ? "Show fewer parameters" : `Show all ${context.entries.length} parameters`}</button> : null}

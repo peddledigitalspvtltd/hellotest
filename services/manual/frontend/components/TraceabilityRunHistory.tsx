@@ -199,6 +199,13 @@ export function TraceabilityRunHistory({
       render: (item) => formatDurationMs(durationMsFor(item))
     },
     {
+      key: "source_duration_ms",
+      label: "Source duration",
+      defaultVisible: false,
+      sortValue: (item) => item.source_duration_ms ?? null,
+      render: (item) => formatDurationMs(item.source_duration_ms ?? null)
+    },
+    {
       key: "release",
       label: "Release",
       defaultVisible: false,

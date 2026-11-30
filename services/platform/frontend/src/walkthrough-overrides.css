@@ -8,3 +8,17 @@
   z-index: var(--z-feedback) !important;
   max-width: min(30rem, calc(100vw - 2rem));
 }
+
+/* Keep persistent workspace errors away from the generator's header actions. */
+body:has(.test-case-ai-studio-backdrop) .global-alert[role="alert"] {
+  top: auto !important;
+  right: auto !important;
+  bottom: max(.75rem, env(safe-area-inset-bottom));
+  left: max(1rem, env(safe-area-inset-left)) !important;
+  background: var(--app-surface, var(--panel));
+  pointer-events: none;
+}
+
+body:has(.test-case-ai-studio-backdrop) .global-alert[role="alert"] > button {
+  pointer-events: auto;
+}

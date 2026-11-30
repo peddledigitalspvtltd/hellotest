@@ -31,6 +31,34 @@ const normalizeText = value => value.replace(/\s+/g, ' ').trim();
 const validRecordedFramePath = frame => Array.isArray(frame) && frame.length >= 1 && frame.length <= 3
   && frame.every(selector => bounded(selector) && selector.trim() && !/^(?:page\.)?(?:frameLocator|locator|getBy\w+)\s*\(/.test(selector.trim()));
 
+/** A single reviewed data value may name an exact accessible role locator. */
+function recordedRoleNameParameter(input) {
+  if (!bounded(input) || !/^(?:page\.)?getByRole\s*\(/.test(input.trim()) || !input.includes('params')) return null;
+  let node;
+  try { node = parseExpressionAt(input.trim(), 0, { ecmaVersion: 'latest' }); } catch { return null; }
+  if (node.type !== 'CallExpression' || node.optional || node.end !== input.trim().length || node.arguments.length !== 2) return null;
+  const callee = node.callee;
+  if (!(callee.type === 'Identifier' && callee.name === 'getByRole'
+    || callee.type === 'MemberExpression' && !callee.computed && !callee.optional && callee.object?.type === 'Identifier' && callee.object.name === 'page' && callee.property?.name === 'getByRole')) return null;
+  const role = literal(node.arguments[0]);
+  const options = node.arguments[1];
+  if (node.arguments[0].type !== 'Literal' || !role || !/^[a-z][a-z0-9-]{0,63}$/.test(role) || options.type !== 'ObjectExpression' || options.properties.length !== 2) return null;
+  let key, exact = false;
+  for (const item of options.properties) {
+    if (item.type !== 'Property' || item.kind !== 'init' || item.computed || item.method || item.shorthand) return null;
+    const property = item.key?.name ?? item.key?.value;
+    const value = item.value;
+    if (property === 'exact' && value.type === 'Literal' && value.value === true && !exact) exact = true;
+    else if (property === 'name' && !key && value.type === 'MemberExpression' && value.computed && !value.optional && value.object?.type === 'Identifier' && value.object.name === 'params' && value.property?.type === 'Literal') {
+      const raw = literal(value.property);
+      if (!raw || !/^[tsr]\./.test(raw) || /[\u0000-\u001f\u007f]/.test(raw)) return null;
+      key = normalizeParameterKey(raw, 't');
+      if (key !== raw || !key.slice(2).trim()) return null;
+    } else return null;
+  }
+  return key && exact ? { role, key } : null;
+}
+
 /** Render the same closed locator grammar as TestEngine's repository resolver.
  * MCP semantic expressions default to exact:true; native Playwright does not.
  * Spell defaults out instead of silently widening a confirmed locator. */
@@ -38,6 +66,11 @@ function recordedLocatorSource(input, frame) {
   if (frame !== undefined && !validRecordedFramePath(frame)) return null;
   if (!bounded(input) || !input.trim()) return null;
   let source = input.trim();
+  const boundRole = recordedRoleNameParameter(source);
+  if (boundRole) {
+    const root = 'page' + (frame || []).map(selector => `.frameLocator(${quoted(selector)})`).join('');
+    return `${root}.getByRole(${quoted(boundRole.role)}, { name: params[${quoted(boundRole.key)}], exact: true })`;
+  }
   const scopedSelection = recordedScopedSelectionLocatorSource(source);
   if (scopedSelection) return scopedSelection.replace(/^page\b/, 'page' + (frame || []).map(selector => `.frameLocator(${quoted(selector)})`).join(''));
   if (/^(?:page\.)?(?:getByRole|getByLabel|getByPlaceholder|getByText|getByTestId|getByTitle|getByAltText|locator)\s*\(/i.test(source) && source.endsWith(';')) {
@@ -220,4 +253,4 @@ function compileRecordedProgram(requests, { layout = 'compact' } = {}) {
   return { source, operation_count: requests.length, assertion_count: assertionCount };
 }
 
-module.exports = { compileRecordedProgram, recordedLocatorSource, validRecordedFramePath };
+module.exports = { compileRecordedProgram, recordedLocatorSource, recordedRoleNameParameter, validRecordedFramePath };

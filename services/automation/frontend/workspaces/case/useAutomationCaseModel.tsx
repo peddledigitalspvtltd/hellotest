@@ -10,7 +10,7 @@ import { evaluateTestDataTemplate, hasTestDataGeneratorTemplate } from "@hellote
 import { collectRepositoryPages } from "../../lib/repositoryEntries";
 import { parseApiRequestSource } from "../../lib/apiRequestSource";
 import { applyAutomationStepOptions, parseAutomationStepOptions } from "../../lib/automationStepOptions";
-import { inspectAutomationTargets } from "../../lib/automationReadiness";
+import { inspectAutomationTargets, linkedManualCaseIds as getLinkedManualCaseIds, readLinkedManualSteps } from "../../lib/automationReadiness";
 import { automationStartUrlError } from "../../lib/automationStartUrl";
 import { initialEngineerParameterValues } from "../../lib/automationEngineerData";
 import { casePrivateParameterNames, collectPrivateParameterNames, caseParameterSaveOptions } from "@hellotest/platform/frontend/src/shared/lib/parameterPrivacy";
@@ -40,7 +40,8 @@ export function useAutomationCaseModel(input: AutomationCaseScope & AutomationCa
     ]));
     const inspectAgent = useRepositoryInspectAgent(Boolean(session) && (canInspectRepository || canUseRecorder || canRunLocalAutomation || canUseAutomationBuilder), projectId);
     const needsAutomationEditorData = Boolean(selectedCaseId || false);
-    const needsAutomationRepository = needsAutomationEditorData || isBatchAgentOpen;
+    const needsAutomationRepository = isBatchAgentOpen || Boolean(selectedCaseId
+        && (activeAutomationWorkspaceTab === "steps" || activeAutomationWorkspaceTab === "build" || isAutomationCodePreviewOpen));
     const appTypesQuery = useQuery({
         queryKey: ["app-types", projectId],
         queryFn: ({ signal }) => api.appTypes.list({ project_id: projectId }, { signal }),
@@ -150,18 +151,15 @@ export function useAutomationCaseModel(input: AutomationCaseScope & AutomationCa
             : activeCase?.manual_test_case_id ? [activeCase.manual_test_case_id] : [];
         return linkedIds.map((id) => manualCases.find((testCase) => testCase.id === id)).filter(Boolean) as TestCase[];
     }, [activeCase?.manual_test_case_id, activeCase?.manual_test_case_ids, manualCases]);
-    const linkedManualCaseIds = activeCase?.manual_test_case_ids?.length
-        ? activeCase.manual_test_case_ids : activeCase?.manual_test_case_id ? [activeCase.manual_test_case_id] : [];
+    const linkedManualCaseIds = getLinkedManualCaseIds(activeCase);
+    const caseReader = {
+        getCase: (id: string, signal?: AbortSignal) => api.testCases.get(id, { project_id: projectId }, { signal }),
+        getSteps: (id: string, signal?: AbortSignal) => api.testSteps.list({ test_case_id: id }, { signal })
+    };
     const linkedManualStepsQuery = useQuery({
         queryKey: ["automation-linked-manual-steps", projectId, appTypeId, activeCase?.id, linkedManualCaseIds],
         queryFn: async ({ signal }) => Promise.all(linkedManualCaseIds.map(async (manualCaseId) => {
-            const [source, steps] = await Promise.all([
-                api.testCases.get(manualCaseId, { project_id: projectId }, { signal }),
-                api.testSteps.list({ test_case_id: manualCaseId }, { signal })
-            ]);
-            if (source.app_type_id !== appTypeId || source.automated !== "no" || steps.some(step => step.test_case_id !== manualCaseId)) {
-                throw new Error("The linked manual case is unavailable in this application.");
-            }
+            const steps = await readLinkedManualSteps(manualCaseId, appTypeId, caseReader, signal);
             return steps.map(step => ({
                 test_case_id: activeCase!.id, manual_test_case_id: manualCaseId, manual_step_id: step.id,
                 manual_step_order: step.step_order, action: step.action || "", expected_result: step.expected_result || ""
@@ -176,13 +174,11 @@ export function useAutomationCaseModel(input: AutomationCaseScope & AutomationCa
         || (automationDraftStore.read("code")[step.id] !== undefined && automationDraftStore.read("code")[step.id] !== (step.automation_code || ""))
         || (automationDraftStore.read("options")[step.id] && JSON.stringify(automationDraftStore.read("options")[step.id]) !== JSON.stringify(parseAutomationStepOptions(step)))
         || (automationDraftStore.read("api")[step.id] !== undefined && automationDraftStore.read("api")[step.id] !== JSON.stringify(step.api_request || {}, null, 2))).map(step => step.id);
-    const inspectSavedPlans = (ids: string[], intent: "build" | "run" = "run") => inspectAutomationTargets(ids, appTypeId, {
-        getCase: id => api.testCases.get(id, { project_id: projectId }),
-        getSteps: id => api.testSteps.list({ test_case_id: id })
-    }, intent, unsavedAutomationStepIds, undefined, canViewAutomationCode, intent === "build" ? [agentMission, builderContext].filter(Boolean).join("\n\n") : "", selectedRuntimeType);
+    const inspectSavedPlans = (ids: string[], intent: "build" | "run" = "run", signal?: AbortSignal) => inspectAutomationTargets(ids, appTypeId, caseReader,
+        intent, unsavedAutomationStepIds, signal, canViewAutomationCode, intent === "build" ? [agentMission, builderContext].filter(Boolean).join("\n\n") : "", selectedRuntimeType);
     const batchBuildReadinessQuery = useQuery({
         queryKey: ["automation-build-preflight", projectId, appTypeId, batchBuildTargetIds, unsavedAutomationStepIds, Boolean(agentMission.trim() || builderContext.trim())],
-        queryFn: () => inspectSavedPlans(batchBuildTargetIds, "build"),
+        queryFn: ({ signal }) => inspectSavedPlans(batchBuildTargetIds, "build", signal),
         enabled: isBatchAgentOpen && Boolean(batchBuildTargetIds.length),
         staleTime: 0, retry: false
     });
@@ -374,7 +370,11 @@ export function useAutomationCaseModel(input: AutomationCaseScope & AutomationCa
     const activeAutomationCaseType = resolveAutomationCaseType(activeCase, automatedSteps, selectedRuntimeType);
     const automationRuntimeTypes = getAutomationBuildRuntimeTypes(automatedSteps, activeAutomationCaseType);
     const canVerifyBuild = automationRuntimeTypes.every(type => type === "web") && canRunLocalAutomation && hasPermission(session, "run.create", projectId);
-    const buildPipelineOptions = automationBuildPipelineRequest({ mode: buildVerificationMode, driver: "mcp", canVerify: canVerifyBuild, interactive: allowBrowserActions, hasEnvironment: Boolean(selectedExecutionEnvironmentId) });
+    const buildVerificationBlocker = activeCase?.execution_hooks?.length
+        ? "Use a full Run to verify the linked Before / After cases with the plan."
+        : automatedSteps.some(step => step.reusable_group_id || step.group_kind === "reusable")
+            ? "Use a full Run to verify plans that include shared section groups." : undefined;
+    const buildPipelineOptions = automationBuildPipelineRequest({ mode: buildVerificationMode, driver: "mcp", canVerify: canVerifyBuild && !buildVerificationBlocker, interactive: allowBrowserActions, hasEnvironment: Boolean(selectedExecutionEnvironmentId) });
     const detailIncompatibleRuntimes = incompatibleAutomationRuntimes(caseDraft.automationCaseType, automatedSteps);
     const automationStartUrlRequired = automationRuntimeTypes.includes("web");
     const automationStartUrlValidation = automationStartUrlError(startUrl, automationStartUrlRequired);
@@ -387,6 +387,6 @@ export function useAutomationCaseModel(input: AutomationCaseScope & AutomationCa
         ? activeAutomationCaseType : inferredRecorderPlatform;
     const canRecordCurrentPlan = canUseRecorder && recorderPlatform !== "api" && (!["android", "ios"].includes(recorderPlatform) || canUseMobileAppium);
     const allowedStepTypes = getAllowedAutomationStepTypes(activeAutomationCaseType, canUseMobileAppium);
-    return { canVerifyBuild, buildPipelineOptions, reviewBuildParameters, parameterReviewDialog, inspectAgent, needsAutomationEditorData, needsAutomationRepository, appTypesQuery, testCasesQuery, selectedAutomationCaseDetailQuery, selectedAutomationCaseDetail, isAutomationCaseDetailPending, learningCacheQuery, automatedStepsQuery, automationMetricsQuery, automationMetrics, selectedCaseHistoryQuery, suitesQuery, requirementsQuery, modulesQuery, testDataSetsQuery, automationLlmIntegrationsQuery, testEngineIntegrationsQuery, sharedStepGroupsQuery, appTypes, testCases, testDataSets, automationRequirements, automationModules, learningCache, suites, testEngineIntegration, mobileRemoteRecorderEnabled, sharedStepGroups, automatedCases, automationDisplayIdByCaseId, manualCases, metadataOptions, selectedCaseSummary, activeCase, canRemoveAutomationCase, isAutomationCaseDetailReady, linkedManualCases, linkedManualCaseIds, linkedManualStepsQuery, automatedSteps, unsavedAutomationStepIds, inspectSavedPlans, batchBuildReadinessQuery, activeCaseHistory, activeCaseSuiteIds, selectedParameterSuite, inheritedManualParameterValues, effectiveCaseParameterValues, effectiveCaseDataSetId, casePrivateNames, caseParameterPrivacyScope, visiblePrivateNames, initialEngineerValues, inheritedParameterDefaults, mergedParameterValues, resolvedParameterValues, detectedStepParameters, recorderParameterDefinitions, automationStepGroups, inlineTestDataGroups, automationDataTokens, needsAutomationSource, needsAutomationGherkin, exportEnvironmentsQuery, exportConfigurationsQuery, exportSourceSnapshot, exportSteps, exportInput, exportContextQueries, exportDataLoading, exportDataError, exportSourceInvalid, exportPreview, completeAutomationCode, exportContextLoading, exportContextError, exportPreviewCode, retryExportContext, automationGherkin, caseRepositorySteps, repositoryMemberCount, caseObjectBindingCount, selectedRuntimeType, activeAutomationCaseType, automationRuntimeTypes, detailIncompatibleRuntimes, automationStartUrlRequired, automationStartUrlValidation, batchStartUrlRequired, batchHasUrlRuntime, batchStartUrlValidation, inferredRecorderPlatform, recorderPlatform, canRecordCurrentPlan, allowedStepTypes };
+    return { canVerifyBuild, buildVerificationBlocker, buildPipelineOptions, reviewBuildParameters, parameterReviewDialog, inspectAgent, needsAutomationEditorData, needsAutomationRepository, appTypesQuery, testCasesQuery, selectedAutomationCaseDetailQuery, selectedAutomationCaseDetail, isAutomationCaseDetailPending, learningCacheQuery, automatedStepsQuery, automationMetricsQuery, automationMetrics, selectedCaseHistoryQuery, suitesQuery, requirementsQuery, modulesQuery, testDataSetsQuery, automationLlmIntegrationsQuery, testEngineIntegrationsQuery, sharedStepGroupsQuery, appTypes, testCases, testDataSets, automationRequirements, automationModules, learningCache, suites, testEngineIntegration, mobileRemoteRecorderEnabled, sharedStepGroups, automatedCases, automationDisplayIdByCaseId, manualCases, metadataOptions, selectedCaseSummary, activeCase, canRemoveAutomationCase, isAutomationCaseDetailReady, linkedManualCases, linkedManualCaseIds, linkedManualStepsQuery, automatedSteps, unsavedAutomationStepIds, inspectSavedPlans, batchBuildReadinessQuery, activeCaseHistory, activeCaseSuiteIds, selectedParameterSuite, inheritedManualParameterValues, effectiveCaseParameterValues, effectiveCaseDataSetId, casePrivateNames, caseParameterPrivacyScope, visiblePrivateNames, initialEngineerValues, inheritedParameterDefaults, mergedParameterValues, resolvedParameterValues, detectedStepParameters, recorderParameterDefinitions, automationStepGroups, inlineTestDataGroups, automationDataTokens, needsAutomationSource, needsAutomationGherkin, exportEnvironmentsQuery, exportConfigurationsQuery, exportSourceSnapshot, exportSteps, exportInput, exportContextQueries, exportDataLoading, exportDataError, exportSourceInvalid, exportPreview, completeAutomationCode, exportContextLoading, exportContextError, exportPreviewCode, retryExportContext, automationGherkin, caseRepositorySteps, repositoryMemberCount, caseObjectBindingCount, selectedRuntimeType, activeAutomationCaseType, automationRuntimeTypes, detailIncompatibleRuntimes, automationStartUrlRequired, automationStartUrlValidation, batchStartUrlRequired, batchHasUrlRuntime, batchStartUrlValidation, inferredRecorderPlatform, recorderPlatform, canRecordCurrentPlan, allowedStepTypes };
 }
 export type AutomationCaseModel = ReturnType<typeof useAutomationCaseModel>;

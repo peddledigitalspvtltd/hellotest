@@ -1,7 +1,7 @@
 import { useAutomationBuildReview } from "./useAutomationBuildReview";
 import { type AutomationStepDraft } from "../../lib/automationStepDraft";
 import { type AutomationBuildVerificationChoice } from "../../lib/automationBuildPipeline";
-import { automationAgentSelection } from "@hellotest/ai/frontend/components/AutomationAgentSetup";
+import { automationAgentSelection } from "@hellotest/ai/frontend/lib/automationAgentContext";
 import { type AutomationStepOptions } from "../../lib/automationStepOptions";
 
 import { type AutomationAgentActivityRecord } from "../../components/AutomationAgentActivity";
@@ -22,8 +22,7 @@ export function useAutomationBuildState(scope: AutomationCaseScope, selection: A
         steps: Record<string, AutomationStepDraft>;
         options: Record<string, AutomationStepOptions>;
         code: Record<string, string>;
-        evidence: Record<string, string>;
-    }>({ steps: {}, options: {}, code: {}, evidence: {} });
+    }>({ steps: {}, options: {}, code: {} });
     const currentAutomationSelectionRef = useRef({ projectId, selectedCaseId, workspaceTab: activeAutomationWorkspaceTab });
     const [isBatchAgentOpen, setIsBatchAgentOpen] = useState(false);
     const [startUrl, setStartUrl] = useState("");

@@ -3,6 +3,8 @@
 services:
   api:
     image: ${HELLOTEST_AUTOMATION_UI_API_IMAGE:?Use a validated Automation UI release receipt}
+  schema-migrate:
+    image: ${HELLOTEST_AUTOMATION_UI_API_IMAGE:?Use a validated Automation UI release receipt}
   frontend:
     image: ${HELLOTEST_AUTOMATION_UI_FRONTEND_IMAGE:?Use the validated frontend image from the release receipt}
     environment:

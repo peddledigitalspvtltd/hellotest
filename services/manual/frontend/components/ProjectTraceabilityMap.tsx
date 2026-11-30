@@ -69,6 +69,7 @@ export function ProjectTraceabilityMap({
     bugs.forEach((item) => [item.id, item.jira_bug_key].filter(Boolean).forEach((alias) => bugAlias.set(String(alias), item.id)));
 
     const requirementCases = new Map(requirements.map((item) => [item.id, new Set<string>()]));
+    const requirementModules = new Map(requirements.map((item) => [item.id, new Set<string>()]));
     const moduleCases = new Map(scopedModules.map((item) => [item.id, new Set<string>()]));
     const caseModules = new Map(scopedCases.map((item) => [item.id, new Set<string>()]));
     const caseBugs = new Map(scopedCases.map((item) => [item.id, new Set<string>()]));
@@ -99,7 +100,13 @@ export function ProjectTraceabilityMap({
       (testCase.defect_ids || []).forEach((id) => linkBugCase(String(id), testCase.id));
     });
     requirements.forEach((requirement) => (requirement.test_case_ids || []).forEach((id) => linkRequirementCase(requirement.id, String(id))));
-    scopedModules.forEach((module) => (module.test_case_ids || []).forEach((id) => linkModuleCase(module.id, String(id))));
+    scopedModules.forEach((module) => {
+      (module.test_case_ids || []).forEach((id) => linkModuleCase(module.id, String(id)));
+      (module.requirement_ids || []).forEach((reference) => {
+        const requirementId = requirementAlias.get(String(reference));
+        if (requirementId) requirementModules.get(requirementId)?.add(module.id);
+      });
+    });
     bugs.forEach((bug) => {
       (bug.linked_test_case_ids || []).forEach((id) => linkBugCase(bug.id, String(id)));
       (bug.linked_requirement_ids || []).forEach((reference) => {
@@ -114,6 +121,7 @@ export function ProjectTraceabilityMap({
 
     return {
       requirementCases,
+      requirementModules,
       moduleCases,
       caseModules,
       caseBugs,
@@ -127,20 +135,28 @@ export function ProjectTraceabilityMap({
 
   const requirementPaths = useMemo(() => requirements.map((requirement) => {
     const caseIds = [...(graph.requirementCases.get(requirement.id) || [])];
-    const moduleIds = new Set<string>();
-    caseIds.forEach((caseId) => graph.caseModules.get(caseId)?.forEach((moduleId) => moduleIds.add(moduleId)));
+    const directModuleIds = graph.requirementModules.get(requirement.id) || new Set<string>();
+    const caseModuleIds = new Set<string>();
+    caseIds.forEach((caseId) => graph.caseModules.get(caseId)?.forEach((moduleId) => caseModuleIds.add(moduleId)));
     const bugIds = new Set<string>();
     caseIds.forEach((caseId) => graph.caseBugs.get(caseId)?.forEach((bugId) => bugIds.add(bugId)));
     graph.bugRequirements.forEach((requirementIds, bugId) => {
       if (requirementIds.has(requirement.id)) bugIds.add(bugId);
     });
     graph.bugModules.forEach((linkedModuleIds, bugId) => {
-      if ([...moduleIds].some((moduleId) => linkedModuleIds.has(moduleId))) bugIds.add(bugId);
+      if ([...caseModuleIds].some((moduleId) => linkedModuleIds.has(moduleId))) bugIds.add(bugId);
     });
-    const linkedModules = [...moduleIds].map((id) => graph.moduleById.get(id)).filter((item): item is TestCaseModule => Boolean(item));
+    const linkedModules = [...new Set([...directModuleIds, ...caseModuleIds])].flatMap((id) => {
+      const module = graph.moduleById.get(id);
+      if (!module) return [];
+      const relationships: string[] = [];
+      if (directModuleIds.has(id)) relationships.push("Direct Story link");
+      if (caseModuleIds.has(id)) relationships.push("Via linked Test Case");
+      return [{ ...module, relationship: relationships.join(" · "), loadedCaseCount: graph.moduleCases.get(id)?.size || 0 }];
+    });
     const linkedCases = caseIds.map((id) => graph.caseById.get(id)).filter((item): item is TestCase => Boolean(item));
     const linkedBugs = [...bugIds].map((id) => graph.bugById.get(id)).filter((item): item is Issue => Boolean(item));
-    return { requirement, modules: linkedModules, cases: linkedCases, bugs: linkedBugs, isGap: !linkedModules.length || !linkedCases.length };
+    return { requirement, modules: linkedModules, cases: linkedCases, bugs: linkedBugs, isGap: !caseModuleIds.size };
   }), [graph, requirements]);
 
   const sprintGroups = useMemo(() => {
@@ -224,7 +240,7 @@ export function ProjectTraceabilityMap({
       <div className="project-traceability-toolbar">
         <div className="project-traceability-toolbar-copy">
           <strong>End-to-end traceability</strong>
-          <span>Expand a sprint to follow each Story through its derived modules, test cases, and Defects.</span>
+          <span>Expand a sprint to review Story links to Modules, Test Cases, and Defects.</span>
         </div>
         <label className="project-traceability-app-filter">
           <span>Application</span>
@@ -244,7 +260,7 @@ export function ProjectTraceabilityMap({
         <EvidenceFlipCard caption="Coverage structure" evidence={[`${scopedModules.length} modules organize the selected application's Test Case scope.`]} label="Modules" value={scopedModules.length} />
         <EvidenceFlipCard caption="End-to-end paths" evidence={[`${linkedCaseCount} of ${scopedCases.length} Test Cases connect to a Story and traceability path.`]} label="Fully traced cases" tone={linkedCaseCount === scopedCases.length ? "success" : "warning"} value={`${linkedCaseCount}/${scopedCases.length}`} />
         <EvidenceFlipCard caption="Defect evidence" evidence={[`${connectedBugIds.size} distinct Defects are linked into the visible Story-to-Test Case paths.`]} label="Linked Defects" tone={connectedBugIds.size ? "warning" : "success"} value={connectedBugIds.size} />
-        <EvidenceFlipCard actionLabel={view === "gaps" ? "Show all paths" : "Show mapping gaps"} caption="Open filter from evidence" evidence={[`${gapCount} visible paths are missing a downstream Story, module, Test Case, or Defect mapping.`]} label="Mapping gaps" onAction={() => setView((current) => current === "gaps" ? "all" : "gaps")} tone={gapCount ? "danger" : "success"} value={gapCount} />
+        <EvidenceFlipCard actionLabel={view === "gaps" ? "Show all paths" : "Show mapping gaps"} caption="Open filter from evidence" evidence={[`${gapCount} gaps across Story paths, Modules without loaded Test Cases, and Test Cases missing a Story or Module link.`]} label="Mapping gaps" onAction={() => setView((current) => current === "gaps" ? "all" : "gaps")} tone={gapCount ? "danger" : "success"} value={gapCount} />
       </div>
 
       <div className="project-traceability-sprints" aria-label="Sprint traceability paths">
@@ -290,15 +306,20 @@ export function ProjectTraceabilityMap({
                           <button aria-label={`Open ${path.requirement.title}`} className="project-traceability-open" onClick={() => onOpen("requirement", path.requirement.id)} title="Open Story" type="button">↗</button>
                         </div>
                         <div className="project-traceability-path-links">
-                          <TraceabilityLinkList empty="No linked module" items={path.modules.map((item) => ({ id: item.id, displayId: item.display_id, title: item.name, meta: `${graph.moduleCases.get(item.id)?.size || 0} cases` }))} kind="module" onOpen={onOpen} />
+                          <TraceabilityLinkList empty="No linked module" items={path.modules.map((item) => ({
+                            id: item.id,
+                            displayId: item.display_id,
+                            title: item.name,
+                            meta: `${item.relationship} · ${item.loadedCaseCount} loaded module ${item.loadedCaseCount === 1 ? "case" : "cases"}`
+                          }))} kind="module" onOpen={onOpen} />
                           <TraceabilityLinkList empty="No linked test case" items={path.cases.map((item) => ({ id: item.id, displayId: item.display_id, title: item.title, meta: item.automated === "yes" ? "Automated" : "Manual" }))} kind="case" onOpen={onOpen} />
                           <TraceabilityLinkList empty="No linked Defect" items={path.bugs.map((item) => ({ id: item.id, displayId: item.jira_bug_key, title: item.title, meta: `${item.status || "No status"}${item.severity ? ` · ${item.severity}` : ""}` }))} kind="bug" onOpen={onOpen} />
                         </div>
                         {isRequirementExpanded ? (
                           <div className="project-traceability-path-summary">
-                            <strong>Derived path</strong>
+                            <strong>Link summary</strong>
                             <span>{path.modules.length} module{path.modules.length === 1 ? "" : "s"} · {path.cases.length} test case{path.cases.length === 1 ? "" : "s"} · {path.bugs.length} Defect{path.bugs.length === 1 ? "" : "s"}</span>
-                            <small>Module links are derived from the Story’s linked cases. Defects include direct Story, module, and test-case references.</small>
+                            <small>A complete coverage path links the Story to a Test Case in a Module. Defects can link to the Story or its Test Case path.</small>
                           </div>
                         ) : null}
                       </article>
@@ -321,7 +342,7 @@ export function ProjectTraceabilityMap({
           scopeLabel="traceability records"
         />
       ) : null}
-      <p className="project-traceability-footnote">Sprint membership comes from loaded connected-workspace and HelloTest sprint assignments. Module and Defect relationships are derived through direct Story, module, and test-case links; unloaded pages are never treated as complete coverage.</p>
+      <p className="project-traceability-footnote">Sprint membership comes from loaded connected-workspace and HelloTest sprint assignments. Coverage reflects loaded Test Case evidence.</p>
     </section>
   );
 }

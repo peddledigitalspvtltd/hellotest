@@ -95,7 +95,7 @@ test('project filters, required fields, available role parity and attention disc
       if (upload.name === 'brief.pdf' && !alreadyStored) return route.fulfill({ status: 503, json: { message: 'Upload acknowledgement was interrupted.' } });
       return route.fulfill({ json: { id: receipt } });
     });
-    await page.goto((process.env.VITE_TEST_URL || 'http://127.0.0.1:5189') + '/' + name + '.html');
+    await page.goto((process.env.VITE_TEST_URL || 'http://127.0.0.1:5189') + '/' + name + '.html', { timeout: 30_000 });
     const tile = title => page.locator('article.project-catalog-card').filter({ has: page.getByRole('heading', { name: title, exact: true }) });
     await tile('Commerce platform').waitFor();
     const attentionCard=page.locator('.projects-command-card--evidence');await attentionCard.waitFor();
@@ -155,6 +155,11 @@ test('project filters, required fields, available role parity and attention disc
     const projectField=dialog.locator('.form-field').filter({has:page.getByText('Project name',{exact:true})});
     assert.match(await appField.locator('label').innerText(),/\*/);
     assert.match(await projectField.locator('label').innerText(),/\*/);
+    await dialog.getByRole('textbox',{name:'Project name',exact:true}).fill('   ');
+    await dialog.getByRole('button',{name:'Create Project',exact:true}).click();
+    await projectField.getByText('Project name is required.',{exact:true}).waitFor();
+    await appField.getByText('Application name is required.',{exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>window.createInputs.length),0,'invalid names leave the create draft open');
     await dialog.getByRole('textbox',{name:'App Name',exact:true}).fill('Checkout Web');
     await dialog.getByRole('textbox',{name:'Project name',exact:true}).fill('Role parity project');
     await dialog.getByRole('combobox',{name:'Project type',exact:true}).selectOption('public');

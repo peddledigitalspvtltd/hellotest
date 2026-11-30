@@ -5,6 +5,7 @@ const defaultObsDb = require("../obsDb");
 const defaultCache = require("../utils/cache");
 const defaultObjectStorage = require("./objectStorage.service");
 const { singleFlight } = require("../utils/singleFlight");
+const { runWithDatabaseOperationGuard } = require("../db/databaseOperationGuard");
 
 const HEALTH_STATUSES = Object.freeze({
   READY: "ready",
@@ -53,11 +54,16 @@ const sanitizeError = (error, secrets = []) => {
 
 const runWithTimeout = async (operation, timeoutMs, label) => {
   let timeout;
+  const controller = new AbortController();
   try {
     return await Promise.race([
-      Promise.resolve().then(operation),
+      Promise.resolve().then(() => operation(controller.signal)),
       new Promise((_, reject) => {
-        timeout = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+        timeout = setTimeout(() => {
+          const error = new Error(`${label} timed out after ${timeoutMs}ms`);
+          controller.abort(error);
+          reject(error);
+        }, timeoutMs);
         timeout.unref?.();
       })
     ]);
@@ -154,8 +160,8 @@ function createRuntimeHealthService({
     critical: true,
     failureSummary: "The primary PostgreSQL service is unavailable.",
     remediation: "Restore the configured PostgreSQL service and verify its credentials and network policy."
-  }, async () => {
-    const result = await db.query("SELECT CURRENT_TIMESTAMP AS checked_at");
+  }, async signal => {
+    const result = await runWithDatabaseOperationGuard({ signal }, () => db.query("SELECT CURRENT_TIMESTAMP AS checked_at"));
     const pool = db.getPoolStats?.();
     return {
       summary: "Primary PostgreSQL is accepting authenticated queries.",
@@ -179,8 +185,8 @@ function createRuntimeHealthService({
     critical: true,
     failureSummary: "The execution and observability PostgreSQL service is unavailable.",
     remediation: "Provision the configured observability database and run the API runtime schema bootstrap."
-  }, async () => {
-    await obsDb.query("SELECT 1 AS ready");
+  }, async signal => {
+    await runWithDatabaseOperationGuard({ signal }, () => obsDb.query("SELECT 1 AS ready"));
     const pool = obsDb.getPoolStats?.();
     return {
       summary: "Execution state and operational records are available.",

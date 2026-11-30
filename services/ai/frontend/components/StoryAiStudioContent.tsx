@@ -57,6 +57,7 @@ export type StoryAiStudioFieldSelection = {
   label: string;
   value: string;
   checked: boolean;
+  disabled?: boolean;
 };
 
 export function StoryAiDraftQueue({
@@ -135,6 +136,7 @@ export function StoryAiDraftInspector({
   draft,
   baseline,
   editable = false,
+  scenarioEditable = editable,
   evidencePlacement = "inspector",
   emptyAction,
   emptyContent,
@@ -155,6 +157,7 @@ export function StoryAiDraftInspector({
   draft?: StoryAiStudioDraft | null;
   baseline?: { title: string; description: string };
   editable?: boolean;
+  scenarioEditable?: boolean;
   evidencePlacement?: "inspector" | "intelligence";
   emptyAction?: ReactNode;
   emptyContent?: ReactNode;
@@ -352,7 +355,7 @@ export function StoryAiDraftInspector({
           <div className="story-studio-field-review__grid">
             {fieldSelection.map((field) => (
               <label key={field.key}>
-                <input checked={field.checked} disabled={fieldSelectionDisabled} onChange={(event) => onFieldSelectionChange?.(field.key, event.target.checked)} type="checkbox" />
+                <input checked={field.checked} disabled={fieldSelectionDisabled || field.disabled} onChange={(event) => onFieldSelectionChange?.(field.key, event.target.checked)} type="checkbox" />
                 <span><strong>{field.label}</strong></span>
               </label>
             ))}
@@ -393,7 +396,7 @@ export function StoryAiDraftInspector({
           <div className="story-studio-disclosure-actions">
             <button
               className="story-studio-inline-action"
-              disabled={!showGherkin || !editable || !onGherkinScenariosChange}
+              disabled={!showGherkin || !scenarioEditable || !onGherkinScenariosChange}
               onClick={() => {
                 const nextIndex = scenarios.length;
                 onGherkinScenariosChange?.([
@@ -409,12 +412,12 @@ export function StoryAiDraftInspector({
           </div>
           {scenarios.length ? scenarios.map((scenario, index) => {
             const parsed = splitGherkinScenario(scenario, index);
-            const isEditing = showGherkin && editable && editingScenarioIndex === index;
+            const isEditing = showGherkin && scenarioEditable && editingScenarioIndex === index;
             return (
               <article className={isEditing ? "story-studio-scenario is-editing" : "story-studio-scenario"} key={`${draft.id}-scenario-${index}`}>
                 <div className="story-studio-scenario__heading">
                   <h3>{parsed.title}</h3>
-                  {showGherkin && editable && onGherkinScenariosChange ? (
+                  {showGherkin && scenarioEditable && onGherkinScenariosChange ? (
                     <div className="story-studio-scenario__actions">
                       <button onClick={() => setEditingScenarioIndex(isEditing ? null : index)} type="button">{isEditing ? "Done" : "Edit"}</button>
                       <button

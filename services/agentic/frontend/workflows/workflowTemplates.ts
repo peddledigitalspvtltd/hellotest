@@ -42,7 +42,7 @@ export function draftFromTemplate(template: WorkflowTemplate): { draft: Workflow
     ["request", "trigger", { label: "Manual Sprint trigger" }],
     ["sprint-stories", "apiTool", {
       label: "Read all Sprint Stories",
-      apiResource: withSource ? "workspaceSprintStories" : "sprintStories",
+      apiResource: "workspaceSprintStories",
       apiPagination: "cursor", apiMethod: "GET", connectionId: "", apiUrl: "", timeoutMs: "70000", retryCount: "0", outputKey: "sprint_stories",
     }],
     ...(withSource ? sourceStages : []),
@@ -89,7 +89,7 @@ export function draftFromTemplate(template: WorkflowTemplate): { draft: Workflow
   draft.description = template.description;
   draft.nodes = layoutWorkflow(draft.nodes, draft.edges);
   draft.settings = {
-    execution_mode: "review", maxDurationMs: 3600000, template_id: template.id, template_version: withSource ? 1 : 5,
+    execution_mode: "review", maxDurationMs: 3600000, template_id: template.id, template_version: withSource ? 1 : 6,
     library_publication_mode: "automatic", requires_human_review: false, processing_mode: withSource ? "parallel" : "sequential",
     ...(withSource ? {
       max_parallel_nodes: 3,

@@ -7,7 +7,7 @@ const {createUpstreamPrivateBindingScope}=require("./automationUpstreamPrivateBi
 const {parameterTemplateParts,hasInvalidParameterTemplate}=require("../parameters/automationParameterTemplates");
 const {auditAuthoredInputWrites,authoredOptionValueReferences}=require("./automationUpstreamInputWrites");
 const {parseNativeSourceAliases,nativeActionMethods}=require("./automationUpstreamSourceAliases");
-const {createUpstreamTabTracker}=require("./automationUpstreamTabs");
+const {createUpstreamTabTracker,canonicalAutomationTabUrl}=require("./automationUpstreamTabs");
 const {assertBrowserEntry}=require("../browser/automationBrowserEntry");
 const {trustedNavigationHttpStatus}=require("./automationUpstreamMcpClient");
 const { apiCaptureNames } = require('@hellotest/platform/backend/src/utils/testStepAutomation');
@@ -70,6 +70,7 @@ const mutatesNativePage=item=>changesBrowserState(item.tool,nativeArguments(item
 const canonicalRead=value=>Array.isArray(value)?value.map(canonicalRead):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonicalRead(value[key])])):value;
 const nativeRequestKey=(name,args)=>createHash('sha256').update(JSON.stringify([name,canonicalRead(args)])).digest('hex');
 const nativeResultText=result=>(result.content||[]).filter(block=>block?.type==='text'&&typeof block.text==='string').map(block=>block.text).join('\n');
+const observedPageIdentity=result=>canonicalAutomationTabUrl(/(?:^|\n)### Page\r?\n- Page URL: ([^\r\n]+)/.exec(nativeResultText(result))?.[1]);
 function authoredActionRepeatLimit(action,maxCalls){
  const text=String(action||'').replace(/<[^>]*>/g,' ').toLowerCase();
  const counts={once:1,twice:2,thrice:3,one:1,two:2,three:3,four:4,five:5,six:6,seven:7,eight:8,nine:9,ten:10};
@@ -401,6 +402,7 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
  const tabs=createUpstreamTabTracker(startUrl);
  const deferredApiCaptures = new Set();
  const completed=[],observations=[],sectionEvidence=[],retainedEvidence=new Map(),privateScopes=new Map();let actionCount=0,callCount=0,activePhase='browser',currentSnapshot,currentImage,authoringBlocker,outcomeUnknown=false,effectDispatched=false,activeStep;
+ let activePage=canonicalAutomationTabUrl(startUrl);
  const identity=stepId=>{const step=steps.find(item=>item.id===stepId);return {step_id:stepId,active_step_id:stepId,...(Array.isArray(step?.active_manual_step_ids)?{active_manual_step_ids:step.active_manual_step_ids.filter(id=>typeof id==='string').slice(0,500)}:{})};};
  const guard=async()=>{signal?.throwIfAborted();if(Date.now()>=deadlineMs)throw fail('The upstream build time allowance ended. Saved sections remain available.','AUTOMATION_BUILD_DEADLINE');await assertAccess();signal?.throwIfAborted();if(Date.now()>=deadlineMs)throw fail('The upstream build time allowance ended. Saved sections remain available.','AUTOMATION_BUILD_DEADLINE');};
  // Every buffered model phase shares the same wall-clock budget as native
@@ -463,6 +465,8 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
   }):null;
   observations.push(item);
   if(!result?.isError){
+   activePage=tabSelection?.receipt?.identity?.url||observedPageIdentity(result)
+    ||(name==='browser_navigate'?canonicalAutomationTabUrl(args.url):undefined)||activePage;
    const inlineSnapshot=hasNativeSnapshotHeader(item.result);
    if(name==='browser_snapshot'||inlineSnapshot&&!fileOnlyNativeSnapshot(item.result))currentSnapshot=item;
    else if(ACTION_TOOLS.has(name)&&(name!=='browser_tabs'||args.action==='select'))currentSnapshot=undefined;
@@ -546,7 +550,11 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
    }
    if (step === firstBrowserStep) { section.push(...entry); current=entry.at(-1); }
    let ready=Boolean(authoringBlocker),modelFeedback,missingInputDecisions=0,missingActionDecisions=0,invalidTerminalDecisions=0;
-   let lastConfirmedActionKey,confirmedActionOccurrences=0,readRepeatKey,readRepeatFeedback,staleRefreshUsed=false;
+   let readRepeatKey,readRepeatFeedback,staleRefreshUsed=false;
+   // A different successful action on the same page cannot revoke an earlier
+   // confirmation. Count within the authored section and observed page so a
+   // later step or a distinct destination can legitimately reuse a native ref.
+   const confirmedActions=new Map();
    const rejectedProposals=new Set(),staleRequestKeys=new Set();
    const repeatLimit=authoredActionRepeatLimit(step.action,maxCallsPerSection);
    if(!authoringBlocker){
@@ -577,6 +585,10 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
       completed_prior_sections:completed.length,section_number:step.step_order,total_sections:steps.length},
      available_tools:[...catalog.keys()],latest_observation:modelContext.latest_observation,current_page_snapshot:modelContext.current_page_snapshot,recent_section_observations:modelContext.observations,host_feedback:modelFeedback,observation_delivery:modelContext.delivery
     })}));}catch(error){
+     if(error.code==='AI_OUTPUT_TRUNCATED' && !modelFeedback?.output_budget_recovery){
+      modelFeedback={code:error.code,output_budget_recovery:true,message:'The preceding proposal exceeded the output limit. Choose one required native tool for the current state, with no surrounding text. No browser action was dispatched from that proposal.'};
+      continue;
+     }
      if(error instanceof SyntaxError||['AI_INVALID_JSON','AI_INVALID_TOOL_ARGUMENTS','AI_UNEXPECTED_TOOL_CALL'].includes(error.code)){
       modelFeedback={code:error.code||'AI_INVALID_JSON',message:'The model response was not an executable native tool request or terminal JSON. Choose a supplied native function with arguments matching its schema, or return only {"done":true} after all work is confirmed. No browser action was dispatched from this invalid response.',...(Array.isArray(error.validation_errors)?{validation_errors:error.validation_errors.slice(0,8).map(({path,keyword,required_property})=>({path,keyword,required_property}))}:{})};continue;
      }
@@ -634,16 +646,18 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
       if(changesFormChoices(request.name,args)&&(!catalog.has('browser_snapshot')||maxCallsPerSection-section.length<2))throw fail('A native choice needs enough tool allowance for both the action and its current page snapshot. No choice was dispatched.','AUTOMATION_UPSTREAM_TOOL_INVALID');
      }catch(error){if(['AUTOMATION_UPSTREAM_TOOL_INVALID','AUTOMATION_UPSTREAM_PRIVATE_BINDING_SCOPE','AUTOMATION_UPSTREAM_PARAMETER_INVALID'].includes(error.code)){modelFeedback={code:error.code,message:error.message+' No browser action was dispatched from this rejected request.'};break;}throw error;}
      const requestKey=nativeRequestKey(request.name,args);
-     const confirmedDuplicate=requestKey===lastConfirmedActionKey&&confirmedActionOccurrences>=repeatLimit;
+     const actionKey=`${activePage||''}:${requestKey}`;
+     const confirmedDuplicate=(confirmedActions.get(actionKey)||0)>=repeatLimit;
      const repeatedRead=requestKey===readRepeatKey;
      const staleRepeat=staleRequestKeys.has(requestKey);
      if(confirmedDuplicate||repeatedRead||staleRepeat){
       const code=confirmedDuplicate?'AUTOMATION_UPSTREAM_ACTION_ALREADY_CONFIRMED':staleRepeat?'AUTOMATION_UPSTREAM_STALE_REFERENCE':'AUTOMATION_UPSTREAM_READ_REPEATED';
-      if(rejectedProposals.has(requestKey))throw fail(confirmedDuplicate
+      const rejectionKey=confirmedDuplicate?actionKey:requestKey;
+      if(rejectedProposals.has(rejectionKey))throw fail(confirmedDuplicate
        ?'The same confirmed browser action was proposed again after recovery feedback. The confirmed action was preserved. Review the authored section before starting another build.'
        :'The same native request was proposed again after recovery feedback. Review the retained observation and current expected result.',
        confirmedDuplicate?'AUTOMATION_UPSTREAM_ACTION_REPLAY_STALLED':staleRepeat?'AUTOMATION_UPSTREAM_STALE_REFERENCE_STALLED':'AUTOMATION_UPSTREAM_READ_STALLED');
-      rejectedProposals.add(requestKey);
+      rejectedProposals.add(rejectionKey);
       modelFeedback={...(repeatedRead?readRepeatFeedback:{}),code,tool:request.name,action_outcome:'not_attempted',
        message:confirmedDuplicate?'This exact native action already completed in the current section. Use its receipt and inspect or verify the remaining authored outcome. No request was dispatched.'
         :staleRepeat?'This exact request already used a stale target. Select a current native target from refreshed evidence. No request was dispatched.'
@@ -653,11 +667,12 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
      modelFeedback=undefined;
      const observed=await observeWithSnapshot(request.name,args,step.id,maxCallsPerSection-section.length);section.push(...observed);current=observed.at(-1);
      const first=observed[0];
-     if(!first.result.isError&&changesBrowserState(request.name,args)){
-      confirmedActionOccurrences=lastConfirmedActionKey===requestKey?confirmedActionOccurrences+1:1;
-      lastConfirmedActionKey=requestKey;staleRequestKeys.clear();
+     const confirmedAction=!first.result.isError&&changesBrowserState(request.name,args);
+     if(confirmedAction){
+      confirmedActions.set(actionKey,(confirmedActions.get(actionKey)||0)+1);
+      staleRequestKeys.clear();
      }
-     if(!current.result.isError&&(lastConfirmedActionKey===requestKey||['browser_snapshot','browser_find','browser_wait_for'].includes(current.tool))){
+     if(!current.result.isError&&(confirmedAction||['browser_snapshot','browser_find','browser_wait_for'].includes(current.tool))){
       rejectedProposals.delete(readRepeatKey);readRepeatKey=undefined;readRepeatFeedback=undefined;
      }
      modelFeedback=repeatedNativeReadFeedback(section);
@@ -697,7 +712,7 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
    await onProgress({phase:'automation.agent.section.completed',message:`Completed section ${step.step_order}.`,details:{...identity(step.id),step_order:step.step_order,completed_sections:completed.length,total_sections:steps.length,runtime:'web'}});
   }
   const lifecycle=require("./automationUpstreamMcpClient").trustedBrowserContextEvidence(browser);
-  return {updates:completed,warnings:[...completed.filter(update=>update.instruction_mapping_warning).map(update=>`Section ${update.step.step_order} uses parsed instructions because its display mapping could not be validated.`),...(authoringBlocker?[`Live validation stopped at section ${authoringBlocker.stopped_at_step_order}: ${authoringBlocker.reason} The generated draft remains unverified.`]:[])],summary:`Generated ${completed.length} sections using upstream Playwright MCP for browser automation and configured API contracts, with browser instruction previews.`,completion_attempts:1,browser_evidence:{transport:'upstream_playwright_mcp',interaction_mode:interactive?'interactive':'read_only',observation_count:callCount,sections:sectionEvidence,live_validation:authoringBlocker||{status:interactive?'observed':'not_run'},...(lifecycle?{context_lifecycle:lifecycle}:{})},side_effects:{browser_actions:actionCount}};
+  return {updates:completed,warnings:[...completed.filter(update=>update.instruction_mapping_warning).map(update=>`Section ${update.step.step_order} uses parsed instructions because its display mapping could not be validated.`),...(authoringBlocker?[`Live validation stopped at section ${authoringBlocker.stopped_at_step_order}: ${authoringBlocker.reason} The generated draft remains unverified.`]:[])],summary:`Generated ${completed.length} sections using upstream Playwright MCP for browser automation and configured API contracts, with browser instruction previews.`,completion_attempts:1,browser_evidence:{transport:'upstream_playwright_mcp',interaction_mode:interactive?'interactive':'read_only',observation_count:callCount,sections:sectionEvidence,live_validation:authoringBlocker||{status:interactive?'observed':'not_run'},...(lifecycle?{context_lifecycle:lifecycle}:{})},side_effects:{browser_actions:actionCount,browser_effect_dispatched:effectDispatched}};
  }catch(error){
   if(!Object.isExtensible(error))throw error;
   error.nonRetryable=true;error.saved_sections=completed.length;error.saved_step_ids=completed.map(item=>item.step.id);error.active_step_id=activeStep?.id;

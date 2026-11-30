@@ -59,6 +59,7 @@
     "./repair-program": "./backend/lib/verification/automationRepairProgramContract.js",
     "./dispatch": "./backend/services/testEngineDispatch.service.js",
     "./requests": "./backend/services/apiRequestExecution.service.js",
+    "./plan-readiness": "./backend/services/automationReadiness.service.js",
     "./generator": "./backend/services/automationGenerator.service.js",
     "./build-parameters": "./backend/services/automationBuildParameterPlan.service.js",
     "./queued-start-url": "./backend/services/automationQueuedStartUrl.service.js",

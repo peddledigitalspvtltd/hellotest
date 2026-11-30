@@ -90,6 +90,7 @@ const normalizeSteps = (steps = [], fallbackStepType = "web") => {
       step_order: Number.isFinite(Number(step?.step_order)) ? Number(step.step_order) : index + 1,
       action: normalizeRichText(step?.action),
       expected_result: normalizeRichText(step?.expected_result || step?.expectedResult),
+      ...(step?.phase === 'precondition' ? { phase: 'precondition' } : {}),
       step_type: normalizeTestStepType(step?.step_type || step?.stepType, fallbackStepType)
     }))
     .filter((step) => step.action || step.expected_result)
@@ -140,7 +141,7 @@ const resolveChatCompletionsUrl = (baseUrl) => {
   return `${normalizedBaseUrl.replace(/\/+$/, "")}/chat/completions`;
 };
 
-const requestChatCompletion = async ({ integration, prompt, images = [], imageOnly = false, fallbackContent, contextState, testCaseTypes, featureKey = "ai.case_authoring.full_case", authoringMode = "structured", operation = "case-authoring.generate" }) => {
+const requestChatCompletion = async ({ integration, prompt, images = [], imageOnly = false, fallbackContent, contextState, testCaseTypes, featureKey = "ai.case_authoring.full_case", authoringMode = "structured", operation = "case-authoring.generate", signal }) => {
   const headers = {
     "Content-Type": "application/json"
   };
@@ -158,6 +159,7 @@ const requestChatCompletion = async ({ integration, prompt, images = [], imageOn
     response = await fetchLlmWithRetry(resolveChatCompletionsUrl(integration.base_url), {
       method: "POST",
       headers,
+      signal,
       body: JSON.stringify({
         model: integration.model,
 
@@ -201,7 +203,8 @@ const requestChatCompletion = async ({ integration, prompt, images = [], imageOn
 };
 
 const buildPrompt = ({ requirement, appType, currentCase, authoringMode, additionalContext, externalLinks, images, testCaseTypes }) => JSON.stringify({
-  application_contract:{output_schema:caseOutputSchema(authoringMode,{testCaseTypes}),authoring_mode:authoringMode},
+  application_contract:{output_schema:caseOutputSchema(authoringMode,{testCaseTypes}),authoring_mode:authoringMode,
+    step_guidance: 'Use a separate step per observable action and expected result. Keep required session, fixture and starting-state checks as phase precondition (or Background in Gherkin). Do not assume unavailable fixtures or invent credentials.'},
   generation_request:splitGenerationContext(additionalContext),
   application:{id:appType.id,name:appType.name,type:appType.type},
   story:requirement ? storyAiSnapshot(requirement) : null,
@@ -307,7 +310,8 @@ exports.previewCaseAuthoring = lifecycle.withLifecycle("case-authoring", async (
   test_case,
   additional_context,
   external_links,
-  images
+  images,
+  signal
 }) => {
 
   if (!appType) {
@@ -341,7 +345,8 @@ exports.previewCaseAuthoring = lifecycle.withLifecycle("case-authoring", async (
     usageKey: "ai.case_authoring.full_case"
   });
   await validateAuthoringIntent({ featureKey: 'ai.case_authoring.full_case', integration, additionalContext,
-    requirements: requirement ? [requirement] : [], currentCase, images: safeImages, externalLinks, fetchCompletion: fetchLlmWithRetry });
+    requirements: requirement ? [requirement] : [], currentCase, images: safeImages, externalLinks,
+    fetchCompletion: (url, init, options) => fetchLlmWithRetry(url, { ...init, signal }, options) });
   const prompt = buildPrompt({
     requirement,
     appType,
@@ -364,7 +369,7 @@ exports.previewCaseAuthoring = lifecycle.withLifecycle("case-authoring", async (
     externalLinks: [], images: [], testCaseTypes
   });
   await onProgress("specialist", "The configured model is drafting the Test Case proposal.");
-  const content = await requestChatCompletion({ integration, prompt, authoringMode, images: safeImages, imageOnly: safeImages.length > 0 && !splitGenerationContext(additionalContext).user_request, fallbackContent, contextState, testCaseTypes });
+  const content = await requestChatCompletion({ integration, prompt, authoringMode, images: safeImages, imageOnly: safeImages.length > 0 && !splitGenerationContext(additionalContext).user_request, fallbackContent, contextState, testCaseTypes, signal });
   await onProgress("outcome", "Checking the returned Test Case against the native output contract.");
   let parsed;
   try { parsed = extractJsonPayload(content); }

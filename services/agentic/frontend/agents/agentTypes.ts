@@ -9,7 +9,7 @@ export type RepositoryAgentDefinition = {
 
 export type RepositoryAgentCatalog = {
   agents: RepositoryAgentDefinition[];
-  limits: { max_archive_bytes: number; max_files: number };
+  limits: { max_archive_bytes: number; max_upload_bytes?: number; max_files: number };
   runtime: { available: boolean; detail: string };
   capabilities?: { repository_analysis?: boolean };
 };

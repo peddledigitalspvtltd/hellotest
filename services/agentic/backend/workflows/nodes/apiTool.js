@@ -1,6 +1,6 @@
 
 const connections=require("../connections");
-const { WORKSPACE_SPRINT_STORIES, readWorkspaceSprintStories } = require('../sprintPipeline');
+const { WORKSPACE_SPRINT_STORIES, preflightWorkspaceSprintStories, readWorkspaceSprintStories } = require('../sprintPipeline');
 
 const {httpMethod,parseRequestBody,mapValues,contextFor,interpolate}=require("./shared/values");
 function validate(node) {
@@ -85,7 +85,7 @@ module.exports = require("./definition")("apiTool", {
             context.checkInputOnce('sprintStories', () => require('../artifactTasks').checkSprintInput({project_id:context.workflow.project_id,input_payload:context.payload}));
     },
     preflight: { connection: context => context.node.data.apiResource === WORKSPACE_SPRINT_STORIES
-        ? require('../artifactTasks').access(context.user, context.workflow.project_id, ['requirement_iteration.view', 'requirement.view'])
+        ? preflightWorkspaceSprintStories(context)
         : require('./shared/httpPreflight')(context,String(context.node.data.apiMethod||'GET').toUpperCase()) },
     preflightFailure: (_phase, failure) => failure.publicMessage || 'This connection could not be checked. Review its settings in Admin Space.',
     validate, execute

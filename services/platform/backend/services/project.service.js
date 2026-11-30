@@ -5,6 +5,7 @@ const displayIdService = require("./displayId.service");
 const attachmentService = require("./attachment.service");
 const { deleteProjectData } = require("./projectDeletion.repository");
 const { assertProjectRoleAssignmentAllowed } = require("./projectRoleAssignment");
+const { validatedName, assertUniqueProjectName } = require("./catalogNames");
 
 const VALID_APP_TYPES = new Set(APP_TYPE_VALUES);
 
@@ -39,10 +40,9 @@ const selectUserById = db.prepare(`
 const selectRoleById = db.prepare(`SELECT id, name FROM roles WHERE id = ?`);
 
 exports.createProject = async ({ name, description, visibility, created_by, members, member_ids, app_types }) => {
-  if (!name || !created_by) throw new Error("Missing fields");
+  if (!created_by) throw new Error("Missing fields");
 
-  const normalizedName = String(name).trim();
-  if (!normalizedName) throw new Error("Project name is required");
+  const normalizedName = validatedName(name, "Project name", "PROJECT_NAME_INVALID");
   const normalizedVisibility = visibility === "public" ? "public" : "private";
 
   const id = uuid();
@@ -62,12 +62,11 @@ exports.createProject = async ({ name, description, visibility, created_by, memb
   ]));
   const normalizedAppTypes = Array.isArray(app_types)
     ? app_types
-        .map((item = {}) => ({
-          name: String(item.name || "").trim(),
-          type: String(item.type || "").trim(),
-          is_unified: Boolean(item.is_unified)
+        .map((item, index) => ({
+          name: validatedName(item?.name, `Application ${index + 1} name`, "APPLICATION_NAME_INVALID"),
+          type: String(item?.type || "").trim(),
+          is_unified: Boolean(item?.is_unified)
         }))
-        .filter((item) => item.name || item.type)
     : [];
 
   const adminRole = await selectRoleByName.get("admin");
@@ -83,11 +82,11 @@ exports.createProject = async ({ name, description, visibility, created_by, memb
     throw new Error("At least one app type is required");
   }
 
+  const appNames = new Set();
   normalizedAppTypes.forEach((appType, index) => {
-    if (!appType.name) {
-      throw new Error(`App type ${index + 1} is missing a name`);
-    }
-
+    const key = appType.name.toLowerCase();
+    if (appNames.has(key)) throw Object.assign(new Error(`Application ${index + 1} uses a duplicate name.`), { statusCode: 409, code: "APPLICATION_NAME_INVALID" });
+    appNames.add(key);
     if (!VALID_APP_TYPES.has(appType.type)) {
       throw new Error(`App type ${index + 1} has an invalid type`);
     }
@@ -127,6 +126,7 @@ exports.createProject = async ({ name, description, visibility, created_by, memb
   }
 
   const createProjectWithMemberships = db.transaction(async () => {
+    await assertUniqueProjectName(created_by, normalizedName);
     await db.prepare(`
       INSERT INTO projects (id, display_id, name, description, visibility, created_by)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -333,18 +333,16 @@ exports.getProject = async (id, userId = null) => {
   return project;
 };
 
-exports.updateProject = async (id, data) => {
-  const existing = await exports.getProject(id);
-  const nextName = data.name === undefined ? existing.name : String(data.name || "").trim();
+exports.updateProject = (id, data) => db.transaction(async () => {
+  const existing = await db.prepare("SELECT id, name, description, created_by FROM projects WHERE id = ? FOR UPDATE").get(id);
+  if (!existing) throw Object.assign(new Error("Project not found"), { statusCode: 404 });
+  const nextName = data.name === undefined || data.name === existing.name
+    ? existing.name : validatedName(data.name, "Project name", "PROJECT_NAME_INVALID");
   const nextDescription = data.description === undefined
     ? existing.description
     : String(data.description || "").trim() || null;
 
-  if (!nextName) {
-    const error = new Error("Project name is required");
-    error.statusCode = 400;
-    throw error;
-  }
+  if (nextName !== existing.name && existing.created_by) await assertUniqueProjectName(existing.created_by, nextName, id);
 
   await db.prepare(`
     UPDATE projects SET name = ?, description = ?
@@ -352,7 +350,7 @@ exports.updateProject = async (id, data) => {
   `).run(nextName, nextDescription, id);
 
   return { updated: true };
-};
+})();
 
 exports.deleteProject = async (id) => {
   const executeDelete = db.transaction(async () => {

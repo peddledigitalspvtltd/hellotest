@@ -232,7 +232,7 @@ test('the Sprint node puts saved intent and guardrails in the managed LLM reques
     const [system,actorInput]=JSON.parse(managed.init.body).messages;
     for(const intent of ['Find the exact catalog title','Use the existing Results section.','Stay in the configured catalog.','Compare the exact title.']) assert.ok(system.content.includes(intent));
     assert.equal(JSON.parse(actorInput.content).current_section.expected_result,expected);
-    return {steps:input.draft.steps,validation:{status:'passed'},verification_status:'unverified'};
+    return {steps:resolveAutomationDraftSteps(input.draft,input.draft.steps).steps,validation:{status:'passed'},verification_status:'unverified'};
   });
   const configuration=require('../../backend/workflows/nodeAiConfiguration');
   const result=await configuration.runNode(fixture.node,{revision:'saved-workflow-revision'},()=>tasks.execute({run:fixture.run,node:fixture.node,
@@ -244,15 +244,25 @@ test('a saved manual Test Case drives the native workflow builder directly, with
   t.mock.method(permissions,'hasPermission',async()=>true);
   t.mock.method(flags,'areEnabled',async()=>true);
   const saved={id:'manual-case',display_id:'TC-10',title:'Search catalog',description:'Find the named fixture',revision:3,
-    automated:'no',app_type_id:'app',app_type_kind:'web',authoring_mode:'structured',parameter_values:{'t.term':'book'}};
+    automated:'no',app_type_id:'app',app_type_kind:'web',authoring_mode:'structured',
+    parameter_values:{'t.term':'book','t.catalog_filter':'filter-{{randomString:8}}'}};
   t.mock.method(require('@hellotest/testing/backend/services/testCase.service'),'getTestCase',async()=>saved);
   t.mock.method(require('@hellotest/testing/backend/services/testCaseScope.service'),'resolveTestCaseProjectIds',async()=>['project']);
   t.mock.method(require('@hellotest/testing/backend/services/testEnvironment.service'),'getTestEnvironment',async()=>({id:'test',project_id:'project',app_type_id:'app',base_url:'https://catalog.example/'}));
-  const authored=[{id:'saved-step',step_order:1,step_type:'manual',action:'Search for @t.term',expected_result:'The matching title is visible'}];
+  const authored=[{id:'saved-step',step_order:1,step_type:'manual',action:'Search for @t.term with @t.catalog_filter',expected_result:'The matching title is visible'}];
   t.mock.method(require('@hellotest/testing/backend/services/testStep.service'),'getTestSteps',async()=>authored);
   t.mock.method(journal,'invoke',async(_input,dispatch)=>dispatch());
-  const build=t.mock.method(builder,'previewAutomationDraft',async ({draft})=>({steps:draft.steps,validation:{status:'passed'},
-    verification_status:'verified',verification:{status:'passed',verification_id:'verify-1'},executable:{filename:'automation.spec.ts',language:'typescript',framework:'playwright',code:'fixture source'}}));
+  const verifiedBuild=async ({draft,verification_mode,verification_driver})=>{
+    const native = resolveAutomationDraftSteps(draft,draft.steps).steps;
+    const steps = native.map(section=>({...section,automation_code:"await expect(page.getByText('book')).toBeVisible();"}));
+    const sampledValues = {'t.term':'book','t.catalog_filter':'filter-sample01'};
+    return {steps,parameter_values:sampledValues,draft:{parameter_values:sampledValues},validation:{status:'passed'},verification_status:'verified',
+      verification:{status:'passed',verification_id:'verify-1',mode:verification_mode,execution_driver:verification_driver,
+        phase:'complete',execution_status:'passed',browser:'chromium',assertion_count:1,
+        source_fingerprint:builder.draftVerificationFingerprint(steps)},
+      executable:{filename:'automation.spec.ts',language:'typescript',framework:'playwright',code:'fixture source'}};
+  };
+  const build=t.mock.method(builder,'previewAutomationDraft',verifiedBuild);
   const options={run:{id:'run',project_id:'project',app_type_id:'app',input_payload:{manual_test_case_id:'manual-case'}},
     node:{id:'build',data:{kind:'artifactTask',artifactTask:'automation-engineer',automationRuntime:'web',automationSource:'manual_case',automationBrowserMode:'perform_steps',
       automationVerificationMode:'verify_cli',testEnvironmentId:'test'}},user:{id:'actor'},signal:new AbortController().signal,onProgress:async()=>{},context:{input:{}}};
@@ -260,7 +270,9 @@ test('a saved manual Test Case drives the native workflow builder directly, with
   const row=result.__workflow_result.output.data;
   assert.equal(row.manual_case.id,'manual-case');
   assert.equal(row.manual_case.revision,3);
-  assert.deepEqual(row.test_data.parameter_sources,{'t.term':{source:'case'}});
+  assert.deepEqual(row.test_data.parameter_sources,{'t.term':{source:'case'},'t.catalog_filter':{source:'case_template'}});
+  assert.deepEqual(row.automation.parameter_values,saved.parameter_values);
+  assert.deepEqual(row.automation.draft.parameter_values,saved.parameter_values);
   assert.equal(row.automation.verification.verification_id,'verify-1');
   assert.equal(row.automation.execution_evidence.verification,'passed');
   assert.equal(build.mock.callCount(),1);
@@ -277,17 +289,41 @@ test('a saved manual Test Case drives the native workflow builder directly, with
   assert.equal(recoveryInput.verification_mode, 'verify_repair');
   assert.equal(recoveryInput.verification_driver, 'native');
   assert.equal(recovered.data.automation.execution_evidence.verification, 'passed');
-  t.mock.method(builder,'previewAutomationDraft',async({draft})=>({steps:draft.steps,validation:{status:'passed'},
+  t.mock.method(builder,'previewAutomationDraft',async input=>{
+    const result=await verifiedBuild(input);
+    result.steps[0].automation_code="await expect(page.getByText('different')).toBeVisible();";
+    return result;
+  });
+  const changedSource=(await tasks.execute(options)).__workflow_result.output;
+  assert.equal(changedSource.verification.status,'needs_input');
+  assert.equal(changedSource.data.automation.verification_status,'unverified');
+  assert.equal(changedSource.data.automation.execution_evidence.verification,'receipt_mismatch');
+  t.mock.method(builder,'previewAutomationDraft',verifiedBuild);
+  options.node.data.automationVerificationMode = 'generate_only';
+  const unsolicitedReceipt=(await tasks.execute(options)).__workflow_result.output;
+  assert.equal(unsolicitedReceipt.verification.status,'needs_input');
+  assert.equal(unsolicitedReceipt.data.automation.verification_status,'unverified');
+  assert.equal(unsolicitedReceipt.data.automation.execution_evidence.verification,'receipt_mismatch');
+  options.node.data.automationVerificationMode = 'verify_repair';
+  t.mock.method(builder,'previewAutomationDraft',async({draft})=>({steps:resolveAutomationDraftSteps(draft,draft.steps).steps,validation:{status:'passed'},
     verification_status:'verified',verification:{status:'passed'}}));
   const missingReceipt=(await tasks.execute(options)).__workflow_result.output;
   assert.equal(missingReceipt.verification.status,'needs_input');
   assert.equal(missingReceipt.data.automation.verification_status,'unverified');
   assert.equal(missingReceipt.data.automation.execution_evidence.verification,'receipt_missing');
-  t.mock.method(builder,'previewAutomationDraft',async({draft})=>({steps:draft.steps.map(section=>({...section,expected_result:'A different outcome'})),
+  t.mock.method(builder,'previewAutomationDraft',async({draft})=>({steps:resolveAutomationDraftSteps(draft,draft.steps).steps.map(section=>({...section,expected_result:'A different outcome'})),
     validation:{status:'passed'},verification_status:'unverified'}));
   const changedIntent=(await tasks.execute(options)).__workflow_result.output;
   assert.equal(changedIntent.data.automation_failure.code,'AUTOMATION_BUILD_INCOMPLETE');
   assert.equal(changedIntent.data.automation,undefined);
+  t.mock.method(builder,'previewAutomationDraft',async input=>{
+    const result=await verifiedBuild(input);
+    result.steps[0].step_type='api';
+    return result;
+  });
+  const changedRuntime=(await tasks.execute(options)).__workflow_result.output;
+  assert.equal(changedRuntime.data.automation_failure.code,'AUTOMATION_BUILD_INCOMPLETE');
+  assert.equal(changedRuntime.data.automation,undefined);
   t.mock.method(journal,'invoke',async(_input,dispatch)=>({...await dispatch(),operation_receipt:{id:'op-known'}}));
   t.mock.method(builder,'previewAutomationDraft',async()=>{
     throw Object.assign(new Error('This step needs fixture state.'),{code:'AUTOMATION_DEPENDENCY_MISSING',statusCode:422,
@@ -373,6 +409,125 @@ test('manual workflow generation stops before dispatch when a selected runtime d
   assert.deepEqual(output.data.automation_input_required.required_parameters, ['@r.product']);
   assert.deepEqual(output.data.test_data.missing_parameter_details, [{ parameter: 'r.product', reason: 'dataset_binding_missing', step_orders: [1] }]);
   assert.doesNotMatch(JSON.stringify(output), /fixture value/);
+});
+
+test('manual automation prepares authored synthetic data only on dispatch and reuses the same input evidence', async t => {
+  t.mock.method(permissions, 'hasPermission', async () => true);
+  t.mock.method(flags, 'areEnabled', async () => true);
+  const saved = { id: 'manual-case', title: 'Create a customer', revision: 1, automated: 'no', app_type_id: 'app',
+    app_type_kind: 'web', authoring_mode: 'structured', automation_start_url: 'https://catalog.example/',
+    parameter_values: { 't.email': '{{aiData:customer email}}', 't.department': 'Operations', 't.nickname': '',
+      't.unused': '{{aiData:unreferenced value}}' } };
+  const authored = [{ ...step('Enter @t.email and @t.department and @t.nickname', 'web'), id: 'contact', step_order: 1 }];
+  t.mock.method(require('@hellotest/testing/backend/services/testCase.service'), 'getTestCase', async () => saved);
+  t.mock.method(require('@hellotest/testing/backend/services/testCaseScope.service'), 'resolveTestCaseProjectIds', async () => ['project']);
+  t.mock.method(require('@hellotest/testing/backend/services/testStep.service'), 'getTestSteps', async () => authored);
+  const model = t.mock.method(require('@hellotest/ai/services/aiTestDataGeneration'), 'preview',
+    async () => ({ suggestions: [{ value: 'customer-17@example.test' }] }));
+  let recorded;
+  const operation = { id: 'op-contact', state: 'response_received' };
+  t.mock.method(journal, 'invoke', async (_input, dispatch) => {
+    if (recorded) return { ...recorded, operation_receipt: { ...operation, reused: true } };
+    recorded = await dispatch();
+    return { ...recorded, operation_receipt: operation };
+  });
+  const build = t.mock.method(builder, 'previewAutomationDraft', async ({ draft }) => ({
+    steps: draft.steps, validation: { status: 'passed' }
+  }));
+  const run = { id: 'run', project_id: 'project', app_type_id: 'app', input_payload: { manual_test_case_id: saved.id, integration_id: 'trigger-model' } };
+  const node = { id: 'build', data: { kind: 'artifactTask', artifactTask: 'automation-engineer', automationRuntime: 'web',
+    automationSource: 'manual_case', automationBrowserMode: 'perform_steps', llmIntegrationId: 'selected-model' } };
+  const user = { id: 'actor' };
+  t.mock.method(builder, 'preflightAutomationBrowser', async () => {});
+  const preflight = require('../../backend/workflows/nodes/shared/automationBrowserPreflight');
+  await preflight({ workflow: run, node, user, payload: run.input_payload, hasInput: true });
+  assert.equal(model.mock.callCount(), 0);
+
+  const options = { run, node, user, onProgress: async () => {}, context: { input: {} } };
+  const first = (await tasks.execute(options)).__workflow_result.output.data;
+  const second = (await tasks.execute(options)).__workflow_result.output.data;
+  assert.equal(model.mock.callCount(), 1);
+  assert.match(model.mock.calls[0].arguments[0].prompt, /test-data intent: "customer email"/);
+  assert.equal(model.mock.calls[0].arguments[0].integrationId, 'selected-model');
+  assert.equal(build.mock.callCount(), 1);
+  assert.deepEqual(build.mock.calls[0].arguments[0].draft.parameter_values, {
+    't.email': 'customer-17@example.test', 't.department': 'Operations', 't.nickname': ''
+  });
+  assert.deepEqual(first.automation.parameter_values, build.mock.calls[0].arguments[0].draft.parameter_values);
+  assert.deepEqual(first.test_data.parameter_sources['t.email'], { source: 'llm', authored_intent: true });
+  assert.deepEqual(first.test_data, second.test_data);
+  assert.equal(second.automation.operation_receipt.reused, true);
+
+  saved.test_data_set_ids = ['selected'];
+  authored[0].action += ' and @t.region';
+  let matchingColumn = false;
+  t.mock.method(require('@hellotest/testing/backend/services/testDataSet.service'), 'getTestDataSet', async id => ({
+    id, project_id: 'project', app_type_id: 'app', mode: 'table', updated_at: '2026-11-30T00:00:00Z',
+    rows: [{ region: 'Selected fixture region', ...(matchingColumn ? { email: 'fixture@example.test' } : {}) }]
+  }));
+  recorded = undefined;
+  options.run = { ...run, id: 'dataset-run' };
+  const hybrid = (await tasks.execute(options)).__workflow_result.output.data;
+  assert.equal(model.mock.callCount(), 2);
+  assert.equal(build.mock.callCount(), 2);
+  const hybridBuild = build.mock.calls[1].arguments[0];
+  assert.equal(hybridBuild.test_data_set_id, 'selected');
+  assert.match(hybridBuild.draft.steps[0].action, /@r\.region/);
+  assert.equal(hybridBuild.draft.parameter_values['t.email'], 'customer-17@example.test');
+  assert.equal(hybrid.test_data.parameter_sources['t.region'].source, 'test_data_set');
+  assert.deepEqual(hybrid.test_data.parameter_sources['t.email'], { source: 'llm', authored_intent: true });
+  assert.doesNotMatch(JSON.stringify(hybrid), /aiData|Selected fixture region/);
+
+  matchingColumn = true;
+  options.run = { ...run, id: 'overlapping-dataset-run' };
+  const conflict = (await tasks.execute(options)).__workflow_result.output.data;
+  assert.equal(model.mock.callCount(), 2);
+  assert.equal(build.mock.callCount(), 2);
+  assert.deepEqual(conflict.test_data.missing_parameter_details,
+    [{ parameter: 't.email', reason: 'dataset_ai_intent_conflict', step_orders: [1] }]);
+  assert.match(conflict.automation_input_required.blocked_steps[0].reason, /column conflicts/);
+  assert.doesNotMatch(JSON.stringify(conflict), /aiData|fixture@example/);
+});
+
+test('a saved manual case with linked hooks keeps its setup group and limits authoring to read-only evidence', async t => {
+  t.mock.method(permissions, 'hasPermission', async () => true);
+  t.mock.method(flags, 'areEnabled', async () => true);
+  const hooks = [{ id: 'before', phase: 'pre', scope: 'test', target_kind: 'test', target_id: 'setup-case' }];
+  const saved = { id: 'manual-case', title: 'Review the catalog', revision: 1, automated: 'no', app_type_id: 'app',
+    app_type_kind: 'web', authoring_mode: 'structured', execution_hooks: hooks };
+  t.mock.method(require('@hellotest/testing/backend/services/testCase.service'), 'getTestCase', async () => saved);
+  t.mock.method(require('@hellotest/testing/backend/services/testCaseScope.service'), 'resolveTestCaseProjectIds', async () => ['project']);
+  t.mock.method(require('@hellotest/testing/backend/services/testStep.service'), 'getTestSteps', async () => [{
+    ...step('Open the catalog', 'web'), id: 'setup', step_order: 1, group_id: 'setup-group', group_name: 'Preconditions',
+    group_kind: 'reusable', reusable_group_id: 'shared-setup'
+  }]);
+  t.mock.method(require('@hellotest/testing/backend/services/testEnvironment.service'), 'getTestEnvironment', async () => ({
+    id: 'test', project_id: 'project', app_type_id: 'app', base_url: 'https://catalog.example/'
+  }));
+  const effects = t.mock.method(journal, 'invoke', async (_input, dispatch) => dispatch());
+  const build = t.mock.method(builder, 'previewAutomationDraft', async ({ draft }) => ({
+    draft: { ...draft }, steps: draft.steps, validation: { status: 'passed' }, live_validation: { status: 'not_run' }
+  }));
+  const output = (await tasks.execute({
+    run: { id: 'run', project_id: 'project', app_type_id: 'app', input_payload: { manual_test_case_id: saved.id } },
+    node: { id: 'build', data: { kind: 'artifactTask', artifactTask: 'automation-engineer', automationRuntime: 'web',
+      automationSource: 'manual_case', automationBrowserMode: 'perform_steps', automationVerificationMode: 'verify_cli', testEnvironmentId: 'test' } },
+    user: { id: 'actor' }, onProgress: async () => {}, context: { input: {} }
+  })).__workflow_result.output;
+
+  const input = build.mock.calls[0].arguments[0];
+  assert.equal(input.inspect_browser, true);
+  assert.equal(input.allow_browser_actions, false);
+  assert.equal(input.verification_mode, 'generate_only');
+  assert.equal(effects.mock.callCount(), 0);
+  assert.deepEqual(input.draft.execution_hooks, hooks);
+  assert.equal(input.draft.steps[0].group_id, 'setup-group');
+  assert.equal(input.draft.steps[0].group_kind, 'local');
+  assert.equal(input.draft.steps[0].reusable_group_id, undefined);
+  assert.equal(output.verification.status, 'needs_input');
+  assert.equal(output.data.automation.execution_evidence.verification, 'unsupported');
+  assert.match(output.data.automation.execution_evidence.limitation, /Before\/After/);
+  assert.doesNotMatch(JSON.stringify(output), /setup-case/);
 });
 
 function progressFixture(t, steps) {
@@ -486,3 +641,65 @@ for (const path of ['case-loop', 'legacy-story-packet']) {
     assert.match(failure.active_message, /manual case and test data are unchanged/);
   });
 }
+
+test('legacy Sprint progress projects each completed Story once and keeps later checkpointed cases on an interrupted retry', async () => {
+  const { createAutomationCheckpointReporter } = require('../../backend/workflows/automationBuildProgress');
+  const later = { case_index: 1, steps: ['saved'] };
+  const saved = { schema_version: 1, input_fingerprint: 'reviewed', stories: [{ story_id: 'first', story_revision: 'r1',
+    automation: [null, later], automation_input_required: [], automation_failures: [{ case_index: 0 }] }] };
+  const progress = [], results = [], projected = [];
+  const options = { builderContract: 'builder', inputFingerprint: 'reviewed', saved, storyCount: 2, results,
+    projectStory: packet => { projected.push(packet.story_id); return { story_id: packet.story_id }; },
+    onProgress: async event => progress.push(event) };
+  const reporter = createAutomationCheckpointReporter({ ...options, showProgress: true });
+  const first = { story_id: 'first', story_revision: 'r1', automation: [{ case_index: 0 }], automation_input_required: [], automation_failures: [] };
+  assert.equal(reporter.previous('first', 'r1').automation[1], later);
+  assert.equal(reporter.previous('first', 'stale'), undefined);
+  await reporter.completed(first, 0, 0, 2);
+  assert.deepEqual(progress[0].automation_checkpoint.stories[0].automation, [first.automation[0], later]);
+  assert.deepEqual(progress[0].automation_checkpoint.stories[0].automation_failures, []);
+  assert.equal(progress[0].percent, 25);
+  first.automation.push(later);
+  await reporter.completed(first, 0, 1, 2);
+  results.push(first);
+  const second = { story_id: 'second', story_revision: 'r2', automation: [], automation_input_required: [], automation_failures: [] };
+  for (const percent of [25, 50, 75]) {
+    await reporter.building({ packet: second, storyIndex: 1, caseIndex: 0, totalCases: 1, buildProgress: { percent, automation_progress: { active_step_order: 1 } } });
+  }
+  assert.deepEqual(projected, ['first', 'first', 'first', 'second', 'second', 'second']);
+  assert.deepEqual(progress.at(-1).completed_items.map(item => item.story_id), ['first', 'second']);
+  assert.equal(progress.at(-1).automation_checkpoint, progress[1].automation_checkpoint);
+
+  const finalOnly = createAutomationCheckpointReporter({ ...options, showProgress: false,
+    projectStory: () => assert.fail('Final-only progress cannot project public Story drafts') });
+  await finalOnly.completed(first, 0, 1, 2);
+  assert.deepEqual(Object.keys(progress.at(-1)), ['automation_checkpoint']);
+  assert.deepEqual(progress.at(-1).automation_checkpoint, progress[1].automation_checkpoint);
+});
+
+test('automation hydrates Story attachments only for admitted cases and once per legacy Story packet', async t => {
+  const fixture = progressFixture(t, [step('Open the catalog', 'manual')]);
+  const run = { ...fixture.run, workflow_snapshot: { settings: { template_id: 'spec-to-script' } } };
+  const generate = t.mock.method(builder, 'previewAutomationDraft', async input => ({
+    steps: resolveAutomationDraftSteps(input.draft, input.draft.steps).steps,
+    validation: { status: 'passed' }, verification_status: 'unverified'
+  }));
+  const attachments = t.mock.method(require('@hellotest/ai/services/storyAttachmentContext'), 'readStoryAttachments', async () => [{ id: 'fixture-contract' }]);
+  const evidence = t.mock.method(require('../../backend/workflows/workflowSourceEvidence'), 'loadSourceEvidence', async () => null);
+  const blocked = { ...fixture.draft, steps: [step('Fill product with @t.productKey', 'manual')] };
+  const assessment = draft => ({ ...fixture.packet.case_assurance[0], case_fingerprint: tasks.fingerprint(draft) });
+  const args = { node: fixture.node, user: { id: 'actor' }, signal: new AbortController().signal, onProgress: async () => {} };
+  const result = await tasks.execute({ ...args, run, context: { input: [{ ...fixture.packet, cases: [blocked], case_assurance: [assessment(blocked)] }], item: blocked } });
+  assert.equal(result.__workflow_result.output.verification.status, 'needs_input');
+  assert.equal(attachments.mock.callCount(), 0);
+  assert.equal(evidence.mock.callCount(), 0);
+  assert.equal(generate.mock.callCount(), 0);
+
+  const cases = [fixture.draft, { ...fixture.draft, client_id: 'second-case' }];
+  await tasks.execute({ ...args, run: { ...run, loop_owner: undefined, iteration_path: undefined },
+    context: { input: [{ ...fixture.packet, cases, case_assurance: cases.map(assessment) }] } });
+  assert.equal(attachments.mock.callCount(), 1);
+  assert.equal(evidence.mock.callCount(), 1);
+  assert.equal(generate.mock.callCount(), 2);
+  for (const call of generate.mock.calls) assert.deepEqual(call.arguments[0].supporting_evidence.story_attachments, [{ id: 'fixture-contract' }]);
+});

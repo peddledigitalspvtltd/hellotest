@@ -52,6 +52,25 @@ import { startPairedLocalExecution } from "./lib/pairedLocalExecution";
 import { cancelPairedLocalRun } from "@hellotest/automation/frontend/lib/localAgentPairing";
 import type { ExecutionAiAnalysis } from "./lib/executionLogs";
 import { API_BASE_URL, BatchQueueResponse, PagedResult, request, requestBlob, requestForm, toQueryString } from "@hellotest/platform/frontend/src/lib/httpClient";
+import { waitForCasePreview, type CasePreviewJob } from "./lib/casePreviewJob";
+
+type CasePreviewOptions<T> = { signal?: AbortSignal; requestId?: string; resume?: boolean; onProgress?: (job: CasePreviewJob<T>) => void };
+
+async function requestCasePreview<T extends object>(kind: "design" | "authoring", input: { app_type_id: string }, options: CasePreviewOptions<T> & { requestId: string }) {
+  const signal = options.signal || new AbortController().signal;
+  const route = "/test-cases/ai-preview-jobs";
+  let reducedReason: string | null = null;
+  const result = await waitForCasePreview(async () => {
+    const job = await requestAiPreview<CasePreviewJob<T>>(route, {
+      method: "POST", headers: { "Idempotency-Key": options.requestId }, signal, body: JSON.stringify({ ...input, kind })
+    });
+    if (job.context_reduced) reducedReason = job.context_reduction_reason || null;
+    return job;
+  }, () => request<CasePreviewJob<T>>(`${route}/${encodeURIComponent(options.requestId)}${toQueryString({ app_type_id: input.app_type_id })}`, {
+    signal, cache: "no-store"
+  }), { signal, resume: options.resume, onProgress: options.onProgress });
+  return reducedReason ? { ...result, context_reduced: true, context_reduction_reason: reducedReason } : result;
+}
 
 type TestCaseImportSourceValue = "csv" | "junit_xml" | "testng_xml" | "postman_collection";
 
@@ -61,6 +80,8 @@ type TestCaseImportBatchInput = {
   import_source: TestCaseImportSourceValue;
   rows: Array<Record<string, unknown>>;
 };
+
+type TestCaseImportValidationError = { file_name: string; row: number; message: string };
 
 const MAX_IMPORT_REQUEST_BYTES = 4 * 1024 * 1024;
 
@@ -297,8 +318,10 @@ testCases: {
       request<{ steps_to_reproduce: string; expected_result: string }>("/test-cases/reproduction-preview", { method: "POST", body: JSON.stringify(input), signal: options?.signal }),
     get: (id: string, query?: { project_id?: string; include_execution?: boolean }, options?: { signal?: AbortSignal }) =>
       request<TestCase>(`/test-cases/${id}${toQueryString(query)}`, { signal: options?.signal }),
-    create: (input: { ai_generation_source?: "interactive"; app_type_id?: string; source_issue_id?: string; suite_id?: string; suite_ids?: string[]; title: string; description?: string; external_references?: string[]; labels?: string[]; parameter_values?: Record<string, string>; automated?: "yes" | "no"; automation_status?: "not_automated" | "ready" | "incomplete"; automation_case_type?: TestCase["automation_case_type"]; automation_start_url?: string | null; manual_test_case_id?: string | null; manual_test_case_ids?: string[]; execution_hooks?: TestCase["execution_hooks"]; authoring_mode?: "structured" | "gherkin"; test_case_type?: TestCase["test_case_type"]; gherkin_document?: string | null; test_data_set_ids?: string[]; test_data_options?: TestDataOptions; priority?: number; status?: string; requirement_id?: string; requirement_ids?: string[]; author_id?: string; reviewer_id?: string | null; review_status?: TestCase["review_status"]; ai_quality_score?: number | null; steps?: Array<{ step_order?: number; action?: string; expected_result?: string; step_type?: TestStep["step_type"]; automation_code?: string; api_request?: TestStep["api_request"]; group_id?: string; group_name?: string; group_kind?: "local" | "reusable"; reusable_group_id?: string }> }) =>
-      request<{ id: string }>("/test-cases", { method: "POST", body: JSON.stringify(input) }),
+    getCreateReceipt: (requestId: string, appTypeId: string) =>
+      request<{ receipt: { id: string; display_id?: string } | null }>(`/test-cases/create-receipts/${encodeURIComponent(requestId)}${toQueryString({ app_type_id: appTypeId })}`),
+    create: ({ request_id, ...input }: { request_id?: string; ai_generation_source?: "interactive"; app_type_id?: string; source_issue_id?: string; suite_id?: string; suite_ids?: string[]; module_id?: string; title: string; description?: string; external_references?: string[]; labels?: string[]; parameter_values?: Record<string, string>; automated?: "yes" | "no"; automation_status?: "not_automated" | "ready" | "incomplete"; automation_case_type?: TestCase["automation_case_type"]; automation_start_url?: string | null; manual_test_case_id?: string | null; manual_test_case_ids?: string[]; execution_hooks?: TestCase["execution_hooks"]; authoring_mode?: "structured" | "gherkin"; test_case_type?: TestCase["test_case_type"]; gherkin_document?: string | null; test_data_set_ids?: string[]; test_data_options?: TestDataOptions; priority?: number; status?: string; requirement_id?: string; requirement_ids?: string[]; author_id?: string; reviewer_id?: string | null; review_status?: TestCase["review_status"]; ai_quality_score?: number | null; steps?: Array<{ step_order?: number; action?: string; expected_result?: string; step_type?: TestStep["step_type"]; automation_code?: string; api_request?: TestStep["api_request"]; group_id?: string; group_name?: string; group_kind?: "local" | "reusable"; reusable_group_id?: string }> }) =>
+      request<{ id: string; display_id?: string; idempotent_replay?: boolean }>("/test-cases", { method: "POST", body: JSON.stringify(input), headers: request_id ? { "Idempotency-Key": request_id } : undefined }),
     previewImpact: (id: string, input: AiArtifactAssuranceInput) =>
       request<TestCaseImpactPreviewResponse>(`/test-cases/${id}/ai-impact-preview`, {
         method: "POST",
@@ -327,8 +350,8 @@ testCases: {
           expected_result?: string | null;
         }>;
       };
-    }, options?: { signal?: AbortSignal }) =>
-      requestAiPreview<AiCaseAuthoringPreviewResponse>("/test-cases/ai-authoring-preview", {
+    }, options?: CasePreviewOptions<AiCaseAuthoringPreviewResponse>) =>
+      options?.requestId ? requestCasePreview<AiCaseAuthoringPreviewResponse>("authoring", input, { ...options, requestId: options.requestId }) : requestAiPreview<AiCaseAuthoringPreviewResponse>("/test-cases/ai-authoring-preview", {
         method: "POST",
         signal: options?.signal,
         body: JSON.stringify(input)
@@ -355,16 +378,17 @@ testCases: {
         method: "POST",
         body: JSON.stringify(input)
       }),
-    previewDesignedCases: (input: { app_type_id: string; requirement_ids: string[]; integration_id?: string; max_cases?: number; authoring_mode?: "structured" | "gherkin"; additional_context?: string; external_links?: string[]; images?: AiDesignImageInput[] }, options?: { signal?: AbortSignal }) =>
-      requestAiPreview<AiDesignPreviewResponse>("/test-cases/design-test-cases-preview", {
+    previewDesignedCases: (input: { app_type_id: string; requirement_ids: string[]; integration_id?: string; max_cases?: number; authoring_mode?: "structured" | "gherkin"; additional_context?: string; external_links?: string[]; images?: AiDesignImageInput[] }, options?: CasePreviewOptions<AiDesignPreviewResponse>) =>
+      options?.requestId ? requestCasePreview<AiDesignPreviewResponse>("design", input, { ...options, requestId: options.requestId }) : requestAiPreview<AiDesignPreviewResponse>("/test-cases/design-test-cases-preview", {
         method: "POST",
         signal: options?.signal,
         body: JSON.stringify(input)
       }),
-    acceptDesignedCases: (input: { app_type_id: string; requirement_ids: string[]; status?: string; cases: Array<{ title: string; reference_attachment_ids?: string[]; description?: string | null; priority?: number; test_case_type?: string; requirement_ids?: string[]; authoring_mode?: "structured" | "gherkin"; gherkin_document?: string | null; parameter_values?: Record<string, string>; steps?: Array<{ step_order?: number; step_type?: TestStep["step_type"]; action?: string | null; expected_result?: string | null }> }> }) =>
+    acceptDesignedCases: ({ request_id, ...input }: { request_id?: string; app_type_id: string; requirement_ids: string[]; status?: string; cases: Array<{ title: string; reference_attachment_ids?: string[]; description?: string | null; priority?: number; test_case_type?: string; requirement_ids?: string[]; authoring_mode?: "structured" | "gherkin"; gherkin_document?: string | null; parameter_values?: Record<string, string>; steps?: Array<{ step_order?: number; phase?: "precondition" | "action"; step_type?: TestStep["step_type"]; action?: string | null; expected_result?: string | null }> }> }) =>
       request<{ accepted: number; created: Array<{ id: string; title: string; step_count: number; requirement_ids: string[]; pending_reference_attachment_ids?:string[] }> }>("/test-cases/design-test-cases-accept", {
         method: "POST",
-        body: JSON.stringify(input)
+        body: JSON.stringify(input),
+        headers: request_id ? { "Idempotency-Key": request_id } : undefined
       }),
     listGenerationJobs: (query: { app_type_id: string; status?: string }) =>
       request<AiTestCaseGenerationJob[]>(`/test-cases/ai-generation-jobs${toQueryString(query)}`),
@@ -399,6 +423,17 @@ testCases: {
       batches?: TestCaseImportBatchInput[];
     }) => {
       const payloads = splitTestCaseImportInput(input);
+
+      const validationErrors: TestCaseImportValidationError[] = [];
+      let validationFailures = 0;
+      for (const payload of payloads) {
+        const validation = await request<{ failed: number; errors: TestCaseImportValidationError[] }>("/test-cases/import/validate", {
+          method: "POST", body: JSON.stringify(payload)
+        });
+        validationFailures += validation.failed;
+        validationErrors.push(...validation.errors.slice(0, Math.max(0, 100 - validationErrors.length)));
+      }
+      if (validationFailures) throw Object.assign(new Error(`Correct ${validationFailures} invalid import row${validationFailures === 1 ? "" : "s"} before queuing.`), { import_validation_errors: validationErrors });
 
       const responses: BatchQueueResponse[] = [];
       for (const [index, payload] of payloads.entries()) {
@@ -600,11 +635,12 @@ testCases: {
       }),
     startRecorderSession: (id: string, input?: { start_url?: string; recorder_mode?: "local" | "remote"; recorder_target?: "web" | "mobile"; engine_base_url?: string; recorder_public_base_url?: string; reuse_existing?: boolean; test_suite_id?: string; test_environment_id?: string; test_configuration_id?: string; test_data_set_id?: string; target_step_id?: string }) =>
       input?.recorder_mode === "local" && input?.recorder_target !== "mobile"
-        ? startPairedRecording(() => request(`/test-cases/${id}/automation/recorder-session`, { method: "POST", body: JSON.stringify({ ...input, local_transport: "paired-agent" }) }))
+        ? startPairedRecording(() => request(`/test-cases/${id}/automation/recorder-session`, { method: "POST", body: JSON.stringify({ ...input, local_transport: "paired-agent" }) }),
+          prepared => request(`/test-cases/${id}/automation/recorder-session/${encodeURIComponent(prepared.transaction_id || "")}/start-rejected`, { method: "POST", body: JSON.stringify({ paired_recording_id: prepared.paired_recording_id }) }))
         : request<RecorderSessionResponse>(`/test-cases/${id}/automation/recorder-session`, { method: "POST", body: JSON.stringify(input || {}) }),
     finishRecorderSession: (id: string, sessionId: string, input?: { transaction_id?: string; integration_id?: string; additional_context?: string; recorder_mode?: "local" | "remote"; recorder_target?: "web" | "mobile"; engine_base_url?: string; test_environment_id?: string; test_configuration_id?: string; test_data_set_id?: string; target_step_id?: string; included_action_indices?: number[]; excluded_action_indices?: number[]; parameter_bindings?: Array<{ source_action_index: number; parameter_reference: string }> }) =>
       isPairedRecording(sessionId)
-        ? finishPairedRecording(sessionId, capture => request<AutomationBuildResponse & { recorder_session?: { id: string; action_count: number; network_count: number } }>(`/test-cases/${id}/automation/recorder-session/${sessionId}/finish`, { method: "POST", body: JSON.stringify({ ...input, ...capture }) }))
+        ? finishPairedRecording(sessionId, capture => request<AutomationBuildResponse & { recorder_session?: { id: string; action_count: number; network_count: number } }>(`/test-cases/${id}/automation/recorder-session/${sessionId}/finish`, { method: "POST", body: JSON.stringify({ ...input, ...capture }) }), { discard: input?.included_action_indices?.length === 0 })
         : request<AutomationBuildResponse & { recorder_session?: { id: string; action_count: number; network_count: number } }>(`/test-cases/${id}/automation/recorder-session/${sessionId}/finish`, { method: "POST", body: JSON.stringify(input || {}) }),
     update: (id: string, input: Partial<{ app_type_id: string; suite_id: string; suite_ids: string[]; title: string; description: string; external_references: string[]; labels: string[]; parameter_values: Record<string, string>; automated: "yes" | "no"; automation_status: "not_automated" | "ready" | "incomplete"; automation_case_type: TestCase["automation_case_type"]; manual_test_case_id: string | null; manual_test_case_ids: string[]; execution_hooks: TestCase["execution_hooks"]; authoring_mode: "structured" | "gherkin"; test_case_type: TestCase["test_case_type"]; gherkin_document: string | null; test_data_set_ids: string[]; test_data_options: TestDataOptions; priority: number; status: string; requirement_id: string; requirement_ids: string[]; author_id: string; reviewer_id: string | null; review_status: TestCase["review_status"]; review_history: TestCase["review_history"]; ai_quality_score: number | null; expected_revision: number; steps: Array<{ id?: string; test_case_id?: string; step_order?: number; action?: string | null; expected_result?: string | null; step_type?: TestStep["step_type"]; automation_code?: string | null; api_request?: TestStep["api_request"]; group_id?: string | null; group_name?: string | null; group_kind?: "local" | "reusable" | null; reusable_group_id?: string | null }> }>) =>
       request<{ updated: boolean; revision: number }>(`/test-cases/${id}`, { method: "PUT", body: JSON.stringify(input) }),
@@ -644,23 +680,23 @@ testSteps: {
         body: JSON.stringify(input)
       }),
     create: (input: { test_case_id: string; step_order: number; action?: string; expected_result?: string; step_type?: TestStep["step_type"]; automation_code?: string; api_request?: TestStep["api_request"]; group_id?: string; group_name?: string; group_kind?: "local" | "reusable"; reusable_group_id?: string }) =>
-      request<{ id: string }>("/test-steps", { method: "POST", body: JSON.stringify(input) }),
+      request<{ id: string; automation_status?: TestCase["automation_status"]; case_revision?: number }>("/test-steps", { method: "POST", body: JSON.stringify(input) }),
     createMany: (input: {
       test_case_id: string;
       insertion_index: number;
       steps: Array<{ action?: string; expected_result?: string; step_type?: TestStep["step_type"]; automation_code?: string; api_request?: TestStep["api_request"]; group_id?: string; group_name?: string; group_kind?: "local" | "reusable"; reusable_group_id?: string }>;
-    }) => request<{ ids: string[]; created: number }>("/test-steps/bulk", { method: "POST", body: JSON.stringify(input) }),
+    }) => request<{ ids: string[]; created: number; automation_status?: TestCase["automation_status"]; case_revision?: number }>("/test-steps/bulk", { method: "POST", body: JSON.stringify(input) }),
     deleteMany: (input: { test_case_id: string; step_ids: string[] }) =>
-      request<{ deleted: number }>("/test-steps/bulk-delete", { method: "POST", body: JSON.stringify(input) }),
+      request<{ deleted: number; automation_status?: TestCase["automation_status"]; case_revision?: number }>("/test-steps/bulk-delete", { method: "POST", body: JSON.stringify(input) }),
     update: (id: string, input: Partial<{ test_case_id: string; step_order: number; action: string; expected_result: string; step_type: TestStep["step_type"] | null; automation_code: string; api_request: TestStep["api_request"]; group_id: string | null; group_name: string | null; group_kind: "local" | "reusable" | null; reusable_group_id: string | null }>) =>
-      request<{ updated: boolean }>(`/test-steps/${id}`, { method: "PUT", body: JSON.stringify(input) }),
+      request<{ updated: boolean; saved_step?: TestStep; automation_status?: TestCase["automation_status"]; case_revision?: number }>(`/test-steps/${id}`, { method: "PUT", body: JSON.stringify(input) }),
     reorder: (test_case_id: string, step_ids: string[]) =>
       request<{ reordered: boolean }>(`/test-steps/reorder`, {
         method: "PUT",
         body: JSON.stringify({ test_case_id, step_ids })
       }),
     duplicate: (input: { test_case_id: string; source_test_case_id?: string; as_standalone?: boolean; step_ids: string[]; insert_after_step_id?: string }) =>
-      request<{ duplicated: boolean }>("/test-steps/duplicate", {
+      request<{ duplicated: boolean; automation_status?: TestCase["automation_status"]; case_revision?: number }>("/test-steps/duplicate", {
         method: "POST",
         body: JSON.stringify(input)
       }),
@@ -675,11 +711,11 @@ testSteps: {
         body: JSON.stringify(input)
       }),
     insertSharedGroup: (input: { test_case_id: string; shared_step_group_id: string; insert_after_step_id?: string }) =>
-      request<{ inserted: boolean }>("/test-steps/insert-shared-group", {
+      request<{ inserted: boolean; automation_status?: TestCase["automation_status"]; case_revision?: number }>("/test-steps/insert-shared-group", {
         method: "POST",
         body: JSON.stringify(input)
       }),
-    delete: (id: string) => request<{ deleted: boolean }>(`/test-steps/${id}`, { method: "DELETE" })
+    delete: (id: string) => request<{ deleted: boolean; automation_status?: TestCase["automation_status"]; case_revision?: number }>(`/test-steps/${id}`, { method: "DELETE" })
   },
 sharedStepGroups: {
     metrics: (query: { app_type_id: string }, options?: { signal?: AbortSignal }) =>
@@ -724,12 +760,14 @@ testDataSets: {
     delete: (id: string) => request<{ deleted: boolean }>(`/test-data-sets/${id}`, { method: "DELETE" })
   },
 executions: {
+    planRevisions: (input: { project_id: string; app_type_id: string; test_case_ids: string[]; execution_mode: "local" | "remote" }, signal?: AbortSignal) =>
+      request<{ case_revisions: Array<{ test_case_id: string; revision: number; content_hash: string }> }>("/executions/plan-revisions", { method: "POST", body: JSON.stringify(input), signal }),
     parameterPlan: (input: { suite_context_id?: string; data_scope?: "suite" | "run"; parameter_values?: Record<string, string>; project_id: string; app_type_id: string; execution_id?: string; suite_ids?: string[]; test_case_ids?: string[]; test_environment_id?: string; test_configuration_id?: string; test_data_options?: TestDataOptions; test_data_set_id?: string }) =>
       request<{ shared_group_kinds?: Array<"steps" | "sections">; expected_instance_count: number; case_count: number; suite_count: number; suite_ids: string[]; data_set_validation?: import("@hellotest/platform/frontend/src/types").DataSetValidation | null; parameter_bindings?: Array<{ name: string; source: string }>; parameters: Array<{ name: string; token: string; scope: "t" | "s" | "r"; case_count: number }> }>("/executions/parameter-plan", { method: "POST", body: JSON.stringify(input) }),
     list: (query?: { project_id?: string; app_type_id?: string; status?: string; test_case_id?: string; page_size?: number }, options?: { signal?: AbortSignal }) =>
       request<Execution[]>(`/executions${toQueryString(query)}`, { signal: options?.signal }),
-    history: (query: { project_id: string; app_type_id?: string; requirement_id?: string; test_case_id?: string; page_size?: number }) =>
-      request<import("@hellotest/platform/frontend/src/types").TraceabilityRunHistoryItem[]>(`/executions/history${toQueryString(query)}`),
+    history: (query: { project_id: string; app_type_id?: string; requirement_id?: string; test_case_id?: string; page_size?: number }, options?: { signal?: AbortSignal }) =>
+      request<import("@hellotest/platform/frontend/src/types").TraceabilityRunHistoryItem[]>(`/executions/history${toQueryString(query)}`, { signal: options?.signal }),
     get: (id: string) =>
       request<Execution>(`/executions/${id}`),
     previewFailureClusters: (id: string, input: { project_id: string; scope?: string; integration_id?: string }) =>
@@ -739,9 +777,9 @@ executions: {
       }, 70000),
     previewSmartPlan: (input: { images?: AiDesignImageInput[]; project_id: string; app_type_id: string; integration_id?: string; release?: string; sprint?: string; release_id?: string; iteration_id?: string; build?: string; scope_description?: string; additional_context?: string; prompt_guidance?: string; impacted_requirement_ids?: string[]; test_environment_id?: string; test_configuration_id?: string; test_data_options?: TestDataOptions; test_data_set_id?: string }) =>
       request<SmartExecutionPreviewResponse>("/executions/smart-plan-preview", { method: "POST", body: JSON.stringify(input) }),
-    create: async (input: { project_id: string; app_type_id?: string; suite_ids?: string[]; test_case_ids?: string[]; test_environment_id?: string; test_configuration_id?: string; test_data_options?: TestDataOptions; test_data_set_id?: string; execution_hooks?: Array<Record<string, unknown>>; parallel_enabled?: boolean; parallel_count?: number; execution_mode?: "manual" | "remote" | "local"; engine_base_url?: string; assigned_to?: string; assigned_to_ids?: string[]; release?: string; sprint?: string; release_id?: string; iteration_id?: string; build?: string; name?: string; start_date?: string; end_date?: string; scope_source?: "smart-run"; smart_plan?: { acceptance_token: string; request_id: string; input_fingerprint: string; selected_test_case_ids: string[] }; created_by: string }, options?: { idempotencyKey?: string }): Promise<{ id: string; transaction_id?: string; audit_status?: "completed" | "acceptance-recorded"; started?: boolean; dispatch_notice?: string }> =>
+    create: async (input: { suite_context_id?: string; expected_case_revisions?: Array<{ test_case_id: string; revision: number; content_hash: string }>; project_id: string; app_type_id?: string; suite_ids?: string[]; test_case_ids?: string[]; test_environment_id?: string; test_configuration_id?: string; test_data_options?: TestDataOptions; test_data_set_id?: string; execution_hooks?: Array<Record<string, unknown>>; parallel_enabled?: boolean; parallel_count?: number; execution_mode?: "manual" | "remote" | "local"; engine_base_url?: string; assigned_to?: string; assigned_to_ids?: string[]; release?: string; sprint?: string; release_id?: string; iteration_id?: string; build?: string; name?: string; start_date?: string; end_date?: string; scope_source?: "smart-run"; smart_plan?: { acceptance_token: string; request_id: string; input_fingerprint: string; selected_test_case_ids: string[] }; created_by: string }, options?: { idempotencyKey?: string }): Promise<{ id: string; transaction_id?: string; audit_status?: "completed" | "acceptance-recorded"; started?: boolean; dispatch_notice?: string }> =>
       (input.execution_mode === "local" ? startPairedLocalExecution("/executions/local-run", input, (path, payload) => request(path, { method: "POST", body: JSON.stringify(payload) }), resolveServiceBase("/executions/local-run", API_BASE_URL)) : request<{ id: string; transaction_id?: string; audit_status?: "completed" | "acceptance-recorded"; started?: boolean; dispatch_notice?: string }>("/executions", { method: "POST", body: JSON.stringify(input), ...(options?.idempotencyKey ? { headers: { "Idempotency-Key": options.idempotencyKey } } : {}) })),
-    createLocalRun: (input: { project_id: string; app_type_id: string; test_case_ids: string[]; test_environment_id?: string; test_configuration_id?: string; test_data_options?: TestDataOptions; test_data_set_id?: string; execution_hooks?: Array<Record<string, unknown>>; assigned_to?: string; assigned_to_ids?: string[]; release?: string; sprint?: string; release_id?: string; iteration_id?: string; build?: string; name?: string; start_date?: string; end_date?: string; created_by: string; engine_base_url?: string }) =>
+    createLocalRun: (input: { suite_context_id?: string; expected_case_revisions?: Array<{ test_case_id: string; revision: number; content_hash: string }>; project_id: string; app_type_id: string; test_case_ids: string[]; test_environment_id?: string; test_configuration_id?: string; test_data_options?: TestDataOptions; test_data_set_id?: string; execution_hooks?: Array<Record<string, unknown>>; assigned_to?: string; assigned_to_ids?: string[]; release?: string; sprint?: string; release_id?: string; iteration_id?: string; build?: string; name?: string; start_date?: string; end_date?: string; created_by: string; engine_base_url?: string }) =>
       startPairedLocalExecution("/executions/local-run", input, (path, payload) => request(path, { method: "POST", body: JSON.stringify(payload) }), resolveServiceBase("/executions/local-run", API_BASE_URL)),
     update: (id: string, input: { name?: string; start_date?: string | null; end_date?: string | null; suite_ids?: string[]; test_case_ids?: string[]; test_environment_id?: string | null; test_configuration_id?: string | null; test_data_options?: TestDataOptions; test_data_set_id?: string | null; execution_mode?: "manual" | "remote" | "local"; parallel_enabled?: boolean; parallel_count?: number; assigned_to?: string; assigned_to_ids?: string[]; release?: string; sprint?: string; release_id?: string; iteration_id?: string; build?: string; expected_revision?: number }) =>
       request<{ updated: boolean; revision: number }>(`/executions/${id}`, { method: "PUT", body: JSON.stringify(input) }),
@@ -824,8 +862,8 @@ executionResults: {
     ensure: (input: ExecutionCaseIdentity) => request<ExecutionResult>("/execution-results/ensure", { method: "POST", body: JSON.stringify(input) }),
     transition: (input: ExecutionCaseIdentity & { action: ExecutionCaseLifecycleAction; expected_revision?: number; expected_result_id?: string }) =>
       request<ExecutionResult>("/execution-results/lifecycle", { method: "POST", body: JSON.stringify(input) }),
-    list: (query?: { project_id?: string; execution_id?: string; test_case_id?: string; app_type_id?: string; run_limit?: number; limit?: number; projection?: "summary" | "detail" }, options?: { signal?: AbortSignal }) =>
-      request<ExecutionResult[]>(`/execution-results${toQueryString(query)}`, { signal: options?.signal }),
+    list: (query?: { project_id?: string; execution_id?: string; test_case_id?: string; suite_id?: string; app_type_id?: string; run_limit?: number; limit?: number; projection?: "summary" | "detail" }, options?: { signal?: AbortSignal }) =>
+      request<Array<ExecutionResult & { execution_status?: Execution["status"] }>>(`/execution-results${toQueryString(query)}`, { signal: options?.signal }),
     releaseReadiness: (query: { project_id: string; release?: string; sprint?: string; release_id?: string; iteration_id?: string; run_limit?: number; result_limit?: number }) =>
       request<ReleaseReadinessExecutionEvidence>(`/execution-results/release-readiness${toQueryString(query)}`),
     create: (input: { execution_id: string; test_case_id: string; app_type_id: string; status: ExecutionResult["status"]; duration_ms?: number; error?: string; logs?: string; test_data_set_id?: string; test_data_set_name?: string; data_set_iteration_index?: number; data_set_iteration_key?: string; data_set_row_snapshot?: Record<string, string>; external_references?: string[]; defects?: string[]; executed_by?: string }) =>

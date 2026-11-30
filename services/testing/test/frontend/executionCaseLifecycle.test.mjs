@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { executionCaseInstanceKey, getExecutionResultDurationMs } from "../../frontend/lib/executionCaseLifecycle.ts";
-import { selectLatestExecutionResultInstances } from "../../frontend/lib/executionResultMetrics.ts";
+import { aggregateSuiteOutcome, selectLatestExecutionResultInstances } from "../../frontend/lib/executionResultMetrics.ts";
+
+test("suite history preserves skipped and aborted outcomes", () => {
+  assert.equal(aggregateSuiteOutcome(undefined, "skipped"), "skipped");
+  assert.equal(aggregateSuiteOutcome("passed", "aborted"), "aborted");
+  assert.equal(aggregateSuiteOutcome("aborted", "failed"), "failed");
+});
 
 test("persisted case timers advance only for an active running segment", () => {
   const start = Date.parse("2026-09-10T10:00:00Z");

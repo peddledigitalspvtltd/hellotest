@@ -1,0 +1,4 @@
+{
+  "maximumLength": 160,
+  "invalidCharacters": "\\p{Cc}"
+}

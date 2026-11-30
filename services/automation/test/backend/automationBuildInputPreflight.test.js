@@ -20,6 +20,21 @@ test('a prior authored API capture handoff is excluded from browser-only static 
  assert.deepEqual(missingBuildInputs(steps,resolver),[]);
  assert.deepEqual(missingBuildInputs([web,api],resolver).map(row=>row.required_parameters),[['t.invoice']]);
 });
+test('structured interactive setup catches a missing signed-in fixture before dispatch and admits authored sign-in',()=>{
+ const fixture={id:'fixture',action:'An authenticated administrator session is active',expected_result:'The Roles catalog is visible',group_kind:'local',group_name:'Preconditions'};
+ const resolver=createBrowserParameterResolver({steps:[fixture]});
+ assert.throws(()=>assertBuildInputs([fixture],resolver,{requireInteractiveSetup:true}),error=>{
+  assert.equal(error.blocked_steps[0].dependency_type,'runtime_fixture');
+  assert.equal(error.browser_actions,0);
+  assert.equal(error.generation_provider_requests,0);
+  return true;
+ });
+ assert.doesNotThrow(()=>assertBuildInputs([fixture],resolver), 'Inspect-only builds may author unverified source.');
+ const login={id:'login',action:'Sign in with @r.account',phase:'precondition'};
+ assert.deepEqual(missingBuildInputs([login,fixture],resolver,{requireInteractiveSetup:true}).map(item=>item.required_parameters),[['r.account']]);
+ const approved=createBrowserParameterResolver({caseValues:{'r.account':'synthetic@example.test'},steps:[login,fixture]});
+ assert.doesNotThrow(()=>assertBuildInputs([login,fixture],approved,{requireInteractiveSetup:true}));
+});
 test('an active unresolved unscoped input stops before model/browser work instead of permitting invented literals',()=>{
  const resolver=createBrowserParameterResolver({caseValues:{}});
  assert.throws(()=>assertCurrentBuildInputs({stepId:'name',parameterReferences:['r.name']},resolver),error=>{

@@ -1261,8 +1261,14 @@ async function buildSnapshotPayload(executionId, suiteRows, options = {}) {
 // ordinary execution, without inheriting the main case's selected run dataset.
 exports.freezeHookSourceData = async (sources, {projectId,appTypeId,userId} = {}) => {
   const directCases=[];
+  const selectedSuites = new Map();
+  const selectSuite = db.prepare('SELECT id AS suite_id, name AS suite_name, parameter_values AS suite_parameter_values FROM test_suites WHERE id = ? AND app_type_id = ?');
   for(const source of sources){
-    const suite=await selectPrimarySuiteForCaseExecution.get(source.id);
+    if (source.suite_id && !selectedSuites.has(source.suite_id)) selectedSuites.set(source.suite_id, await selectSuite.get(source.suite_id, appTypeId));
+    const suite = source.suite_id ? selectedSuites.get(source.suite_id) : await selectPrimarySuiteForCaseExecution.get(source.id);
+    if (source.suite_id && !suite) throw Object.assign(new Error('The selected Before / After Suite changed. Review the hook source before running.'), {
+      statusCode: 409, code: 'AUTOMATION_CASE_HOOK_SUITE_CHANGED'
+    });
     directCases.push({...source,test_case_id:source.id,test_case_title:source.title,execution_hooks:[],
       suite_id:suite?.suite_id || null,suite_name:suite?.suite_name || null,suite_parameter_values:suite?.suite_parameter_values || {}});
   }
@@ -1270,7 +1276,7 @@ exports.freezeHookSourceData = async (sources, {projectId,appTypeId,userId} = {}
   return new Map(frozen.caseSnapshots.map(snapshot=>{
     const data=snapshot.test_data_set_snapshot;
     if(data?.mode!=="key_value" && (data?.rows || []).length>1)throw Object.assign(new Error("A Before / After source has multiple test data rows. Link a single-row source dataset before running this hook; setup credentials cannot be selected implicitly."),{statusCode:422,code:"AUTOMATION_CASE_HOOK_DATA_ROWS_REVIEW_REQUIRED",nonRetryable:true});
-    return [snapshot.test_case_id,{case_parameters:snapshot.parameter_values,case_parameter_templates:snapshot.parameter_template_values,
+    return [snapshot.test_case_id,{suite_id:snapshot.suite_id,case_parameters:snapshot.parameter_values,case_parameter_templates:snapshot.parameter_template_values,
       suite_parameters:snapshot.suite_parameter_values,suite_parameter_templates:snapshot.suite_parameter_template_values,
       data_policy:snapshot.test_data_options?.runtime_policy,data_set:data || null}];
   }));
@@ -1381,6 +1387,38 @@ async function attachDetailedScope(execution) {
   };
 }
 
+exports.loadFrozenCaseAttemptScope = async (execution, testCaseId) => {
+  const snapshot = await db.prepare(`SELECT test_case_id, automated, test_data_options,
+      test_data_set_id, test_data_set_name, test_data_set_snapshot, data_set_source
+    FROM execution_case_snapshots WHERE execution_id = ? AND test_case_id = ?`).get(execution.id, testCaseId);
+  if (snapshot) {
+    const privateNames = (parseJsonValue(snapshot.test_data_options, {})?.private_parameter_names || [])
+      .map(name => normalizeParameterKey(name, 't'));
+    const dataSet = redactExecutionDataSetSnapshot(execution.test_data_set_snapshot);
+    return {
+      snapshot: {
+        ...snapshot,
+        test_data_set_snapshot: redactExecutionDataSetSnapshot(snapshot.test_data_set_snapshot, privateNames)
+      },
+      dataContext: {
+        test_data_set: execution.test_data_set_name || dataSet ? {
+          id: execution.test_data_set_id || dataSet?.id || null,
+          name: execution.test_data_set_name || dataSet?.name || 'Deleted Data Set',
+          snapshot: dataSet
+        } : null
+      }
+    };
+  }
+  const stored = await db.prepare(`SELECT
+    EXISTS (SELECT 1 FROM execution_case_snapshots WHERE execution_id = ?) OR
+    EXISTS (SELECT 1 FROM execution_step_snapshots WHERE execution_id = ?) AS has_snapshots,
+    EXISTS (SELECT 1 FROM execution_suites WHERE execution_id = ?) AS has_suites`)
+    .get(execution.id, execution.id, execution.id);
+  if (stored.has_snapshots || !stored.has_suites) return { snapshot: null, dataContext: null };
+  const legacy = await attachDetailedScope(execution);
+  return { snapshot: legacy.case_snapshots.find(row => row.test_case_id === testCaseId), dataContext: legacy };
+};
+
 const persistExecutionSnapshots = require("./executionSnapshot.repository").persist;
 
 exports.createExecution = async ({
@@ -1411,7 +1449,8 @@ exports.createExecution = async ({
   trigger = "manual",
   initial_status = "queued",
   source_idempotency_key,
-  expected_case_revisions
+  expected_case_revisions,
+  suite_context_id
 }) => {
   if (!project_id || !created_by) {
     throw new Error("Missing required fields");
@@ -1527,6 +1566,9 @@ exports.createExecution = async ({
   const uniqueSuiteIds = await expandSuiteSelection(suite_ids, app_type_id);
   const uniqueTestCaseIds = [...new Set(test_case_ids)];
   if(expected_case_revisions!==undefined&&uniqueSuiteIds.length)throw runError('Reviewed source revisions require explicit Test Cases; suite expansion must be reviewed separately.','EXECUTION_PLAN_INVALID');
+  if (suite_context_id && (!uniqueTestCaseIds.length || uniqueSuiteIds.length)) {
+    throw runError('Choose a Suite context only for explicitly selected Test Cases.', 'EXECUTION_SUITE_CONTEXT_INVALID', 400);
+  }
 
   if ((uniqueSuiteIds.length || uniqueTestCaseIds.length) && !app_type_id) {
     throw new Error("app_type_id is required when scope is provided");
@@ -1564,8 +1606,8 @@ exports.createExecution = async ({
       throw new Error("All test cases must belong to the selected app type");
     }
 
-    let primarySuite = await selectPrimarySuiteForCaseExecution.get(testCaseId);
-    if(!primarySuite && (trigger === "local" || execution_mode === "local")) {
+    let primarySuite = suite_context_id ? null : await selectPrimarySuiteForCaseExecution.get(testCaseId);
+    if(!suite_context_id && !primarySuite && (trigger === "local" || execution_mode === "local")) {
       const suite=await require('./localRunSuite.service').ensure({projectId:project_id,appTypeId:app_type_id,testCaseId,createdBy:created_by});
       primarySuite={suite_id:suite.id,suite_name:suite.name,suite_parameter_values:{}};
     }
@@ -1601,7 +1643,11 @@ exports.createExecution = async ({
     : null;
 
   const dataOptions = normalizeDataOptions(test_data_options);
-  if (test_data_set_id && app_type_id) await require('./runParameterPlan.service').assertRunDataSetCompatible({ project_id, app_type_id, suite_ids: uniqueSuiteIds, test_case_ids: uniqueTestCaseIds, test_data_set_id, test_environment_id, test_configuration_id, test_data_options: dataOptions });
+  const assertDataSetCompatible = () => require('./runParameterPlan.service').assertRunDataSetCompatible({
+    project_id, app_type_id, suite_ids: uniqueSuiteIds, test_case_ids: uniqueTestCaseIds, test_data_set_id,
+    test_environment_id, test_configuration_id, test_data_options: dataOptions
+  }, { directSuiteId: suite_context_id });
+  if (test_data_set_id && app_type_id && !suite_context_id) await assertDataSetCompatible();
   const transaction = db.transaction(async () => {
     if(expected_case_revisions!==undefined){
       await require('./executionPlanPreconditions.service').verify({projectId:project_id,appTypeId:app_type_id,caseIds:uniqueTestCaseIds,expected:expected_case_revisions,lock:true});
@@ -1609,6 +1655,17 @@ exports.createExecution = async ({
       // source facts under the same locks used for revision verification, so
       // persisted case and step snapshots describe the reviewed source state.
       for(let index=0;index<directCaseRows.length;index++)directCaseRows[index]={...directCaseRows[index],...await selectCaseForExecution.get(directCaseRows[index].test_case_id)};
+    }
+    if (suite_context_id) {
+      const suite = await db.prepare(`SELECT id AS suite_id, name AS suite_name, parameter_values AS suite_parameter_values
+        FROM test_suites WHERE id = ? AND app_type_id = ? FOR SHARE`).get(suite_context_id, app_type_id);
+      const members = suite ? await db.prepare(`SELECT test_case_id FROM suite_effective_test_cases WHERE suite_id = ?
+        AND test_case_id IN (SELECT jsonb_array_elements_text(?::jsonb))`).all(suite_context_id, uniqueTestCaseIds) : [];
+      if (members.length !== uniqueTestCaseIds.length) {
+        throw runError('The selected Suite must contain every selected Test Case in this application. Review the execution context again.', 'EXECUTION_SUITE_CONTEXT_CHANGED', 409);
+      }
+      for (const row of directCaseRows) Object.assign(row, suite);
+      if (test_data_set_id) await assertDataSetCompatible();
     }
     const frozenExecutionHooks = await snapshotExecutionHooks(execution_hooks, { projectId: project_id, appTypeId: app_type_id, userId: created_by });
     await db.prepare(`

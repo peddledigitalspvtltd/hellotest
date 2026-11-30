@@ -24,17 +24,17 @@ const cancelMutation = find(page, node => ts.isVariableDeclaration(node) && node
 assert.ok(cancelMutation && ts.isCallExpression(cancelMutation.initializer));
 const mutationSource = cancelMutation.initializer.arguments[0].getText(page);
 const mutationFixture = (overrides = {}) => {
-  const calls = [], invalidated = [], statuses = [], receipts = [], successes = [];
+  const calls = [], invalidated = [], statuses = [], successes = [];
   const context = {
     canUseAutomationBuilder: true, canUseAutomationAi: true, projectId: "project",
     agentBuildTracking: { transactionId: "build", projectId: "project" },
     api: { testCases: { cancelAutomationBuild: async id => { calls.push(id); return { transaction_id: id, status: "cancelled", cancelled: true }; } } },
     queryClient: { invalidateQueries: async options => { invalidated.push(options.queryKey); } },
-    authoring:{buildUpdated:(id,status)=>{assert.equal(id,"build");statuses.push(status);}},reviewBuildCancelled:id=>assert.equal(id,"build"),reviewBuildNotice:value=>receipts.push(value),
+    authoring:{buildUpdated:(id,status)=>{assert.equal(id,"build");statuses.push(status);}},reviewBuildCancelled:id=>assert.equal(id,"build"),
     showSuccess: value => successes.push(value), showError: () => {}, ...overrides
   };
   const options = new Function(...Object.keys(context), transpile(`return (${mutationSource});`))(...Object.values(context));
-  return { options, calls, invalidated, statuses, receipts, successes };
+  return { options, calls, invalidated, statuses, successes };
 };
 
 const activity = (overrides = {}) => ({ id: "build", project_id: "project", app_type_id: "app", action: "automation_generator_run", status: "running", metadata: {}, ...overrides });
@@ -174,17 +174,17 @@ test("a successful scoped stop refreshes activity, history and detail without ch
   assert.deepEqual(fixture.calls, ["build"]);
   assert.deepEqual(fixture.statuses, ["cancelled"]);
   assert.deepEqual(fixture.invalidated, [["automation-agent-activity"], ["automation-agent-history"], ["automation-agent-record"]]);
-  assert.match(fixture.receipts[0], /Saved sections and evidence retained/);
+  assert.match(fixture.successes[0], /Saved sections and evidence retained/);
 });
 
 test("a refreshed completed cancellation receipt remains Stopped and loads its retained saved Plan", async () => {
   const {node:handler,ast:handlerAst}=findAutomationBinding("handleAutomationAgentActivity","workspaces/case/useAutomationCaseServices.tsx");
   const { automationSavedPlanReceipt } = load("../../frontend/lib/automationBuildTracking.ts");
-  const statuses = [], retries = [], plans = [];
+  const statuses = [], plans = [];
   const context = {
     projectId: "project", appTypeId: "app", selectedCaseId: "case", agentBuildStatus: "running",
     agentBuildTracking: { transactionId: "build", projectId: "project", caseIds: ["case"] }, latestAgentActivityRef: { current: null },
-    authoring:{buildUpdated:()=>{}},reviewBuildActivity:value=>{statuses.push(value.status);retries.push(value.retryIds);},reviewBuildSource:()=>{},automationSavedPlanReceipt,
+    authoring:{buildUpdated:()=>{}},reviewBuildActivity:(_tracking,status)=>statuses.push(status),automationSavedPlanReceipt,
     handledAgentActivityRef: { current: new Set() }, refreshingAgentActivityRef: { current: new Set() },
     openGeneratedAutomationPlan: async (...args) => { plans.push(args); }, setAgentPlanRefreshError: () => {}, invalidateAutomationData: () => {},
     currentAutomationSelectionRef: { current: { projectId: "project", selectedCaseId: "case" } }
@@ -197,7 +197,6 @@ test("a refreshed completed cancellation receipt remains Stopped and loads its r
   const before = structuredClone(receipt);
   await onUpdate(receipt);
   assert.deepEqual(statuses, ["cancelled"]);
-  assert.deepEqual(retries, [[]]);
   assert.deepEqual(plans, [["case", "project", ["case"], false]]);
   assert.deepEqual(receipt, before);
 });

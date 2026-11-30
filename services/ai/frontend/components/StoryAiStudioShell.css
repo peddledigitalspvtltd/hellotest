@@ -143,3 +143,9 @@ html body .story-ai-workbench-dialog .story-studio-shell :is(.rovo-provider-copy
 .story-studio-shell .story-studio-output-workspace { overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; }
 .story-studio-shell .story-studio-output-workspace :is(.story-studio-inspector,.story-studio-queue) { min-width:0; }
 .story-studio-shell .story-studio-output-workspace :is(pre,p,textarea) { overflow-wrap:anywhere; }
+.story-studio-delivery-scope {
+  margin: 0;
+  color: var(--app-text-muted, var(--ui-text-muted));
+  font-size: .8125rem;
+  overflow-wrap: anywhere;
+}

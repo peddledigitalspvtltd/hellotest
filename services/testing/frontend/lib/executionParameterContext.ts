@@ -37,7 +37,7 @@ export function resolveStepParameterContext(layers: ParameterLayer[], definition
       value: null, source: null, sourceLabel: "Not supplied", template: null, sensitive: false, resolved: false });
   }
   const entries = [...selected.values()].map((entry) => sensitive.has(entry.name)
-    ? { ...entry, value: null, template: null, sensitive: true, resolved: true }
+    ? { ...entry, value: null, template: null, sensitive: true }
     : entry).sort((left, right) => left.name.localeCompare(right.name));
   return {
     entries,

@@ -14,17 +14,22 @@ const specificationRuntime = step => step.step_type === 'manual' ? 'web' : step.
 const sameSpecification=(left,right,normalize)=>normalize(left.action)===normalize(right.action)
   &&normalize(left.expected_result)===normalize(right.expected_result)&&specificationRuntime(left)===specificationRuntime(right);
 function matchManualCoverage(steps,manualSteps) {
-  const coverage=new Map(),used=new Map();
+  const coverage=new Map(),matchedByCase=new Map();
+  const orderedSteps=[...steps].sort((left,right)=>Number(left.step_order)-Number(right.step_order));
+  const positions=new Map(orderedSteps.map((step,index)=>[step.id,index]));
   for(const manual of manualSteps){
-    const key=manual.test_case_id||'';if(!used.has(key))used.set(key,new Set());
-    const available=steps.filter(step=>!used.get(key).has(step.id));
-    let section=available.find(step=>sameSpecification(step,manual,specification));
+    const key=manual.test_case_id||'';
+    if(!matchedByCase.has(key))matchedByCase.set(key,{ids:new Set(),position:-1});
+    const matched=matchedByCase.get(key);
+    const available=orderedSteps.filter(step=>!matched.ids.has(step.id));
+    const exact=available.filter(step=>sameSpecification(step,manual,specification));
+    let section=exact.find(step=>positions.get(step.id)>matched.position)||exact[0];
     if(!section){
       const matches=available.filter(step=>sameSpecification(step,manual,editorSpecification));
       const occurrences=manualSteps.filter(other=>(other.test_case_id||'')===key&&sameSpecification(other,manual,editorSpecification));
       if(matches.length===1&&occurrences.length===1)section=matches[0];
     }
-    if(section){coverage.set(manual.id,section.id);used.get(key).add(section.id);}
+    if(section){coverage.set(manual.id,section.id);matched.ids.add(section.id);matched.position=positions.get(section.id);}
   }
   return coverage;
 }
@@ -51,7 +56,7 @@ function requireGroundedManualCoverage(steps, manualCases, { beforeDispatch = tr
   return lineage;
 }
 /** Validate and finalize each mapping before an optional save commits it to Plan. */
-async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,displayManualSteps=manualSteps,sequential=false,progressionPolicy='generated_saved',availableParameters=[],generate,parse=value=>value,validate,validateOutcome,feedbackInstruction,onProgress=async()=>{},onBeforeSaveSection=async()=>{},onSaveSection,onValidatedSection=async()=>({}),maxAttempts=MAX_COMPLETION_ATTEMPTS}) {
+async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,displayManualSteps=manualSteps,sequential=false,progressionPolicy='generated_saved',availableParameters=[],generate,parse=value=>value,validate,validateOutcome,feedbackInstruction,onProgress=async()=>{},onBeforeSaveSection=async()=>{},onSaveSection,onValidatedSection=async()=>({}),maxAttempts=MAX_COMPLETION_ATTEMPTS,retryTruncatedOutput=true}) {
   const limit=Math.max(1,Math.min(MAX_COMPLETION_ATTEMPTS,Number(maxAttempts)||MAX_COMPLETION_ATTEMPTS));
   const byId=new Map(steps.map(step=>[step.id,step]));
   const byOrder=new Map(steps.map(step=>[Number(step.step_order),step]));
@@ -238,7 +243,12 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
       return task;
     };
     try {raw=await generate({attempt,sectionAttempt,completionOnly,activeStepId:sequential&&!completionOnly?activeWork.stepId:undefined,activeManualStepIds:sequential&&!completionOnly?[...activeWork.manualIds]:undefined,feedback,feedbackInstruction,onPartial});}
-    catch(error) {if(error.code!=='AI_INVALID_JSON')throw error;failures.push({code:'AI_INVALID_JSON',message:'The provider response was not valid JSON.'});}
+    catch(error) {
+      if(error.code!=='AI_INVALID_JSON'&&(error.code!=='AI_OUTPUT_TRUNCATED'||!retryTruncatedOutput))throw error;
+      failures.push({code:error.code,message:error.code==='AI_OUTPUT_TRUNCATED'
+        ? 'Return compact JSON for the pending sections. Omit commentary and optional metadata while preserving every required action, input and assertion.'
+        : 'The provider response was not valid JSON.'});
+    }
     finally {partialOpen=false;await partialQueue;}
     if(partialFailure)throw partialFailure;
     if(!failures.length)try {payload=parse(raw);} catch(error) {failures.push({code:'AI_INVALID_JSON',message:'The provider response was not valid JSON.'});}

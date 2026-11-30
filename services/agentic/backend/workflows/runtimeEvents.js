@@ -1,6 +1,7 @@
 const { sanitizeAiText } = require("@hellotest/platform/backend/src/security/aiTextPolicy");
 const { sanitizeInternalErrorText } = require("@hellotest/platform/backend/src/utils/serviceErrors");
 const { failureResolution } = require('./failureResolutions');
+const { isRetryableGenerationError } = require('@hellotest/contracts/runtime/retry');
 const safeMessage = (value, fallback = "This node failed. Review its configuration and connection.") =>
   sanitizeAiText(typeof value === "string" && value ? value : fallback).text.slice(0, 2000);
 const canRetry = (kind, data = {}) => ["agent", "llmAgent", "customAI"].includes(kind)
@@ -14,9 +15,18 @@ const outputContractFailures = new Set(['AI_INVALID_JSON','AI_INVALID_TOOL_ARGUM
 const terminalFailures = new Set([...outputContractFailures,'AI_PROVIDER_REFUSAL','AI_BUDGET_EXCEEDED',
   'AI_INPUT_BUDGET_EXCEEDED','AGENT_BUDGET_EXCEEDED','AGENT_DEADLINE','NODE_TIMEOUT','DEADLINE_EXCEEDED','WORKFLOW_DEADLINE',
   'MCP_UNAUTHORIZED','MCP_ACCESS_DENIED','MCP_HOST_DENIED','MCP_ORIGIN_DENIED','CORS_ORIGIN_DENIED']);
-const retryable = (failure = {}) => !failure.outcome_unknown && !failure.generation_received && failure.nonRetryable !== true
+const unknownOutcome = failure => Boolean(failure?.outcome_unknown || failure?.transactionOutcomeUnknown);
+const retryable = (failure = {}) => !unknownOutcome(failure) && !failure.generation_received && failure.nonRetryable !== true
   && failure.retryable !== false && !terminalFailures.has(failure.code) && [408, 429, 500, 502, 503, 504].includes(failure.statusCode);
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value) && sanitizeAiText(value).text === value;
+const databaseConnectionFailure = failure => (!failure?.dependency || failure.dependency === 'postgres')
+  && (['08001', '08003', '08006', '53300', '57P01', '57P03'].includes(failure?.code)
+    || /timeout exceeded when trying to connect|Connection terminated due to connection timeout/i.test(failure?.message || ''));
+const unavailableModel = failure => failure && !unknownOutcome(failure) && !failure.effect_dispatched
+  && !failure.generation_received && failure.retryable !== false && failure.nonRetryable !== true
+  && ((failure.dependency === 'llm-provider' && ![401,403,429,499].includes(failure.upstreamStatus || failure.statusCode)
+    && isRetryableGenerationError(failure, { bufferedProposal: true }))
+    || (['LLM_PROVIDER_UNAVAILABLE','LLM_TIMEOUT'].includes(failure.code) && [408,500,502,503,504].includes(failure.upstreamStatusCode)));
 function withNode(input, run, node) {
   const failure = input && typeof input === 'object' ? input : new Error('A workflow node failed.');
   if (!failure.workflow_failure && Object.isExtensible(failure)) Object.defineProperty(failure, 'workflow_failure', { value: {
@@ -38,7 +48,8 @@ function failureCode(failure) {
   if (failure.code === 'DEADLINE_EXCEEDED') return 'WORKFLOW_DEADLINE';
   if (failure.code === 'NODE_TIMEOUT') return 'NODE_TIMEOUT';
   if (failure.name === 'AbortError' || failure.statusCode === 499) return 'WORKFLOW_CANCELLED';
-  if (/^(?:AGENT|MCP|AI|LLM|MODEL|WORKFLOW|AUTOMATION|TEST_CASE|KNOWLEDGE|QUALITY_AGENT|CORS)_[A-Z0-9_]{1,90}$/.test(failure.code || '')) return failure.code;
+  if (databaseConnectionFailure(failure)) return 'WORKFLOW_DATABASE_UNAVAILABLE';
+  if (/^(?:AGENT|MCP|AI|LLM|MODEL|WORKFLOW|AUTOMATION|TEST_CASE|KNOWLEDGE|QUALITY_AGENT|CORS|DEPENDENCY)_[A-Z0-9_]{1,90}$/.test(failure.code || '')) return failure.code;
   return failure.statusCode === 403 ? 'ACCESS_DENIED' : 'NODE_EXECUTION_FAILED';
 }
 function providerInfo(value) {
@@ -62,18 +73,24 @@ function failureInfo(input) {
  ]);
  const providerCode = /^LLM_[A-Z0-9_]{1,90}$/.test(failure.provider_failure_code || '') ? failure.provider_failure_code : null;
  const classification = providerCode || code;
+ const modelUnavailable = unavailableModel(failure), databaseUnavailable = databaseConnectionFailure(failure);
  const failureCategory = classification === 'WORKFLOW_CANCELLED' ? 'cancelled'
    : /TIMEOUT|DEADLINE/.test(classification) ? 'timeout' : /AUTHENTICATION|UNAUTHORIZED|ACCESS_DENIED|FORBIDDEN|(?:HOST|ORIGIN)_DENIED/.test(classification) ? 'authorization'
      : /QUOTA/.test(classification) ? 'provider_quota' : /RATE_LIMIT/.test(classification) ? 'provider_capacity'
        : /AUTOMATION_(?:ENVIRONMENT|START_URL|BROWSER_ENGINE|BROWSER_ENTRY|BROWSER_NAVIGATION)/.test(classification) ? 'configuration'
+         : databaseUnavailable || modelUnavailable ? 'dependency_unavailable'
          : /^LLM_|^MODEL_/.test(classification)||classification==='AI_PROVIDER_REFUSAL' ? 'provider_request'
          : outputContractFailures.has(classification)||failure.statusCode === 422 || /INVALID|VALIDATION|INPUT/.test(classification) ? 'validation' : 'execution';
- // Uncertain browser effects still block retry, independently of why the node
- // stopped. Keep the original validation/provider classification visible too.
- const category = failure.outcome_unknown ? 'outcome_unknown' : failureCategory;
+ // Keep the original classification visible while guarding uncertain effects.
+ const outcomeUnknown = unknownOutcome(failure);
+ const category = outcomeUnknown ? 'outcome_unknown' : failureCategory;
  const resolution = code === 'NODE_EXECUTION_FAILED' && !origin.automation_engineer && artifact.artifact_task !== 'automation-engineer'
-   ? undefined : failureResolution(classification,code,failure.outcome_unknown,failure.effect_dispatched === true);
- const fallback = resolution && !failure.outcome_unknown && code !== 'NODE_EXECUTION_FAILED' ? resolution.cause
+   ? undefined : failureResolution(classification,code,outcomeUnknown,failure.effect_dispatched === true);
+ const fallback = failure.transactionOutcomeUnknown && (failureCategory === 'execution' || databaseUnavailable)
+   ? 'The database did not acknowledge the transaction. Reconcile its outcome before repeating it.'
+   : databaseUnavailable ? 'The workflow could not connect to its database. Recorded results remain available after the database recovers.'
+   : modelUnavailable ? 'The configured model provider was unavailable for this step. Check Model calls for the affected request.'
+   : resolution && !outcomeUnknown && code !== 'NODE_EXECUTION_FAILED' ? resolution.cause
    : failureCategory === 'provider_request' ? 'The selected model rejected or could not complete this node request. Review its model connection and output configuration.'
    : failureCategory === 'provider_quota' ? 'The selected model provider has exhausted its quota. Check the integration usage and billing settings.'
      : failureCategory === 'provider_capacity' ? 'The selected model provider is limiting requests. Review capacity before starting a new execution.'
@@ -85,8 +102,9 @@ function failureInfo(input) {
  return {
   code, category,
   ...(resolution ? {resolution} : {}),
-  ...(failure.outcome_unknown && failureCategory !== 'execution' ? {failure_category:failureCategory} : {}),
+  ...(outcomeUnknown && failureCategory !== 'execution' ? {failure_category:failureCategory} : {}),
   ...(providerCode ? {provider_failure_code:providerCode}:{}),
+  ...(databaseUnavailable ? {dependency:'postgres'} : modelUnavailable ? {dependency:'llm-provider'} : identifier(failure.dependency) ? {dependency:failure.dependency}:{}),
   ...(Number.isInteger(failure.statusCode) ? { status_code: failure.statusCode } : {}),
   ...(Number.isInteger(failure.upstreamStatusCode || failure.upstreamStatus) ? { upstream_status_code: failure.upstreamStatusCode || failure.upstreamStatus } : {}),
   ...(typeof requiredPermission==='string'&&/^[a-z][a-z0-9_.-]{1,127}$/.test(requiredPermission)?{required_permission:requiredPermission}:{}),
@@ -98,11 +116,11 @@ function failureInfo(input) {
   }} : {}),
   ...(identifier(failure.operation_id) ? { operation_id: failure.operation_id } : {}),
   ...(identifier(failure.verification_id) ? { verification_id: failure.verification_id } : {}),
-  ...(failure.outcome_unknown ? { outcome_unknown: true, reconciliation_required: true } : {}),
+  ...(outcomeUnknown ? { outcome_unknown: true, reconciliation_required: true } : {}),
   ...(Number.isInteger(failure.section_order) && failure.section_order > 0 && failure.section_order <= 200 ? {section_order:failure.section_order} : {}),
   ...(failure.generation_received ? { generation_received:true } : {}),
   ...(Object.keys(modelExecution).length?{model_execution:modelExecution}:{}),
-  ...(typeof failure.effect_dispatched==='boolean'&&!failure.outcome_unknown?{effect_dispatched:failure.effect_dispatched}:{}),
+  ...(typeof failure.effect_dispatched==='boolean'&&!outcomeUnknown?{effect_dispatched:failure.effect_dispatched}:{}),
   ...(identifier(artifact.story_id)&&['story-assurance','test-case-generation','test-case-assurance','test-data-generator','automation-engineer'].includes(artifact.artifact_task)?{
     artifact:{artifact_task:artifact.artifact_task,story_id:artifact.story_id,
       ...(Number.isInteger(artifact.case_index)&&artifact.case_index>=0&&artifact.case_index<100?{case_index:artifact.case_index}:{}),
@@ -136,4 +154,4 @@ function log(result, event) {
   if (entries.length > 150) entries.splice(0, entries.length - 150);
 }
 const duration = result => Math.max(0, Date.parse(result.completed_at) - Date.parse(result.started_at)) || 0;
-module.exports = { safeMessage, canRetry, retryable, failureInfo, withNode, withArtifact, log, duration };
+module.exports = { safeMessage, canRetry, retryable, unknownOutcome, failureInfo, databaseConnectionFailure, unavailableModel, withNode, withArtifact, log, duration };

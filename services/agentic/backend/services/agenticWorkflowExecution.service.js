@@ -12,7 +12,7 @@ const scheduling = require('../workflows/workflowScheduling');
 const flowOperations = require('../workflows/flowOperations');
 const mergeOperations = require('../workflows/mergeOperations');
 const loopBudget = require('../workflows/workflowLoopBudget');
-const { isAutomaticSprintPublication } = require('../workflows/sprintPipeline');
+const { isAutomaticSprintPublication, hasCommittedLibraryReceipt } = require('../workflows/sprintPipeline');
 const { isDeepStrictEqual } = require('node:util');
 const { mapWithConcurrency } = require('@hellotest/platform/backend/src/utils/boundedConcurrency');
 
@@ -251,7 +251,7 @@ function readiness(workflow, targetNodeId = "") {
     aliases.set(alias, node.id);
   }
   if (triggers.length !== 1) add(null, "Include exactly one request trigger.");
-  if (!targetNodeId && !nodes.some(node => kindOf(node) === "output")) add(null, "Add an Output step for the review packet.");
+  if (!targetNodeId && !nodes.some(node => kindOf(node) === "output")) add(null, "Add a Result step to record the review packet.");
   for (const node of nodes) {
     const data = object(node.data);
     const kind = kindOf(node);
@@ -260,7 +260,7 @@ function readiness(workflow, targetNodeId = "") {
     const outgoing = edges.filter(edge => edge.source === node.id);
     if (!SUPPORTED_KINDS.has(kind)) add(node, `Unsupported ${kind} step. Replace it with a registered executable node.`);
     if(connectionPolicy?.incoming==='forbidden'&&incoming.length)add(node,'The request trigger cannot have incoming connections.');
-    if(connectionPolicy?.outgoing==='forbidden'&&outgoing.length)add(node,'Output steps must finish a branch.');
+    if(connectionPolicy?.outgoing==='forbidden'&&outgoing.length)add(node,'Result steps must finish a branch.');
     if (inactive.has(node.id)) continue;
     if (data.requiresApproval || data.approvalRequired || data.toolPolicy === "approval-required") add(node, "Approval gates are preview-only. Remove this gate before executing a read-only review.");
     if (data.parallel === true || data.concurrency != null && (!numericScalar(data.concurrency) || Number(data.concurrency)!==1) || data.maxConcurrency != null && (!numericScalar(data.maxConcurrency) || Number(data.maxConcurrency)!==1)) add(node, "Configure independent branch concurrency in Workflow settings → Node processing. Per-node fan-out is unsupported; remove parallel, concurrency and maxConcurrency from this step.");
@@ -270,7 +270,7 @@ function readiness(workflow, targetNodeId = "") {
     if (data.redactSecrets === false || data.redactSecrets === "false") add(node, "Secret redaction is required for executed reviews.");
     if (data.logLevel && !["standard", "audit"].includes(data.logLevel)) add(node, "Use Standard or Audit logging. Debug payload logging is preview-only.");
     if(connectionPolicy?.incoming==='required'&&!incoming.length)add(node,'Connect this step to the request trigger or an earlier step.');
-    if(connectionPolicy?.outgoing==='required'&&node.id!==targetNodeId&&!outgoing.length)add(node,'Connect this branch to an Output step.');
+    if(connectionPolicy?.outgoing==='required'&&node.id!==targetNodeId&&!outgoing.length)add(node,'Connect this branch to a Result step.');
     if (text(data.inputExpression) || data.inputMode === "manualReferences") add(node, "Expression inputs are preview-only. Clear the expression and use connected step outputs.");
     if (!nodeDefinition?.acceptsLoopPolicy && (text(data.loopSourceKey) || Number(data.loopMaxIterations) > 0)) add(node, "Loop policies are preview-only; remove this step's loop configuration.");
     if (nodeRegistry.get(kind)?.executor!=='operation' && (text(data.apiUrl) || text(data.toolName) || text(data.testOpsAction))) add(node, "External tools and write actions are preview-only. Remove the tool binding to execute an evidence review.");
@@ -282,6 +282,7 @@ function readiness(workflow, targetNodeId = "") {
       catch (failure) { add(node, failure.publicMessage || failure.message); }
     }
     if (data.mergeMode && !nodeDefinition?.acceptsMergePolicy && !['waitAllAppend', 'waitAllMerge'].includes(data.mergeMode)) add(node, 'Configure Merge modes on a Merge step.');
+    if (data.mergeMissingInput !== undefined && !nodeDefinition?.acceptsMergePolicy) add(node, 'Configure the missing input policy on a Merge step.');
     const maxTimeout=nodeDefinition?.timeoutMaxMs(data)||70000;
     if (data.timeoutMs != null && (!numericScalar(data.timeoutMs) || !Number.isInteger(Number(data.timeoutMs)) || Number(data.timeoutMs) < 1_000 || Number(data.timeoutMs) > maxTimeout)) add(node, `Choose a step timeout between 1,000 and ${maxTimeout.toLocaleString("en-US")} milliseconds.`);
     if (data.retryCount != null && (!numericScalar(data.retryCount) || !Number.isInteger(Number(data.retryCount)) || Number(data.retryCount) < 0 || Number(data.retryCount) > 2)) add(node, "Review steps support zero, one or two retries within their timeout.");
@@ -292,12 +293,14 @@ function readiness(workflow, targetNodeId = "") {
   warnings.push(processing(workflow).mode === 'parallel'
     ? `Up to ${processing(workflow).max_parallel_nodes} independent nodes run together after their dependencies finish. External mutations, loops and native artifact tasks run alone; merges preserve input order.`
     : 'Connected branches execute sequentially in dependency order. Each specialist retrieves fresh evidence with its own bounded context policy.');
-  if (!require('../workflows/temporal/control').enabled()) warnings.push('Development fallback: two local workflows run at once and up to twenty wait in memory. Use Temporal for durable unattended execution and restart recovery.');
+  const durable = require('../workflows/temporal/control').enabled();
+  const recovery = durable ? { durable: true, message: 'Durable recovery uses verified step receipts. An effect with an uncertain outcome requires reconciliation.' }
+    : { durable: false, message: 'This development worker preserves recorded progress. Checkpoint resume requires the durable Temporal worker.' };
   try {
     const capacity = loopBudget.sprintCapacity({ ...workflow, nodes, edges });
     if (capacity != null) warnings.push(`With the saved case count, this Sprint workflow supports at most ${capacity} Stories within the shared loop budget. Split larger Sprints or lower the case count before running.`);
   } catch (failure) { add(null, failure.publicMessage || failure.message); }
-  return { ready: blockers.length === 0, execution_mode: MODE, target_node_id: targetNodeId || null, blockers, warnings,
+  return { ready: blockers.length === 0, execution_mode: MODE, target_node_id: targetNodeId || null, blockers, warnings, recovery,
     processing: processing(workflow), limits: { max_steps: 100, max_specialists: 4, timeout_ms: workflowDuration(workflow), input_limit_bytes: MAX_INPUT_BYTES, max_parallel_nodes: processing(workflow).max_parallel_nodes,
       max_loop_batches: loopBudget.LIMITS.batches, max_loop_node_executions: loopBudget.LIMITS.node_executions },
     steps: ordered.map(node => ({ node_id: node.id, name: nodeName(node), kind: kindOf(node), specialist_id: node.data?.agentId || null,
@@ -415,14 +418,35 @@ async function stopRun(run, state, details) {
   throw error("Execution progress changed while stopping. Retry the stop request.", 409);
 }
 
-function compactUpstream(run, node) {
-  return scheduling.orderedEdges(array(run.workflow_snapshot.edges), node.id).flatMap(edge => {
+function compactUpstream(run, node, { includeUnselected = false } = {}) {
+  const kind = kindOf(node);
+  return scheduling.orderedEdges(array(run.workflow_snapshot.edges), node.id).flatMap((edge, index) => {
     const id = edge.source;
     const prior = run.node_results.find(result => result.node_id === id);
-    if (!scheduling.selectedEdge(edge, prior, kindOf(node), run.loop_owner)) return [];
-    const output = prior.output?.routes ? { ...prior.output, data: prior.output.routes[edge.sourceHandle] } : prior.output;
-    return [{ node_id: id, output_key: run.workflow_snapshot.nodes.find(item => item.id === id)?.data?.outputKey, node_name: prior.node_name, status: prior.status, output, execution_context: prior.execution_context, error: prior.error, error_details: prior.error_details, input: prior.status === "failed" ? prior.input : undefined, attempts: prior.attempts }];
+    const selected = scheduling.selectedEdge(edge, prior, kind, run.loop_owner);
+    if (!includeUnselected && !selected) return [];
+    const output = !selected ? { data: [] } : prior.output?.routes
+      ? { ...prior.output, data: prior.output.routes[edge.sourceHandle] } : prior.output;
+    const source = {
+      node_id: id, output_key: run.workflow_snapshot.nodes.find(item => item.id === id)?.data?.outputKey,
+      node_name: prior?.node_name, status: prior?.status || 'queued', output,
+      execution_context: selected ? prior.execution_context : undefined,
+      error: prior?.error, error_details: prior?.error_details,
+      input: prior?.status === 'failed' ? prior.input : undefined, attempts: prior?.attempts
+    };
+    if (!includeUnselected) return [source];
+    const value = inputValue(output);
+    const state = selected ? (Array.isArray(value) && value.length === 0 ? 'empty' : 'available') : unselectedInputState(prior);
+    return [{ ...source, input_index: index + 1, source_handle: edge.sourceHandle || null,
+      target_handle: edge.targetHandle || null, input_state: state }];
   });
+}
+
+function unselectedInputState(prior) {
+  if (prior?.status === 'failed') return 'failed';
+  if (!scheduling.terminal(prior) || prior.skip_code === 'upstream_failed') return 'blocked';
+  if (prior.status === 'completed' && prior.node_type === 'dataOperation' && !prior.output?.routes && prior.output?.item_count === 0) return 'empty';
+  return 'inactive';
 }
 
 // Upstream model text is a labelled proposal, never promoted to authoritative
@@ -431,12 +455,23 @@ const {specialistPrompt,collectReviews,reviewSource}=require('../workflows/nodes
 const needsAttention = source => source.status === 'failed' || ['limited','limited_evidence','insufficient_evidence'].includes(source.output?.readiness?.status) || source.output?.verification?.status === 'needs_input' || array(source.iterations).some(item => needsAttention(item));
 
 function canContinueBatch(node, signal, failure, details) {
-  return node.data.loopItemFailure === 'continue' && !signal.aborted && !failure.outcome_unknown && !failure.transactionOutcomeUnknown
+  return node.data.loopItemFailure === 'continue' && !signal.aborted && !events.unknownOutcome(failure)
     && !failure.systemic_failure
     && ![401,403,408,429,499].includes(failure.statusCode) && failure.name !== 'AbortError'
     && !['WORKFLOW_STOPPED','WORKFLOW_LOOP_BUDGET_EXCEEDED','WORKFLOW_LINEAGE_CONFLICT'].includes(details.code)
     && !['authorization','cancelled','configuration','provider_request','provider_quota','provider_capacity','timeout'].includes(details.category)
     && ([400,404,409,422].includes(failure.statusCode) || details.category === 'validation');
+}
+
+async function persistProgress(update, signal) {
+  for (let attempt = 0;; attempt++) {
+    signal?.throwIfAborted();
+    try { return await update(); }
+    catch (failure) {
+      if (attempt >= 2 || !events.databaseConnectionFailure(failure)) throw failure;
+      await require('node:timers/promises').setTimeout(150 * (attempt + 1), undefined, { signal });
+    }
+  }
 }
 
 function terminalSummary(run, status, nodes, fallback) {
@@ -468,7 +503,7 @@ async function executeNode(run, node, user, signal, onAttempt, onProgress = asyn
       return effect ? require('../workflows/operationJournal').invoke({run,node,user,input:compactUpstream(run,node)},dispatch) : dispatch();
     }); }
   catch (failure) {
-    if (failure.code === "DEADLINE_EXCEEDED" && !signal.aborted && !failure.outcome_unknown && !failure.effect_dispatched) {
+    if (failure.code === "DEADLINE_EXCEEDED" && !signal.aborted && !events.unknownOutcome(failure) && !failure.effect_dispatched) {
       throw Object.assign(error(`${nodeName(node)} reached its step timeout. Increase the timeout or reduce the work in this step.`, 504), { code: "NODE_TIMEOUT" });
     }
     throw failure;
@@ -480,7 +515,8 @@ async function executeNodeTask(run, node, user, signal, onAttempt, onProgress, o
   return executeRegisteredNodeTask(run,node,user,signal,onAttempt,onProgress,onEvent,state);
 }
 async function executeRegisteredNodeTask(run,node,user,signal,onAttempt,onProgress,onEvent,state={}) {
-  const registered=nodeRegistry.get(kindOf(node)),data=object(node.data),kind=kindOf(node),sources=compactUpstream(run,node);
+  const registered=nodeRegistry.get(kindOf(node)),data=object(node.data),kind=kindOf(node);
+  const sources=compactUpstream(run,node,{includeUnselected:kind==='aggregator'});
   const context={run,node,user,signal,sources,onAttempt,onProgress,onEvent,requireRunAccess,agentPresentation:agentInvocation.forWorkflowNode(kind,data),
     review:(itemRun,itemNode)=>executeNode(itemRun,itemNode,user,signal,attempt=>onAttempt(attempt,{item_index:itemRun.iteration_index}),onProgress,event=>onEvent({...event,item_index:itemRun.iteration_index})),
     executeConnectedLoop:()=>executeLoopBody(run,node,user,signal,state.persist,onProgress)};
@@ -555,14 +591,33 @@ async function runStep(run, node, user, signal, persist, shouldRun) {
   await requireRunAccess(user, run.project_id);
   if (signal.aborted) throw execution.abortError();
   const result = run.node_results.find(item => item.node_id === node.id);
-  const incomingEdges = run.workflow_snapshot.edges.filter(edge => edge.target === node.id);
-  const activeEdges = incomingEdges.filter(edge => scheduling.selectedEdge(edge, run.node_results.find(item => item.node_id === edge.source), kindOf(node), run.loop_owner));
-  if (shouldRun === false || (shouldRun == null && kindOf(node) !== "trigger" && !activeEdges.length)) {
+  const kind = kindOf(node);
+  const incomingEdges = scheduling.orderedEdges(run.workflow_snapshot.edges, node.id);
+  const dependencies = incomingEdges.map(edge => ({ edge, prior: run.node_results.find(item => item.node_id === edge.source) }));
+  const active = dependencies.some(({ edge, prior }) => scheduling.selectedEdge(edge, prior, kind, run.loop_owner));
+  const mergeReceipts = kind === 'aggregator' ? compactUpstream(run, node, { includeUnselected: true }).map(mergeOperations.inputReceipt) : null;
+  const strictMergeFailure = node.data?.disabled !== true && node.data?.mergeMissingInput === 'fail' && mergeReceipts?.some(mergeOperations.failedInput);
+  if (!strictMergeFailure && (shouldRun === false || (shouldRun == null && kind !== 'trigger' && !active))) {
+    const inactive = dependencies.filter(({ edge, prior }) => !scheduling.selectedEdge(edge, prior, kind, run.loop_owner))
+      .map(({ prior }) => unselectedInputState(prior));
     result.status = "skipped";
-    result.skip_reason = kindOf(node) === "errorHandler" ? "No upstream failure to recover." : "No selected upstream branch reached this node.";
+    if (kind === 'errorHandler') {
+      result.skip_code = 'no_upstream_failure';
+      result.skip_reason = 'No routed upstream failure reached this handler.';
+    } else if (inactive.some(state => state === 'failed' || state === 'blocked')) {
+      result.skip_code = 'upstream_failed';
+      result.skip_reason = 'An upstream failure blocked this branch.';
+    } else if (inactive.includes('empty')) {
+      result.skip_code = 'upstream_empty';
+      result.skip_reason = 'No items reached this node from its selected upstream connections.';
+    } else {
+      result.skip_code = 'branch_inactive';
+      result.skip_reason = 'No selected upstream branch reached this node.';
+    }
+    if (mergeReceipts) result.input = { merge_mode: node.data?.mergeMode || 'waitAllAppend', merge_inputs: mergeReceipts };
     result.completed_at = new Date().toISOString();
     events.log(result, { event: "node_skipped", message: result.skip_reason });
-    skipLoopBody(run, node, result.completed_at, 'The loop branch was not selected.');
+    skipLoopBody(run, node, result.completed_at, result.skip_reason);
     await persist();
     return { routed: true };
   }
@@ -578,7 +633,7 @@ async function runStep(run, node, user, signal, persist, shouldRun) {
   result.input = {
     input_mode: kindOf(node) === "artifactTask" ? "native_task_context" : "connected_results",
     ...contextFor(run, upstream, { internal: kindOf(node) === "artifactTask" }),
-    ...(kindOf(node) === 'aggregator' ? { merge_mode: node.data?.mergeMode || 'waitAllAppend' } : {}),
+    ...(mergeReceipts ? { merge_mode: node.data?.mergeMode || 'waitAllAppend', merge_inputs: mergeReceipts, ...(!upstream.length ? { input: [] } : {}) } : {}),
     source_node_ids: upstream.map(source => source.node_id),
     // Keep inspectable data bounded. Full upstream output is stored on its own node.
     upstream: upstream.map(source => ({ node_id: source.node_id, status: source.status,
@@ -620,9 +675,9 @@ async function runStep(run, node, user, signal, persist, shouldRun) {
     result.output = output;
     if (native) result.execution_context = native.context;
     else if (["condition", "log", "wait", "aggregator", "output"].includes(kindOf(node))) {
-      const selectedEdge = kindOf(node) === 'aggregator' && node.data?.mergeMode === 'chooseInput'
-        ? scheduling.orderedEdges(run.workflow_snapshot.edges, node.id)[Number(node.data.mergeChooseInput ?? 1) - 1] : null;
-      const inherited = mergeExecutionContext(selectedEdge ? upstream.filter(source => source.node_id === selectedEdge.source) : upstream);
+      const chosenInput = kind === 'aggregator' && node.data?.mergeMode === 'chooseInput'
+        ? mergeOperations.chooseInput(node.data, compactUpstream(run, node, { includeUnselected: true })) : null;
+      const inherited = mergeExecutionContext(chosenInput ? [chosenInput] : upstream);
       if (inherited) result.execution_context = inherited;
     }
   } catch (failure) {
@@ -631,7 +686,7 @@ async function runStep(run, node, user, signal, persist, shouldRun) {
       const completed = agentInvocation.completedAutomationDrafts(result.progress?.automation_checkpoint);
       if (completed) result.output = completed;
     }
-    if (signal.aborted || failure.outcome_unknown || [401,403,499].includes(failure.statusCode) || node.data?.onError !== "errorOutput") throw failure;
+    if (signal.aborted || events.unknownOutcome(failure) || [401,403,499].includes(failure.statusCode) || node.data?.onError !== "errorOutput") throw failure;
     result.status = "failed";
     result.error_details = events.failureInfo(failure);
     result.error = result.error_details.message;
@@ -659,10 +714,10 @@ async function runStep(run, node, user, signal, persist, shouldRun) {
     && isAutomaticSprintPublication(settings)) {
     const recordPublication = publication => {
       result.output.library_publication = publication;
-      if (array(publication?.receipts).some(receipt => receipt.saved === true && text(receipt.id))) run.output_payload.project_changes_applied = true;
+      if (hasCommittedLibraryReceipt(publication)) run.output_payload.project_changes_applied = true;
     };
     const checkpointPublication = async publication => {
-      if (!array(publication?.receipts).some(receipt => receipt.saved === true && text(receipt.id))) return;
+      if (!hasCommittedLibraryReceipt(publication)) return;
       try { await execution.run({signal:undefined},()=>store.mergePublication(run.id,node.id,publication.status)); }
       catch (failure) { recordFailure(run,'publication_metadata',failure,node.id); }
     };
@@ -671,7 +726,9 @@ async function runStep(run, node, user, signal, persist, shouldRun) {
     try {
       recordPublication(await require('../workflows/acceptDraft').publishNodeArtifacts({ run, node, user, signal }));
       await checkpointPublication(result.output.library_publication);
-      events.log(result, { event: 'library_publication_completed', message: 'Generated artifacts were saved for review; approval and execution remain separate.' });
+      events.log(result, hasCommittedLibraryReceipt(result.output.library_publication)
+        ? { event: 'library_publication_completed', message: 'Generated cases were saved pending review.' }
+        : { event: 'library_publication_skipped', message: '0 cases saved. Review the node results for details.' });
       await persist();
     } catch (failure) {
       failure = events.withNode(failure, run, node);
@@ -706,15 +763,44 @@ async function executeLoopBody(run, node, user, signal, persist = async () => {}
   const directIds = bodyIds.filter(id => !nestedIds.has(id));
   const bodyNodes = run.workflow_snapshot.execution_order.filter(id => directIds.includes(id)).map(id => run.workflow_snapshot.nodes.find(item => item.id === id));
   const loopResult = run.node_results.find(result => result.node_id === node.id);
-  const collected = [], paired_items = [], iteration_failures = [], batches = Math.ceil(items.length / size);
+  const checkpoints = require('../workflows/sprintLoopCheckpoint');
+  const sprintCheckpointEnabled = !run.loop_owner && checkpoints.supports(run.workflow_snapshot, node,
+    run.workflow_snapshot.nodes.filter(step => bodyIds.includes(step.id))) && items.every(item => typeof item?.story_id === 'string' && item.story_id);
+  const batches = Math.ceil(items.length / size);
+  const inputHash = sprintCheckpointEnabled ? require('../workflows/nodeReceipts').digest({ items, size, bodyIds }) : null;
+  const resume = run.resume_sprint_loop?.node_id === node.id ? run.resume_sprint_loop : null;
+  const previous = resume?.sprint_loop_checkpoint;
+  if (resume && (!sprintCheckpointEnabled || inputHash !== previous?.input_hash || previous.next_batch > batches)) {
+    throw error('The verified Sprint checkpoint does not match this loop input. Review the source execution before continuing.', 409);
+  }
+  if (previous) {
+    for (const child of resume.body_results.filter(step => bodyIds.includes(step.node_id))) {
+      const retained = checkpoints.completedHistory(child, node.id, previous.next_batch);
+      if (retained) run.node_results[run.node_results.findIndex(step => step.node_id === child.node_id)] = retained;
+      else if (run.node_results.some(step => step.node_id === child.node_id)) {
+        const untouched = run.node_results.find(step => step.node_id === child.node_id);
+        untouched.status = 'skipped';
+        untouched.skip_reason = 'This step had no recorded items in the reused Stories.';
+      }
+    }
+    loopResult.sprint_loop_checkpoint = previous;
+    events.log(loopResult, { event: 'loop_checkpoint_reused', message: `Reused the recorded outcomes of ${previous.completed_story_ids.length} Stories.` });
+  }
+  const collected = [...(previous?.data || [])], paired_items = [...(previous?.paired_items || [])];
+  const iteration_failures = [...(previous?.iteration_failures || [])];
+  const completedStoryIds = [...(previous?.completed_story_ids || [])];
   let limited = false;
-  let lineageComplete = true;
-  let collectedLineage = null;
+  let lineageComplete = previous?.lineage_complete ?? true;
+  let collectedLineage = previous?.lineage || null;
   const budget = run.loop_budget || (run.loop_budget = { batches: 0, node_executions: 0 });
   loopBudget.estimate({ workflow: run.workflow_snapshot, node, items, context, used: budget });
   const budgetStart = { ...budget };
+  if (previous) {
+    budget.batches += previous.usage.batches;
+    budget.node_executions += previous.usage.node_executions;
+  }
   await execution.bounded(async loopSignal => {
-    for (let batchIndex = 0; batchIndex < batches; batchIndex++) {
+    for (let batchIndex = previous?.next_batch ?? 0; batchIndex < batches; batchIndex++) {
       if (++budget.batches > loopBudget.LIMITS.batches) throw error(`Connected loops support at most ${loopBudget.LIMITS.batches} total batches, including nested loops. Reduce the input or increase batch size.`, 422);
       const batch = items.slice(batchIndex * size, (batchIndex + 1) * size);
       const child = { ...run, loop_owner: node.id, loop_item: size === 1 ? batch[0] : batch,
@@ -748,6 +834,8 @@ async function executeLoopBody(run, node, user, signal, persist = async () => {}
       }
       const pending = new Set(directIds);
       let batchFailed = false;
+      let batchComplete = false;
+      let bodyFailure;
       await onProgress({ percent: Math.round(batchIndex / batches * 100), current_item: batchIndex * size + 1, total_items: items.length, current_batch: batchIndex + 1, total_batches: batches, batch_size: batch.length });
       try {
         while (pending.size) {
@@ -790,6 +878,10 @@ async function executeLoopBody(run, node, user, signal, persist = async () => {}
         const inherited = lineageComplete ? mergeExecutionContext([...(collectedLineage ? [{ execution_context: collectedLineage }] : []), ...nativeSources]) : null;
         if (inherited) collectedLineage = inherited;
         if (Buffer.byteLength(JSON.stringify(collected)) > collectionLimit || collected.length > 1000) throw error(`Collected loop output exceeds 1000 items or ${collectionLimit / 1024} KB. Reduce the input or aggregate inside the body.`, 422);
+        batchComplete = !limited;
+      } catch (failure) {
+        bodyFailure = failure;
+        throw failure;
       } finally {
         for (const id of bodyIds) {
           const result = run.node_results.find(item => item.node_id === id);
@@ -799,7 +891,21 @@ async function executeLoopBody(run, node, user, signal, persist = async () => {}
           iterations.push({ ...structuredClone(snapshot), batch_index: batchIndex, iteration_path: child.iteration_path, input_start_index: batchIndex * size, input_item_count: batch.length });
         }
         if (Buffer.byteLength(JSON.stringify(run.node_results)) > historyLimit) throw error(`Loop execution records exceed ${historyLimit / 1024 / 1024} MB. Reduce the loop input or step output.`, 422);
-        await persist();
+        if (batchComplete && sprintCheckpointEnabled) {
+          completedStoryIds.push(...batch.map(item => item.story_id));
+          loopResult.sprint_loop_checkpoint = structuredClone({ version: 1, next_batch: batchIndex + 1, input_hash: inputHash,
+            completed_story_ids: completedStoryIds, data: collected, paired_items, iteration_failures, lineage_complete: lineageComplete,
+            lineage: collectedLineage, usage: { batches: budget.batches - budgetStart.batches, node_executions: budget.node_executions - budgetStart.node_executions } });
+        }
+        try {
+          if (batchComplete && sprintCheckpointEnabled && run.save_sprint_checkpoint) {
+            await run.save_sprint_checkpoint(node.id, loopResult, run.node_results.filter(item => bodyIds.includes(item.node_id)));
+          }
+          await persist();
+        } catch (failure) {
+          if (!bodyFailure) throw failure;
+          recordFailure(run, 'loop_progress', failure, node.id);
+        }
       }
       if (limited) break;
     }
@@ -843,7 +949,7 @@ async function perform(run, user, controller) {
   const persist = () => {
     const next = persistence.then(async () => {
       if (controller.signal.aborted) throw execution.abortError();
-      if (!await store.save(run.id, 'running', structuredClone(run.node_results), structuredClone(run.output_payload))) { controller.abort(); throw execution.abortError(); }
+      if (!await persistProgress(() => store.save(run.id, 'running', structuredClone(run.node_results), structuredClone(run.output_payload)), controller.signal)) { controller.abort(); throw execution.abortError(); }
     });
     persistence = next.catch(() => {});
     return next;
@@ -896,7 +1002,7 @@ async function perform(run, user, controller) {
       const limited = noResult || reviews.some(review => review.readiness?.status !== "ready_for_review") || run.node_results.some(needsAttention);
       if (signal.aborted) throw execution.abortError();
       await persistTerminal(run, limited ? "needs_review" : "completed", run.node_results, { ...run.output_payload, status: limited ? "needs_review" : "completed",
-        summary: noResult ? "The selected branch did not reach an output or the requested step. Check the condition and its connections." : run.node_results.some(item => item.status === "failed") ? "Workflow finished through its error recovery path. Inspect the failed steps and recovery results before acting." : limited ? "Review workflow finished with evidence limitations. Inspect each review before acting." : targetId ? "Selected step and its preceding steps completed. Downstream steps were not executed." : "Review workflow completed. Evidence and proposed next actions are ready for human review.",
+        summary: run.node_results.some(item => item.status === "failed") ? "Workflow continued after a routed failure. Review the failed steps and any available results." : noResult ? "The selected branch did not reach a Result node or the requested step. Check its connections and skipped steps." : limited ? "Review workflow finished with evidence limitations. Inspect each review before acting." : targetId ? "Selected step and its preceding steps completed. Downstream steps were not executed." : "Review workflow completed. Evidence and proposed next actions are ready for human review.",
         reviews, review_session_ids: reviews.map(review => review.session_id).filter(Boolean),
         results: run.node_results.filter(item => item.node_type === "output" && scheduling.providesOutput(item)).map(item => ({ node_id: item.node_id, output: item.output })) });
     }, { timeoutMs: Math.max(1, Date.parse(run.workflow_snapshot.runtime_contract.deadline_at) - Date.now()), signal: controller.signal });
@@ -962,22 +1068,27 @@ async function start(workflow, input = {}, user, trusted = {}) {
   // A transport retry may save the same definition again. Audit timestamps are
   // not execution input; changing them must not invalidate the idempotency key.
   const requestFingerprint = hash({ workflow: { ...workflow, updated_at: undefined, updated_by: undefined, run_count: undefined, latest_run_at: undefined, latest_run_status: undefined }, payload, targetNodeId, ...(trusted.resume ? {resume:{...trusted.resume,seeds:trusted.resume.seeds.map(row=>({node_id:row.node_id,result_hash:row.result_hash}))}} : {}) });
-  const id = requestKey ? `review-${hash([workflow.id, user.id, requestKey]).slice(0, 40)}` : randomUUID();
+  const id = trusted.resume?.sprint_loop_receipt ? `review-${hash([workflow.id, trusted.resume.source_run_id, trusted.resume.node_id, 'sprint-loop-resume']).slice(0, 40)}`
+    : requestKey ? `review-${hash([workflow.id, user.id, requestKey]).slice(0, 40)}` : randomUUID();
   const existing = await store.get(id);
   if (existing) {
-    if (existing.workflow_snapshot.runtime_contract?.request_fingerprint !== requestFingerprint) throw error("This request ID was already used with a different workflow or input. Start a new review.", 409);
+    if (existing.workflow_snapshot.runtime_contract?.request_fingerprint !== requestFingerprint) throw error(trusted.resume?.sprint_loop_receipt
+      ? 'This Sprint checkpoint already has a resumed execution. Open that execution to continue from its current state.'
+      : 'This request ID was already used with a different workflow or input. Start a new review.', 409);
     return reconcile(existing);
   }
   const durable = require("../workflows/temporal/control");
   const automaticLibraryPublication = isAutomaticSprintPublication(workflow.settings);
   const runtime = { mode: "bounded-review-workflow", execution_mode: MODE, simulated: false, arbitrary_code_execution: false,
     scheduler_version: trusted.resume ? 3 : 2,
-    ...(trusted.resume ? {resume:{source_run_id:trusted.resume.source_run_id,node_id:trusted.resume.node_id,source_hash:trusted.resume.source_hash,reconciliations:trusted.resume.reconciliations}} : {}),
+    ...(trusted.resume ? {resume:{source_run_id:trusted.resume.source_run_id,node_id:trusted.resume.node_id,source_hash:trusted.resume.source_hash,reconciliations:trusted.resume.reconciliations,
+      ...(trusted.resume.sprint_loop_receipt ? {sprint_loop_receipt:trusted.resume.sprint_loop_receipt} : {})}} : {}),
     ...(automaticLibraryPublication ? { automatic_library_publication: true, initial_project_changes_applied: false } : { project_changes_applied: false }),
     processing: processing(workflow),
     external_write_tools: activeSteps.some(step => ["mcpTool", "apiTool", "apiAgent"].includes(step.kind)), requires_human_review: true, max_duration_ms: durationMs, target_node_id: targetNodeId || null,
     deadline_at: new Date(Date.now() + durationMs).toISOString(), request_fingerprint: requestFingerprint,
     orchestrator: durable.enabled() ? "temporal" : "local",
+    ...(durable.enabled() && automaticLibraryPublication ? { sprint_checkpoints: 1 } : {}),
     recovery: durable.enabled() ? "Temporal resumes from durable step receipts. Uncertain operations require reconciliation." : "Interrupted work is preserved; it is never automatically replayed." };
   const run = { id, workflow_id: workflow.id, project_id: workflow.project_id, app_type_id: workflow.app_type_id || null, workflow_name: workflow.name,
     created_by: user.id, execution_mode: MODE, status: "running", trigger_kind: trusted.triggerKind || "manual", input_payload: payload,
@@ -986,6 +1097,8 @@ async function start(workflow, input = {}, user, trusted = {}) {
     output_payload: { execution_mode: MODE, status: "running", project_changes_applied: false, completed_steps: 0, total_steps: activeSteps.length, summary: "Review workflow started.", requires_human_review: true, runtime_contract: runtime } };
   if(trusted.resume){
     run.resume_seeds=trusted.resume.seeds;
+    run.resume_sprint_publications=trusted.resume.reused_publication_ids || [];
+    run.output_payload.project_changes_applied=run.resume_sprint_publications.length > 0;
     run.node_results=run.node_results.map(result=>{const seed=trusted.resume.seeds.find(row=>row.node_id===result.node_id);return seed ? {...seed.result,reused_from_run:trusted.resume.source_run_id} : result;});
     run.output_payload.summary="Resumed from verified prior receipts; remaining steps are queued.";
   }
@@ -1081,4 +1194,4 @@ const startOnce = async (workflow, input = {}, user) => {
   try { return await promise; } finally { starting.delete(key); }
 };
 
-module.exports = { readiness, checkReadiness, start: startOnce, startResumed: (workflow,input,user,resume) => start(workflow,input,user,{resume}), startTriggered: (workflow,input,user,triggerKind) => { if (!require("../workflows/temporal/control").enabled() || workflow.status!=="active" || triggerKind!==workflow.trigger_kind || !["schedule","webhook","release","event"].includes(triggerKind) || input.target_node_id) throw error("This durable trigger is unavailable.",409); return start(workflow,input,user,{triggerKind}); }, cancel, reconcile, reconcileMany, _internals: { store, active, localQueue, pendingTerminals, persistTerminal, diagnostics, perform, requireRunAccess, specialistPrompt, collectReviews, reviewSource, needsAttention, terminalSummary, executeNode, runStep, terminalNodes, MAX_DURATION_MS } };
+module.exports = { readiness, checkReadiness, start: startOnce, startResumed: (workflow,input,user,resume) => start(workflow,input,user,{resume}), startTriggered: (workflow,input,user,triggerKind) => { if (!require("../workflows/temporal/control").enabled() || workflow.status!=="active" || triggerKind!==workflow.trigger_kind || !["schedule","webhook","release","event"].includes(triggerKind) || input.target_node_id) throw error("This durable trigger is unavailable.",409); return start(workflow,input,user,{triggerKind}); }, cancel, reconcile, reconcileMany, _internals: { store, active, localQueue, pendingTerminals, persistTerminal, persistProgress, diagnostics, perform, requireRunAccess, specialistPrompt, collectReviews, reviewSource, needsAttention, terminalSummary, executeNode, runStep, terminalNodes, MAX_DURATION_MS } };

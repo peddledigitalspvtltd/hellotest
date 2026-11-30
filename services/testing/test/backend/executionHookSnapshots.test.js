@@ -8,7 +8,7 @@ function fixture({allowed = true, scoped = true, suiteIds = ['hook-case'], empty
   vm.runInNewContext(source, {module, require: (name) => {
     if (name.endsWith('/db')) return {prepare: (sql) => ({
       get: async (...args) => {queries.push({sql,args});return scoped ? cases[args[0]] || linked.find(row => row.id === args[0]) || {id:args[0],automated:'yes',parameter_values:JSON.stringify(sourceValues),test_data_options:sourceOptions} : null;},
-      all: async (...args) => {queries.push({sql,args});return /SELECT DISTINCT target/.test(sql) ? linked : suiteIds.map(id => ({id}));}
+      all: async (...args) => {queries.push({sql,args});return /SELECT DISTINCT target/.test(sql) ? linked : suiteIds.map(id => ({id,suite_id:args[0]}));}
     })};
     if (name.endsWith('executionSnapshot.repository')) return {loadSteps: async ids => new Map(ids.map(id => [id, emptyCases.includes(id) ? [] : [{id:`${id}-step`,test_case_id:id,step_type:'ios',automation_code:'await ios.tap("~submit");'}]]))};
     if (name.endsWith('optionalEvidenceAccess.service')) return {getOptionalEvidenceAccess: async()=>({'testcase.view':allowed,'suite.view':allowed})};
@@ -45,6 +45,7 @@ test('suite sources freeze descendants in stable order and deduplicate cases', a
   const [result] = await f.snapshotExecutionHooks([{...hook,target_kind:'suite',target_id:'suite'}],context);
   assert.deepEqual(Array.from(result.steps, step => step.test_case_id), ['hook-case','nested-case']);
   assert.match(f.queries[0].sql,/WITH RECURSIVE selected/);
+  assert.match(f.queries[0].sql,/suite_effective_test_cases/);
   assert.deepEqual(f.queries[0].args,['suite','p','a','suite']);
   await assert.rejects(fixture({suiteIds:['hook-case','empty'],emptyCases:['empty']}).snapshotExecutionHooks([{...hook,target_kind:'suite'}],context),/no executable steps/);
 });
@@ -86,6 +87,14 @@ test('rerun hook code remains frozen while source parameters regenerate consiste
   assert.equal(next[0].steps[0].source_case_parameters['t.id'],next[0].steps[1].source_case_parameters['t.id']);
   assert.equal(next[0].steps[0].automation_code,original[0].steps[0].automation_code);
   assert.equal(original[0].steps[0].source_case_parameters['t.id'],'old');
+});
+
+test('rerun retains separate suite contexts when hooks reference the same source case', () => {
+  const original = ['suite-a', 'suite-b'].map(suite_id => ({...hook, id: suite_id, steps: [{
+    id: 'setup-step', test_case_id: 'source', source_case_context: { suite_id, suite_parameter_templates: { 's.tenant': suite_id } }
+  }]}));
+  const next = fixture().regenerateExecutionHooks(original);
+  assert.deepEqual(Array.from(next, item => item.steps[0].source_case_context.suite_parameters['s.tenant']), ['suite-a', 'suite-b']);
 });
 
 test('a manual Before source resolves its unique linked automation with that source data and code', async () => {

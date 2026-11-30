@@ -41,7 +41,7 @@ function assertDataSetValidation(validation) {
     missing_parameters: missing, data_set_validation: validation });
 }
 
-async function buildRunParameterPlan(input) {
+async function buildRunParameterPlan(input, { directSuiteId = null } = {}) {
   const { project_id, app_type_id, execution_id } = input;
   const dataScope = input.data_scope === "suite" ? "s" : "r";
   const has = key => Object.prototype.hasOwnProperty.call(input, key) && input[key] !== undefined;
@@ -97,7 +97,7 @@ async function buildRunParameterPlan(input) {
   const desired = new Map();
   for (const item of liveCases) {
     const memberships = suitesByCase.get(item.id) || [];
-    const suiteId = dataScope === "s" && direct.includes(item.id) ? suiteContextId
+    const suiteId = direct.includes(item.id) && (dataScope === "s" || directSuiteId) ? suiteContextId || directSuiteId
       : addedSuiteIds.find(id => memberships.includes(id)) || (dataScope === "s" ? null : memberships[0]) || null;
     desired.set(item.id, { test_case_id: item.id, test_case_title: item.title, suite_id: suiteId,
       parameter_values: linkedParameters.get(item.id)?.effective_parameter_values||parsed(item.parameter_values), test_data_options: require('@hellotest/platform/backend/src/utils/linkedManualParameters').effectiveLinkedDataOptions(item,linkedParameters.get(item.id)), authoring_mode: item.authoring_mode, gherkin_document: item.gherkin_document });
@@ -255,8 +255,8 @@ async function buildRunParameterPlan(input) {
     parameters, parameter_bindings: parameterBindings, data_set_validation: validateDataSetParameters(validationData, parameters, fallbackNames) };
 }
 
-async function assertRunDataSetCompatible(input) {
-  const plan = await buildRunParameterPlan(input);
+async function assertRunDataSetCompatible(input, options) {
+  const plan = await buildRunParameterPlan(input, options);
   assertDataSetValidation(plan.data_set_validation);
   return plan;
 }

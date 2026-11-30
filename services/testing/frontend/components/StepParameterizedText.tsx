@@ -4,12 +4,14 @@ export function StepParameterizedText({
   text,
   values,
   sensitiveNames = [],
+  availableProtectedNames = [],
   fallback = "—",
   className = ""
 }: {
   text?: string | null;
   values?: Record<string, string>;
   sensitiveNames?: string[];
+  availableProtectedNames?: string[];
   fallback?: string;
   className?: string;
 }) {
@@ -26,13 +28,14 @@ export function StepParameterizedText({
           return <span className="step-parameter-text-segment" key={`text-${index}`}>{segment.value}</span>;
         }
 
+        const protectedValue = availableProtectedNames.includes(segment.name);
         return (
           <span
-            className={segment.resolvedValue !== null ? "step-parameter-token is-resolved" : "step-parameter-token is-unresolved"}
+            className={segment.resolvedValue !== null || protectedValue ? "step-parameter-token is-resolved" : "step-parameter-token is-unresolved"}
             key={`${segment.name}-${index}`}
-            title={segment.resolvedValue !== null ? `${segment.token} → ${segment.resolvedValue || "Empty value"}` : `${segment.token} is unresolved`}
+            title={protectedValue ? `${segment.token} is supplied and hidden` : segment.resolvedValue !== null ? `${segment.token} → ${segment.resolvedValue || "Empty value"}` : `${segment.token} is unresolved`}
           >
-            {segment.resolvedValue !== null ? segment.resolvedValue || "Empty value" : segment.token}
+            {protectedValue ? `${segment.token} (hidden)` : segment.resolvedValue !== null ? segment.resolvedValue || "Empty value" : segment.token}
           </span>
         );
       })}

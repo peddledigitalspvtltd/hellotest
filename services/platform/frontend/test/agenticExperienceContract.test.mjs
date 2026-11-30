@@ -155,7 +155,7 @@ test("feature AI surfaces expose an explicit run brief and avoid duplicate missi
   for (const prop of ["contextLabel", "outputLabel", "approvalLabel"]) assert.match(bugs, new RegExp(`${prop}=`));
   assert.match(automation, /value=\{agentMission\}/);
   assert.match(automation, /Additional guidance & execution context/);
-  assert.match(automation, /agentBuildReceipt/);
+  assert.match(automation, /automationSavedPlanReceipt/);
   assert.match(storyPage, /showPromptEditor\s*\/>/);
   assert.match(testImprove, /<AiDesignStudioModal/);
   assert.match(testImprove, /allowMultipleRequirements=\{false\}/);

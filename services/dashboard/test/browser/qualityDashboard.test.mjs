@@ -26,17 +26,70 @@ api.settings.getWorkspacePreferences = async () => ({ preferences: {} });
 const widget = (id, title, type, metric, accent='blue') => ({ id, title, type, metric, accent, data_source: 'hellotest', jql: '', group_by: 'status' });
 const dashboards = new URLSearchParams(location.search).has('empty') ? [] : [{ id: 'saved', project_id: 'project', name: 'Release review', description: 'Coverage, execution and product risk across the current project.', layout: 'three-column', gadgets: [widget('confidence', 'Release confidence', 'metric', 'releaseConfidence'), widget('coverage', 'Story coverage', 'metric', 'requirementCoverage', 'green'), widget('defects', 'Open defects', 'metric', 'openDefects', 'red'), widget('runs', 'Execution workflow', 'donut', 'testRuns'), widget('modules', 'Cases by module', 'bar', 'moduleCaseCount', 'purple'), widget('throughput', 'QA throughput', 'metric', 'completedRuns30d', 'teal')] }];
 window.dashboardCalls = []; window.dashboardWrites = []; window.dashboardOpened = []; window.open = (url, target, features) => { window.dashboardOpened.push({ url, target, features }); return null; };
+const reportFixture = new URLSearchParams(location.search).has('report');
+if (reportFixture) dashboards[0].gadgets = [widget('defect-table', 'Open Defect List', 'table', 'openDefects')];
+const reportRows = Array.from({ length: 15 }, (_, index) => ({ id: 'issue-' + index, key: 'BUG-' + (index + 1), title: 'Open defect ' + (index + 1), type: 'issue', status: 'open' }));
 const result = (gadget, projectId = 'project') => ({ gadget, project: { id: projectId, key: 'QA', name: 'Release workspace' }, jql: gadget.jql, total: 84, returned: 84, value: ({ releaseConfidence: 82, requirementCoverage: 91, openDefects: 7, completedRuns30d: 24, testCases: 146 })[gadget.metric] ?? 34, value_label: gadget.title, evaluated_at: new Date().toISOString(), truncated: false, methodology: 'Project evidence', drilldown_target: ['openDefects', 'issues'].includes(gadget.metric) ? '/issues' : ['coverageGaps', 'requirementCoverage'].includes(gadget.metric) ? '/stories' : '/executions', series: gadget.group_by === 'module' ? [{ label: 'Checkout', value: 58 }, { label: 'Accounts', value: 39 }, { label: 'Search', value: 49 }] : gadget.group_by === 'priority' ? [{ label: 'High', value: 3 }, { label: 'Medium', value: 2 }, { label: 'Low', value: 2 }] : gadget.type === 'line' ? [{ label: '2026-07', value: 12 }, { label: '2026-08', value: 24 }, { label: '2026-09', value: 34 }] : [{ label: 'Completed', value: 58 }, { label: 'Failed', value: 7 }, { label: 'Queued', value: 19 }], rows: gadget.type === 'table' && gadget.metric === 'coverageGaps' ? [{ id: 'story-gap', key: 'ST-14', title: 'Checkout story needs tests', status: 'in_progress', priority: 'High', type: 'story', assignee: null, updated: null }] : [] });
 api.qualityDashboards.list = async query => structuredClone(dashboards.filter(item => item.project_id === query.project_id));
 api.requirementReleases.list = async () => [{id:'native-release',name:'Autumn Release'}];
 api.qualityDashboards.create = async input => { window.dashboardWrites.push(input); const saved = { ...input, id: 'created-' + window.dashboardWrites.length }; dashboards.push(saved); return structuredClone(saved); };
 api.qualityDashboards.update = async (id, input) => { window.dashboardWrites.push(input); const index = dashboards.findIndex(item => item.id === id); dashboards[index] = { ...input, id }; return structuredClone(dashboards[index]); };
-api.analytics.queryBatch = async input => { window.dashboardCalls.push(input); await new Promise(resolve => setTimeout(resolve, 80)); return { project: { id: 'project', key: 'QA', name: 'Release workspace' }, evaluated_at: new Date().toISOString(), results: input.gadgets.map(gadget => ({ gadget_id: gadget.id, result: result(gadget, input.project_id) })) }; };
+api.analytics.queryBatch = async input => { window.dashboardCalls.push(input); await new Promise(resolve => setTimeout(resolve, 80)); return { project: { id: 'project', key: 'QA', name: 'Release workspace' }, evaluated_at: new Date().toISOString(), results: input.gadgets.map(gadget => ({ gadget_id: gadget.id, result: gadget.id === 'defect-table' ? { ...result(gadget, input.project_id), total: 15, returned: 15, rows: reportRows } : result(gadget, input.project_id) })) }; };
+api.qualityDashboards.downloadReportPdf = async (id, snapshot) => {
+  window.reportCapture = { id, snapshot };
+  return new Blob(['%PDF-fixture'], { type: 'application/pdf' });
+};
 api.analytics.query = async input => result(input.gadget, input.project_id);
 api.analytics.designDashboard = async input => new Promise(resolve => { window.finishDashboardDesign = (generationMode = 'deterministic') => resolve({ dashboard: { ...dashboards[0], name: 'Late AI draft', project_id: input.project_id, id: '' }, confidence: 0.78, generation_mode: generationMode, provenance: { evidence: [], design_basis: 'Review metric choices and layout; no design accuracy score is calculated.' } }); });
 function FixtureDashboard() { const [projectId, setProjectId] = React.useState('project'); window.changeDashboardProject = setProjectId; return <CustomQualityDashboard projectId={projectId} canManage canUseAi canUseAutomation />; }
 createRoot(document.getElementById('root')).render(<MemoryRouter><QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><AuthProvider><div className="app-shell app-layout" style={{ gridTemplateColumns: "minmax(0, 1fr)", padding: 0 }}><main className="workspace-main" data-route="/"><div className="page-content page-content--overview overview-layout"><FixtureDashboard /></div></main></div></AuthProvider></QueryClientProvider></MemoryRouter>);
 `;
+
+test('dashboard PDF captures all rows of a scrollable defect table without moving the live table', { timeout: 45000 }, async () => {
+  const name = `dashboard-report-${randomUUID()}`;
+  const html = new URL(`${name}.html`, root);
+  const tsx = new URL(`${name}.tsx`, root);
+  let browser;
+  try {
+    await writeFile(html, `<!doctype html><html><body><div id="root"></div><script type="module" src="/${name}.tsx"></script></body></html>`);
+    await writeFile(tsx, fixture);
+    browser = await chromium.launch({ headless: true, ...(process.env.CHROME_EXECUTABLE ? { executablePath: process.env.CHROME_EXECUTABLE } : {}) });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    await page.goto(`${process.env.VITE_TEST_URL || 'http://127.0.0.1:5178'}/${name}.html?report`);
+    await page.getByLabel('Current dashboard').selectOption('saved');
+    const table = page.locator('.quality-table-wrap');
+    await table.getByText('BUG-15', { exact: true }).waitFor();
+    const original = await table.evaluate(element => {
+      element.scrollTop = 120;
+      return { height: element.clientHeight, scrollHeight: element.scrollHeight, scrollTop: element.scrollTop };
+    });
+    assert.ok(original.scrollHeight > original.height);
+    await page.evaluate(() => {
+      const observer = new MutationObserver(() => {
+        const copy = document.querySelector('.custom-dashboard-report-surface[inert] .quality-table-wrap');
+        if (!copy) return;
+        window.exportTable = { height: copy.clientHeight, scrollHeight: copy.scrollHeight,
+          rows: copy.querySelectorAll('tbody tr').length, overflow: getComputedStyle(copy).overflow };
+        observer.disconnect();
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    });
+    await page.getByLabel('Dashboard actions').click();
+    await page.getByRole('button', { name: 'Export PDF', exact: true }).click();
+    await page.waitForFunction(() => Boolean(window.reportCapture));
+    const captured = await page.evaluate(() => ({ table: window.exportTable, ...window.reportCapture }));
+    assert.equal(captured.id, 'saved');
+    assert.equal(captured.table.rows, 15);
+    assert.equal(captured.table.overflow, 'visible');
+    assert.ok(captured.table.height >= captured.table.scrollHeight);
+    assert.match(captured.snapshot.rendered_snapshot_data_url, /^data:image\/jpeg;base64,/);
+    assert.equal(await table.evaluate(element => element.scrollTop), original.scrollTop);
+    assert.equal(await page.locator('.custom-dashboard-report-surface[inert]').count(), 0);
+  } finally {
+    await browser?.close();
+    await Promise.allSettled([unlink(html), unlink(tsx)]);
+  }
+});
 
 test('relational dashboard queries, native release selection and new charts save and render', { timeout: 45000 }, async () => {
   const name = `dashboard-relations-${randomUUID()}`;

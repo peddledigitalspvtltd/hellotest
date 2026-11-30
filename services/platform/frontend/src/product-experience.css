@@ -158,7 +158,10 @@
 :root:not(:has(.auth-page)) body .page-header-title-row { display: flex !important; flex-direction: row !important; flex-wrap: nowrap !important; align-items: center !important; gap: 9px !important; }
 :root:not(:has(.auth-page)) body .page-header-title-row > .page-header-title { flex: 0 1 auto; width: auto !important; margin: 0 !important; min-width: 0; }
 :root:not(:has(.auth-page)) body .page-header-title { font-family: "Hanken Grotesk", Inter, sans-serif !important; font-size: clamp(22px,2vw,28px) !important; line-height: 1.2 !important; font-weight: 650 !important; letter-spacing: -.035em !important; color: var(--app-text) !important; }
-:root:not(:has(.auth-page)) body .page-header-help { flex: 0 0 auto; opacity: .75; }
+.page-header-description,
+.panel-title-block p { max-width: 72ch; margin: .25rem 0 0; color: var(--app-text-muted, var(--text-secondary)); font-size: .875rem; line-height: 1.45; overflow-wrap: anywhere; }
+.panel-title-block { margin-bottom: .75rem; }
+.panel-title-block h2 { margin: 0; }
 :root:not(:has(.auth-page)) body .page-header .eyebrow { font-size: 10px !important; color: var(--app-text-muted) !important; letter-spacing: .06em; }
 :root:not(:has(.auth-page)) body .page-actions { gap: 8px !important; flex-wrap: wrap; }
 :root:not(:has(.auth-page)) body :is(.panel.card,.tile-browser-pane,.catalog-surface) {

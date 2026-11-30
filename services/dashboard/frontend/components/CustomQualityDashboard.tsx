@@ -246,7 +246,24 @@ async function fitDashboardSnapshotToForgePayload(dataUrl: string) {
   throw new Error("The styled dashboard is too large to export. Reduce the number of large table gadgets and retry.");
 }
 
-async function captureDashboardSnapshot(node: HTMLElement, dashboardName: string) {
+async function captureDashboardSnapshot(surface: HTMLElement, dashboardName: string) {
+  const node = surface.cloneNode(true) as HTMLElement;
+  node.inert = true;
+  node.setAttribute("aria-hidden", "true");
+  const width = Math.max(760, Math.ceil(surface.getBoundingClientRect().width), surface.scrollWidth);
+  Object.assign(node.style, { position: "fixed", top: "0", left: "-100000px", width: `${width}px`, boxSizing: "border-box", margin: "0" });
+  node.querySelectorAll<HTMLElement>(".quality-table-wrap").forEach(table => {
+    Object.assign(table.style, { maxHeight: "none", overflow: "visible", scrollbarGutter: "auto" });
+  });
+  surface.after(node);
+  try {
+    return await encodeDashboardSnapshot(node, width, dashboardName);
+  } finally {
+    node.remove();
+  }
+}
+
+async function encodeDashboardSnapshot(node: HTMLElement, width: number, dashboardName: string) {
   const { toJpeg } = await import("html-to-image");
   await document.fonts?.ready;
   await Promise.all(Array.from(node.querySelectorAll("img")).map((image) => image.complete
@@ -258,7 +275,6 @@ async function captureDashboardSnapshot(node: HTMLElement, dashboardName: string
   await new Promise<void>((resolve) => window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve())));
 
   const rect = node.getBoundingClientRect();
-  const width = Math.max(760, Math.ceil(rect.width || 0), Math.ceil(node.scrollWidth || 0));
   const height = Math.max(420, Math.ceil(node.scrollHeight || rect.height || 720));
   const maxPixels = 7_000_000;
   const pixelRatio = Math.max(1, Math.min(window.devicePixelRatio || 1, 1.6, Math.sqrt(maxPixels / Math.max(1, width * height))));
@@ -275,7 +291,7 @@ async function captureDashboardSnapshot(node: HTMLElement, dashboardName: string
     pixelRatio: 1,
     preferredFontFormat: "woff2",
     quality: 0.9,
-    style: { boxSizing: "border-box", height: `${height}px`, margin: "0", width: `${width}px` },
+    style: { boxSizing: "border-box", height: `${height}px`, margin: "0", width: `${width}px`, position: "static", left: "auto", top: "auto" },
     width
   });
   if (!dataUrl.startsWith("data:image/jpeg")) throw new Error("Dashboard snapshot could not be encoded.");

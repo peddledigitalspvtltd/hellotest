@@ -34,6 +34,7 @@ type StoryGroomingWorkspaceProps = {
   isLoading: boolean;
   error?: string | null;
   failure?: AiGenerationFailure | null;
+  canViewModelCalls?: boolean;
   processing?: AgenticProcessingSnapshot;
   onCancel?: () => void;
   disabled?: boolean;
@@ -265,7 +266,7 @@ export function StoryGroomingWorkspace({
   storyUpdatedAt,
   supportingContextChanged = false,
   isLoading,
-  error, failure, processing, onCancel,
+  error, failure, processing, onCancel, canViewModelCalls,
   disabled = false,
   onGenerate,
   providerControl
@@ -293,7 +294,7 @@ export function StoryGroomingWorkspace({
               Review “{storyTitle}” across plain-language intent, business value, delivery behavior, acceptance,
               dependencies, risks, and planning readiness—using only bounded Story evidence.
             </p>
-            {error || failure ? <AiFailureNotice failure={failure} error={error ? { message: error } : null} onRetry={onGenerate} /> : null}
+            {error || failure ? <AiFailureNotice failure={failure} error={error ? { message: error } : null} onRetry={onGenerate} canViewModelCalls={canViewModelCalls} /> : null}
             {providerControl}
             <button className="story-grooming-primary" hidden={Boolean(error || failure)} disabled={disabled} onClick={onGenerate} type="button">
               <IconSparkles />
@@ -509,7 +510,7 @@ export function StoryGroomingWorkspace({
           <IconAlertTriangle /> This Story or its supporting evidence changed after the brief was generated. Refresh before using the readiness outcome.
         </p>
       ) : null}
-      {error || failure ? <AiFailureNotice failure={failure} error={error ? { message: error } : null} onRetry={onGenerate} /> : null}
+      {error || failure ? <AiFailureNotice failure={failure} error={error ? { message: error } : null} onRetry={onGenerate} canViewModelCalls={canViewModelCalls} /> : null}
       {fallbackReason ? <p className="story-grooming-fallback-note" role="status"><IconAlertTriangle /> {fallbackReason}</p> : null}
 
       <section aria-label="Reviewed context" className="story-grooming-context-strip">

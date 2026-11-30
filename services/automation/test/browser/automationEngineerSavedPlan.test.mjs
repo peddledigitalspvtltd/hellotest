@@ -10,19 +10,21 @@ const { chromium } = require('playwright');
 const { expect } = require('playwright/test');
 const root = new URL('../../../platform/frontend/', import.meta.url);
 
-test('Engineer separates real actions from draft generation and refreshes a saved partial Plan despite a later context failure', { timeout: 120_000 }, async () => {
+test('Engineer builds a blank plan from linked manual steps and shows a partial save after a context failure', { timeout: 120_000 }, async () => {
   const template = await readFile(new URL('../../../testing/test/browser/testCaseDataSets.test.mjs', import.meta.url), 'utf8');
   let fixture = runInNewContext(template.match(/const fixture\s*=\s*(`[\s\S]*?`);/)[1]);
   fixture = fixture.replace("import {TestCasesPage} from '/services/testing/frontend/pages/TestCasesPage';", "import {AutomationPage} from '/services/automation/frontend/pages/AutomationPage';import '/src/product-experience.css';").replace('element:<TestCasesPage/>', 'element:<AutomationPage/>');
   fixture = fixture.replace('const client=new QueryClient', `
-    item={...item,title:'Signup journey',automated:'yes',automation_start_url:'https://reviewed.example.test/signup',automation_status:'incomplete',manual_test_case_ids:['manual'],test_data_set_ids:[],test_data_sets:[],parameter_values:{}};
-    steps.splice(0,steps.length,{id:'one',test_case_id:'case1',step_order:1,step_type:'web',action:'Enter the email',expected_result:'Email is entered',automation_code:''},{id:'two',test_case_id:'case1',step_order:2,step_type:'web',action:'Read the confirmation email',expected_result:'Account is confirmed',automation_code:''});
+    item={...item,title:'Signup journey',description:'',automated:'yes',automation_start_url:'https://reviewed.example.test/signup',automation_status:'incomplete',manual_test_case_ids:['manual'],test_data_set_ids:[],test_data_sets:[],parameter_values:{}};
+    const draft=[{id:'one',test_case_id:'case1',step_order:1,step_type:'web',action:'Enter the email',expected_result:'Email is entered',automation_code:''},{id:'two',test_case_id:'case1',step_order:2,step_type:'web',action:'Read the confirmation email',expected_result:'Account is confirmed',automation_code:''}];
+    const manualSteps=draft.map((step,index)=>({...step,id:'m'+(index+1),test_case_id:'manual'}));
+    steps.length=0;
     const manual={...item,id:'manual',title:'Manual signup',automated:'no',manual_test_case_ids:[]};
     api.testCases.list=async()=>[structuredClone(item),manual];api.testCases.listPage=async()=>({items:[item,manual],is_last:true});
-    api.testCases.get=async id=>structuredClone(id==='manual'?manual:item);api.testSteps.list=async input=>structuredClone(input.test_case_id==='manual'?steps.map((step,index)=>({...step,id:'m'+(index+1),test_case_id:'manual'})):steps);
+    api.testCases.get=async id=>structuredClone(id==='manual'?manual:item);api.testSteps.list=async input=>structuredClone(input.test_case_id==='manual'?manualSteps:steps);
     window.buildRequests=[];window.currentActivity=null;window.saveFirstCount=0;window.failPlanRead=false;
     const activity=()=>({id:'build',project_id:'p',app_type_id:'a',status:'running',metadata:{input_test_case_ids:['case1'],step_progress:steps.map((step,index)=>({test_case_id:'case1',step_id:step.id,step_order:step.step_order,step_type:'web',action:step.action,expected_result:step.expected_result,status:index?'queued':'in_progress',instruction_status:index?'pending':'requested',browser_actions:index?[]:[{action_id:'fill-email',tool:'browser_fill',status:'running'}]})),manual_step_progress:steps.map((step,index)=>({test_case_id:'case1',manual_test_case_id:'manual',manual_step_id:'m'+(index+1),section_step_id:step.id,step_order:step.step_order,action:step.action,expected_result:step.expected_result,status:index?'queued':'in_progress',instruction_status:index?'pending':'requested'})),workspace_application:{test_case_id:'case1',active_step_id:'one',active_manual_step_ids:['m1'],url:item.automation_start_url,interaction_mode:'interactive',verification_status:'unverified'}}});
-    api.testCases.buildAutomationBatch=async input=>{window.buildRequests.push(input);window.currentActivity=activity();return {transaction_id:'build'}};
+    api.testCases.buildAutomationBatch=async input=>{window.buildRequests.push(input);steps.splice(0,steps.length,...structuredClone(draft));window.currentActivity=activity();return {transaction_id:'build'}};
     api.testCases.automationAgentActivity=async()=>structuredClone(window.currentActivity);api.testCases.automationBuildStatus=async()=>structuredClone(window.currentActivity);api.testCases.automationAgentActivities=async()=>({items:[],next_cursor:null});
     api.testCases.automationAgentPreview=async()=>({schema_version:1,kind:'section_preview',test_case_id:'case1',step_id:'one',step_type:'web',automation_code:'await page.getByLabel("Email").fill("reviewed@example.test");',validation_status:'validated',save_status:'draft',verification_status:'unverified',object_references:[],parameter_references:[]});
     window.validateDraft=()=>{const row=window.currentActivity.metadata.step_progress[0];Object.assign(row,{status:'completed',instruction_status:'validated',preview_artifact_id:'preview-one',browser_actions:[{action_id:'fill-email',tool:'browser_fill',status:'completed',action_outcome:'completed'}]});Object.assign(window.currentActivity.metadata.manual_step_progress[0],{status:'completed',instruction_status:'validated',browser_actions:row.browser_actions});return client.invalidateQueries({queryKey:['automation-agent-activity']})};
@@ -44,14 +46,16 @@ test('Engineer separates real actions from draft generation and refreshes a save
     const mode = page.getByRole('combobox', { name: 'Browser build mode', exact: true });
     await expect(mode).toHaveValue('interactive');
     await mode.selectOption('read_only');
-    await expect(page.getByText(/Read-only: the agent can inspect this page/)).toBeVisible();
+    await expect(page.getByText(/Playwright MCP can inspect the page/)).toBeVisible();
     await mode.selectOption('interactive');
+    await expect(page.getByText('0 saved sections', { exact: true })).toBeVisible();
+    await expect(page.getByText('2 manual steps', { exact: true })).toBeVisible();
     await page.locator('.automation-ai-studio').screenshot({ path: '/tmp/qaira-interactive-engineer-build-controls.png' });
     await page.getByRole('button', { name: 'Build plan', exact: true }).click();
     await expect.poll(() => page.evaluate(() => window.buildRequests.length)).toBe(1);
     assert.equal(await page.evaluate(() => window.buildRequests[0].allow_browser_actions), true);
     assert.equal(await page.evaluate(() => window.buildRequests[0].start_url), 'https://reviewed.example.test/signup');
-    const workspace = page.getByRole('region', { name: 'Automation engineer workspace', exact: true });
+    const workspace = page.getByRole('region', { name: 'Automation Build Agent workspace', exact: true });
     await expect(workspace.getByLabel('Generation and save progress', { exact: true })).toHaveCount(0);
     await expect(workspace.getByRole('tab',{name:'Browser activity',exact:true})).toBeVisible();
     await workspace.getByRole('tab',{name:'Browser activity',exact:true}).click();

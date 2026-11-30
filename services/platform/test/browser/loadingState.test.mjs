@@ -94,7 +94,7 @@ test('12-bar shared loader stays centered, respects motion preferences, and pres
       assert.equal(await ring.locator('.screen-loading-orbit').count(), 0, 'The former orbit artwork is removed');
       assert.equal(await segments.count(), 12, 'The shared indicator has exactly twelve bars');
       assert.equal(await ring.getAttribute('aria-hidden'), 'true', 'Decorative bars do not duplicate the live status announcement');
-      assert.equal(await page.locator('.screen-loading-label').textContent(), 'Loading.....', 'The global visible label matches the reference');
+      assert.equal(await page.locator('.screen-loading-label').textContent(), await loader.getAttribute('aria-label'), 'The visible label matches the active loading operation');
       const styles = await segments.evaluateAll(nodes => nodes.map(node => {
         const style = getComputedStyle(node);
         return { tag:node.tagName, width:node.getAttribute('width'), height:node.getAttribute('height'), transform:node.getAttribute('transform') || style.transform, fill:style.fill, opacity:style.opacity };
@@ -240,26 +240,26 @@ test('12-bar shared loader stays centered, respects motion preferences, and pres
     });
 
     await action('startDialog');
-    await advance(100);
+    await advance(399);
     assert.equal(await timedLoader.count(), 0, 'Very short work does not show an indicator');
     await action('finishAll');
     await advance(300);
     assert.equal(await timingPage.evaluate(() => window.loaderAppearances), 0, 'Canceled debounce never flashes the indicator');
 
     await action('startDialog');
-    await advance(159);
+    await advance(399);
     assert.equal(await timedLoader.count(), 0, 'Indicator waits for the debounce interval');
     await advance(1);
     await timedLoader.waitFor();
-    await advance(400);
+    await advance(100);
     await action('finishAll');
     assert.equal(await timedLoader.count(), 1, 'Indicator survives unmounting its final consumer');
     assert.equal(await timedLoader.evaluate(node => getComputedStyle(node).pointerEvents), 'none');
     await timingPage.getByRole('button', { name:'Ready content 0', exact:true }).click();
     await timingPage.getByRole('button', { name:'Ready content 1', exact:true }).waitFor();
-    await advance(1599);
-    assert.equal(await timedLoader.count(), 1, 'Finished work retains its indicator for two seconds after appearing');
-    assert.equal(await timedLoader.evaluate(node => node.classList.contains('is-exiting')), false, 'The full two-second interval precedes the fade');
+    await advance(299);
+    assert.equal(await timedLoader.count(), 1, 'Finished work retains its indicator for 400 ms after appearing');
+    assert.equal(await timedLoader.evaluate(node => node.classList.contains('is-exiting')), false, 'The minimum visible interval precedes the fade');
     await advance(1);
     assert.equal(await timedLoader.count(), 1, 'Indicator remains mounted for its exit transition');
     assert.equal(await timedLoader.evaluate(node => node.classList.contains('is-exiting')), true, 'Completed loading fades out gracefully');
@@ -268,15 +268,15 @@ test('12-bar shared loader stays centered, respects motion preferences, and pres
     assert.equal(await timingPage.locator('[data-loading-host]').count(), 0, 'Finished loader removes its independent host');
 
     await action('startDialog');
-    await advance(160);
+    await advance(400);
     await timedLoader.waitFor();
     await rememberIndicator();
-    await advance(500);
+    await advance(100);
     await action('finishAll');
-    await advance(1200);
+    await advance(150);
     await action('startDialog');
     await verifySameIndicator();
-    await advance(481);
+    await advance(151);
     await verifySameIndicator();
     assert.equal(await timedLoader.count(), 1, 'New work during the hold cancels the previous dismissal');
     await action('finishAll');
@@ -293,30 +293,30 @@ test('12-bar shared loader stays centered, respects motion preferences, and pres
     assert.equal(await timedLoader.count(), 0, 'Returning requests do not restart the minimum interval');
 
     await action('startDialog');
-    await advance(160);
+    await advance(400);
     await timedLoader.waitFor();
     await rememberIndicator();
-    await advance(500);
+    await advance(210);
     await action('startTiles');
     await advance(160);
     await action('finishDialog');
     await timingPage.getByRole('status', { name:'Loading tiles', exact:true }).waitFor();
     await verifySameIndicator();
-    await advance(1340);
+    await advance(30);
     await action('finishAll');
     await advance(180);
-    assert.equal(await timedLoader.count(), 0, 'Overlapping requests hand off without restarting the two-second minimum');
+    assert.equal(await timedLoader.count(), 0, 'Overlapping requests hand off without restarting the minimum');
 
     await timingPage.emulateMedia({ reducedMotion:'reduce' });
     await action('startDialog');
-    await advance(160);
+    await advance(400);
     await timedLoader.waitFor();
     const timedSegments = timingPage.locator('.screen-loading-ring .loading-spinner-segment');
     assert.equal(await timedSegments.count(), 12, 'The reduced-motion lifecycle still renders all twelve bars');
     assert.equal(await timedLoader.locator('.loading-spinner-fan').evaluate(node => getComputedStyle(node).animationName), 'none');
     assert.equal(await timedLoader.evaluate(node => getComputedStyle(node).transitionDuration), '0s', 'Reduced motion removes the opacity transition');
     await action('finishAll');
-    await advance(1999);
+    await advance(399);
     assert.equal(await timedLoader.count(), 1, 'Reduced motion still preserves the minimum visible interval');
     await advance(181);
     assert.equal(await timedLoader.count(), 0, 'Reduced motion completes the loader lifecycle');

@@ -633,7 +633,7 @@ export function ExecutionRunDetail({ snapshot, scope, metrics, access, actions, 
                         >
                           <IconFolder aria-hidden="true" size={18} stroke={1.8} />
                           <span><small className="execution-hierarchy-kind">Suite</small><strong>{suite.name}</strong><small>{suiteCases.length} cases</small></span>
-                          <b className="execution-hierarchy-completion" title={suiteCompletion.description}>{suiteCompletion.percent}%</b>
+                          <b className="execution-hierarchy-completion" title={suiteCompletion.description}>{suiteCompletion.percent}% complete</b>
                         </button>
                       </div>
                       {isExpanded ? (

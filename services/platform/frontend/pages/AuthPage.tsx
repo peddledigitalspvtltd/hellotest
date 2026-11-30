@@ -309,7 +309,7 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: Extract<Form
   const isSuccessMode = mode === "signup-success" || mode === "reset-success";
   const isCodeMode = mode === "signup-code" || mode === "forgot-code";
   const isEmailVerificationReady = authSetup.emailVerification.enabled;
-  const isGoogleReady = authSetup.google.enabled && Boolean(authSetup.google.clientId);
+  const isGoogleReady = authSetup.google.enabled && Boolean(authSetup.google.clientId?.trim()) && window.isSecureContext;
   const currentCopy = getCurrentCopy(mode, pendingVerification, authSetup);
   const isBusy = isSubmitting || isGoogleSubmitting || isResendingCode;
 
@@ -365,7 +365,7 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: Extract<Form
       return;
     }
 
-    const googleClientId = authSetup.google.clientId;
+    const googleClientId = authSetup.google.clientId.trim();
     let isActive = true;
 
     void loadGoogleIdentityScript()
@@ -730,30 +730,15 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: Extract<Form
               </div>
             ) : (
               <form className="auth-form" onSubmit={handleSubmit} noValidate>
-                {(mode === "login" || mode === "signup") ? (
-                  <div className="auth-google-section">
-                    {isGoogleReady ? (
+                {isGoogleReady && (mode === "login" || mode === "signup") ? (
+                  <>
+                    <div className="auth-google-section">
                       <div className="auth-google-button-shell">
-                        <div aria-label="Continue with Google" ref={googleButtonRef} />
+                        <div ref={googleButtonRef} />
                       </div>
-                    ) : (
-                      <button
-                        className="auth-google-fallback-button"
-                        disabled={isBusy}
-                        onClick={() => setError("Google sign-in is not configured yet.")}
-                        type="button"
-                      >
-                        <span aria-hidden="true">G</span>
-                        Continue with Google
-                      </button>
-                    )}
-                  </div>
-                ) : null}
-
-                {(mode === "login" || mode === "signup") ? (
-                  <div className="auth-provider-divider" aria-hidden="true">
-                    <span>OR CONTINUE WITH EMAIL</span>
-                  </div>
+                    </div>
+                    <div className="auth-provider-divider" aria-hidden="true"><span>OR CONTINUE WITH EMAIL</span></div>
+                  </>
                 ) : null}
 
                 {mode === "signup" && (
@@ -786,7 +771,6 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: Extract<Form
                       name="email"
                       onBlur={handleFieldBlur("email")}
                       onChange={handleFieldChange("email")}
-                      placeholder="Email*"
                       ref={emailInputRef}
                       type="email"
                       value={formValues.email}
@@ -823,7 +807,6 @@ export function AuthPage({ initialMode = "login" }: { initialMode?: Extract<Form
                         onBlur={handleFieldBlur("password")}
                         onChange={handleFieldChange("password")}
                         onKeyDown={handlePasswordShortcut("password")}
-                        placeholder="Password*"
                         aria-keyshortcuts="Alt+V"
                         type={showPassword ? "text" : "password"}
                         value={formValues.password}

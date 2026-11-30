@@ -41,23 +41,23 @@ export function selectExecutionDefectResult(results: ExecutionResult[]) {
 
 const field = (label: string, value?: string | null) => value?.trim() ? `${label}: ${value.trim()}` : "";
 
-export function buildExecutionDefectFallback({ scope, execution, runStatus, caseId, caseTitle, suiteName, moduleName, totals, result }: {
+export function buildExecutionDefectFallback({ scope, execution, runStatus, caseDisplayId, caseTitle, suiteName, moduleName, totals, result }: {
   scope: "case" | "suite" | "module" | "run";
   execution: Execution;
   runStatus: string;
-  caseId?: string;
+  caseDisplayId?: string | null;
   caseTitle?: string;
   suiteName?: string;
   moduleName?: string;
   totals: { all: number; failed: number; blocked: number };
   result?: ExecutionResult | null;
 }) {
-  const name = { case: caseTitle || caseId, suite: suiteName, module: moduleName, run: execution.name || execution.id }[scope];
+  const name = { case: caseTitle || caseDisplayId, suite: suiteName, module: moduleName, run: execution.name || execution.display_id }[scope];
   const title = `${scope.charAt(0).toUpperCase()}${scope.slice(1)} defect${name ? `: ${name}` : ""}`;
   const message = [
     `Reported from a ${scope === "run" ? "test run" : `${scope} within a test run`}.`,
-    `Run ID: ${execution.id}`, field("Run name", execution.name), field("Run status", runStatus),
-    field("Run trigger", execution.trigger || "manual"), field("Test case ID", caseId), field("Test case title", caseTitle),
+    field("Run ID", execution.display_id), field("Run name", execution.name), field("Run status", runStatus),
+    field("Run trigger", execution.trigger || "manual"), field("Test case ID", caseDisplayId), field("Test case title", caseTitle),
     field("Suite", suiteName), field("Module", moduleName), field("Environment", execution.test_environment?.name),
     field("Configuration", execution.test_configuration?.name), field("Build", execution.build),
     `Run totals: ${totals.all} case instances, ${totals.failed} failed, ${totals.blocked} blocked`,
@@ -76,10 +76,11 @@ function environmentUrl(value?: string | null) {
   }
 }
 
-export function buildExecutionDefectReport({ execution, runStatus, result, caseTitle, suiteName, moduleName, steps, includeRunAttachments, toPlainText }: {
+export function buildExecutionDefectReport({ execution, runStatus, result, caseDisplayId, caseTitle, suiteName, moduleName, steps, includeRunAttachments, toPlainText }: {
   execution: Execution;
   runStatus: string;
   result: ExecutionResult;
+  caseDisplayId?: string | null;
   caseTitle: string;
   suiteName?: string;
   moduleName?: string;
@@ -108,12 +109,12 @@ export function buildExecutionDefectReport({ execution, runStatus, result, caseT
     return comment ? [`Step ${step.step_order} (${statusFor(step.id)}): ${comment}`] : [];
   });
   const failedAction = toPlainText(failedStep?.action).trim();
-  const resolvedCaseTitle = toPlainText(caseTitle || result.test_case_title).trim() || result.test_case_id;
+  const resolvedCaseTitle = toPlainText(caseTitle || result.test_case_title).trim() || caseDisplayId || "Test case";
   const runDetails = [
-    field("Run", execution.name), field("Run ID", execution.display_id || execution.id), field("Status", runStatus),
+    field("Run", execution.name), field("Run ID", execution.display_id), field("Status", runStatus),
     field("Trigger", execution.trigger), field("Mode", execution.run_mode), field("Build", execution.build),
     field("Release", execution.release), field("Sprint", execution.sprint), field("Suite", suiteName), field("Module", moduleName),
-    field("Test case", resolvedCaseTitle), field("Case outcome", result.status),
+    field("Test case", resolvedCaseTitle), field("Test case ID", caseDisplayId), field("Case outcome", result.status),
     result.derived ? field("Linked automation case", result.source_display_id) : "",
     field("Data set", result.test_data_set_name),
     result.data_set_iteration_index != null ? `Data row: ${result.data_set_iteration_index + 1}` : ""

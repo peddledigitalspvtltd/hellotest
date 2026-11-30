@@ -32,6 +32,7 @@ function fixture() {
       if (id === "../src/domain/catalog") return require("../../backend/src/domain/catalog");
       if (id === "./displayId.service") return { createDisplayId: async () => "PROJ-NEW" };
       if (id === "./projectRoleAssignment") return require("../../backend/services/projectRoleAssignment");
+      if (id === "./catalogNames") return { ...require("../../backend/services/catalogNames"), assertUniqueProjectName: async () => {} };
       if (["./attachment.service", "./projectDeletion.repository"].includes(id)) return {};
       throw new Error(`Unexpected dependency ${id}`);
     }

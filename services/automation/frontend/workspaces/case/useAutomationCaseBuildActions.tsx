@@ -1,5 +1,5 @@
 import { admitAutomationBuild } from "../cases/admitAutomationBuild";
-import { automationAgentRequest } from "@hellotest/ai/frontend/components/AutomationAgentSetup";
+import { automationAgentRequest } from "@hellotest/ai/frontend/lib/automationAgentContext";
 import { requireReadyAutomation } from "../../lib/automationReadiness";
 import { reviewedAutomationStartUrl } from "../../lib/automationStartUrl";
 import { automationBuildRuntimeRequest } from "../../lib/automationBuildPipeline";
@@ -11,8 +11,13 @@ import type { AutomationCaseScope } from './useAutomationCaseScope';
 import type { AutomationCaseState } from './useAutomationCaseState';
 import type { AutomationCaseModel } from './useAutomationCaseModel';
 import type { AutomationCaseServices } from './useAutomationCaseServices';
-export function useAutomationCaseBuildActions(input: AutomationCaseScope & AutomationCaseState & AutomationCaseModel & AutomationCaseServices) {
-    const {authoring, agentBriefScope, canUseAutomationBuilder, canUseAutomationAi, activeCase, startUrl, projectId, agentScheduledAt, flushAutomationBuildParameters, inspectSavedPlans, reviewBuildParameters, selectedParameterSuiteId, selectedExecutionEnvironmentId, selectedExecutionConfigurationId, selectedExecutionDataSetId, rememberAutomationBuildDrafts, reviewBuildSource, appTypeId, buildAgentSelection, allowBrowserActions, buildBrowserLocation, buildPipelineOptions, builderContext, agentMission, automatedSteps, setSearchParams, reviewBuildAccepted, reviewBuildNotice, showSuccess, invalidateAutomationData, showError, agentBuildTracking, reviewBuildCancelled, queryClient, batchBuildTargetIds, batchStartUrl, automatedCases, setIsBatchAgentOpen, selectAutomationCase, setActiveAutomationWorkspaceTab, selectBuildMethod} = input;
+export function useAutomationCaseBuildActions(input: AutomationCaseScope & AutomationCaseState & AutomationCaseModel & AutomationCaseServices & { dataSettingsChanged: boolean; hookSettingsChanged: boolean }) {
+    const {authoring, agentBriefScope, canUseAutomationBuilder, canUseAutomationAi, activeCase, startUrl, projectId, agentScheduledAt, flushAutomationBuildParameters, inspectSavedPlans, reviewBuildParameters, selectedParameterSuiteId, selectedExecutionEnvironmentId, selectedExecutionConfigurationId, selectedExecutionDataSetId, rememberAutomationBuildDrafts, setAgentPlanRefreshError, appTypeId, buildAgentSelection, allowBrowserActions, buildBrowserLocation, buildPipelineOptions, builderContext, agentMission, automatedSteps, setSearchParams, reviewBuildAccepted, showSuccess, invalidateAutomationData, showError, agentBuildTracking, reviewBuildCancelled, queryClient, batchBuildTargetIds, batchStartUrl, automatedCases, setIsBatchAgentOpen, selectAutomationCase, setActiveAutomationWorkspaceTab, selectBuildMethod} = input;
+    const requireSavedSettings = (ids: string[]) => {
+        if (!activeCase || !ids.includes(activeCase.id)) return;
+        if (input.hookSettingsChanged) throw new Error("Save Before / After cases before building from this plan.");
+        if (input.dataSettingsChanged) throw new Error("Save the Case data settings before building from this plan.");
+    };
     const queueBuild=async(request:Parameters<typeof api.testCases.buildAutomationBatch>[0])=>{
         const ids=request.test_case_ids||[];
         for(const id of ids)await authoring.syncAuthoringState(id);
@@ -30,6 +35,7 @@ export function useAutomationCaseBuildActions(input: AutomationCaseScope & Autom
                 throw new Error("Select an automation case first.");
             }
             const caseId = activeCase.id;
+            requireSavedSettings([caseId]);
             const buildProjectId = projectId;
             const scheduledAt = getAutomationSchedule(agentScheduledAt);
             await flushAutomationBuildParameters([caseId]);
@@ -46,7 +52,7 @@ export function useAutomationCaseBuildActions(input: AutomationCaseScope & Autom
             if (!reviewedParameters)
                 return null;
             rememberAutomationBuildDrafts();
-            reviewBuildSource({ changes: [] });
+            setAgentPlanRefreshError("");
             const response = await queueBuild({
                 ...reviewedParameters,
                 ai_feature: "ai.agentic.automation-engineer",
@@ -66,15 +72,14 @@ export function useAutomationCaseBuildActions(input: AutomationCaseScope & Autom
             });
             return { ...response, caseId, buildProjectId };
         },
-        onSuccess: (response, _forceReview, context) => {
+        onSuccess: response => {
             if (!response) return;
             setSearchParams(previous => { const next = new URLSearchParams(previous); next.delete("agent_activity"); return next; }, { replace: true });
-            reviewBuildAccepted({ transactionId: response.transaction_id, projectId: response.buildProjectId, caseIds: [response.caseId], scheduledAt: response.scheduled_at || null, startedAt: Date.now() });
-            reviewBuildNotice(`${agentScheduledAt ? "Build scheduled" : "Build queued"} · ${response.transaction_id}`);
+            reviewBuildAccepted({ transactionId: response.transaction_id, projectId: response.buildProjectId, caseIds: [response.caseId] });
             showSuccess(`Automation build ${agentScheduledAt ? "scheduled" : "queued"}. Its output will appear in this case's step plan.`);
             invalidateAutomationData();
         },
-        onError: (error, _forceReview, context) => {
+        onError: error => {
             showError(error, "Unable to queue automation.");
         }
     });
@@ -88,7 +93,6 @@ export function useAutomationCaseBuildActions(input: AutomationCaseScope & Autom
             if (response.cancelled && agentBuildTracking?.transactionId === transactionId && agentBuildTracking.projectId === projectId) {
                 authoring.buildUpdated(transactionId, "cancelled");
                 reviewBuildCancelled(transactionId);
-                reviewBuildNotice("Build stopped. Saved sections and evidence retained.");
             }
             await Promise.all(["automation-agent-activity", "automation-agent-history", "automation-agent-record"].map(key => queryClient.invalidateQueries({ queryKey: [key] })));
             showSuccess(response.cancelled ? "Build stopped. Saved sections and evidence retained." : "This build has already finished. Activity refreshed.");
@@ -104,6 +108,7 @@ export function useAutomationCaseBuildActions(input: AutomationCaseScope & Autom
                 throw new Error("Select at least one Automation Case to schedule.");
             }
             const caseIds = [...batchBuildTargetIds];
+            requireSavedSettings(caseIds);
             await flushAutomationBuildParameters(caseIds);
             const buildProjectId = projectId;
             const savedPlans = await inspectSavedPlans(caseIds, "build");
@@ -119,7 +124,7 @@ export function useAutomationCaseBuildActions(input: AutomationCaseScope & Autom
             if (!reviewedParameters)
                 return null;
             rememberAutomationBuildDrafts();
-            reviewBuildSource({ changes: [] });
+            setAgentPlanRefreshError("");
             const response = await queueBuild({
                 ...reviewedParameters,
                 ai_feature: "ai.agentic.automation-engineer",
@@ -142,8 +147,7 @@ export function useAutomationCaseBuildActions(input: AutomationCaseScope & Autom
             if (!response)
                 return;
             if (response.caseIds[0])
-            reviewBuildAccepted({ transactionId: response.transaction_id, projectId: response.buildProjectId, caseIds: response.caseIds, scheduledAt: response.scheduled_at || null, startedAt: Date.now() });
-            reviewBuildNotice(`${response.scheduled_at ? "Build scheduled" : "Build queued"} · ${response.transaction_id.slice(0, 8)}`);
+            reviewBuildAccepted({ transactionId: response.transaction_id, projectId: response.buildProjectId, caseIds: response.caseIds });
             invalidateAutomationData();
             setIsBatchAgentOpen(false);
             if (response.caseIds[0]) {

@@ -14,3 +14,12 @@ export function ownsCaseReview(testCase: ReviewCase | null | undefined, userId: 
   if (testCase.reviewer_id) return testCase.reviewer_id === userId;
   return Boolean(testCase.ai_generation_source && testCase.ai_generation_review_status === "pending" && testCase.created_by === userId);
 }
+
+export function getReviewControlledCaseStatus(testCase?: ReviewCase | null, reviewerId?: string | null, generatedDraft = false): "draft" | "ready" | null {
+  if (!testCase) return reviewerId || generatedDraft ? "draft" : null;
+  if (reviewerId !== undefined && (reviewerId || null) !== (testCase.reviewer_id || null)) {
+    return reviewerId ? "draft" : null;
+  }
+  if (testCase.review_status === "accepted") return "ready";
+  return testCase.review_status === "changes_requested" || isPendingCaseReview(testCase) ? "draft" : null;
+}

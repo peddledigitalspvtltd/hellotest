@@ -16,7 +16,15 @@ function load(name) {
   new Function("require", "exports", script)((id) => id === "acorn" ? acorn : load(id.replace(/^\.\//, "")), exports);
   return exports;
 }
-const { buildParameterCsvTemplate, resolveExecutionParameterContext } = load("executionParameterContext");
+const { buildParameterCsvTemplate, resolveExecutionParameterContext, resolveStepParameterContext } = load("executionParameterContext");
+
+test('a referenced secret without a supplied layer stays unresolved', () => {
+  const context = resolveStepParameterContext([], [{name:"t.password",token:"@t.password",sensitive:true}]);
+  assert.deepEqual(context.unresolved, ["t.password"]);
+  assert.deepEqual(context.values, {});
+  assert.equal(context.entries[0].sensitive, true);
+  assert.equal(context.entries[0].resolved, false);
+});
 
 test('durable opaque privacy metadata stays protected when the original private resource is absent', () => {
   const result=resolveExecutionParameterContext({execution:null,caseSnapshot:{parameter_values:{'t.public':'Visible'},test_data_options:{private_parameter_names:['@R.opaque_input','blank']}}});

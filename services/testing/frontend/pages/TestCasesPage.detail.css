@@ -44,6 +44,41 @@
   color: var(--ws2-ink, var(--test-case-ink));
   box-shadow: none;
 }
+@container test-case-workspace (max-width: 1180px) {
+  .test-case-workspace-commandbar .test-case-workspace-primary-actions {
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+
+  .test-case-workspace-commandbar .test-case-workspace-primary-actions > * {
+    flex: 0 0 auto;
+    max-width: 100%;
+  }
+}
+
+@container test-case-workspace (max-width: 680px) {
+  .test-case-workspace-commandbar.panel-head-actions-row {
+    overflow: visible !important;
+  }
+
+  .test-case-workspace-commandbar .test-case-workspace-named-action {
+    height: auto;
+  }
+
+  .test-case-workspace-commandbar .test-case-workspace-named-action > span {
+    display: block;
+    overflow: visible !important;
+    overflow-wrap: anywhere;
+    white-space: normal !important;
+  }
+
+  .test-case-workspace-commandbar .test-case-workspace-run-action {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+}
+
 @media (max-width: 700px) {
   .page-content--test-cases .test-case-workspace-shell .test-case-workspace-tabs { padding-right: 10px; padding-left: 10px; }
 }
@@ -72,3 +107,37 @@
 :root body .page-content--test-cases.page-content--workspace-focus { height: calc(100dvh - 48px) !important; }
 :root .app-shell.app-layout > .workspace-main > .page-content--test-cases.page-content--workspace-focus { height: 100% !important; }
 :root body .page-content--test-cases .test-case-workspace-shell { --test-case-canvas: var(--app-canvas); --test-case-subcanvas: var(--app-surface-muted); --test-case-input: var(--app-surface); --test-case-ink: var(--app-text); --test-case-primary-bg: var(--app-accent); --test-case-primary-hover: var(--app-accent-hover); --test-case-border: var(--app-border); --test-case-soft-border: var(--app-border); }
+
+.test-case-scope-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.test-case-scope-summary > div {
+  min-width: 0;
+}
+
+.test-case-scope-summary dt,
+.test-case-story-filter-caption small {
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.test-case-scope-summary dd {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.test-case-story-filter-caption {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-weight: 600;
+}
+
+.test-case-story-filter-caption small {
+  display: block;
+  font-weight: 400;
+}

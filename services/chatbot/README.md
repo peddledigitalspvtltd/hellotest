@@ -25,6 +25,17 @@ Read [CONTRIBUTING](../../CONTRIBUTING.md) for setup/debugging and [capability p
 
 The authenticated POST stream reports `RetrievalEvent` progress while the service searches, generates and validates its structured answer. After source access is rechecked and the answer is persisted, it sends one authoritative `result` containing the complete answer, citations and evidence contract. The browser displays that response at once. Progress remains visible while the answer is prepared. Older servers that emit verified `AnswerDelta` frames remain compatible: the consumer validates their ordering and exact final text, while the UI waits for the terminal result.
 
+Synthesis uses the original question and the combined authorized evidence. The
+answer can use prose, bullets, a table, a metric or a chart. Chart points are
+checked against computed project facts. A pie chart requires a complete set of
+non-overlapping groups, and a line chart requires ordered dates. Supporting
+claims and source details are available from the same answer.
+
+Supported counts, comparisons, breakdowns and average durations are computed
+from permission-checked project or application records. Exact calculations
+skip model planning and generation. Bounded MCP record pages supply supporting
+evidence for reasoning, and carry explicit page and sample metadata.
+
 Stop cancels the connection and active work. Retry and pending checks retain the original `client_turn_id`, source filters, reviewed context and model. If delivery was interrupted after persistence, the same-turn retry retrieves and reauthorizes the saved answer. A draft can be written during generation; it is never submitted automatically. Scrolling to earlier evidence suspends automatic scrolling until Latest answer is selected.
 
 Recovery checks remain attached for up to 150 seconds, with a bounded number of requests, so a running two-minute turn can finish. Both JSON and streaming message routes propagate client disconnects to retrieval and synthesis. The public MCP context contract accepts the chatbot's complete 8,000-character question.

@@ -18,7 +18,12 @@ const list = async ({ projectId, appTypeId, requirementId, testCaseId, pageSize 
     params.push(testCaseId);
   }
   if (requirementId) {
-    conditions.push("EXISTS (SELECT 1 FROM requirement_test_cases WHERE requirement_test_cases.requirement_id = ? AND requirement_test_cases.test_case_id = execution_results.test_case_id)");
+    conditions.push(`EXISTS (SELECT 1 FROM requirements story
+      WHERE story.id = ? AND story.project_id = executions.project_id
+        AND (test_cases.requirement_id = story.id OR EXISTS (
+          SELECT 1 FROM requirement_test_cases links
+          WHERE links.requirement_id = story.id AND links.test_case_id = execution_results.test_case_id
+        )))`);
     params.push(requirementId);
   }
 

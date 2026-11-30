@@ -10,11 +10,12 @@ const click='await page.getByRole("button",{name:"Save",exact:true}).click();';
 const assertion='await expect(page.getByRole("status")).toHaveText("Saved");';
 const api=id=>({id,step_order:1,step_type:'api',action:'GET https://api.test/invoice',expected_result:'HTTP 200'});
 const web=id=>({id,step_order:2,step_type:'web',action:id==='save'?'Click Save':'Verify the current status',expected_result:'Saved is visible'});
-function fixture({failApi=false,captureInvoice=false}={}){
+function fixture({failApi=false,captureInvoice=false,truncateApi=false}={}){
  const calls=[],models=[],saved=[],normalized=[];let closes=0;
  const browser={tools:[{name:'browser_click',inputSchema:{type:'object',properties:{ref:{type:'string'}},required:['ref']}}],call:async(name,args)=>{calls.push({name,args});return {content:[{type:'text',text:'### Ran Playwright code\n```js\n'+(name==='browser_navigate'?goto:click)+'\n```'}]};},close:async()=>{closes++;}};
  const complete=async request=>{
   models.push(request);
+  if(request.phase==='upstream_api_source'&&truncateApi){truncateApi=false;throw Object.assign(new Error('Output limit'),{code:'AI_OUTPUT_TRUNCATED'});}
   if(request.phase==='upstream_api_source')return {steps:[{step_id:request.step.id,step_type:'api',api_request:{method:'GET',url:'https://api.test/invoice',validations:[{kind:'status',expected:'200'}],
    ...(captureInvoice?{captures:[{path:'$.id',parameter:'r.invoice'}]}:{})}}]};
   if(request.phase==='upstream_browser_actor'){
@@ -59,6 +60,17 @@ test('an invalid API after a saved browser section retries only API synthesis an
  assert.deepEqual(f.saved.map(item=>item.update.step.id),['save']);
  assert.deepEqual(f.normalized,['invalid','invalid','invalid']);
  assert.equal(f.models.some(model=>model.step.id==='later'),false);assert.equal(f.closes,1);
+});
+
+test('truncated API synthesis recovers the exact HTTP contract without replaying saved browser actions',async()=>{
+ const f=fixture({truncateApi:true});
+ const result=await f.run([web('save'),{...api('invoice'),step_order:3}]);
+ const calls=f.models.filter(request=>request.phase==='upstream_api_source');
+ assert.equal(calls.length,2);
+ assert.match(JSON.parse(calls[1].prompt).feedback,/exact authored inputs and checks/);
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_click']);
+ assert.deepEqual(result.updates.map(update=>update.step.id),['save','invoice']);
+ assert.equal(result.updates[1].api_request.validations[0].expected,'200');
 });
 
 test('web sections depending on earlier API captures retain the executable binding without pretending to perform the live step',async()=>{

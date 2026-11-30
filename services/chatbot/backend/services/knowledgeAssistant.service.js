@@ -1,5 +1,5 @@
 const { aiInstructionBlock } = require('@hellotest/platform/backend/src/utils/aiInstructionBlocks');
-const { authorizeFreshEvidence, MAX_GROUNDED_HITS, MIN_GROUNDED_SCORE, asArray, asObject, assessEvidenceSufficiency, buildDeterministicRetrievalQueries, createError, mergeRetrievalResults, normalizeAssistantFilters, normalizeId, retrieve, retrieveContext } = require("@hellotest/knowledge/backend/services/knowledgeRetrieval.service");
+const { authorizeFreshEvidence, MAX_GROUNDED_HITS, MIN_GROUNDED_SCORE, asArray, asObject, assessEvidenceSufficiency, buildDeterministicRetrievalQueries, createError, matchAggregateRequest, mergeRetrievalResults, normalizeAssistantFilters, normalizeId, retrieve, retrieveContext } = require("@hellotest/knowledge/backend/services/knowledgeRetrieval.service");
 const { randomUUID: uuid } = require("crypto");
 const db = require("@hellotest/platform/backend/src/db");
 const aiLlmSelectionService = require("@hellotest/integration/backend/services/aiLlmSelection.service");
@@ -12,6 +12,7 @@ const knowledgeAuthorization = require("@hellotest/knowledge/backend/services/kn
 const { getCompletionContent: completionContent } = require("@hellotest/platform/backend/src/utils/llmResponse");
 const { modelFailureCode, modelFailureMessage } = require("@hellotest/platform/backend/src/utils/knowledgeAssistantErrors");
 const readToolLoop = require('./assistant/readToolLoop');
+const { scopeProjection } = require('./assistant/projectReadEvidence');
 const { assembleContext, interleaveEvidence, refinementBudgets } = require('./assistant/contextAssembly');
 const {
   fingerprint,
@@ -23,7 +24,6 @@ const MAX_HISTORY_MESSAGES = 8;
 const MAX_PLANNED_QUERIES = 3;
 const MAX_RETRIEVAL_QUERIES = 5;
 const MAX_RETRIEVAL_ROUNDS = 2;
-
 
 const MAX_EVIDENCE_CHARS = 52_000;
 
@@ -38,8 +38,6 @@ const scheduleAssistantDelay = setTimeout;
 const cancelAssistantDelay = clearTimeout;
 const answerModelTimeout = () => Math.max(0, Math.min(65_000,
   (execution.current()?.turn?.deadlineAt ?? (Date.now() + 77_000)) - Date.now() - ANSWER_FINALIZATION_RESERVE_MS));
-
-
 
 const assistantRead = async (task, { timeoutMs = 5_000, code = "ASSISTANT_SETUP_TIMEOUT" } = {}) => {
   try { return await execution.bounded(task, { timeoutMs }); }
@@ -327,10 +325,6 @@ const normalizeRetrievalPlanDetails = (candidate, existingQueries = []) => {
 // assistant consumes the richer planning contract above.
 const normalizeRetrievalPlan = (candidate, existingQueries = []) => normalizeRetrievalPlanDetails(candidate, existingQueries).queries;
 
-
-
-
-
 const buildProcessingTrace = ({ retrieval = {}, outcome = {}, provider, model } = {}) => {
   const route = asObject(retrieval.context_route);
   const plannedQueries = asArray(retrieval.planned_queries);
@@ -462,12 +456,16 @@ const requestGroundedAnswer = async ({ integration, question, hits, history = []
   const request = {
     integration,
     operation: "knowledge.assistant.synthesize",
+    // The authorized packet already has an evidence budget. Capacity errors
+    // use the grounded fallback with the original calculation intact.
+    contextFallback: false,
     maxOutputTokens: modelRequest.max_output_tokens,
     outputSchema: modelRequest.output_schema,
     messages: [
       { role: "system", content: [
         aiInstructionBlock("ai.knowledge.assistant", "knowledgeAssistant.request.10"),
-        "Write one coherent response to the original question using the combined evidence. Put the answer in supported_claims in reader-facing order. Lead with the direct answer and combine overlapping observations into single findings with their citations. Use structured presentation when it helps the reader. Mention tool or retrieval status only when it materially limits the answer.",
+        "Choose one readable format for the original question using the combined authorized evidence. Lead with the direct answer in supported_claims and use connected sentences in reader-facing order. Explain how the cited facts support your conclusion and identify uncertainty. Do not repeat the same findings as separate summaries or relay raw tool output.",
+        "Use TEXT for narrative, BULLET_LIST for findings or steps, TABLE or COMPARISON for exact fields side by side, and METRIC for a few scalar facts. Use BAR_CHART for comparable groups, LINE_CHART for dated measurements, or PIE_CHART for a complete non-overlapping count breakdown. Honor an explicit format when supported. Bullet items must match their cited supported claims. Chart items must use exact native computed series label/value pairs, with their evidence IDs. Use returned calculations as recorded and avoid inventing values, percentages or missing groups. Mention a tool or retrieval status only if it materially limits the answer.",
         ...(!contextPacket.evidence.length?[require('@hellotest/platform/backend/src/utils/aiPromptEnvelope').policy.context_gap]:[])
       ].join(" ") + aiInstructionBlock("ai.knowledge.assistant", "knowledgeAssistant.request.27") + JSON.stringify(modelRequest.output_schema) },
       { role: "user", content: JSON.stringify(data) }
@@ -517,6 +515,7 @@ const requestGroundedVerification = async ({ integration, question, hits, draft,
   return requestJsonCompletion({
   integration,
   operation: "knowledge.assistant.verify",
+  contextFallback: false,
   timeoutMs: 25_000,
   outputSchema: knowledgeContracts.MODEL_ANSWER_SCHEMA,
   messages: [
@@ -683,6 +682,8 @@ const summarizeLiveEvidence = (hit) => {
 };
 
 const createDeterministicLiveAnswer = ({ question, hits, reason, contextRoute } = {}) => {
+  const computed = require('./assistant/computedAnswer').computedAnswer(hits);
+  if (computed) return computed;
   const live = asArray(hits).map((hit) => {
     if (hit?.source_kind !== "live_project" || !hit?.citation?.id) return null;
     try {
@@ -1072,7 +1073,7 @@ const gatherContext = async ({ sessionRow, user, userMessage, sanitizedQuestion,
     || ['max_rounds', 'max_queries', 'max_candidates', 'max_evidence_items', 'max_context_tokens', 'max_tool_calls'].some(key => retrievalRequest.budgets[key] === 0);
   const plannerSkipReason = require("./assistant/deterministicIntent").plannerSkipReason({
     question: sanitizedQuestion.text, responseMode, retrievalDisabled
-  });
+  }) || (matchAggregateRequest({ question: sanitizedQuestion.text, history, filters: mergedFilters }) ? "DETERMINISTIC_AGGREGATE" : null);
   const gateway = require("@hellotest/mcp/backend/gateway");
 
   if (reuse) {
@@ -1184,18 +1185,19 @@ const gatherContext = async ({ sessionRow, user, userMessage, sanitizedQuestion,
       || ['source_ids', 'source_kinds', 'collection_ids', 'requested_scopes'].some(key => asArray(mergedFilters[key]).length);
     if (planned.readTools?.length && toolBudget > 0 && readToolLoop.ANALYTICAL_INTENTS.has(planned.intentClass) && !pinnedEvidence) {
       const gatewayForTools = require('@hellotest/mcp/backend/gateway');
+      const appTypeId = mergedFilters.app_type_id || sessionRow.app_type_id;
       readToolResult = await readToolLoop.run({ intentClass:planned.intentClass, proposedCalls:planned.readTools,
+        projectId:sessionRow.project_id, appTypeId,
         maxCalls:toolBudget, deadlineAt:execution.current().turn.deadlineAt-ANSWER_FINALIZATION_RESERVE_MS, signal:execution.current()?.signal,
         dispatch:(name,args,options)=>{
           const scopedArgs={...args};
           if(['hellotest_graph_resolve','hellotest_graph_context','hellotest_graph_trace','hellotest_context_graph_list','hellotest_context_graph_explore'].includes(name)) {
-            if(scopedArgs.app_type_id&&sessionRow.app_type_id&&scopedArgs.app_type_id!==sessionRow.app_type_id)
+            if(scopedArgs.app_type_id&&appTypeId&&scopedArgs.app_type_id!==appTypeId)
               throw createError('A read tool cannot switch the active application.',403,'MCP_CONTEXT_SCOPE_MISMATCH');
-            if(sessionRow.app_type_id)scopedArgs.app_type_id=sessionRow.app_type_id;
+            if(appTypeId)scopedArgs.app_type_id=appTypeId;
           }
-          if (name === 'hellotest_database_query' && sessionRow.app_type_id)
-            throw createError('This projection cannot enforce the selected application scope.', 403, 'MCP_CONTEXT_SCOPE_MISMATCH');
-          return gatewayForTools.callReadTool({userId:user.id,projectId:sessionRow.project_id,name,args:scopedArgs,
+          const authorizedArgs = name === 'hellotest_database_query' ? scopeProjection(scopedArgs, appTypeId) : scopedArgs;
+          return gatewayForTools.callReadTool({userId:user.id,projectId:sessionRow.project_id,name,args:authorizedArgs,
             signal:options.signal,timeoutMs:options.timeoutMs,traceScope:require('@hellotest/platform/backend/src/utils/llmTraceContext').current(integration)});
         },
         continuePlan:(observations,options)=>requestReadToolContinuation({integration,question:sanitizedQuestion.text,observations,signal:options.signal,timeoutMs:options.timeoutMs})

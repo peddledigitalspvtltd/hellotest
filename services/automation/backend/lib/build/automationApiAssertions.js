@@ -1,13 +1,13 @@
 const Ajv = require('ajv');
+const { isDeepStrictEqual } = require('node:util');
 const ajv = new Ajv({ allErrors: true, strict: true });
 
 function compare(actual, expected, operator = 'eq') {
-  const equal = JSON.stringify(actual) === JSON.stringify(expected);
   switch (operator) {
-    case 'eq': return equal;
-    case 'ne': return !equal;
+    case 'eq': return actual === expected || isDeepStrictEqual(actual, expected);
+    case 'ne': return actual !== expected && !isDeepStrictEqual(actual, expected);
     case 'exists': return actual !== undefined;
-    case 'contains': return typeof actual === 'string' ? actual.includes(String(expected)) : Array.isArray(actual) && actual.some(value => JSON.stringify(value) === JSON.stringify(expected));
+    case 'contains': return typeof actual === 'string' ? actual.includes(String(expected)) : Array.isArray(actual) && actual.some(value => compare(value, expected));
     case 'lt': return typeof actual === 'number' && Number.isFinite(actual) && typeof expected === 'number' && Number.isFinite(expected) && actual < Number(expected);
     case 'lte': return typeof actual === 'number' && Number.isFinite(actual) && typeof expected === 'number' && Number.isFinite(expected) && actual <= Number(expected);
     case 'gt': return typeof actual === 'number' && Number.isFinite(actual) && typeof expected === 'number' && Number.isFinite(expected) && actual > Number(expected);

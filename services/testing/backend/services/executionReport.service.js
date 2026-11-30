@@ -74,7 +74,7 @@ const formatDuration = (value) => {
   return `${hours}h ${remainingMinutes}m`;
 };
 
-const { buildExecutionReportModel, scopeReportToCase } = require("./executionReportModel");
+const { buildExecutionReportModel, scopeReportToCase, executionReportTransport } = require("./executionReportModel");
 const { renderDetailedExecutionHtml, REPORT_CSP } = require("./executionReportHtml");
 
 const buildReportModel = async (executionId, {user} = {}) => {
@@ -323,7 +323,7 @@ const shouldShowCompactSteps = (report, suite) =>
 const renderOutcomeRows = (report) => {
   const rows = [
     {
-      scope: "Run",
+      scope: report.scope === 'case' ? 'Case' : 'Run',
       suite: report.execution.name || report.execution.id,
       total: report.summary.total,
       passed: report.summary.passed,
@@ -467,6 +467,8 @@ const renderReportHtml = (report, { mode = "email" } = {}) => {
   const summary = report.summary;
   const title = execution.name || "Execution run report";
   const isDetailed = mode === "detailed";
+  const caseReport = report.scope === 'case';
+  const transport = executionReportTransport(execution);
 
   return `<!doctype html>
 <html>
@@ -477,16 +479,19 @@ const renderReportHtml = (report, { mode = "email" } = {}) => {
   <body style="margin:0;background:#eef3f8;color:#111827;font-family:Arial,Helvetica,sans-serif;">
     <div style="max-width:1040px;margin:0 auto;padding:28px;">
       <div style="background:#122033;border-radius:8px;padding:24px;border:1px solid #122033;">
-        <p style="margin:0 0 8px;color:#9fb5cf;font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;">HelloTest Run Report</p>
+        <p style="margin:0 0 8px;color:#9fb5cf;font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;">${caseReport ? 'HelloTest Test Case Report' : 'HelloTest Run Report'}</p>
         <h1 style="margin:0 0 8px;font-size:28px;line-height:1.15;color:#ffffff;">${escapeHtml(title)}</h1>
         <p style="margin:0;color:#d7e2ef;font-size:13px;">Generated ${escapeHtml(formatDate(report.generated_at))} · Started ${escapeHtml(formatDate(execution.started_at))} · Ended ${escapeHtml(formatDate(execution.ended_at))}</p>
+        ${caseReport ? `<p style="color:#d7e2ef;">Parent run ${escapeHtml(report.parent_run.display_id || report.parent_run.id)} · ${escapeHtml(report.parent_run.name || 'Recorded run')}</p>` : ''}
+        ${transport ? `<p style="color:#d7e2ef;">Execution transport · ${escapeHtml(transport)}</p>` : ''}
       </div>
 
       <div style="background:#ffffff;border:1px solid #dfe7f1;border-radius:8px;padding:14px;margin-top:14px;">
         <div style="display:flex;flex-wrap:wrap;gap:10px;">
           ${[
-            ["Pass rate", `${summary.pass_rate}%`, "#28a66d"],
-            ["Total cases", summary.total, "#5271d8"],
+            ["Pass rate across all instances", summary.total ? `${summary.pass_rate}% (${summary.passed}/${summary.total})` : "—", "#28a66d"],
+            ["Conclusive pass rate", summary.conclusive_total ? `${summary.conclusive_pass_rate}% (${summary.passed}/${summary.conclusive_total})` : "—", "#28a66d"],
+            ["Total instances", summary.total, "#5271d8"],
             ["Passed", summary.passed, "#28a66d"],
             ["Failed", summary.failed, "#d94b6a"],
             ["Duration", formatDuration(summary.duration_ms), "#5b6472"]
@@ -503,7 +508,7 @@ const renderReportHtml = (report, { mode = "email" } = {}) => {
 
       <div style="background:#ffffff;border:1px solid #dfe7f1;border-radius:8px;margin-top:14px;overflow:hidden;">
         <div style="padding:14px 16px;border-bottom:1px solid #e7edf5;">
-          <strong style="font-size:15px;color:#111827;">Run and suite outcomes</strong>
+          <strong style="font-size:15px;color:#111827;">${caseReport ? 'Case outcomes by suite' : 'Run and suite outcomes'}</strong>
         </div>
         <table style="width:100%;border-collapse:collapse;font-size:13px;">
           <thead>
@@ -588,7 +593,8 @@ const buildReportLines = (report, { detailed = false } = {}) => {
     `Generated: ${formatDate(report.generated_at)}`,
     `Status: ${report.execution.status || "queued"}`,
     `Cases: ${report.summary.total} total, ${report.summary.passed} passed, ${report.summary.failed} failed, ${report.summary.blocked} blocked`,
-    `Pass rate: ${report.summary.pass_rate}%`,
+    `Pass rate across all instances: ${report.summary.total ? `${report.summary.pass_rate}% (${report.summary.passed}/${report.summary.total})` : "unavailable"}`,
+    `Conclusive pass rate: ${report.summary.conclusive_total ? `${report.summary.conclusive_pass_rate}% (${report.summary.passed}/${report.summary.conclusive_total})` : "unavailable"}`,
     `Duration: ${formatDuration(report.summary.duration_ms)}`,
     ""
   ];

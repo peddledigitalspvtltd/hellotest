@@ -1,5 +1,9 @@
 import type { ExecutionResult } from "@hellotest/platform/frontend/src/types";
 
+const suiteOutcomePriority: ExecutionResult["status"][] = ["failed", "blocked", "aborted", "running", "paused", "pending", "passed", "skipped"];
+export const aggregateSuiteOutcome = (current: ExecutionResult["status"] | undefined, next: ExecutionResult["status"]) =>
+  suiteOutcomePriority.find(status => status === current || status === next) || next;
+
 export function executionResultInstanceKey(result: ExecutionResult) {
   const iterationKey = result.data_set_iteration_index !== null && result.data_set_iteration_index !== undefined
     ? `index:${result.data_set_iteration_index}`

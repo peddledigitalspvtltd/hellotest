@@ -199,7 +199,7 @@ const listLearningCacheScreenRows = async ({ appTypeId, projectId, screenName } 
 };
 
 
-const listAllLearningCacheRows = async ({ appTypeId } = {}) => {
+const listAllLearningCacheRows = async ({ appTypeId, projectId } = {}) => {
   const appType = ports.normalizeText(appTypeId);
 
   if (!appType) {
@@ -210,8 +210,9 @@ const listAllLearningCacheRows = async ({ appTypeId } = {}) => {
     SELECT *
     FROM automation_learning_cache
     WHERE app_type_id = ?
+      AND (?::text IS NULL OR project_id = ? OR project_id IS NULL)
     ORDER BY COALESCE(metadata->>'screen_name', page_key, page_url, ''), locator_intent, updated_at DESC
-  `).all(appType);
+  `).all(appType, projectId || null, projectId || null);
 
   return (await canonicalRepositoryProjection(rows)).rows;
 };
@@ -336,6 +337,7 @@ const persistLearning = async ({
           object_role: "screen",
           platform: screen.platform || "web",
           page_identity: screen.page_identity || null,
+          ...(screen.observed_route_sha256 ? { observed_route_sha256: screen.observed_route_sha256 } : {}),
           page_title: screen.page_title || null,
           url_pattern_type: screen.url_pattern_type || "contains",
           url_pattern_value: screen.url_pattern_value || screen.page_identity || screen.page_url || null,
@@ -369,6 +371,7 @@ const persistLearning = async ({
           keyword: field.keyword || null,
           parameter_hint: field.parameter_hint || null,
           page_identity: field.page_identity || null,
+          ...(field.observed_route_sha256 ? { observed_route_sha256: field.observed_route_sha256 } : {}),
           page_title: field.page_title || null,
           source_action_indexes: field.source_action_indexes || [],
           value_captured: Boolean(field.action?.value),
@@ -414,8 +417,7 @@ const persistLearning = async ({
       message: `Recorder retained ${capturedNetwork.length} API interaction${capturedNetwork.length === 1 ? "" : "s"} as flow evidence without creating a companion case.`,
       details: {
         captured_network_count: capturedNetwork.length,
-        companion_case_created: false,
-        sample: capturedNetwork.slice(0, 5)
+        companion_case_created: false
       }
     });
   }

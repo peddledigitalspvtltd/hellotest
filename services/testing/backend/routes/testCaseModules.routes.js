@@ -103,7 +103,7 @@ module.exports = async function (fastify) {
 
     const module = await ensureModulePermission(fastify, req, "testcase.update");
     const appType = await appTypeService.getAppType(module.app_type_id);
-    if (req.body.requirement_ids?.length) {
+    if (req.body.requirement_ids !== undefined) {
       await fastify.requirePermission("requirement.view", { projectId: appType.project_id })(req);
     }
 

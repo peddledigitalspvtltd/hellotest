@@ -1,6 +1,7 @@
 const db = require("@hellotest/platform/backend/src/db");
 const { randomUUID: uuid } = require("crypto");
 const testSuiteService = require("./testSuite.service");
+const { splitImportSequence, buildNameLookup, resolveImportRow } = require("./testCaseImportResolution");
 const { validateTestCaseImportRow } = require("@hellotest/platform/backend/src/utils/testCaseImportValidation");
 const sharedStepSyncService = require("./sharedStepSync.service");
 const mobileFeatureService = require("@hellotest/platform/backend/services/mobileFeature.service");
@@ -13,7 +14,7 @@ const { DOMAIN_METADATA, TEST_CASE_AUTOMATED_VALUES, TEST_CASE_STATUS_VALUES } =
 const displayIdService = require("@hellotest/platform/backend/services/displayId.service");
 const {
   normalizeApiRequest,
-  validateAuthoredApiRequest, authoredApiRequestUnchanged, hasExecutableApiRequest,
+  validateAuthoredApiRequest, authoredApiRequestUnchanged,
   normalizeRichText,
   authoredStepType
 } = require("@hellotest/platform/backend/src/utils/testStepAutomation");
@@ -145,6 +146,7 @@ const insertTestCaseRecord = db.prepare(`
     ai_generation_review_status,
     ai_generation_job_id,
     source_idempotency_key,
+    source_request_fingerprint,
     ai_generated_at,
     reviewer_id,
     review_status,
@@ -156,14 +158,26 @@ const insertTestCaseRecord = db.prepare(`
     source_issue_id,
     updated_at
   )
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 `);
 
 const selectTestCaseBySourceIdempotency = db.prepare(`
-  SELECT id, display_id
+  SELECT id, display_id, source_request_fingerprint
   FROM test_cases
   WHERE app_type_id = ? AND source_idempotency_key = ?
 `);
+
+exports.findCaseCreationReceipt = async (appTypeId, key, fingerprint) => {
+  const existing = await selectTestCaseBySourceIdempotency.get(appTypeId, key);
+  if (!existing) return null;
+  if (fingerprint && existing.source_request_fingerprint !== fingerprint) {
+    throw Object.assign(new Error("This save request already created a Case with different details. Open the Case Library to review the saved Case before editing it."), {
+      statusCode: 409,
+      code: "TEST_CASE_CREATE_REQUEST_CHANGED"
+    });
+  }
+  return { id: existing.id, display_id: existing.display_id, idempotent_replay: true };
+};
 
 const updateTestCaseRecord = db.prepare(`
   UPDATE test_cases
@@ -348,7 +362,7 @@ const hydrateTestCases = async (testCases) => {
   const dataSetsByCase = groupRows(dataSetRows, "test_case_id");
   const authorsByCase = groupRows(authorRows, "test_case_id");
 
-  return testCases.map((testCase) => {
+  return testCases.map(({ source_request_fingerprint: _requestFingerprint, ...testCase }) => {
     const linkedRequirements = requirementsByCase.get(testCase.id) || [];
     const primaryRequirement = linkedRequirements.find((row) => row.requirement_id === testCase.requirement_id) || linkedRequirements[0];
     return {
@@ -705,9 +719,8 @@ const normalizeAutomated = (value, fallback = DEFAULT_AUTOMATED) => {
   return normalized;
 };
 
-const hasCompleteAutomation = steps => Boolean(steps?.length && steps.every(step => step.step_type === 'api'
-  ? hasExecutableApiRequest(step.api_request)
-  : String(step.automation_code || '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/[^\n]*$/gm, '').trim()));
+const hasCompleteAutomation = async (steps) => Boolean(steps?.length
+  && !(await require('@hellotest/automation/plan-readiness').prepareExecutablePlan(steps)).issues.length);
 
 const normalizeAutomationStatus = (value, automated, fallback = null, hasAutomation = false) => {
   if (automated !== "yes") {
@@ -717,7 +730,7 @@ const normalizeAutomationStatus = (value, automated, fallback = null, hasAutomat
   const normalized = normalizeText(value);
 
   if (normalized && AUTOMATION_STATUS_VALUES.includes(normalized)) {
-    return normalized;
+    return normalized === "ready" && !hasAutomation ? "incomplete" : normalized;
   }
 
   if (fallback && AUTOMATION_STATUS_VALUES.includes(fallback)) {
@@ -819,14 +832,15 @@ const normalizeSteps = (steps = [], { preserveEmptyIds = false, validateApiReque
       step_type: authoredStepType(step || {}),
       automation_code: normalizeRichText(step?.automation_code || step?.automationCode),
       api_request: normalizeApiRequest(validateApiRequests ? validateAuthoredApiRequest(step?.api_request || step?.apiRequest, {stepOrder:index+1}) : step?.api_request || step?.apiRequest),
-      group_id: normalizeText(step?.group_id || step?.groupId),
-      group_name: normalizeText(step?.group_name || step?.groupName),
-      group_kind: normalizeGroupKind(step?.group_kind || step?.groupKind || (step?.group_id || step?.groupId ? "local" : null)),
-      reusable_group_id: normalizeText(step?.reusable_group_id || step?.reusableGroupId)
+      phase: step?.phase === "precondition" ? "precondition" : null,
+      group_id: step?.phase === "precondition" ? "ai-preconditions" : normalizeText(step?.group_id || step?.groupId),
+      group_name: step?.phase === "precondition" ? "Preconditions" : normalizeText(step?.group_name || step?.groupName),
+      group_kind: step?.phase === "precondition" ? "local" : normalizeGroupKind(step?.group_kind || step?.groupKind || (step?.group_id || step?.groupId ? "local" : null)),
+      reusable_group_id: step?.phase === "precondition" ? null : normalizeText(step?.reusable_group_id || step?.reusableGroupId)
     }))
     .filter((step) => preserveEmptyIds && step.id || step.action || step.expected_result || step.automation_code || step.api_request)
-    .sort((left, right) => left.step_order - right.step_order)
-    .map((step, index) => ({
+    .sort((left, right) => Number(right.phase === "precondition") - Number(left.phase === "precondition") || left.step_order - right.step_order)
+    .map(({ phase: _phase, ...step }, index) => ({
       ...step,
       step_order: index + 1
     }));
@@ -878,75 +892,16 @@ async function prepareStepSetUpdate(testCaseId, incoming, { lock = false } = {})
   return { current, steps };
 }
 
-const splitImportSequence = (value) => {
-  if (value === undefined || value === null) {
-    return [];
-  }
-
-  return String(value)
-    .split(/\r?\n|\|/)
-    .map((item) => item.trim());
-};
-
-const buildNameLookup = (items = [], field) => items.reduce((lookup, item) => {
-  for (const value of [item?.[field], item?.id, item?.display_id, item?.email]) {
-    const key = normalizeComparableText(value);
-    if (!key) continue;
-    lookup[key] = lookup[key] || [];
-    if (!lookup[key].some(row => row.id === item.id)) lookup[key].push(item);
-  }
-  return lookup;
-}, {});
-
-const resolveNamedRows = (lookup, values = [], entityLabel) => {
-  const resolved = [];
-
-  for (const value of normalizeTextList(values)) {
-    const matches = lookup[normalizeComparableText(value)] || [];
-
-    if (!matches.length) {
-      throw new Error(`${entityLabel} not found: ${value}`);
-    }
-
-    if (matches.length > 1) {
-      throw new Error(`Multiple ${entityLabel.toLowerCase()} records match "${value}". Rename duplicates before importing.`);
-    }
-
-    resolved.push(matches[0]);
-  }
-
-  return resolved;
-};
-
-const resolveOrCreateImportSuites = async ({ lookup, values = [], app_type_id, created_by }) => {
-  const resolved = [];
-
-  for (const value of normalizeTextList(values)) {
-    const key = normalizeComparableText(value);
-    const matches = lookup[key] || [];
-
-    if (matches.length > 1) {
-      throw new Error(`Multiple test suite records match "${value}". Rename duplicates before importing.`);
-    }
-
-    if (!matches.length) {
-      const response = await testSuiteService.createTestSuite({
-        app_type_id,
-        name: value,
-        created_by
-      });
-      const createdSuite = await selectSuite.get(response.id);
-
-      lookup[key] = createdSuite ? [createdSuite] : [];
-      if (!createdSuite) {
-        throw new Error(`Unable to create test suite: ${value}`);
-      }
-    }
-
-    resolved.push(lookup[key][0]);
-  }
-
-  return resolved;
+const loadImportLookups = async (appTypeId, projectId) => {
+  const [suites, requirements, sharedGroups, modules, dataSets, users] = await Promise.all([
+    selectSuitesForAppType.all(appTypeId), selectRequirementsForProject.all(projectId), selectSharedStepGroupsForAppType.all(appTypeId),
+    db.prepare("SELECT id, display_id, name FROM test_case_modules WHERE app_type_id = ?").all(appTypeId),
+    db.prepare("SELECT id, name FROM test_data_sets WHERE project_id = ? AND (app_type_id = ? OR app_type_id IS NULL)").all(projectId, appTypeId),
+    db.prepare("SELECT u.id, u.name, u.email FROM users u JOIN project_members pm ON pm.user_id = u.id WHERE pm.project_id = ?").all(projectId)
+  ]);
+  return { suiteLookup: buildNameLookup(suites, "name"), requirementLookup: buildNameLookup(requirements, "title"),
+    sharedGroupLookup: buildNameLookup(sharedGroups, "name"), moduleLookup: buildNameLookup(modules, "name"),
+    dataSetLookup: buildNameLookup(dataSets, "name"), userLookup: buildNameLookup(users, "name") };
 };
 
 const normalizeImportBatches = ({ batches = [], rows = [], import_source, file_name } = {}) => {
@@ -1250,6 +1205,7 @@ const createPersistablePayload = async ({
   app_type_id,
   suite_id,
   suite_ids = [],
+  module_id,
   title,
   description,
   external_references,
@@ -1276,6 +1232,7 @@ const createPersistablePayload = async ({
   ai_generation_review_status,
   ai_generation_job_id,
   source_idempotency_key,
+  source_request_fingerprint,
   source_issue_id,
   ai_generated_at,
   reviewer_id,
@@ -1291,8 +1248,6 @@ const createPersistablePayload = async ({
   if (!resolvedTitle) {
     throw new Error("Test case title is required");
   }
-
-  const display_id = await displayIdService.createDisplayId(normalizeAutomated(automated) === "yes" ? "automation_case" : "test_case");
 
   let resolvedAppTypeId = normalizeText(app_type_id);
   const resolvedSuiteIds = normalizeTextList([suite_id, ...suite_ids]);
@@ -1352,6 +1307,7 @@ const createPersistablePayload = async ({
     app_type_id: resolvedAppTypeId,
     project_id: resolvedAppType?.project_id || null,
     suite_ids: resolvedSuiteIds,
+    module_id: normalizeText(module_id) || null,
     requirement_ids: resolvedRequirementIds,
     test_data_set_ids: resolvedDataSetIds,
     test_data_options: caseDataOptions({ ...normalizeDataOptions(test_data_options), ...(casePlatform ? { automation_case_type: casePlatform.automation_case_type } : {}) },normalizeParameterValues(parameter_values)),
@@ -1369,7 +1325,7 @@ const createPersistablePayload = async ({
       automation_status,
       normalizedAutomated,
       null,
-      hasCompleteAutomation(normalizedSteps)
+      normalizedAutomated === "yes" && await hasCompleteAutomation(normalizedSteps)
     ),
     manual_test_case_id: resolvedManualTestCaseIds[0] || null,
     manual_test_case_ids: resolvedManualTestCaseIds,
@@ -1378,12 +1334,12 @@ const createPersistablePayload = async ({
     gherkin_document: setGherkinFeatureTitle(normalizeText(gherkin_document), linkedRequirements[0]?.title),
     priority: normalizePriority(priority),
     status: resolvedStatus,
-    display_id,
     steps: normalizedSteps,
     ai_generation_source: resolvedAiGenerationSource,
     ai_generation_review_status: resolvedAiGenerationReviewStatus,
     ai_generation_job_id: normalizeText(ai_generation_job_id),
     source_idempotency_key: normalizeText(source_idempotency_key),
+    source_request_fingerprint: normalizeText(source_request_fingerprint),
     source_issue_id: normalizeText(source_issue_id),
     ai_generated_at: normalizeIsoDateTime(ai_generated_at) || (resolvedAiGenerationSource ? new Date().toISOString() : null),
     reviewer_id: resolvedReviewerId,
@@ -1396,13 +1352,14 @@ const createPersistablePayload = async ({
   };
 };
 
-const createOne = db.transaction(async (payload) => {
+const insertCaseAndSteps = async (payload) => {
   if (payload.source_idempotency_key) {
-    const existing = await selectTestCaseBySourceIdempotency.get(
+    const existing = await exports.findCaseCreationReceipt(
       payload.app_type_id,
-      payload.source_idempotency_key
+      payload.source_idempotency_key,
+      payload.source_request_fingerprint
     );
-    if (existing) return { ...existing, idempotent_replay: true };
+    if (existing) return existing;
   }
 
   if (payload.source_issue_id) {
@@ -1441,6 +1398,7 @@ const createOne = db.transaction(async (payload) => {
     payload.ai_generation_review_status,
     payload.ai_generation_job_id,
     payload.source_idempotency_key,
+    payload.source_request_fingerprint,
     payload.ai_generated_at,
     payload.reviewer_id,
     payload.review_status,
@@ -1455,6 +1413,16 @@ const createOne = db.transaction(async (payload) => {
   if (payload.execution_hooks?.length) await db.prepare("UPDATE test_cases SET execution_hooks = ? WHERE id = ?").run(payload.execution_hooks, id);
   await syncSuiteMappings(id, payload.suite_ids);
   await syncRequirementMappings(id, payload.requirement_ids);
+  if (payload.module_id) {
+    const module = await db.prepare("SELECT id FROM test_case_modules WHERE id = ? AND app_type_id = ? FOR UPDATE")
+      .get(payload.module_id, payload.app_type_id);
+    if (!module) throw Object.assign(new Error("Module must belong to the Test Case application."), {
+      statusCode: 422, code: "TEST_CASE_MODULE_SCOPE_INVALID"
+    });
+    await db.prepare(`INSERT INTO test_case_module_cases (module_id, test_case_id, sort_order)
+      SELECT ?, ?, COALESCE(MAX(sort_order), 0) + 1 FROM test_case_module_cases WHERE module_id = ?`)
+      .run(module.id, id, module.id);
+  }
   await syncDataSetMappings(id, payload.test_data_set_ids);
   await syncAutomationCaseLinks(id, payload.manual_test_case_ids);
 
@@ -1476,25 +1444,41 @@ const createOne = db.transaction(async (payload) => {
   }
 
   return { id, display_id: payload.display_id, idempotent_replay: false };
-});
+};
+const createOne = db.transaction(insertCaseAndSteps);
 
-exports.createTestCase = async (input, { syncSharedGroups = true } = {}) => {
+async function timedCaseSave(onTiming, phase, operation) {
+  if (!onTiming) return operation();
+  const started = performance.now();
+  try { return await operation(); }
+  finally { onTiming(phase, performance.now() - started); }
+}
+
+exports.createTestCase = async (input, { syncSharedGroups = true, onTiming } = {}) => {
   const payload = await createPersistablePayload(input);
+  if (payload.source_idempotency_key) {
+    const existing = await exports.findCaseCreationReceipt(payload.app_type_id, payload.source_idempotency_key, payload.source_request_fingerprint);
+    if (existing) return existing;
+  }
   await mobileFeatureService.assertAuthoringMobileFeatureEnabled({
     app_type_id: payload.app_type_id,
     payload: payload.steps
   });
   let response;
   try {
-    response = await createOne(payload);
+    payload.display_id = await timedCaseSave(onTiming, "display_id_allocation_ms", () =>
+      displayIdService.createDisplayId(payload.automated === "yes" ? "automation_case" : "test_case"));
+    const save = onTiming ? db.transaction(insertCaseAndSteps, { onPoolWait: elapsed => onTiming("pool_wait_ms", elapsed) }) : createOne;
+    response = await timedCaseSave(onTiming, "transaction_ms", () => save(payload));
   } catch (error) {
     if (error?.code !== "23505" || !payload.source_idempotency_key) throw error;
-    const existing = await selectTestCaseBySourceIdempotency.get(
+    const existing = await exports.findCaseCreationReceipt(
       payload.app_type_id,
-      payload.source_idempotency_key
+      payload.source_idempotency_key,
+      payload.source_request_fingerprint
     );
     if (!existing) throw error;
-    response = { ...existing, idempotent_replay: true };
+    response = existing;
   }
 
   if (response.idempotent_replay) {
@@ -1539,6 +1523,38 @@ exports.createTestCase = async (input, { syncSharedGroups = true } = {}) => {
   return response;
 };
 
+exports.preflightTestCaseImport = async ({ app_type_id, requirement_id, rows = [], import_source, batches = [] } = {}) => {
+  const normalizedBatches = normalizeImportBatches({ batches, rows, import_source });
+  if (!normalizedBatches.length) throw Object.assign(new Error("At least one import row is required"), { statusCode: 400 });
+  const appType = await ensureAppTypeExists(app_type_id);
+  if (requirement_id) await ensureRequirementsExist([requirement_id], appType.project_id);
+  const lookups = await loadImportLookups(app_type_id, appType.project_id);
+  const errors = [];
+  let failed = 0;
+  for (const batch of normalizedBatches) {
+    for (const [index, rawRow] of batch.rows.entries()) {
+      const rowSuiteLookup = Object.assign(Object.create(null), lookups.suiteLookup);
+      const rowSharedLookup = Object.assign(Object.create(null), lookups.sharedGroupLookup);
+      try {
+        await resolveImportRow(validateTestCaseImportRow(rawRow), lookups, {
+          rowSuiteLookup, rowSharedLookup, buildSteps: buildStepsFromImportRow,
+          createSuite: name => ({ id: uuid(), name }),
+          createGroup: (_definition, name) => ({ id: uuid(), name })
+        });
+        Object.assign(lookups.suiteLookup, rowSuiteLookup);
+        Object.assign(lookups.sharedGroupLookup, rowSharedLookup);
+      } catch (error) {
+        failed += 1;
+        if (errors.length < 100) errors.push({
+          file_name: batch.file_name, row: batch.row_offset + index + 1,
+          message: (error.message || "Unable to validate Test Case").slice(0, 500)
+        });
+      }
+    }
+  }
+  return { failed, errors };
+};
+
 exports.bulkImportTestCases = async ({ app_type_id, requirement_id, rows = [], created_by, import_source, batches = [], transaction_id } = {}) => {
   const resolvedAppTypeId = normalizeText(app_type_id);
   const defaultRequirementId = normalizeText(requirement_id);
@@ -1571,20 +1587,8 @@ exports.bulkImportTestCases = async ({ app_type_id, requirement_id, rows = [], c
     await ensureRequirementsExist([defaultRequirementId], appType.project_id);
   }
 
-  const [availableSuites, availableRequirements, availableSharedGroups, availableModules, availableDataSets, availableUsers] = await Promise.all([
-    selectSuitesForAppType.all(resolvedAppTypeId),
-    selectRequirementsForProject.all(appType?.project_id || ""),
-    selectSharedStepGroupsForAppType.all(resolvedAppTypeId),
-    db.prepare("SELECT id, display_id, name FROM test_case_modules WHERE app_type_id = ?").all(resolvedAppTypeId),
-    db.prepare("SELECT id, name FROM test_data_sets WHERE project_id = ? AND (app_type_id = ? OR app_type_id IS NULL)").all(appType.project_id, resolvedAppTypeId),
-    db.prepare("SELECT u.id, u.name, u.email FROM users u JOIN project_members pm ON pm.user_id = u.id WHERE pm.project_id = ?").all(appType.project_id)
-  ]);
-  const suiteLookup = buildNameLookup(availableSuites, "name");
-  const requirementLookup = buildNameLookup(availableRequirements, "title");
-  const sharedGroupLookup = buildNameLookup(availableSharedGroups, "name");
-  const moduleLookup = buildNameLookup(availableModules, "name");
-  const dataSetLookup = buildNameLookup(availableDataSets, "name");
-  const userLookup = buildNameLookup(availableUsers, "name");
+  const lookups = await loadImportLookups(resolvedAppTypeId, appType.project_id);
+  const { suiteLookup, sharedGroupLookup } = lookups;
   const transactionMetadata = {
     import_source: isSingleSource ? uniqueSources[0] : "mixed",
     import_sources: uniqueSources,
@@ -1660,48 +1664,21 @@ exports.bulkImportTestCases = async ({ app_type_id, requirement_id, rows = [], c
         // overwrite that case, even if the author has edited it since the import.
         let response = await selectTestCaseBySourceIdempotency.get(resolvedAppTypeId, sourceKey);
         if (!response) {
-          const rowSuiteLookup = { ...suiteLookup };
-          const rowSharedLookup = { ...sharedGroupLookup };
+          const rowSuiteLookup = Object.assign(Object.create(null), suiteLookup);
+          const rowSharedLookup = Object.assign(Object.create(null), sharedGroupLookup);
           response = await db.transaction(async () => {
-            const linkedStories = resolveNamedRows(requirementLookup, [
-              ...splitImportSequence(normalizedRow.requirements || normalizedRow.requirement),
-              ...(Array.isArray(normalizedRow.requirement_ids) ? normalizedRow.requirement_ids : []),
-              normalizedRow.requirement_id || normalizedRow.requirementId
-            ], "Story").map(item => item.id);
-            const moduleRefs = normalizeTextList(splitImportSequence(normalizedRow.modules || normalizedRow.module || normalizedRow.module_id));
-            if (moduleRefs.length > 1) throw new Error("Only one primary Module can be imported; additional module membership comes from linked Stories");
-            const linkedModules = resolveNamedRows(moduleLookup, moduleRefs, "Module");
-            const dataSets = resolveNamedRows(dataSetLookup, [
-              ...splitImportSequence(normalizedRow.test_data_references),
-              ...(Array.isArray(normalizedRow.test_data_set_ids) ? normalizedRow.test_data_set_ids : [])
-            ], "Test Data Set").map(item => item.id);
-            const author = resolveNamedRows(userLookup, [normalizedRow.author || normalizedRow.author_id], "Author")[0];
-            const reviewer = resolveNamedRows(userLookup, [normalizedRow.reviewer || normalizedRow.reviewer_id], "Reviewer")[0];
-            const explicitSuites = resolveNamedRows(rowSuiteLookup, Array.isArray(normalizedRow.suite_ids) ? normalizedRow.suite_ids : [], "Test Suite");
-            const namedSuites = await resolveOrCreateImportSuites({ lookup: rowSuiteLookup,
-              values: splitImportSequence(normalizedRow.suites || normalizedRow.suite), app_type_id: resolvedAppTypeId, created_by });
-            const resolvedSuites = [...new Map([...explicitSuites, ...namedSuites].map(item => [item.id, item])).values()];
-            for (const definition of normalizedRow.shared_groups || []) {
-              const name = normalizeText(definition.name);
-              if (!name) throw new Error("Each Shared Step Group definition needs a name");
-              const existing = rowSharedLookup[normalizeComparableText(definition.id || name)] || rowSharedLookup[normalizeComparableText(name)] || [];
-              if (existing.length > 1) throw new Error(`Multiple Shared Step Groups match "${name}"; use an ID`);
-              let group = existing[0];
-              if (!group) {
-                if (!Array.isArray(definition.steps) || !definition.steps.length) throw new Error(`Shared Step Group "${name}" needs steps before it can be created`);
-                const createdGroup = await require("./sharedStepGroup.service").createSharedStepGroup({ ...definition, app_type_id: resolvedAppTypeId, created_by });
-                group = { id: createdGroup.id, app_type_id: resolvedAppTypeId, name };
-              }
-              for (const ref of [definition.id, name, group.id]) if (ref) rowSharedLookup[normalizeComparableText(ref)] = [group];
-            }
-            const importedSteps = buildStepsFromImportRow(normalizedRow, { sharedGroupLookup: rowSharedLookup }).map(step => ({ ...step }));
-            for (const step of importedSteps) {
-              if (step.group_kind !== "reusable") continue;
-              const shared = resolveNamedRows(rowSharedLookup, [step.reusable_group_id || step.group_name], "Shared Step Group")[0];
-              if (!shared) throw new Error("Shared steps require a Shared Step Group name or ID");
-              step.reusable_group_id = shared.id;
-              step.group_name = shared.name;
-            }
+            const { linkedStories, linkedModules, dataSets, author, reviewer, resolvedSuites, importedSteps } =
+              await resolveImportRow(normalizedRow, lookups, {
+                rowSuiteLookup, rowSharedLookup, buildSteps: buildStepsFromImportRow,
+                createSuite: async name => {
+                  const response = await testSuiteService.createTestSuite({ app_type_id: resolvedAppTypeId, name, created_by });
+                  return selectSuite.get(response.id);
+                },
+                createGroup: async (definition, name) => {
+                  const created = await require("./sharedStepGroup.service").createSharedStepGroup({ ...definition, app_type_id: resolvedAppTypeId, created_by });
+                  return { id: created.id, name };
+                }
+              });
             const result = await exports.createTestCase({
               app_type_id: resolvedAppTypeId, title: normalizedRow.title, description: normalizedRow.description,
               labels: normalizedRow.labels, author_id: author?.id, reviewer_id: reviewer?.id,
@@ -1781,6 +1758,11 @@ exports.bulkImportTestCases = async ({ app_type_id, requirement_id, rows = [], c
     errors
   };
 
+  const artifact = await workspaceTransactionService.createTransactionArtifact(transaction.id, {
+    file_name: "test-case-import-results.json", mime_type: "application/json",
+    content: JSON.stringify({ transaction_id: transaction.id, ...response }, null, 2)
+  });
+
   await workspaceTransactionService.updateTransaction(transaction.id, {
     status: created.length ? "completed" : "failed",
     description: created.length
@@ -1795,6 +1777,7 @@ exports.bulkImportTestCases = async ({ app_type_id, requirement_id, rows = [], c
       processed_items: totalRowCount,
       imported: created.length,
       failed: errors.length,
+      import_results_artifact_id: artifact.id,
       progress_percent: 100,
       current_phase: "completed",
       requirement_id: defaultRequirementId
@@ -1806,7 +1789,7 @@ exports.bulkImportTestCases = async ({ app_type_id, requirement_id, rows = [], c
     phase: "complete",
     message: created.length
       ? `Imported ${created.length} test case${created.length === 1 ? "" : "s"} with ${errors.length} failure${errors.length === 1 ? "" : "s"}.`
-      : `The test case source import finished without creating test cases.`,
+      : "No Test Cases were imported. Download the import results to review each failed row.",
     details: {
       import_source: isSingleSource ? uniqueSources[0] : "mixed",
       import_sources: uniqueSources,
@@ -1817,10 +1800,6 @@ exports.bulkImportTestCases = async ({ app_type_id, requirement_id, rows = [], c
     }
   });
 
-  const artifact = await workspaceTransactionService.createTransactionArtifact(transaction.id, {
-    file_name: "test-case-import-results.json", mime_type: "application/json",
-    content: JSON.stringify({ transaction_id: transaction.id, ...response }, null, 2)
-  });
   return { ...response, transaction_id: transaction.id, artifact_id: artifact.id };
 };
 
@@ -1947,7 +1926,7 @@ exports.getTestCasesForRequirements = async ({ app_type_id, requirement_ids = []
 
   // This explicit selection operation needs every linked ID, not full authoring
   // or execution details for every case in the selected Requirements.
-  return rows.map((row) => ({ ...row, detail_complete: false, summary_complete: false }));
+  return rows.map(({ source_request_fingerprint: _requestFingerprint, ...row }) => ({ ...row, detail_complete: false, summary_complete: false }));
 };
 
 exports.getTestCase = async (id) => {
@@ -2135,8 +2114,12 @@ exports.updateTestCase = async (id, data, { reviewHistoryEntry, syncSharedGroups
       payload.steps = refreshed.steps;
       if (payload.automated === "yes") resolveAutomationCaseSteps({ test_data_options: payload.test_data_options }, payload.steps, { appTypeKind: finalAppType?.type });
     }
-    payload.automation_status = normalizeAutomationStatus(data.automation_status, payload.automated, null,
-      hasCompleteAutomation(payload.steps !== null ? payload.steps : await selectEditableStepsForUpdate.all(id)));
+    const preservePlanStatus = data.automation_status === undefined && payload.steps === null
+      && current.automated === payload.automated && current.app_type_id === payload.app_type_id
+      && data.automation_case_type === undefined && ['ready', 'incomplete'].includes(current.automation_status);
+    payload.automation_status = preservePlanStatus ? current.automation_status
+      : normalizeAutomationStatus(data.automation_status, payload.automated, null, payload.automated === 'yes'
+        && await hasCompleteAutomation(payload.steps !== null ? payload.steps : await selectEditableStepsForUpdate.all(id)));
     const capturedVersion = await testCaseVersionService.capture({
       testCase: existing,
       createdBy: payload.updated_by,

@@ -19,7 +19,8 @@ return (<>
           {checkbox("mergeDeep", "Merge nested objects", true)}
         </>}
         {data.mergeMode === "chooseInput" && select("mergeChooseInput", "Return input", [["1", "Input 1"], ["2", "Input 2"]], "1")}
-        <p className="studio-caption">Waits until connected branches finish or are skipped. Append preserves connection order. Combine and choose operations use two inputs; connect them to the numbered ports. Skipped branches contribute no items.</p>
+        {select("mergeMissingInput", "When an upstream branch fails", [["fail", "Fail this merge"], ["allowPartial", "Merge available inputs"]], "allowPartial")}
+        <p className="studio-caption">Merge waits for every connected branch. Append follows connection order. Combine and choose use the numbered ports. Inactive branches contribute zero items.</p>
         {data.mergeMode === "combineAll" && <p className="studio-notice">Pairs every item from input 1 with every item from input 2. Output grows with both inputs and must stay within the execution item limit.</p>}
       </>);
 }

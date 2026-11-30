@@ -5,8 +5,50 @@ export { knowledgeCitationHref };
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const text = (value: unknown, maximum = 20_000) => typeof value === "string" ? value.slice(0, maximum) : "";
 const strings = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").slice(0, 100) : [];
-export const KNOWLEDGE_PRESENTATIONS = ["TEXT", "TABLE", "TIMELINE", "COMPARISON", "RELATIONSHIP_GRAPH", "METRIC", "DOCUMENT_RESULTS", "IMAGE_RESULTS"] as const;
+const dropRawCitationTokens = (value: string, evidenceIds: string[]) => value.replace(/\[([A-Za-z0-9][A-Za-z0-9_.:-]*)\]/g, (token, id: string) => evidenceIds.includes(id) ? "" : token).trim();
+export const KNOWLEDGE_CHARTS = ["BAR_CHART", "LINE_CHART", "PIE_CHART"] as const;
+export const KNOWLEDGE_PRESENTATIONS = ["TEXT", "BULLET_LIST", "TABLE", "TIMELINE", "COMPARISON", "RELATIONSHIP_GRAPH", "METRIC", "DOCUMENT_RESULTS", "IMAGE_RESULTS", ...KNOWLEDGE_CHARTS] as const;
 export type ValidatedKnowledgePresentation = { type: typeof KNOWLEDGE_PRESENTATIONS[number]; payload: Record<string, unknown> };
+export type KnowledgeChartType = typeof KNOWLEDGE_CHARTS[number];
+export type KnowledgeChartData = { title?: string; unit?: string; items: Array<{ label: string; value: number; evidence_ids: string[] }> };
+export type KnowledgeBullet = { text: string; classification?: string; evidence_ids: string[] };
+type KnowledgeClaim = { id: string; text: string; classification: string; evidenceIds: string[] };
+
+const bulletMatchesClaim = (item: KnowledgeBullet, claim: KnowledgeClaim) => item.text === claim.text
+  && item.evidence_ids.length === claim.evidenceIds.length && item.evidence_ids.every(id => claim.evidenceIds.includes(id))
+  && claim.evidenceIds.every(id => item.evidence_ids.includes(id));
+
+export const isKnowledgeChart = (type: string): type is KnowledgeChartType => KNOWLEDGE_CHARTS.some(chart => chart === type);
+export const knowledgeClaimIsBlock = ({ text }: KnowledgeClaim) => /\n|^\s*(?:```|#{1,6}\s|[-*+]\s|\d+[.)]\s)/.test(text);
+
+function knowledgeProseGroups(claims: KnowledgeClaim[], paragraphs: unknown) {
+  const authored = Array.isArray(paragraphs) && paragraphs.length <= claims.length
+    ? paragraphs.map(item => strings(record(item).claim_ids)) : [];
+  const order = authored.flat();
+  if (authored.every(group => group.length) && order.length === claims.length && new Set(order).size === order.length
+    && claims.every((claim, index) => claim.id === order[index])) {
+    let offset = 0;
+    return authored.map(group => {
+      const start = offset;
+      offset += group.length;
+      return claims.slice(start, offset);
+    });
+  }
+  const groups: KnowledgeClaim[][] = [];
+  let length = 0;
+  for (const claim of claims) {
+    const previous = groups[groups.length - 1];
+    if (!previous || length + claim.text.length > 740 || knowledgeClaimIsBlock(claim)
+      || knowledgeClaimIsBlock(previous[previous.length - 1]) || claim.classification !== previous[0].classification) {
+      groups.push([claim]);
+      length = claim.text.length;
+    } else {
+      previous.push(claim);
+      length += claim.text.length;
+    }
+  }
+  return groups;
+}
 
 export function knowledgeCitationLocation(citation: KnowledgeCitation) {
   const location = citation.location;
@@ -28,8 +70,24 @@ export function validateKnowledgePresentation(input: unknown, evidenceIds: Set<s
     return Array.isArray(item.evidence_ids) && ids.length === item.evidence_ids.length && ids.length > 0 && ids.every((id) => evidenceIds.has(id));
   };
   if (!KNOWLEDGE_PRESENTATIONS.includes(type as typeof KNOWLEDGE_PRESENTATIONS[number])) return fallback;
+  if (type === "BULLET_LIST") {
+    if (!Array.isArray(payload.items) || !payload.items.length || payload.items.length > 100) return fallback;
+    const items = payload.items.map(record);
+    if (items.some(item => !evidence(item) || !dropRawCitationTokens(text(item.text, 5000), strings(item.evidence_ids))
+      || item.classification !== undefined && item.classification !== "SUPPORTED" && item.classification !== "INTERPRETATION")) return fallback;
+    return { type, payload: { items: items.map(item => ({ text: dropRawCitationTokens(text(item.text, 5000), strings(item.evidence_ids)), classification: item.classification, evidence_ids: strings(item.evidence_ids) })) } };
+  }
+  if (isKnowledgeChart(type)) {
+    if (!Array.isArray(payload.items) || payload.items.length < (type === "LINE_CHART" ? 2 : 1) || payload.items.length > 60) return fallback;
+    const items = payload.items.map(record);
+    if (items.some(item => !evidence(item) || typeof item.label !== "string" || !item.label.trim() || item.label.length > 200
+      || typeof item.value !== "number" || !Number.isFinite(item.value))) return fallback;
+    const points = items.map(item => ({ label: (item.label as string).trim(), value: item.value as number, evidence_ids: strings(item.evidence_ids) }));
+    if (type === "PIE_CHART" && (points.some(point => point.value < 0) || points.every(point => point.value === 0))) return fallback;
+    return { type, payload: { title: text(payload.title, 200).trim(), unit: text(payload.unit, 60).trim(), items: points } };
+  }
   if (type === "TABLE" || type === "COMPARISON") {
-    if (!Array.isArray(payload.columns) || !Array.isArray(payload.rows) || !payload.columns.length || payload.columns.length > 12 || payload.rows.length > 100) return fallback;
+    if (!Array.isArray(payload.columns) || !Array.isArray(payload.rows) || !payload.columns.length || !payload.rows.length || payload.columns.length > 12 || payload.rows.length > 100) return fallback;
     const columns = payload.columns.map(record).map((column) => ({ key: text(column.key, 100), label: text(column.label, 200) }));
     if (columns.some((column) => !column.key || !column.label) || new Set(columns.map((column) => column.key)).size !== columns.length) return fallback;
     const rows = payload.rows.map(record);
@@ -93,7 +151,7 @@ export function validateKnowledgeAnswer(message: KnowledgeAssistantMessage) {
     const evidenceIds = strings(claim.evidence_ids);
     // The numbered source controls carry these exact references. Avoid
     // displaying a second, opaque citation token from older saved answers.
-    const displayText = text(claim.text || claim.statement).replace(/\[([A-Za-z0-9][A-Za-z0-9_.:-]*)\]/g, (token, id: string) => evidenceIds.includes(id) ? "" : token).trim();
+    const displayText = dropRawCitationTokens(text(claim.text || claim.statement), evidenceIds);
     return { id: claim.claim_id || `claim-${index}`, text: displayText, classification: claim.classification || "SUPPORTED", evidenceIds };
   });
   const rejectedClaims = Math.max(0, (contract.claims?.length || 0) - claims.length);
@@ -101,13 +159,51 @@ export function validateKnowledgeAnswer(message: KnowledgeAssistantMessage) {
   const gaps = strings(contract.evidence_gaps);
   if (rejectedClaims) gaps.push(`${rejectedClaims} claim${rejectedClaims === 1 ? " was" : "s were"} omitted because its evidence could not be verified.`);
   const partial = String(limitations.retrieval_status).toUpperCase() === "PARTIAL" || limitations.authorization_partial === true || limitations.budget_partial === true || Number(limitations.unavailable_sources) > 0 || String(packet?.retrieval?.status).toUpperCase() === "PARTIAL" || packet?.coverage?.context_budget_exhausted === true || message.grounding_status === "partially_grounded" || rejectedClaims > 0;
+  let presentation = validateKnowledgePresentation(contract.presentation, evidenceIds, packet?.relationships || packet?.relationship_evidence, [...citations.values()]);
+  if (presentation.type === "BULLET_LIST") {
+    const items = (presentation.payload.items as KnowledgeBullet[]).map(item => {
+      const claim = claims.find(candidate => bulletMatchesClaim(item, candidate));
+      return claim ? { ...item, classification: claim.classification } : null;
+    });
+    presentation = items.every(Boolean) ? { type: "BULLET_LIST", payload: { items } } : { type: "TEXT", payload: {} };
+  }
   return {
     summary: rejectedClaims ? "Some statements could not be verified against the returned evidence. The supported statements are shown below." : text(contract.answer?.summary || contract.summary),
-    claims, citations, gaps, partial,
+    claims, proseGroups: knowledgeProseGroups(claims, contract.answer?.paragraphs), citations, gaps, partial,
     limitations: limitations as NonNullable<KnowledgeAnswerContract["limitations"]>,
-    presentation: validateKnowledgePresentation(contract.presentation, evidenceIds, packet?.relationships || packet?.relationship_evidence, [...citations.values()]),
+    presentation,
     terminationReason: text(contract.termination_reason || packet?.retrieval?.termination_reason, 200)
   };
+}
+
+export function knowledgeAnswerEvidenceNotes(answer: NonNullable<ReturnType<typeof validateKnowledgeAnswer>>) {
+  const { limitations } = answer;
+  const evidenceNotes = [
+    limitations.authorization_partial ? "Some source content is outside your access scope." : "",
+    limitations.budget_partial ? "Retrieval stopped at its time or context limit." : "",
+    limitations.stale_sources?.length ? `${limitations.stale_sources.length} source${limitations.stale_sources.length === 1 ? " may be" : "s may be"} out of date.` : "",
+    limitations.unavailable_sources ? `${limitations.unavailable_sources} source${limitations.unavailable_sources === 1 ? " was" : "s were"} unavailable.` : "",
+    ...answer.gaps,
+    ...[...answer.citations.values()].filter(source => source.freshness?.current === false || source.freshness?.stale).map(source => {
+      const effectiveFrom = source.freshness?.effective_from;
+      const date = effectiveFrom && Number.isFinite(Date.parse(effectiveFrom)) ? ` · ${new Date(effectiveFrom).toLocaleDateString()}` : "";
+      return `${source.title || source.label || "Source"} · ${source.freshness?.stale ? "May be out of date" : "Historical revision"}${date}`;
+    })
+  ].filter(Boolean);
+  if (answer.partial && !evidenceNotes.length) evidenceNotes.push("The answer uses the authorized evidence available for this turn.");
+  return [...new Set(evidenceNotes)];
+}
+
+export function structuredKnowledgeProse(answer: NonNullable<ReturnType<typeof validateKnowledgeAnswer>>) {
+  const { type, payload } = answer.presentation;
+  if (type === "TEXT") return { lead: [], details: [] };
+  const bullets = type === "BULLET_LIST" ? payload.items as KnowledgeBullet[] : [];
+  const supportsLead = type === "TABLE" || type === "COMPARISON" || isKnowledgeChart(type);
+  const leadClaim = supportsLead ? answer.claims.find(claim => claim.classification === "INTERPRETATION" && claim.text.length <= 360
+    && !knowledgeClaimIsBlock(claim) && !/\p{N}/u.test(claim.text)) : undefined;
+  const details = answer.proseGroups.map(group => group.filter(claim => claim !== leadClaim && !bullets.some(item => item.classification === claim.classification
+    && bulletMatchesClaim(item, claim)))).filter(group => group.length);
+  return { lead: leadClaim ? [[leadClaim]] : [], details };
 }
 
 export function knowledgeContextProvenance(message: KnowledgeAssistantMessage) {

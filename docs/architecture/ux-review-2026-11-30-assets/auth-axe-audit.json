@@ -1,0 +1,439 @@
+{
+  "/login@mobile": {
+    "title": "Sign In · HelloTest",
+    "lang": "en",
+    "h1": 1,
+    "scrollW": 375,
+    "clientW": 375,
+    "overflowX": false,
+    "landmarks": {
+      "main": 1,
+      "nav": 0
+    },
+    "fields": [
+      {
+        "type": "email",
+        "name": "email",
+        "ac": "email",
+        "labelled": true
+      },
+      {
+        "type": "password",
+        "name": "password",
+        "ac": "current-password",
+        "labelled": true
+      }
+    ],
+    "smallTargets": [
+      "button:Previous feature:34x44",
+      "button:Next feature:34x44",
+      "button:Show Story refinement:32x34",
+      "button:Show Test design:32x34",
+      "button:Show Execution evidence:32x34",
+      "button:Show Release readiness:32x34",
+      "button:Show Agent workflows:32x34",
+      "button:Show password:42x44",
+      "button:Sign in to HelloTest:307x35",
+      "button:Forgot password?:113x18",
+      "button:Sign up:47x18"
+    ],
+    "smallTargetCount": 11,
+    "viewportMeta": "width=device-width, initial-scale=1.0",
+    "textSnippet": "YOUR TEAM'S QUALITY WORKSPACE Ship faster. Prove it's ready. Let AI do the rest. From Story to release, connect the work and the evidence. AI helps you move forward. Your team makes the call. 01 STORY REFINEMENT Start with a clearer Story. Use AI to refine scope, surface questions, and make acceptance criteria easier to review. Grooming briefs Acceptance criteria Reviewed Smart Context From an ide",
+    "axe": [
+      {
+        "id": "color-contrast",
+        "impact": "serious",
+        "nodes": 1,
+        "help": "Elements must meet minimum color contrast ratio thresholds",
+        "sample": "article[data-position=\"-1\"] > .auth-feature-category"
+      }
+    ],
+    "tabStops": [
+      "input[password] outline=none/0px shadow=false",
+      "button[Sign in to HelloTest] outline=solid/2px shadow=false",
+      "button[Forgot password?] outline=solid/2px shadow=false",
+      "button[Sign up] outline=solid/2px shadow=false",
+      "body",
+      "button[Previous feature] outline=solid/2px shadow=false",
+      "button[Next feature] outline=solid/2px shadow=false",
+      "button[Show Story refinement] outline=solid/2px shadow=false",
+      "button[Show Test design] outline=solid/2px shadow=false",
+      "button[Show Execution evidence] outline=solid/2px shadow=false",
+      "button[Show Release readiness] outline=solid/2px shadow=false",
+      "button[Show Agent workflows] outline=solid/2px shadow=false"
+    ],
+    "consoleErrors": [
+      "Failed to load resource: the server responded with a status of 403 ()",
+      "[GSI_LOGGER]: The given origin is not allowed for the given client ID.",
+      "Access to XMLHttpRequest at 'https://accounts.google.com/gsi/style' from origin 'http://localhost:8080' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the reque",
+      "Failed to load resource: net::ERR_FAILED"
+    ]
+  },
+  "/login@tablet": {
+    "title": "Sign In · HelloTest",
+    "lang": "en",
+    "h1": 1,
+    "scrollW": 768,
+    "clientW": 768,
+    "overflowX": false,
+    "landmarks": {
+      "main": 1,
+      "nav": 0
+    },
+    "fields": [
+      {
+        "type": "email",
+        "name": "email",
+        "ac": "email",
+        "labelled": true
+      },
+      {
+        "type": "password",
+        "name": "password",
+        "ac": "current-password",
+        "labelled": true
+      }
+    ],
+    "smallTargets": [
+      "button:Previous feature:40x44",
+      "button:Next feature:40x44",
+      "button:Show Story refinement:32x34",
+      "button:Show Test design:32x34",
+      "button:Show Execution evidence:32x34",
+      "button:Show Release readiness:32x34",
+      "button:Show Agent workflows:32x34",
+      "button:Show password:42x44",
+      "button:Forgot password?:113x18",
+      "button:Sign up:47x18"
+    ],
+    "smallTargetCount": 10,
+    "viewportMeta": "width=device-width, initial-scale=1.0",
+    "textSnippet": "YOUR TEAM'S QUALITY WORKSPACE Ship faster. Prove it's ready. Let AI do the rest. From Story to release, connect the work and the evidence. AI helps you move forward. Your team makes the call. 01 STORY REFINEMENT Start with a clearer Story. Use AI to refine scope, surface questions, and make acceptance criteria easier to review. Grooming briefs Acceptance criteria Reviewed Smart Context From an ide",
+    "axe": [
+      {
+        "id": "color-contrast",
+        "impact": "serious",
+        "nodes": 2,
+        "help": "Elements must meet minimum color contrast ratio thresholds",
+        "sample": "article[data-position=\"-1\"] > .auth-feature-category"
+      }
+    ],
+    "tabStops": [
+      "input[password] outline=none/0px shadow=false",
+      "button[Sign in to HelloTest] outline=solid/2px shadow=false",
+      "button[Forgot password?] outline=solid/2px shadow=false",
+      "button[Sign up] outline=solid/2px shadow=false",
+      "body",
+      "button[Previous feature] outline=solid/2px shadow=false",
+      "button[Next feature] outline=solid/2px shadow=false",
+      "button[Show Story refinement] outline=solid/2px shadow=false",
+      "button[Show Test design] outline=solid/2px shadow=false",
+      "button[Show Execution evidence] outline=solid/2px shadow=false",
+      "button[Show Release readiness] outline=solid/2px shadow=false",
+      "button[Show Agent workflows] outline=solid/2px shadow=false"
+    ],
+    "consoleErrors": [
+      "Failed to load resource: the server responded with a status of 403 ()",
+      "[GSI_LOGGER]: The given origin is not allowed for the given client ID.",
+      "Access to XMLHttpRequest at 'https://accounts.google.com/gsi/style' from origin 'http://localhost:8080' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the reque",
+      "Failed to load resource: net::ERR_FAILED"
+    ]
+  },
+  "/login@desktop": {
+    "title": "Sign In · HelloTest",
+    "lang": "en",
+    "h1": 1,
+    "scrollW": 1440,
+    "clientW": 1440,
+    "overflowX": false,
+    "landmarks": {
+      "main": 1,
+      "nav": 0
+    },
+    "fields": [
+      {
+        "type": "email",
+        "name": "email",
+        "ac": "email",
+        "labelled": true
+      },
+      {
+        "type": "password",
+        "name": "password",
+        "ac": "current-password",
+        "labelled": true
+      }
+    ],
+    "smallTargets": [
+      "button:Previous feature:40x44",
+      "button:Next feature:40x44",
+      "button:Show Story refinement:32x34",
+      "button:Show Test design:32x34",
+      "button:Show Execution evidence:32x34",
+      "button:Show Release readiness:32x34",
+      "button:Show Agent workflows:32x34",
+      "button:Show password:42x44",
+      "button:Forgot password?:113x18",
+      "button:Sign up:47x18"
+    ],
+    "smallTargetCount": 10,
+    "viewportMeta": "width=device-width, initial-scale=1.0",
+    "textSnippet": "YOUR TEAM'S QUALITY WORKSPACE Ship faster. Prove it's ready. Let AI do the rest. From Story to release, connect the work and the evidence. AI helps you move forward. Your team makes the call. 01 STORY REFINEMENT Start with a clearer Story. Use AI to refine scope, surface questions, and make acceptance criteria easier to review. Grooming briefs Acceptance criteria Reviewed Smart Context From an ide",
+    "axe": [
+      {
+        "id": "color-contrast",
+        "impact": "serious",
+        "nodes": 5,
+        "help": "Elements must meet minimum color contrast ratio thresholds",
+        "sample": "article[data-position=\"1\"] > .auth-feature-card-top > .auth-feature-number"
+      }
+    ],
+    "tabStops": [
+      "input[password] outline=none/0px shadow=false",
+      "button[Sign in to HelloTest] outline=solid/2px shadow=false",
+      "button[Forgot password?] outline=solid/2px shadow=false",
+      "button[Sign up] outline=solid/2px shadow=false",
+      "body",
+      "button[Previous feature] outline=solid/2px shadow=false",
+      "button[Next feature] outline=solid/2px shadow=false",
+      "button[Show Story refinement] outline=solid/2px shadow=false",
+      "button[Show Test design] outline=solid/2px shadow=false",
+      "button[Show Execution evidence] outline=solid/2px shadow=false",
+      "button[Show Release readiness] outline=solid/2px shadow=false",
+      "button[Show Agent workflows] outline=solid/2px shadow=false"
+    ],
+    "consoleErrors": [
+      "Failed to load resource: the server responded with a status of 403 ()",
+      "[GSI_LOGGER]: The given origin is not allowed for the given client ID.",
+      "Access to XMLHttpRequest at 'https://accounts.google.com/gsi/style' from origin 'http://localhost:8080' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the reque",
+      "Failed to load resource: net::ERR_FAILED"
+    ]
+  },
+  "/signup@mobile": {
+    "title": "Sign Up · HelloTest",
+    "lang": "en",
+    "h1": 1,
+    "scrollW": 375,
+    "clientW": 375,
+    "overflowX": false,
+    "landmarks": {
+      "main": 1,
+      "nav": 0
+    },
+    "fields": [
+      {
+        "type": "text",
+        "name": "name",
+        "ac": "name",
+        "labelled": true
+      },
+      {
+        "type": "email",
+        "name": "email",
+        "ac": "email",
+        "labelled": true
+      },
+      {
+        "type": "password",
+        "name": "password",
+        "ac": "new-password",
+        "labelled": true
+      }
+    ],
+    "smallTargets": [
+      "button:Previous feature:34x44",
+      "button:Next feature:34x44",
+      "button:Show Story refinement:32x34",
+      "button:Show Test design:32x34",
+      "button:Show Execution evidence:32x34",
+      "button:Show Release readiness:32x34",
+      "button:Show Agent workflows:32x34",
+      "button:Show password:42x44",
+      "button:Sign Up:307x35",
+      "button:Sign in:43x18"
+    ],
+    "smallTargetCount": 10,
+    "viewportMeta": "width=device-width, initial-scale=1.0",
+    "textSnippet": "YOUR TEAM'S QUALITY WORKSPACE Ship faster. Prove it's ready. Let AI do the rest. From Story to release, connect the work and the evidence. AI helps you move forward. Your team makes the call. 01 STORY REFINEMENT Start with a clearer Story. Use AI to refine scope, surface questions, and make acceptance criteria easier to review. Grooming briefs Acceptance criteria Reviewed Smart Context From an ide",
+    "axe": [
+      {
+        "id": "color-contrast",
+        "impact": "serious",
+        "nodes": 1,
+        "help": "Elements must meet minimum color contrast ratio thresholds",
+        "sample": "article[data-position=\"-1\"] > .auth-feature-category"
+      }
+    ],
+    "tabStops": [
+      "input[password] outline=none/0px shadow=false",
+      "button[Sign Up] outline=solid/2px shadow=false",
+      "button[Sign in] outline=solid/2px shadow=false",
+      "body",
+      "button[Previous feature] outline=solid/2px shadow=false",
+      "button[Next feature] outline=solid/2px shadow=false",
+      "button[Show Story refinement] outline=solid/2px shadow=false",
+      "button[Show Test design] outline=solid/2px shadow=false",
+      "button[Show Execution evidence] outline=solid/2px shadow=false",
+      "button[Show Release readiness] outline=solid/2px shadow=false",
+      "button[Show Agent workflows] outline=solid/2px shadow=false",
+      "div[Continue with GoogleContinue] outline=solid/2px shadow=false"
+    ],
+    "consoleErrors": [
+      "Failed to load resource: the server responded with a status of 403 ()",
+      "[GSI_LOGGER]: The given origin is not allowed for the given client ID.",
+      "Access to XMLHttpRequest at 'https://accounts.google.com/gsi/style' from origin 'http://localhost:8080' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the reque",
+      "Failed to load resource: net::ERR_FAILED"
+    ]
+  },
+  "/signup@tablet": {
+    "title": "Sign Up · HelloTest",
+    "lang": "en",
+    "h1": 1,
+    "scrollW": 768,
+    "clientW": 768,
+    "overflowX": false,
+    "landmarks": {
+      "main": 1,
+      "nav": 0
+    },
+    "fields": [
+      {
+        "type": "text",
+        "name": "name",
+        "ac": "name",
+        "labelled": true
+      },
+      {
+        "type": "email",
+        "name": "email",
+        "ac": "email",
+        "labelled": true
+      },
+      {
+        "type": "password",
+        "name": "password",
+        "ac": "new-password",
+        "labelled": true
+      }
+    ],
+    "smallTargets": [
+      "button:Previous feature:40x44",
+      "button:Next feature:40x44",
+      "button:Show Story refinement:32x34",
+      "button:Show Test design:32x34",
+      "button:Show Execution evidence:32x34",
+      "button:Show Release readiness:32x34",
+      "button:Show Agent workflows:32x34",
+      "button:Show password:42x44",
+      "button:Sign in:43x18"
+    ],
+    "smallTargetCount": 9,
+    "viewportMeta": "width=device-width, initial-scale=1.0",
+    "textSnippet": "YOUR TEAM'S QUALITY WORKSPACE Ship faster. Prove it's ready. Let AI do the rest. From Story to release, connect the work and the evidence. AI helps you move forward. Your team makes the call. 01 STORY REFINEMENT Start with a clearer Story. Use AI to refine scope, surface questions, and make acceptance criteria easier to review. Grooming briefs Acceptance criteria Reviewed Smart Context From an ide",
+    "axe": [
+      {
+        "id": "color-contrast",
+        "impact": "serious",
+        "nodes": 2,
+        "help": "Elements must meet minimum color contrast ratio thresholds",
+        "sample": "article[data-position=\"-1\"] > .auth-feature-category"
+      }
+    ],
+    "tabStops": [
+      "input[password] outline=none/0px shadow=false",
+      "button[Sign Up] outline=solid/2px shadow=false",
+      "button[Sign in] outline=solid/2px shadow=false",
+      "body",
+      "button[Previous feature] outline=solid/2px shadow=false",
+      "button[Next feature] outline=solid/2px shadow=false",
+      "button[Show Story refinement] outline=solid/2px shadow=false",
+      "button[Show Test design] outline=solid/2px shadow=false",
+      "button[Show Execution evidence] outline=solid/2px shadow=false",
+      "button[Show Release readiness] outline=solid/2px shadow=false",
+      "button[Show Agent workflows] outline=solid/2px shadow=false",
+      "div[Continue with GoogleContinue] outline=solid/2px shadow=false"
+    ],
+    "consoleErrors": [
+      "Failed to load resource: the server responded with a status of 403 ()",
+      "[GSI_LOGGER]: The given origin is not allowed for the given client ID.",
+      "Access to XMLHttpRequest at 'https://accounts.google.com/gsi/style' from origin 'http://localhost:8080' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the reque",
+      "Failed to load resource: net::ERR_FAILED"
+    ]
+  },
+  "/signup@desktop": {
+    "title": "Sign Up · HelloTest",
+    "lang": "en",
+    "h1": 1,
+    "scrollW": 1440,
+    "clientW": 1440,
+    "overflowX": false,
+    "landmarks": {
+      "main": 1,
+      "nav": 0
+    },
+    "fields": [
+      {
+        "type": "text",
+        "name": "name",
+        "ac": "name",
+        "labelled": true
+      },
+      {
+        "type": "email",
+        "name": "email",
+        "ac": "email",
+        "labelled": true
+      },
+      {
+        "type": "password",
+        "name": "password",
+        "ac": "new-password",
+        "labelled": true
+      }
+    ],
+    "smallTargets": [
+      "button:Previous feature:40x44",
+      "button:Next feature:40x44",
+      "button:Show Story refinement:32x34",
+      "button:Show Test design:32x34",
+      "button:Show Execution evidence:32x34",
+      "button:Show Release readiness:32x34",
+      "button:Show Agent workflows:32x34",
+      "button:Show password:42x44",
+      "button:Sign in:43x18"
+    ],
+    "smallTargetCount": 9,
+    "viewportMeta": "width=device-width, initial-scale=1.0",
+    "textSnippet": "YOUR TEAM'S QUALITY WORKSPACE Ship faster. Prove it's ready. Let AI do the rest. From Story to release, connect the work and the evidence. AI helps you move forward. Your team makes the call. 01 STORY REFINEMENT Start with a clearer Story. Use AI to refine scope, surface questions, and make acceptance criteria easier to review. Grooming briefs Acceptance criteria Reviewed Smart Context From an ide",
+    "axe": [
+      {
+        "id": "color-contrast",
+        "impact": "serious",
+        "nodes": 5,
+        "help": "Elements must meet minimum color contrast ratio thresholds",
+        "sample": "article[data-position=\"1\"] > .auth-feature-card-top > .auth-feature-number"
+      }
+    ],
+    "tabStops": [
+      "input[password] outline=none/0px shadow=false",
+      "button[Sign Up] outline=solid/2px shadow=false",
+      "button[Sign in] outline=solid/2px shadow=false",
+      "body",
+      "button[Previous feature] outline=solid/2px shadow=false",
+      "button[Next feature] outline=solid/2px shadow=false",
+      "button[Show Story refinement] outline=solid/2px shadow=false",
+      "button[Show Test design] outline=solid/2px shadow=false",
+      "button[Show Execution evidence] outline=solid/2px shadow=false",
+      "button[Show Release readiness] outline=solid/2px shadow=false",
+      "button[Show Agent workflows] outline=solid/2px shadow=false",
+      "div[Continue with GoogleContinue] outline=solid/2px shadow=false"
+    ],
+    "consoleErrors": [
+      "Failed to load resource: the server responded with a status of 403 ()",
+      "[GSI_LOGGER]: The given origin is not allowed for the given client ID.",
+      "Access to XMLHttpRequest at 'https://accounts.google.com/gsi/style' from origin 'http://localhost:8080' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the reque",
+      "Failed to load resource: net::ERR_FAILED"
+    ]
+  }
+}

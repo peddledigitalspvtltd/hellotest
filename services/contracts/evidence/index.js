@@ -1,5 +1,5 @@
 const VERSION = "1.0";
-const PRESENTATIONS = Object.freeze(["TEXT", "TABLE", "TIMELINE", "COMPARISON", "RELATIONSHIP_GRAPH", "METRIC", "DOCUMENT_RESULTS", "IMAGE_RESULTS"]);
+const PRESENTATIONS = Object.freeze(["TEXT", "BULLET_LIST", "TABLE", "TIMELINE", "COMPARISON", "BAR_CHART", "LINE_CHART", "PIE_CHART", "RELATIONSHIP_GRAPH", "METRIC", "DOCUMENT_RESULTS", "IMAGE_RESULTS"]);
 const STAGES = Object.freeze([
   "QUERY_RECEIVED", "QUERY_UNDERSTANDING", "INTENT_ANALYSIS", "AUTHORIZATION", "RETRIEVAL_PLANNING",
   "READING_PROJECT", "READING_STORIES", "READING_TEST_CASES", "READING_RUNS", "READING_BUGS",
@@ -197,10 +197,19 @@ const tablePayload = object({
   columns: array(object({ key: { type: "string", pattern: "^[A-Za-z][A-Za-z0-9_]{0,40}$" }, label: string(120) }, ["key", "label"]), 12),
   rows: array(object({ cells: { type: "object", additionalProperties: string(2000) }, evidence_ids: evidenceIds }, ["cells", "evidence_ids"]), 40)
 }, ["columns", "rows"]);
+const chartPayload = object({
+  title: string(120), unit: string(120),
+  items: array(object({ label: string(120), value: { type: "number", minimum: -Number.MAX_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER },
+    evidence_ids: evidenceIds }, ["label", "value", "evidence_ids"]), 30)
+}, ["items"]);
 const presentationPayloads = {
   TEXT: object({}),
+  BULLET_LIST: object({ items: array(object({ text: string(2000), evidence_ids: evidenceIds }, ["text", "evidence_ids"]), 40) }, ["items"]),
   TABLE: tablePayload,
   COMPARISON: tablePayload,
+  BAR_CHART: chartPayload,
+  LINE_CHART: chartPayload,
+  PIE_CHART: chartPayload,
   TIMELINE: object({ items: array(object({ date: string(2000), title: string(2000), description: string(2000), evidence_ids: evidenceIds }, ["date", "title", "description", "evidence_ids"]), 40) }, ["items"]),
   METRIC: object({ items: array(object({ label: string(2000), value: string(2000), unit: string(2000), evidence_ids: evidenceIds }, ["label", "value", "unit", "evidence_ids"]), 40) }, ["items"]),
   RELATIONSHIP_GRAPH: object({
@@ -386,7 +395,9 @@ const JSON_SCHEMAS = Object.freeze({
     context_packet_id: nullable(id),
     status: enumeration(["answered", "insufficient_context", "refused", "provider_unavailable", "error"]),
     answer: object({
-      summary: string(12000)
+      summary: string(12000),
+      paragraphs: array(object({ text: string(4000), evidence_ids: evidenceIds, claim_ids: array(id, 40),
+        classification: enumeration(["SUPPORTED", "INTERPRETATION"]) }, ["text", "evidence_ids", "claim_ids", "classification"]), 40)
     }, ["summary"]),
     presentation,
     summary: string(12000),
