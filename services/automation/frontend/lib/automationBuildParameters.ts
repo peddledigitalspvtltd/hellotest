@@ -56,7 +56,7 @@ export function automationBuildParameterReview(plan: AutomationBuildParameterPla
 
 /** Only authored changes and the reviewed missing blanks become overrides.
  * Untouched inherited/private defaults and deferred bindings stay in place. */
-export function automationBuildParameterOverrides(plan: AutomationBuildParameterPlan, edits: Record<string, string>) {
+export function automationBuildParameterOverrides(plan: AutomationBuildParameterPlan, edits: Record<string, string>, { leaveMissingUnset = false } = {}) {
   const { definitions, values, unsetNames, deferredNames } = automationBuildParameterReview(plan);
   return Object.fromEntries(definitions.flatMap(parameter => {
     const name = parameter.name;
@@ -64,6 +64,6 @@ export function automationBuildParameterOverrides(plan: AutomationBuildParameter
     if (own(edits, name) && typeof edits[name] === "string") {
       return unsetNames.has(name) || !own(values, name) || edits[name] !== values[name] ? [[name, edits[name]]] : [];
     }
-    return unsetNames.has(name) ? [[name, ""]] : [];
+    return !leaveMissingUnset && unsetNames.has(name) ? [[name, ""]] : [];
   }));
 }

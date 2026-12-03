@@ -5,6 +5,30 @@ const projects = require('@hellotest/platform/backend/public/projectAccess');
 const { activityCursor, streamAutomationActivity } = require("../lib/build/automationActivityStream");
 
 module.exports = async function automationActivityRoutes(fastify) {
+  const codegenPlan = async req => {
+    await fastify.authenticate(req);
+    const service = require('../services/automationCodegenImport.service');
+    const testCase = await service.loadCase(req.params.id);
+    if (!testCase) throw Object.assign(new Error('Automation plan not found.'), { statusCode: 404 });
+    await projects.getProject(testCase.project_id, req.user.id);
+    for (const code of ['testcase.view', 'automation.build', 'automation.code.view', 'step.manage']) {
+      await fastify.requirePermission(code, { projectId: testCase.project_id })(req);
+    }
+    return { service, testCase };
+  };
+  fastify.post('/test-cases/:id/automation/codegen/preview', { bodyLimit: 512 * 1024 }, async (req, reply) => {
+    const { service, testCase } = await codegenPlan(req);
+    fastify.validate({ source: { required: true, type: 'string' } }, req.body || {});
+    return reply.header('Cache-Control', 'private, no-store').send(await service.preview(testCase, req.body.source));
+  });
+  fastify.post('/test-cases/:id/automation/codegen/import', { bodyLimit: 512 * 1024 }, async (req, reply) => {
+    const { service, testCase } = await codegenPlan(req);
+    fastify.validate({
+      source: { required: true, type: 'string' },
+      preview_key: { required: true, type: 'string' }
+    }, req.body || {});
+    return reply.code(201).send(await service.append(testCase, req.body.source, req.body.preview_key));
+  });
   fastify.get('/automation/build-scorecard', async (req, reply) => {
     await fastify.authenticate(req);
     const { project_id: projectId } = req.query || {};

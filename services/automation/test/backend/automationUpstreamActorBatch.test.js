@@ -17,13 +17,14 @@ const tools=[
  {name:'browser_verify_text_visible',inputSchema:{type:'object',properties:{text:{type:'string'}},required:['text'],additionalProperties:false}},
  {name:'browser_snapshot',inputSchema:{type:'object',properties:{},additionalProperties:false}}
 ];
-function fixture({actor,call,source,assertAccess,deadlineMs,navigation=native(goto),onObservation,onProgress,maxCallsPerSection,catalog=tools,parameterBindings,steps=[{id:'current',step_order:1,step_type:'web',action:'Fill the known fields and verify their values',expected_result:'Saved is visible'}]}={}){
+function fixture({actor,call,source,review,assertAccess,deadlineMs,navigation=native(goto),onObservation,onProgress,maxCallsPerSection,catalog=tools,parameterBindings,steps=[{id:'current',step_order:1,step_type:'web',action:'Exercise the known fields and verify their values',expected_result:'Saved is visible'}]}={}){
  const calls=[],requests=[],saved=[];let actors=0,closed=0;
  const run=()=>buildWithUpstreamPlaywright({steps,startUrl,interactive:true,parameterBindings,
   browser:{tools:catalog,call:async(name,args)=>{calls.push({name,args});return name==='browser_navigate'?navigation:call(name,args,calls);},close:async()=>{closed++;}},
   complete:async request=>{
    requests.push(request);
    if(request.phase==='upstream_browser_actor')return actor(request,++actors);
+   if(request.phase==='upstream_prerequisite_review')return review(request);
    if(request.phase==='upstream_source')return typeof source==='function'?source(request):{automation_code:source};
    const payload=JSON.parse(request.prompt.slice(request.prompt.indexOf('{"task":')));
    return {schema:'hellotest.playwrightInstructionMapping.v1',steps:payload.steps.map(step=>({step_id:step.step_id,source_sha256:step.source_sha256,instructions:step.operations.map(op=>({operation_id:op.operation_id,kind:op.kind,depth:op.depth,label:'Native operation',args:[]}))}))};
@@ -142,6 +143,30 @@ test('a failed final check gets a read-only recovery turn or becomes a blocked d
   assert.equal(checks,outcome==='blocked'?1:2);
   assert.match(f.saved[0].automation_code,/toHaveText\("Saved"\)/);
  }
+});
+
+test('a failed check after the complete named action only permits verification before the actor reports done',async()=>{
+ const save='await page.getByRole("button",{name:"Save",exact:true}).click();';
+ const target={tool:{name:'browser_click',arguments:{ref:'e16'}}};
+ const check={tool:{name:'browser_verify_text_visible',arguments:{text:'Saved'}}};
+ const f=fixture({steps:[{id:'current',step_order:1,step_type:'web',action:'Click Save and verify the saved status',expected_result:'Saved is visible'}],
+  actor:(request,turn)=>{
+   if(turn===1)return target;
+   if(turn===2)return check;
+   if(turn===3){
+    assert.ok(!request.nativeTools.some(tool=>tool.name==='browser_click'));
+    return {tool:{name:'browser_click',arguments:{ref:'e17'}}};
+   }
+   if(turn===4){
+    assert.equal(JSON.parse(request.prompt).host_feedback.code,'AUTOMATION_UPSTREAM_OUTCOME_RECOVERY_READ_ONLY');
+    return check;
+   }
+   return {done:true};
+  },call:async(name,_args,calls)=>name==='browser_click'?native(save):calls.filter(call=>call.name==='browser_verify_text_visible').length===1
+   ?{isError:true,content:[{type:'text',text:'### Error\nText not found'}]}:native(verify),source:[goto,save,verify].join('\n')});
+ const result=await f.run();
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_click','browser_verify_text_visible','browser_verify_text_visible']);
+ assert.equal(result.browser_evidence.sections[0].expected_result_evidence,'native_check_observed');
 });
 
 test('the live Engineer ranks current observed targets and shifts to verification after the confirmed action', async () => {
@@ -364,7 +389,7 @@ test('a missing named choice stops live interaction and preserves intended draft
  }
 });
 
-test('an authored dropdown parameter must be selected natively and a committed wrong choice is never repeated',async()=>{
+test('an authored dropdown parameter must be selected natively and a substituted value is rejected before dispatch',async()=>{
  const option=value=>({name:'browser_select_option',arguments:{target:'plan',values:[value]}});
  const catalog=[...tools,{name:'browser_select_option',inputSchema:{type:'object',required:['target','values'],properties:{target:{type:'string'},values:{type:'array',items:{type:'string'}}}}}];
  const steps=[{id:'plan',step_order:1,step_type:'web',action:'Select @r.plan from the Plan dropdown',expected_result:'The Plan dropdown shows Standard',parameter_references:['r.plan']}];
@@ -377,18 +402,101 @@ test('an authored dropdown parameter must be selected natively and a committed w
      assert.deepEqual(JSON.parse(request.prompt).host_feedback.required_parameter_references,['@r.plan']);
      return {tool:option(wrong?'free':'@r.plan')};
     }
+    if(wrong&&turn===3){
+     assert.equal(JSON.parse(request.prompt).host_feedback.code,'AUTOMATION_UPSTREAM_AUTHORED_INPUT_MISMATCH');
+     return {tool:option('@r.plan')};
+    }
     return {done:true};
    },
    call:async(_name,args)=>native(code(args.values[0])),source:[goto,code('standard'),verify].join('\n')});
-  if(wrong){
-   await assert.rejects(f.run(),{code:'AUTOMATION_UPSTREAM_AUTHORED_INPUT_UNCONFIRMED'});
-   assert.equal(f.saved.length,0);
-  }else{
-   await f.run();
-   assert.match(f.saved[0].automation_code,/\.selectOption\(params\["r\.plan"\]\)/);
-  }
+  await f.run();
+  assert.match(f.saved[0].automation_code,/\.selectOption\(params\["r\.plan"\]\)/);
   assert.deepEqual(f.calls.map(item=>item.name),['browser_navigate','browser_select_option']);
+  assert.deepEqual(f.calls[1].args.values,['standard']);
  }
+});
+
+test('a flexible choice recovers from a disabled or invented option using the enabled label in the same observed control',async()=>{
+ const step={id:'plan',step_order:1,step_type:'web',action:'Select any enabled plan from the Plan dropdown',expected_result:'The selection is shown'};
+ const action='await page.getByRole("combobox",{name:"Plan",exact:true}).selectOption("Standard");';
+ const withOptions=code=>({content:[{type:'text',text:native(code).content[0].text+'\n### Snapshot\n- combobox "Plan" [ref=e1]:\n  - option "Select a plan" [selected]\n  - option "Legacy" [disabled]\n  - option "Standard"\n- combobox "Other" [ref=e2]:\n  - option "Premium"'}]});
+ const option=value=>({tool:{name:'browser_select_option',arguments:{target:'e1',values:[value]}}});
+ const f=fixture({steps:[step],navigation:withOptions(goto),catalog:[...tools,{name:'browser_select_option',inputSchema:{type:'object',properties:{target:{type:'string'},values:{type:'array',items:{type:'string'}}},required:['target','values']}}],
+  actor:(request,turn)=>{
+   const feedback=JSON.parse(request.prompt).host_feedback;
+   if(turn===1)return {done:true};
+   if(turn===2){assert.equal(feedback.code,'AUTOMATION_UPSTREAM_AUTHORED_ACTION_REQUIRED');return option('Legacy');}
+   if(turn===3){assert.equal(feedback.code,'AUTOMATION_UPSTREAM_OPTION_EVIDENCE_REQUIRED');return option('Premium');}
+   if(turn===4){assert.equal(feedback.code,'AUTOMATION_UPSTREAM_OPTION_EVIDENCE_REQUIRED');return option('Standard');}
+   return {done:true};
+  },call:async()=>withOptions(action),source:[goto,action,verify].join('\n')});
+ await f.run();
+ assert.deepEqual(f.calls.filter(call=>call.name==='browser_select_option').map(call=>call.args.values),[['Standard']]);
+ assert.match(f.saved[0].automation_code,/selectOption\("Standard"\)/);
+});
+
+test('coarse form completion cannot finish from an assertion alone',async()=>{
+ const step={id:'form',step_order:1,step_type:'web',action:'Complete the required form',expected_result:'Saved is visible'};
+ const nativeFill=fill('First','Ada');
+ const f=fixture({steps:[step],actor:(request,turn)=>{
+  if(turn===1)return {done:true};
+  if(turn===2){
+   assert.equal(JSON.parse(request.prompt).host_feedback.code,'AUTOMATION_UPSTREAM_AUTHORED_FIXTURE_WRITE_REQUIRED');
+   return {tool:type('e16','Ada')};
+  }
+  return {done:true};
+ },call:async()=>native(nativeFill),source:[goto,nativeFill,verify].join('\n')});
+ await f.run();
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_type']);
+ assert.match(f.saved[0].automation_code,/\.fill\("Ada"\)/);
+});
+
+test('a coarse section reviews one observed prerequisite then completes its original exact action without replay',async()=>{
+ const revealed='await page.getByRole("tab",{name:"Billing",exact:true}).click();';
+ const save='await page.getByRole("button",{name:"Save",exact:true}).click();';
+ const observed=(code,body)=>({content:[{type:'text',text:native(code).content[0].text+'\n### Snapshot\n'+body}]});
+ const f=fixture({steps:[{id:'save',step_order:1,step_type:'web',action:'Click the "Save" button',expected_result:'Saved is visible'}],
+  navigation:observed(goto,'- tab "Billing" [ref=e1]\n- button "Unrelated" [ref=e2]'),
+  actor:(request,turn)=>{
+   const packet=JSON.parse(request.prompt);
+   if(turn===1){
+    assert.deepEqual(packet.prerequisite_review.targets,[{ref:'e1',role:'tab',name:'Billing'}]);
+    return {prerequisite_request:{target_ref:'e1',evidence_id:'invented',reason:'Show the billing Save action.'}};
+   }
+   if(turn===2){
+    assert.equal(packet.host_feedback.code,'AUTOMATION_UPSTREAM_PREREQUISITE_REJECTED');
+    return {prerequisite_request:{target_ref:'e1',evidence_id:packet.prerequisite_review.evidence_id,reason:'Show the billing Save action.'}};
+   }
+   if(turn===3)return {tool:{name:'browser_click',arguments:{ref:'e3'}}};
+   return {done:true};
+  },review:request=>{
+   const packet=JSON.parse(request.prompt);
+   assert.equal(packet.intent.action,'Click the "Save" button');
+   assert.equal(packet.intent.expected_result,'Saved is visible');
+   return {decision:'allow',necessary_for_current_goal:true,changes_test_intent:false};
+  },call:async(_name,args)=>args.ref==='e1'?observed(revealed,'- button "Save" [ref=e3]'):observed(save,'- status "Saved" [ref=e4]'),
+  source:[goto,revealed,save,verify].join('\n')});
+ const result=await f.run();
+ assert.deepEqual(f.calls.filter(call=>call.name==='browser_click').map(call=>call.args.ref),['e1','e3']);
+ assert.deepEqual(result.browser_evidence.sections[0].prerequisite_receipts,[{evidence_id:'native-1',action_receipt_id:'native-2',tool:'browser_click'}]);
+});
+
+test('a structured mismatch cites a failed native predicate and drafts with the original expected value',async()=>{
+ const step={id:'price',step_order:1,step_type:'web',action:'Verify the stated price',expected_result:'The current price is "399"'};
+ const error={isError:true,content:[{type:'text',text:'### Error\nExpected text 399, found 400'}]};
+ const block=evidence_id=>({section_blocker:{kind:'outcome_mismatch',reason:'The current price is 400; the required price is 399.',evidence_ids:[evidence_id]}});
+ const f=fixture({steps:[step],actor:(request,turn)=>{
+  const packet=JSON.parse(request.prompt);
+  if(turn===1)return {tool:{name:'browser_verify_text_visible',arguments:{text:'399'}}};
+  if(turn===2)return block('native-1');
+  assert.equal(packet.host_feedback.code,'AUTOMATION_UPSTREAM_BLOCKER_EVIDENCE_INVALID');
+  return block(packet.latest_observation.evidence_id);
+ },call:async()=>error,source:[goto,'await expect(page.getByTestId("price")).toHaveText("399");'].join('\n')});
+ const result=await f.run();
+ assert.deepEqual(result.browser_evidence.live_validation.evidence,[{id:'native-2',tool:'browser_verify_text_visible',status:'error'}]);
+ assert.equal(result.browser_evidence.live_validation.kind,'outcome_mismatch');
+ assert.match(f.saved[0].automation_code,/toHaveText\("399"\)/);
+ assert.doesNotMatch(f.saved[0].automation_code,/400/);
 });
 
 test('an unconfigured runtime value cannot be silently typed as an empty input',async()=>{
@@ -489,11 +597,16 @@ test('inline action snapshots and link-only read results do not trigger redundan
  await g.run();assert.deepEqual(g.calls.map(call=>call.name),['browser_navigate','browser_snapshot']);
 });
 
-test('automatic native snapshots consume the existing section call allowance without replaying an action',async()=>{
+test('a confirmed action stays in the unverified draft when its follow-up would exceed the native call allowance',async()=>{
  const link={content:[...native(goto).content,{type:'text',text:'### Snapshot\n- [Snapshot](artifacts/page.yml)'}]};
- const f=fixture({navigation:link,maxCallsPerSection:3,actor:()=>({tool:type('e16','Ada')}),call:async name=>name==='browser_snapshot'?{content:[{type:'text',text:'### Snapshot\n```yaml\n- textbox "First" [ref=e16]\n```'}]}:{content:[...native(fill('First','Ada')).content,{type:'text',text:'### Snapshot\n- [Snapshot](artifacts/filled.yml)'}]}});
- await assert.rejects(f.run(),/inline native snapshot.*call allowance/);
- assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_snapshot','browser_type']);assert.equal(f.saved.length,0);assert.equal(f.closed,1);
+ const f=fixture({navigation:link,maxCallsPerSection:3,actor:()=>({tool:type('e16','Ada')}),call:async name=>name==='browser_snapshot'?{content:[{type:'text',text:'### Snapshot\n```yaml\n- textbox "First" [ref=e16]\n```'}]}:{content:[...native(fill('First','Ada')).content,{type:'text',text:'### Snapshot\n- [Snapshot](artifacts/filled.yml)'}]},source:[goto,fill('First','Ada'),verify].join('\n')});
+ const result=await f.run();
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_snapshot','browser_type']);
+ assert.equal(f.saved.length,1);
+ assert.match(f.saved[0].automation_code,/\.fill\("Ada"\)/);
+ assert.equal(result.browser_evidence.live_validation.status,'blocked');
+ assert.equal(result.side_effects.browser_actions,1);
+ assert.equal(f.closed,1);
 });
 
 test('after a confirmed transition, a transient snapshot error retries only the read and retains the action',async()=>{
@@ -515,6 +628,28 @@ test('after a confirmed transition, a transient snapshot error retries only the 
  assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_click','browser_snapshot','browser_snapshot']);
  assert.equal(events.filter(event=>event.phase==='automation.agent.upstream.observation.retry').length,1);
  assert.equal(f.saved.length,1);
+});
+
+test('a focused native search retries a transient renderer error without repeating the confirmed interaction',async()=>{
+ const click='await page.getByRole("button",{name:"Save",exact:true}).click();';
+ const find={name:'browser_find',inputSchema:{type:'object',properties:{text:{type:'string'}},required:['text'],additionalProperties:false}};
+ const calls=[];
+ const f=fixture({steps:[{id:'current',step_order:1,step_type:'web',action:'Click Save',expected_result:'Saved is visible'}],
+  catalog:[...tools,find],onProgress:async event=>calls.push(event),actor:(request,count)=>{
+  if(count===1)return {tool:{name:'browser_click',arguments:{ref:'e1'}}};
+  if(count===2)return {tool:{name:'browser_find',arguments:{text:'Saved'}}};
+  const packet=JSON.parse(request.prompt);
+  assert.equal(packet.target_observation.scope,'targeted_results');
+  assert.equal(packet.target_observation.evidence_id,packet.latest_observation.evidence_id);
+  assert.deepEqual(packet.next_action_candidates.ranked,[{ref:'e3',role:'status',name:'Saved',tool_hint:'browser_verify_text_visible'}]);
+  return {done:true};
+ },call:async(name,_args,requests)=>name==='browser_click'?native(click):requests.filter(request=>request.name==='browser_find').length===1
+  ?{isError:true,content:[{type:'text',text:'### Error\nError: page.ariaSnapshot: Execution context was destroyed, most likely because of a navigation.'}]}
+  :{content:[{type:'text',text:'### Result\nFound 1 match for "Saved":\n\n- status "Saved" [ref=e3]'}]},source:[goto,click,verify].join('\n')});
+ await f.run();
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_click','browser_find','browser_find']);
+ assert.deepEqual(calls.filter(event=>event.phase==='automation.agent.upstream.observation.retry').map(event=>event.details.tool),['browser_find']);
+ assert.equal((f.saved[0].automation_code.match(/\.click\(/g)||[]).length,1);
 });
 
 test('a permanently unavailable transition snapshot keeps the confirmed action and the draft unverified',async()=>{

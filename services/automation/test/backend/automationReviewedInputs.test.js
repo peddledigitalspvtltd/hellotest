@@ -37,6 +37,24 @@ test('preview exposes missing names while a build binds authored unset values to
  assert.throws(()=>build.resolve('browser_fill',{value:'@r.invented'}),{code:'AUTOMATION_PARAMETER_MISSING'});
 });
 
+test('reserved missing markers remain unresolved in data review, prompts and native secret bindings', () => {
+ const source = [step('Enter @t.account, @r.api_token, @t.negative and @r.synthetic_label')];
+ const resolver = createBrowserParameterResolver({
+  caseValues: { 't.account': '[MISSING: account]', 't.negative': '', 'r.synthetic_label': '[REQUIRED: supplied label]' },
+  environment: { variables: [{ key: 'api_token', is_secret: true, value: '[REQUIRED: token]' }] },
+  buildParameterValues: { 't.account': '[required: authorized account]' },
+  steps: source, defaultMissingInputs: true
+ });
+ assert.deepEqual(resolver.buildData({ steps: source }).missing_parameter_references, ['r.api_token', 'r.synthetic_label', 't.account']);
+ assert.deepEqual(resolver.reviewedCaseValues, {});
+ assert.deepEqual(resolver.defaultedCaseValues, {});
+ assert.deepEqual(resolver.upstreamBindings().secrets, {});
+ assert.equal(resolver.resolve('browser_fill', { value: '@t.negative' }).value, '');
+ assert.throws(() => resolver.resolve('browser_fill', { value: '@r.api_token' }), { code: 'AUTOMATION_PARAMETER_MISSING' });
+ assert.equal(resolver.projectBuildContext({ environment: {} }).environment.variables[0].value, '@r.api_token');
+ assert.doesNotMatch(JSON.stringify(resolver.promptValues), /MISSING|REQUIRED/i);
+});
+
 test('review defers implicit generator aliases instead of turning configured generation into blank overrides',()=>{
  const source=[step('Enter @random, @t.yopmail and @r.explicit')];
  const preview=createBrowserParameterResolver({steps:source,materialize:false});

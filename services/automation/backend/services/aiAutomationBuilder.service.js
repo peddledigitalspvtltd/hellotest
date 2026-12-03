@@ -815,6 +815,7 @@ exports.preflightAutomationBrowser = async ({
   } catch (error) {
     throw browserEntryError(error.code, error.message, error.statusCode);
   }
+  let pendingInputs = [];
   if (testCase) {
     const { plan } = await require('./automationBuildParameterPlan.service').loadState({
       testCase, userId: user.id, test_environment_id: environmentId, test_configuration_id: configurationId,
@@ -823,9 +824,8 @@ exports.preflightAutomationBrowser = async ({
     const privateNames = new Set(plan.private_parameter_references);
     const deferredNames = new Set(plan.deferred_parameter_references);
     const environmentNames = require('../lib/build/automationBuildInputPreflight').protectedEnvironmentParameters(environment);
-    const missing = [...new Set([...plan.missing_parameter_references, ...plan.empty_parameter_references])]
+    pendingInputs = [...new Set([...plan.missing_parameter_references, ...plan.empty_parameter_references])]
       .filter(name => (environmentNames.has(name) || /^[ts]\./.test(name) && privateNames.has(name)) && !deferredNames.has(name));
-    if (missing.length) throw browserEntryError('AUTOMATION_DEPENDENCY_MISSING', `Set protected test inputs before building: ${missing.map(name => `@${name}`).join(', ')}.`);
   }
   if (checkModel) {
     try { await resolveLlmIntegration(integrationId, { allowFallback: false, userId: user.id, projectId, usageKey: buildFeature('ai.agentic.automation-engineer') }); }
@@ -833,7 +833,8 @@ exports.preflightAutomationBrowser = async ({
   }
   await probeBrowserEntry({ integration: await resolveTestEngineIntegration({ project_id: projectId }), startUrl: url, signal,
     retryStartup: retryStartup === true, beforeConnect: assertAccess });
-  return { status: 'ready', browser: 'reachable', ...(environment ? { environment: { id: environment.id, name: environment.name } } : {}) };
+  return { status: 'ready', browser: 'reachable', ...(environment ? { environment: { id: environment.id, name: environment.name } } : {}),
+    ...(pendingInputs.length ? { pending_parameter_references: pendingInputs } : {}) };
 };
 
 exports.connectCaseBrowser = async ({projectId,appTypeId,user,caseId,environmentId,startUrl,allowBrowserActions=false,browser_driver='playwright_mcp_upstream',signal}) => {

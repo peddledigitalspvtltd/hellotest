@@ -2,8 +2,8 @@
 function createProgramGeneration(ports) {
 const exports = ports.exports;
 const require = ports.require;
-const { authoredApiIntent, assertAuthoredApiIntent } = require('../../lib/build/automationApiIntent');
-const { priorApiCaptureNames, apiCaptureContext, assertApiCaptureDependencies } = require('../../lib/build/automationApiParameterContract');
+const { authoredApiIntent, assertAuthoredApiIntent, matchesEndpoint, documentedApiRequests, assertApiEndpointEvidence, assertApiBodyEvidence, apiResponseEvidenceGap, assertApiResponseEvidence } = require('../../lib/build/automationApiIntent');
+const { priorApiCaptureNames, apiCaptureContext, assertApiCaptureDependencies, missingAuthoredApiInputs, assertGeneratedApiInputs } = require('../../lib/build/automationApiParameterContract');
 
 
 const buildPrompt = ({
@@ -145,8 +145,12 @@ const normalizeLlmBuild = (payload, steps, cacheRows, startUrl, grounding, {comp
     if (stepType !== "api") {
       try {automationCode=ports.normalizeGeneratedProgram(automationCode,{runtime:stepType});if(stepType==='web')ports.preserveGeneratedAssertions(step.automation_code,automationCode,{parameters:grounding?.parameters,resolveParameter:grounding?.resolveAssertionParameter});}
       catch(error){throw Object.assign(new Error(`Step ${step.step_order}: ${error.message}`),error.code==='AUTOMATION_GENERATED_ASSERTION_NOT_PRESERVED'?{code:error.code}:{});}
-      if(stepType==='web'&&grounding)ports.validateNavigationGrounding(automationCode,grounding.origins,{parameters:grounding.parameters,resolveText:grounding.resolveText});
+      if (stepType === 'web' && grounding) ports.validateNavigationGrounding(automationCode, grounding.origins, { parameters: grounding.parameters, resolveText: grounding.resolveText });
       if (stepType === 'web' && ports.normalizeRichText(step.expected_result) && !require("../../lib/build/automationGeneratedProgram").hasExecutableAssertion(automationCode)) throw Object.assign(new Error(`Step ${step.step_order} needs an executable assertion for its authored expected result.`), { code: 'AUTOMATION_EXPECTED_RESULT_ASSERTION_REQUIRED' });
+      if (stepType === 'web' && grounding) {
+        require('../../lib/build/automationGeneratedProgram').assertGeneratedBrowserSourceQuality(automationCode, { expectedResult: step.expected_result });
+        require('../../lib/upstream/automationUpstreamSectionSource').validateAuthoredSource(automationCode, step);
+      }
       const runtimeNames = stepType === "web" ? ["page", "expect", "web", "params", "capture", "playwrightPage"] : ["android", "ios", "mobile", "driver", "browser", "$", "params", "capture"];
       try { new (Object.getPrototypeOf(async function () {}).constructor)(...runtimeNames, automationCode); }
       catch { throw new Error(`Step ${step.step_order} contains invalid JavaScript. Retry generation.`); }
@@ -154,12 +158,25 @@ const normalizeLlmBuild = (payload, steps, cacheRows, startUrl, grounding, {comp
     if (stepType === "api" && !candidate?.api_request?.url) throw new Error(`Step ${step.step_order} needs a complete API request.`);
     if (stepType === 'api') {
       const earlier = priorApiCaptureNames(step,[...completedUpdates,...proposedApiUpdates],grounding?.priorApiCaptureNames);
+      const request = candidate.api_request;
+      const authored = authoredApiIntent(step).requests[0];
+      if (grounding?.apiEvidence && !grounding.apiEvidence.hasRuntimeBase && request.url.startsWith('/') && !ports.normalizeApiRequest(step.api_request)?.url
+        && authored && matchesEndpoint(authored.url,request)) {
+        const origins = [...grounding.apiEvidence.origins];
+        if (origins.length === 1) request.url = origins[0] + request.url;
+      }
       if (grounding?.apiOrigins) ports.validateApiRequestGrounding(candidate.api_request,grounding.apiOrigins,grounding.resolveText);
       assertApiCaptureDependencies(step,candidate.api_request,grounding?.apiPlan || steps,earlier);
       if (grounding?.parameters) ports.assertApiParameterBindings(step,candidate.api_request,{
         ...grounding.parameters,...Object.fromEntries(earlier.map(name=>[name,'']))
       });
       assertAuthoredApiIntent(step, candidate.api_request);
+      if (grounding?.apiEvidence) {
+        assertGeneratedApiInputs(step,request,grounding.apiEvidence.parameters,earlier);
+        assertApiEndpointEvidence(step,request,grounding.apiEvidence.documented,grounding.apiEvidence.hasRuntimeBase);
+        assertApiBodyEvidence(step,request,grounding.apiEvidence.documented);
+        assertApiResponseEvidence(step,request,grounding.apiEvidence.documented);
+      }
     }
 
     return {
@@ -252,6 +269,8 @@ async function generateWebProgram({ steps, automationCaseType, resolver, engine,
     await session.browser.close().catch(() => {});
     throw error;
   }
+  const apiContext=apiAuthoringContext({steps,automationCaseType,resolver,startUrl:session.startUrl,additionalContext:brief,
+    capturedNetwork:nativeContext.prompt.capturedNetwork});
   return require('../../lib/upstream/automationUpstreamEngineer').buildWithUpstreamPlaywright({
     ...session,
     steps: projectedSteps,
@@ -259,25 +278,80 @@ async function generateWebProgram({ steps, automationCaseType, resolver, engine,
     context: { ...promptContext, assertion_timeout_ms: engine.config?.assertion_timeout_ms, navigation_timeout_ms: engine.config?.navigation_timeout_ms },
     parameterBindings: resolver.upstreamBindings(), redact: resolver.redactUpstream, complete,
     validate: require('.././automationReadiness.service').inspectExecutablePlan,
+    getApiSectionBlocker:apiContext.getSectionBlocker,
     apiPrompt: step => buildPrompt({ ...nativeContext.prompt, steps: [step] }),
-    normalizeApiBuild: (payload, required, captureBindings = []) => normalizeLlmBuild(payload, required, [], session.startUrl, {
-      ...nativeContext.grounding,
+    normalizeApiBuild: (payload, required, captureBindings = []) => normalizeLlmBuild(payload, required.map(step=>steps.find(source=>source.id===step.id)||step), [], session.startUrl, {
+      ...nativeContext.grounding, apiEvidence:apiContext.apiEvidence,
       apiPlan: steps, priorApiCaptureNames: captureBindings
     })
   });
+}
+
+function assertGeneratedSourcePrivacy(value, projectPrivateText) {
+  if (!projectPrivateText) return;
+  const generated = JSON.stringify(value);
+  if (projectPrivateText(generated, { preserveReferences: true }) !== generated) {
+    const message = 'Generated automation contains a private input literal. Regenerate it using its exact scoped parameter reference.';
+    throw Object.assign(new Error(message), {
+      code: 'AUTOMATION_PRIVATE_VALUE_IN_SOURCE', statusCode: 422, nonRetryable: true, publicMessage: message
+    });
+  }
 }
 
 function generateContractProgram({ featureKey, featureProfile, grounding, repositoryRows = [], validateMetadata, ...options }) {
   return ports.completeAutomationBuild({
     ...options,
     feedbackInstruction: ports.aiInstructionBlock(featureKey, 'automationBuild.completionFeedback'),
-    validate: (payload, required, context) => normalizeLlmBuild(payload, required, repositoryRows, options.startUrl, { ...grounding, apiPlan:options.steps }, context),
+    validate: (payload, required, context) => {
+      assertGeneratedSourcePrivacy(payload.steps, grounding.projectPrivateText);
+      return normalizeLlmBuild(payload, required, repositoryRows, options.startUrl, { ...grounding, apiPlan:options.steps }, context);
+    },
     validateOutcome: async payload => {
       validateMetadata?.(payload);
       await require('@hellotest/platform/backend/src/utils/aiFeatureRuntime').validateValue(payload, featureProfile);
     },
     parse: value => typeof value === 'string' ? ports.extractJsonPayload(value) : value
   });
+}
+
+function apiAuthoringContext({steps, automationCaseType, resolver, startUrl, additionalContext, capturedNetwork, plannedFromBrief=false}) {
+  const active = steps.filter(step=>ports.automationStepType(step,automationCaseType)==='api');
+  if (!active.length) return {};
+  const apiSteps = new Map(active.map(step=>[step.id,step]));
+  const parameters = Object.fromEntries(Object.entries(resolver.promptValues).filter(([name])=>!Object.hasOwn(resolver.defaultedCaseValues || {},name)));
+  const documented = documentedApiRequests(additionalContext,capturedNetwork);
+  const documentedOperationCount = new Set(documented.map(item=>`${item.method} ${item.url}`)).size;
+  const getSectionBlocker = (step,{completedUpdates=[], earlierCaptureNames=[]}={}) => {
+    const source = apiSteps.get(step.id);
+    if (!source) return null;
+    const missing = missingAuthoredApiInputs(source,resolver,priorApiCaptureNames(source,completedUpdates,earlierCaptureNames));
+    if (missing.length) return {step_id:step.id,step_order:step.step_order,dependency_type:'parameter',
+      reason:'The API section references test inputs that have no configured binding.',required_context:[],required_parameters:missing};
+    if (authoredApiIntent(source).requests.length>1) return {step_id:step.id,step_order:step.step_order,dependency_type:'contract',
+      reason:'This saved section contains multiple HTTP requests and their results cannot be assigned safely to a single request.',
+      required_context:['Split the requests into ordered API sections with the expected result of each request.'],required_parameters:[]};
+    if (plannedFromBrief && !documented.length) return {step_id:step.id,step_order:step.step_order,dependency_type:'contract',
+      reason:'The brief describes API behavior but gives no documented HTTP operation for this planned section.',
+      required_context:['Supply the HTTP method and endpoint or import the reviewed API request contract.'],required_parameters:[]};
+    if (!ports.normalizeApiRequest(source.api_request)?.url && !authoredApiIntent(source).requests.length && documentedOperationCount!==1) return {
+      step_id:step.id,step_order:step.step_order,dependency_type:'contract',
+      reason:documentedOperationCount ? 'The API action does not identify which documented HTTP operation to use.' : 'The API action gives no documented HTTP method and endpoint.',
+      required_context:[documentedOperationCount ? 'Name the exact HTTP method and endpoint for this section.'
+        : 'Supply the exact documented request. If this step needs existing data, provide an authorized setup request or seeded fixture reference.'],required_parameters:[]
+    };
+    const responseGap=apiResponseEvidenceGap(source,documented);
+    if (responseGap) return {step_id:step.id,step_order:step.step_order,dependency_type:'contract',required_parameters:[],...responseGap};
+    return null;
+  };
+  const validateReportedBlocker = (step,blocker) => {
+    const source=apiSteps.get(step.id);
+    if (!source) return true;
+    if (blocker.dependency_type==='parameter' || blocker.dependency_type==='mailbox') return false;
+    return !ports.normalizeApiRequest(source.api_request)?.url && !authoredApiIntent(source).requests.length && !documented.length;
+  };
+  return { getSectionBlocker, validateReportedBlocker,
+    apiEvidence:{ documented, parameters, origins:ports.navigationOrigins(startUrl,additionalContext,documented),
+      hasRuntimeBase:Boolean(startUrl || parameters['r.base_url']) } };
 }
 
 function previewInstructions(steps) {
@@ -312,8 +386,11 @@ const artifactProgressPhases = new Set([
   'automation.agent.section.started', 'automation.agent.section.completed', 'automation.agent.browser.startup_retry',
   'automation.agent.flow.planning', 'automation.agent.flow.planned',
   'automation.agent.model.transport.retry', 'automation.agent.model.proposal.retry', 'automation.agent.upstream.observation.retry',
+  'automation.agent.prerequisite.approved', 'automation.agent.source.correction',
   'automation.agent.section.blocked', 'automation.agent.validation.blocked', 'automation.agent.verification',
-  'automation.agent.browser.failed', 'automation.agent.save.failed', 'automation.llm.failed', 'automation.agent.generation.partitioned'
+  'automation.agent.browser.failed', 'automation.agent.save.failed', 'automation.llm.failed',
+  'automation.agent.generation.partitioned', 'automation.agent.generation.partial',
+  'automation.agent.dependencies', 'automation.agent.incomplete', 'automation.agent.section.ready'
 ]);
 
 /** Develop an unsaved complete case using the same native completion, browser
@@ -378,6 +455,37 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     const current = await ports.getOptionalEvidenceAccess({ id: user_id }, project_id, previewPermissions);
     if (previewPermissions.some(permission => !current[permission])) throw Object.assign(new Error('Automation preview access changed.'), { statusCode: 403 });
   };
+  const recoverPartialPreview = async (error, updates) => {
+    signal?.throwIfAborted();
+    const projectText = text => resolver.projectPrivateText(text, { preserveReferences: true });
+    const partial = require('../../lib/build/automationPartialPreview').partialPreview({ steps, updates, error, projectText });
+    if (!partial) return null;
+    await assertAccess();
+    const source = JSON.stringify(updates.map(({ automation_code, automation_instructions, api_request }) => ({
+      automation_code, automation_instructions, api_request
+    })));
+    if (projectText(source) !== source) return null;
+    const projected = { ...partial, steps: partial.steps.map(step => ({
+      ...JSON.parse(projectText(JSON.stringify(step))),
+      id: step.id, step_order: step.step_order, step_type: step.step_type
+    })) };
+    const draftWithProgress = previewDraft(draft, projected.steps, automationCaseType, resolver);
+    await onProgress({
+      phase: 'automation.agent.generation.partial', level: 'warning', message: projected.summary,
+      details: {
+        completion_status: projected.completion_status, verification_status: 'unverified',
+        completed_sections: projected.completed_sections, total_sections: projected.total_sections,
+        completed_step_ids: projected.completed_step_ids, blocked_steps: projected.blocked_steps
+      }
+    });
+    return {
+      ...projected, draft: draftWithProgress, parameter_values: draftWithProgress.parameter_values,
+      automation_start_url: startUrl || null, test_environment_id: executionContext.test_environment_id,
+      execution_context: executionContext, instructions: previewInstructions(projected.steps),
+      ...(planFromBrief ? { flow_source: 'agent_brief' } : {}),
+      integration: { id: integration.id, name: integration.name, model: integration.model }
+    };
+  };
   const projectedCase = resolver.projectCase({ ...draft, automation_case_type: automationCaseType, project_id, app_type_id, app_type_kind });
   const { data_set: dataSet } = resolver.projectBuildContext({});
   const buildContext = {
@@ -421,18 +529,17 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     return entry;
   };
   if (inspect_browser && hasWeb) {
-    const assertPreviewInputs=()=>require('../../lib/build/automationBuildInputPreflight').assertBuildInputs(steps,resolver,{environment,requireInteractiveSetup:allow_browser_actions});
-    if(!planFromBrief)assertPreviewInputs();
     const engine = await ports.resolveTestEngineIntegration({ project_id, app_type_id });
     const browser = await require('../../lib/upstream/automationPreviewBrowser').connectPreviewBrowser({
       integration: engine, startUrl, secrets: resolver.upstreamBindings().secrets, signal,
       captureModelImages: integration.config?.supports_vision !== false
     }, { retryStartup: retry_browser_startup === true, onProgress, beforeConnect: assertAccess, requireInspectionTools: true });
-    let build;
+    let build, liveBlocker;
+    const completedUpdates = [], browserChecks = [];
     try {
     let initialNavigation;
     if(planFromBrief){
-      try{initialNavigation=await planDraftFromBrief(browser);assertPreviewInputs();}
+      try{initialNavigation=await planDraftFromBrief(browser);}
       catch(error){await browser.close().catch(()=>{});throw error;}
     }
     const complete = browserModelCompletion({
@@ -442,7 +549,17 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     build = await generateWebProgram({
       steps, automationCaseType, resolver, engine, nativeContext, complete, startUrl, brief: additional_context,
       promptContext: { case: projectedCase, build_context: buildContext, ...(boundedEvidence ? { supporting_evidence: resolver.projectText(boundedEvidence) } : {}) },
-      interactive: allow_browser_actions, browser, initialNavigation, signal, assertAccess, onProgress
+      sectionPreflights: require('../../lib/build/automationBuildInputPreflight').missingBuildInputs(steps, resolver,
+        { environment, requireInteractiveSetup: allow_browser_actions }),
+      interactive: allow_browser_actions, browser, initialNavigation, signal, assertAccess,
+      onProgress: async event => {
+        if (event.phase === 'automation.agent.validation.blocked') liveBlocker = event.details?.live_validation;
+        await onProgress(event);
+      },
+      onSection: async (update, evidence) => {
+        completedUpdates.push(update);
+        if (evidence?.browser_checks) browserChecks.push(evidence.browser_checks);
+      }
     });
     const validateBuild = async candidate => {
       await assertAccess();
@@ -488,6 +605,13 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
         if(build?.side_effects?.browser_effect_dispatched || build?.side_effects?.browser_actions > 0) error.effect_dispatched = true;
         resolver.redactError(error);
       }
+      if (!build) {
+        const partial = await recoverPartialPreview(error, completedUpdates);
+        if (partial) return {
+          ...partial, build_engine: 'upstream-playwright-v1', browser_checks: browserChecks,
+          ...(liveBlocker ? { live_validation: liveBlocker } : {})
+        };
+      }
       throw error;
     }
   }
@@ -495,9 +619,14 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
   const promptSteps=resolver.projectSteps(steps).map((step,index)=>({
     ...JSON.parse(resolver.projectPrivateText(JSON.stringify(step),{preserveReferences:true})),
     ...ports.automationExpectedResultTemplate(steps[index],resolver),
-    ...(step.step_type==='api'?{parameter_bindings:ports.apiParameterBindingContext(steps[index],resolver.promptValues)}:{})
+    ...(step.step_type==='api'?{
+      action:resolver.projectPrivateText(steps[index].action,{preserveReferences:true}),
+      expected_result:resolver.projectPrivateText(steps[index].expected_result,{preserveReferences:true}),
+      parameter_bindings:ports.apiParameterBindingContext(steps[index],resolver.promptValues)
+    }:{})
   }));
   try {
+    const apiContext=apiAuthoringContext({steps,automationCaseType,resolver,startUrl,additionalContext:planFromBrief?flowBrief:additional_context,plannedFromBrief:planFromBrief});
     const prompt = buildPrompt({ ...nativeContext.prompt, steps: promptSteps,
       buildContext: { ...nativeContext.prompt.buildContext, browser_policy: { transport: 'not_requested', interaction_mode: 'not_configured' } }
     });
@@ -510,8 +639,10 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     };
     const contract = {
       featureKey, featureProfile, startUrl,
-      grounding: { ...nativeContext.grounding, origins: nativeContext.grounding.apiOrigins },
+      grounding: { ...nativeContext.grounding, origins: nativeContext.grounding.apiOrigins, apiEvidence:apiContext.apiEvidence,
+        projectPrivateText: resolver.projectPrivateText },
       steps, displaySteps: promptSteps, sequential: false, availableParameters: resolver.availableParameterNames,
+      getSectionBlocker:apiContext.getSectionBlocker,validateReportedBlocker:apiContext.validateReportedBlocker,
       validateMetadata, onProgress,
       generate: ({ feedback, feedbackInstruction }) => complete([prompt, feedbackInstruction, JSON.stringify(feedback)].join('\n\n'))
     };
@@ -545,8 +676,7 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     }
     await assertAccess();
     const nativeSteps=build.updates.map(update=>({...update.step,step_type:update.step_type,automation_code:update.automation_code,api_request:update.api_request}));
-    if (resolver.projectPrivateText(JSON.stringify(nativeSteps),{preserveReferences:true}) !== JSON.stringify(nativeSteps)) throw Object.assign(new Error('Generated automation contains a private input literal. Regenerate it using its exact scoped parameter reference.'),{
-      code:'AUTOMATION_PRIVATE_VALUE_IN_SOURCE',statusCode:422,publicMessage:'Generated automation contains a private input literal. Regenerate it using its exact scoped parameter reference.'});
+    assertGeneratedSourcePrivacy(nativeSteps, resolver.projectPrivateText);
     for(const [index,step] of nativeSteps.entries()){
       if(step.step_type==='web')Object.assign(step,await require("../../lib/upstream/automationUpstreamSectionSource").mapGeneratedSectionInstructions({
         step,source:step.automation_code,guard:assertAccess,signal,
@@ -571,6 +701,11 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     resolver.redactError(error);
     for (const key of ['publicMessage','blocked_steps','validation_feedback']) if (error[key] != null) error[key] = typeof error[key] === 'string'
       ? resolver.projectPrivateText(error[key]) : JSON.parse(resolver.projectPrivateText(JSON.stringify(error[key])));
+    const blockedApi=Array.isArray(error.blocked_steps) && error.blocked_steps.some(blocker=>steps.some(step=>step.id===blocker?.step_id && step.step_type==='api'));
+    if(steps.every(step=>step.step_type==='api') || blockedApi) {
+      const partial=await recoverPartialPreview(error,require('../../lib/build/automationBuildCompletion').getValidatedBuildPrefix(error));
+      if(partial)return partial;
+    }
     throw error;
   }
 }
@@ -770,7 +905,7 @@ const buildCaseCore = async ({
       }
     }
   });
-  const browserParameters=await require("../../lib/parameters/automationBrowserParameters").loadBrowserParameterResolver({testCase,projectId:testCase.project_id,userId:created_by,caseValues:parameterContext.runtime_parameter_values,privateParameterNames:parameterContext.private_parameter_names,parameterOverrides:parameterContext.parameter_overrides,steps:[...steps,...buildContext.linked_manual_cases.flatMap(item=>item.steps)],test_environment_id,test_configuration_id,test_data_set_id,test_suite_id,buildParameterValues,defaultMissingInputs:true});
+  const browserParameters=await require("../../lib/parameters/automationBrowserParameters").loadBrowserParameterResolver({testCase,projectId:testCase.project_id,userId:created_by,caseValues:parameterContext.runtime_parameter_values,privateParameterNames:parameterContext.private_parameter_names,parameterOverrides:parameterContext.parameter_overrides,steps:[...steps,...buildContext.linked_manual_cases.flatMap(item=>item.steps)],test_environment_id,test_configuration_id,test_data_set_id,test_suite_id,buildParameterValues,defaultMissingInputs:['android','ios'].includes(automationCaseType)});
   if(reviewedParameterState&&reviewedParameterState.inputSourceKey!==browserParameters.inputSourceKey)throw Object.assign(new Error('Reviewed build parameters changed before generation started. Review the current inputs before rebuilding.'),{statusCode:409,code:'AUTOMATION_PARAMETER_PLAN_CHANGED',nonRetryable:true,failure_stage:'context',automation_stage:'context',generation_provider_requests:0,browser_actions:0});
   if(reviewedParameterState){
     const plans=require("../../lib/build/automationBuildParameterPlan");
@@ -783,16 +918,19 @@ const buildCaseCore = async ({
       if(!linkedSource||goals(linkedSource.steps)!==goals(reviewedParameterState.sourceSteps))throw Object.assign(new Error('The reviewed manual steps changed before their automation target was prepared. Review the current inputs before rebuilding.'),{statusCode:409,code:'AUTOMATION_PARAMETER_PLAN_CHANGED',nonRetryable:true,failure_stage:'context',generation_provider_requests:0,browser_actions:0});
     }
   }
-  const interactiveBrowser = browserBuild && allow_browser_actions === true;
-  // An authored blank can be a deliberate negative test. A synthesized blank
-  // must remain missing when live authoring asks the user for its real value.
-  const buildDefaultValues = () => interactiveBrowser ? {} : browserParameters.defaultedCaseValues;
-  let dataSnapshot=await require("../../lib/build/automationBuildDataSnapshot").prepareBuildDataSnapshot({testCase,projectId:testCase.project_id,userId:created_by,generatedValues:browserParameters.generatedCaseValues,authoredValues:browserParameters.reviewedCaseValues,authoredTemplates:buildParameterValues,defaultedValues:buildDefaultValues(),parameterOverrides:parameterContext.parameter_overrides,privateNames:browserParameters.privateParameterNames});
+  let dataSnapshot=await require("../../lib/build/automationBuildDataSnapshot").prepareBuildDataSnapshot({testCase,projectId:testCase.project_id,userId:created_by,generatedValues:browserParameters.generatedCaseValues,authoredValues:browserParameters.reviewedCaseValues,authoredTemplates:buildParameterValues,defaultedValues:browserParameters.defaultedCaseValues,parameterOverrides:parameterContext.parameter_overrides,privateNames:browserParameters.privateParameterNames});
   const inputContext={selection:{test_environment_id,test_configuration_id,test_data_set_id,test_suite_id},source_key:browserParameters.inputSourceKey};
   const progressiveState={steps:structuredClone(steps),parameter_context_key:parameterContext.source_key,input_context:inputContext,data_snapshot:dataSnapshot};
   const buildIdentity={manual_context:buildContext.linked_manual_cases,manual_link_ids:manualLinkIds,parameter_context_key:parameterContext.source_key,input_context:inputContext,data_snapshot:dataSnapshot,project_id:testCase.project_id,app_type_id:testCase.app_type_id,case_start_url:reviewedNavigation.savedStartUrl,case_platform_key:ports.storedAutomationCaseType(testCase)};
   const promptCase=browserParameters.projectCase(testCase);
-  const projectBuildSteps=source=>browserParameters.projectSteps(source).map((step,index)=>{const type=ports.automationStepType(step,automationCaseType);return {...step,step_type:type,...ports.automationExpectedResultTemplate(source[index],browserParameters),...(type==='api'?{parameter_bindings:ports.apiParameterBindingContext(source[index],browserParameters.promptValues)}:{})};});
+  const projectBuildSteps=source=>browserParameters.projectSteps(source).map((step,index)=>{
+    const type=ports.automationStepType(step,automationCaseType), authored=source[index];
+    return {...step,step_type:type,...ports.automationExpectedResultTemplate(authored,browserParameters),...(type==='api'?{
+      action:browserParameters.projectPrivateText(authored.action,{preserveReferences:true}),
+      expected_result:browserParameters.projectPrivateText(authored.expected_result,{preserveReferences:true}),
+      parameter_bindings:ports.apiParameterBindingContext(authored,browserParameters.promptValues)
+    }:{})};
+  });
   let promptSteps=projectBuildSteps(steps);
   navigation=ports.resolveAutomationStartUrl({startUrl:selectedStartUrl,caseUrl:testCase.automation_start_url,environmentUrl:browserParameters.projectText(buildContext.environment?.base_url),steps:promptSteps,required:browserBuild});
   startUrl=navigation.url;
@@ -846,14 +984,6 @@ const buildCaseCore = async ({
     const configuredBudget = Number(process.env.AUTOMATION_BUILDER_CASE_TIMEOUT_MS);
     const deadlineMs = Date.now() + (configuredBudget > 0 ? Math.max(240_000, Math.min(1_800_000, configuredBudget)) : 1_800_000);
     const assertAccess=async()=>{await execution_guard?.ensureOwnership();const permissions=[...new Set(['automation.ai','automation.build',...resourcePermissions,...(cacheRows.length?['automation.view']:[]),...(buildContext.linked_manual_cases.length?['testcase.view']:[]),...(buildContext.story_context.stories.length?['requirement.view']:[]),...browserParameters.required_permissions,...(browserParameters.availableParameterNames.length?['data.view']:[])])];const access=await ports.getOptionalEvidenceAccess({id:created_by},testCase.project_id,permissions);if(permissions.some(key=>!access[key]))throw Object.assign(new Error('Automation build or data access changed. Existing edits were retained.'),{statusCode:403});};
-    const assertInputs = (candidateSteps = steps) => require('../../lib/build/automationBuildInputPreflight').assertBuildInputs(
-      candidateSteps.map(step => ({ ...step, step_type: ports.automationStepType(step, automationCaseType) })), browserParameters,
-      { ...buildContext, requireInteractiveSetup: allow_browser_actions === true });
-    if (steps.length) assertInputs();
-    else if (flowSource.steps) {
-      const sourceSteps = linkedManualCases.flatMap(item => item.steps);
-      assertInputs(flowSource.steps.map((step, index) => ({ ...step, id: sourceSteps[index].id })));
-    }
     await assertAccess();
     const engine=await ports.resolveBuildBrowserIntegration(testCase,pairedBrowserScope);
     let pendingBrowserPreview;
@@ -871,8 +1001,7 @@ const buildCaseCore = async ({
       }
       try{steps=await savePlannedFlow(proposed);}catch(error){error.automation_stage='save';throw error;}
       browserParameters.registerStepReferences(steps);
-      assertInputs();
-      dataSnapshot=await require("../../lib/build/automationBuildDataSnapshot").prepareBuildDataSnapshot({testCase,projectId:testCase.project_id,userId:created_by,generatedValues:browserParameters.generatedCaseValues,authoredValues:browserParameters.reviewedCaseValues,authoredTemplates:buildParameterValues,defaultedValues:buildDefaultValues(),parameterOverrides:parameterContext.parameter_overrides,privateNames:browserParameters.privateParameterNames});
+      dataSnapshot=await require("../../lib/build/automationBuildDataSnapshot").prepareBuildDataSnapshot({testCase,projectId:testCase.project_id,userId:created_by,generatedValues:browserParameters.generatedCaseValues,authoredValues:browserParameters.reviewedCaseValues,authoredTemplates:buildParameterValues,defaultedValues:browserParameters.defaultedCaseValues,parameterOverrides:parameterContext.parameter_overrides,privateNames:browserParameters.privateParameterNames});
       Object.assign(progressiveState,{steps:structuredClone(steps),data_snapshot:dataSnapshot});buildIdentity.data_snapshot=dataSnapshot;
       await progress({phase:'automation.agent.flow.planned',message:`Prepared ${steps.length} authored sections for Playwright.`,details:{flow_source:flowSource.kind,steps:steps.map(step=>({step_id:step.id,step_order:step.step_order,action:step.action,expected_result:step.expected_result,step_type:step.step_type})),verification_status:'unverified'}});
     }
@@ -902,6 +1031,9 @@ const buildCaseCore = async ({
             resolveText: browserParameters.projectText,
             apiOrigins: ports.navigationOrigins(startUrl, additional_context, steps, authoredApiTargets(promptSteps, browserParameters), capturedNetwork, knowledgeRows.knowledge, promptBuildContext) }
         },
+        sectionPreflights: require('../../lib/build/automationBuildInputPreflight').missingBuildInputs(
+          manualLineage.steps.map(step => ({ ...step, step_type: ports.automationStepType(step, automationCaseType) })),
+          browserParameters, { ...buildContext, requireInteractiveSetup: allow_browser_actions === true }),
         interactive: allow_browser_actions === true, browser, initialNavigation, complete, assertAccess, onProgress: progress, signal: execution_guard?.signal, deadlineMs,
         onObservation:async observation=>{
           await assertAccess();
@@ -935,7 +1067,9 @@ const buildCaseCore = async ({
         savedWebSectionIds.add(original.id);
         await progress({phase:'automation.agent.section.saved',message:update.live_validation?.status==='blocked'?`Saved section ${original.step_order} as a draft for review.`:update.step_type==='api'?`Saved API section ${original.step_order} from its configured contract.`:`Saved section ${original.step_order} from upstream Playwright MCP.`,details:{...preview,...(!preview?{preview_status:'unavailable'}:{}),step_id:original.id,step_ids:[original.id],active_step_id:original.id,active_manual_step_ids:activeManualStepIds,instruction_status:'saved',development_status:'completed',saved_at:new Date().toISOString(),verification_status:'unverified',live_validation:update.live_validation,browser_driver:'playwright_mcp_upstream',runtime:update.step_type}});
       }});
-      let stepUpdates=await ports.applyBuild({build:{...result,...buildIdentity},executionGuard:execution_guard,createdBy:created_by,progressiveState});
+      const liveBlocker = result.browser_evidence?.live_validation;
+      const incomplete = liveBlocker?.status === 'blocked' && liveBlocker.kind === 'missing_input';
+      let stepUpdates=await ports.applyBuild({build:{...result,...buildIdentity},executionGuard:execution_guard,createdBy:created_by,progressiveState,partial:incomplete});
       const verification = await verifyGeneratedBuild({
         assertBuildAccess: assertAccess,
         liveValidation: result.browser_evidence?.live_validation,
@@ -949,10 +1083,9 @@ const buildCaseCore = async ({
         }
       });
       let artifact;const warnings=[...(result.warnings||[])];
-      const exportValues = Object.fromEntries(Object.entries(browserParameters.exportParameterValues)
-        .filter(([name]) => !interactiveBrowser || !Object.hasOwn(browserParameters.defaultedCaseValues,name)));
+      const exportValues = browserParameters.exportParameterValues;
       if(transaction_id)try{artifact=await ports.workspaceTransactionService.createTransactionArtifact(transaction_id,{file_name:`${testCase.display_id||testCase.id}-automation.spec.ts`,mime_type:'text/typescript; charset=utf-8',content:await ports.createArtifactContent({testCase,updates:result.updates,values:exportValues,sensitiveNames:browserParameters.privateParameterNames,baseURL:startUrl})});}catch(error){if(execution_guard?.signal?.aborted||[401,403].includes(error.statusCode))throw error;warnings.push('Instructions were saved. The optional downloadable source artifact could not be stored.');}
-      return {test_case_id,source_test_case_id:preparedTarget.source_test_case_id,title:testCase.title,automated:'yes',automation_status:'ready',generated_step_count:stepUpdates.length,completion_attempts:1,verification_status:verification.status==='passed'?'verified':'unverified',verification,warnings,learned_locator_count:0,cache_hits:0,fallback_used:false,integration:{id:integration.id,name:integration.name,model:integration.model},summary:result.summary,artifact_id:artifact?.id||null,step_updates:stepUpdates,manual_coverage:manualLineage.manualCoverage,build_engine:'upstream-playwright-v1',browser_evidence:result.browser_evidence,live_validation:result.browser_evidence?.live_validation,side_effects:result.side_effects};
+      return {test_case_id,source_test_case_id:preparedTarget.source_test_case_id,title:testCase.title,automated:'yes',automation_status:incomplete?'incomplete':'ready',generated_step_count:stepUpdates.length,completion_attempts:1,verification_status:verification.status==='passed'?'verified':'unverified',verification,warnings,learned_locator_count:0,cache_hits:0,fallback_used:false,integration:{id:integration.id,name:integration.name,model:integration.model},summary:result.summary,artifact_id:artifact?.id||null,step_updates:stepUpdates,manual_coverage:manualLineage.manualCoverage,build_engine:'upstream-playwright-v1',browser_evidence:result.browser_evidence,live_validation:result.browser_evidence?.live_validation,side_effects:result.side_effects};
     }catch(error){
       require('../../lib/build/automationBuildOutcome').preserveCommittedBuild(error,{savedStepIds:[...savedWebSectionIds],allStepIds:steps.map(step=>step.id),result});
       await require("../../lib/browser/automationBrowserDiagnosticArtifact").retainBrowserDiagnostic({
@@ -974,7 +1107,7 @@ const buildCaseCore = async ({
   let completionDeadline=buildStartedAt+caseBudgetMs;
   const annotateBuildFailure=error=>{
     Object.assign(error,{automation_test_case_id:test_case_id,source_test_case_id:preparedTarget.source_test_case_id,saved_step_ids:[...savedSectionIds],saved_sections:savedSectionIds.size});
-    if(completionActiveStepId){error.active_step_id=completionActiveStepId;error.active_manual_step_ids=completionActiveManualStepIds;}
+    if(completionActiveStepId&&!error.active_step_id){error.active_step_id=completionActiveStepId;error.active_manual_step_ids=completionActiveManualStepIds;}
     return error;
   };
   const assertBuildContextAccess=async()=>{
@@ -1026,6 +1159,8 @@ const buildCaseCore = async ({
       catch(error){if([401,403].includes(error.statusCode)||error.name==='AbortError'||['BATCH_LEASE_LOST','BATCH_JOB_LEASE_LOST'].includes(error.code))throw error;await ports.appendEvent(transaction_id,{phase:'automation.agent.data.unavailable',level:'warning',message:'The optional planned-data display could not be stored. Generation continues with the same fixed values.'}).catch(()=>{});}
       await progress({phase:'automation.agent.flow.planned',message:`Prepared ${steps.length} draft native actions.`,details:{flow_source:flowSource.kind,total_sections:steps.length,verification_status:'unverified'}});
     }
+    const apiContext=apiAuthoringContext({steps,automationCaseType,resolver:browserParameters,startUrl,
+      additionalContext:flowSource.kind==='agent_brief'?flowBrief:additional_context,capturedNetwork,plannedFromBrief:flowSource.kind==='agent_brief'});
     build=await generateContractProgram({
       featureKey: ports.buildFeature(ai_feature), featureProfile, startUrl, repositoryRows: cacheRows,
       steps, manualSteps: buildContext.linked_manual_cases.flatMap(item=>item.steps.map(step=>({...step,test_case_id:item.id}))),
@@ -1033,10 +1168,13 @@ const buildCaseCore = async ({
       displayManualSteps: promptBuildContext.linked_manual_cases.flatMap(item=>item.steps.map(step=>({...step,test_case_id:item.id}))),
       sequential: steps.some(step=>ports.automationStepType(step,automationCaseType)==='api') || buildContext.linked_manual_cases.length>0,
       progressionPolicy, availableParameters: browserParameters.availableParameterNames,
+      getSectionBlocker:apiContext.getSectionBlocker,validateReportedBlocker:apiContext.validateReportedBlocker,
       grounding: { appTypeKind: testCase.app_type_kind, automationCaseType,
         apiOrigins: ports.navigationOrigins(startUrl, additional_context, steps, authoredApiTargets(promptSteps, browserParameters), capturedNetwork, knowledgeRows.knowledge, promptBuildContext),
+        apiEvidence:apiContext.apiEvidence,
         origins: ports.buildNavigationOrigins({startUrl, additionalContext: additional_context}),
         parameters: browserParameters.promptValues, resolveText: browserParameters.projectText,
+        projectPrivateText: browserParameters.projectPrivateText,
         resolveAssertionParameter: key=>browserParameters.resolve('browser_assert',{value:require("../../lib/parameters/automationBrowserParameters").parameterReference(key)}).value
       },
       onProgress:async event=>{await execution_guard?.ensureOwnership();return progress(event);},

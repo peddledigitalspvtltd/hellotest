@@ -22,7 +22,12 @@ const execute = ({ run, target }) => runtime._internals.runStep(run, target, { i
 test('agent workflow execution publishes its final artifact and saves only durable intermediate state', async t => {
   const { run, target, result } = fixture(t, { artifactTask: 'automation-engineer' }, { kind: 'artifactTask' });
   const checkpoint = { schema_version: 1, input_fingerprint: 'pinned-source', stories: [] };
-  const final = { data: [{ story_id: 'completed-story' }] };
+  const script = {client_id:'case',steps:[{id:'web',step_order:1,step_type:'web',automation_code:'await page.goto("/");'},
+    {id:'api',step_order:2,step_type:'api',api_request:{method:'GET',url:'/catalog',validations:[{kind:'status',expected:'200'}]}}],
+    browser_evidence:{trace:'engine trace receipt'},draft:{parameter_values:{'t.sample':'prepared case input'}},
+    validation:{status:'passed',checks:['source contract']},verification_status:'unverified'};
+  const final = { artifact_task:'automation-engineer', data: [{ story_id: 'completed-story', automation:[script],
+    test_data:{status:'ready',parameter_values:{'t.sample':'prepared case input'}},automation_progress:{stage:'building'} }] };
   t.mock.method(artifactTasks, 'execute', async ({ onProgress }) => {
     await onProgress({ current_item: 1, percent: 20, completed_items: [{ draft: 'temporary' }] });
     await onProgress({ percent: 50, automation_checkpoint: checkpoint, automation_startup_retry: true });
@@ -32,7 +37,11 @@ test('agent workflow execution publishes its final artifact and saves only durab
   const snapshots = [];
   await runtime._internals.runStep(run, target, { id: 'actor' }, new AbortController().signal,
     async () => { snapshots.push(structuredClone(result)); });
-  assert.deepEqual(result.output, final);
+  assert.equal(result.output.format,'automation-scripts-v1');
+  assert.equal(result.output.data[0].story_id,'completed-story');
+  assert.deepEqual(result.output.data[0].automation[0].steps,script.steps);
+  assert.doesNotMatch(JSON.stringify(result.output),/engine trace receipt|prepared case input|automation_progress|source contract/);
+  assert.deepEqual(result.execution_context, final, 'Native consumers and acceptance keep the complete case checkpoint.');
   assert.deepEqual(result.progress, { automation_checkpoint: checkpoint });
   assert.deepEqual(result.logs.map(item => item.event), ['node_started', 'node_completed']);
   assert.ok(snapshots.some(item => item.status === 'running' && item.progress?.automation_checkpoint));
@@ -76,7 +85,7 @@ test('failed automation returns a terminal partial outcome for complete drafts',
   });
   await assert.rejects(execute(data),/Next case could not complete/);
   assert.equal(data.result.output.partial,true);
-  assert.deepEqual(data.result.output.data[0].automation,[completed,null]);
+  assert.deepEqual(data.result.output.data[0].automation,[{...completed,steps:[],verification_status:'unverified'},null]);
   assert.doesNotMatch(JSON.stringify(data.result.output),/private|unfinished draft/);
   assert.equal(data.result.progress.automation_checkpoint.input_fingerprint,'private');
 });

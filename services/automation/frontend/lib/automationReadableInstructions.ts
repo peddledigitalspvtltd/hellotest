@@ -2,10 +2,11 @@ import { parse } from "acorn";
 import type { StepApiRequest } from "@hellotest/platform/frontend/src/types";
 import { buildAutomationRepositoryFields, type AutomationRepositoryReference } from "./automationKeywordInputs";
 import { normalizeStepParameterName, parseStepParameterName, resolveStepParameterText } from "@hellotest/platform/frontend/src/shared/lib/stepParameters";
+import { usesExpressionParameterBindings } from "../../shared/automationParameterMode.mjs";
 
 type Ast = { type: string; start: number; end: number; [key: string]: any };
-export type AutomationReadableContext = { repository?: AutomationRepositoryReference[]; parameterValues?: Record<string, string>; platform?: string };
-export type ReadableAutomationInstruction = { label: string; args: string[]; kind: "action" | "assertion" | "control" | "custom" | "setup"; depth: number; text: string; detail?: string; contexts?: string[] };
+export type AutomationReadableContext = { repository?: AutomationRepositoryReference[]; parameterValues?: Record<string, string>; platform?: string; includeTechnical?: boolean };
+export type ReadableAutomationInstruction = { label: string; args: string[]; kind: "action" | "assertion" | "control" | "custom" | "setup"; depth: number; text: string; detail?: string; contexts?: string[]; sourceRange?: {start:number;end:number} };
 
 const parameterKey = (value: string) => normalizeStepParameterName(value);
 const parameterToken = (name: string) => parseStepParameterName(name)?.token || name;
@@ -24,13 +25,13 @@ const elementWaitLabels: Record<string, string> = {
   attached: "Wait for attached", visible: "Wait for visible", enabled: "Wait for enabled",
   editable: "Wait for editable", hidden: "Wait for hidden", detached: "Wait for absent"
 };
-const cleanTree = (node: any, pageNames: Set<string>, resolve: (value: string) => string): any => {
+const cleanTree = (node: any, pageNames: Set<string>, resolve: (value: string, explicit?: boolean) => string): any => {
   if (typeof node === "bigint") return String(node);
   if (!node || typeof node !== "object") return node;
   if (Array.isArray(node)) return node.map(item => cleanTree(item, pageNames, resolve));
   if (["Identifier", "MemberExpression"].includes(node.type) && pageNames.has(nodePath(node))) return { type: "Identifier", name: "page" };
   if (node.type === "MemberExpression" && identifier(node.object) === "params" && typeof node.property?.value === "string") {
-    const token = parameterToken(node.property.value), resolved = resolve(token);
+    const token = parameterToken(node.property.value), resolved = resolve(token, true);
     if (resolved !== token) return { type: "Literal", value: resolved };
   }
   if (node.type === "MemberExpression" && node.computed && node.property?.type === "Literal" && typeof node.property.value === "string") {
@@ -52,12 +53,22 @@ export function buildReadableAutomationInstructions(code: string, context: Autom
   const rows: ReadableAutomationInstruction[] = [];
   const pageNames = new Set(["page", "playwrightPage", "bindings.page", "bindings.playwrightPage"]), testNames = new Set(["test", "it"]), expectNames = new Set(["expect"]), namespaces = new Set<string>();
   const aliases = new Map<string, Ast>();
+  const popupPages = new Map<string, string>();
   const runtimeParameters = new Set<string>();
   const parameterValues = Object.fromEntries(Object.entries(context.parameterValues || {}).map(([key, value]) => [parameterKey(key), value]));
-  const resolve = (value: string) => resolveStepParameterText(value, parameterValues);
+  const explicitBindings = usesExpressionParameterBindings(code);
+  const resolve = (value: string, explicit = false) => explicitBindings && !explicit ? value : resolveStepParameterText(value, parameterValues);
+  const quoteValue = (value: string, node?: Ast) => explicitBindings && (node?.type === "Literal" || node?.type === "TemplateLiteral") ? JSON.stringify(value) : quoted(value);
   const fields = buildAutomationRepositoryFields(context.repository || []).map(field => ({ ...field, semantic: "" }));
-  const isPage = (node: Ast | undefined, seen = new Set<string>()): boolean => Boolean(node && (pageNames.has(nodePath(node)) || node.type === "Identifier" && aliases.has(node.name) && !seen.has(node.name) && isPage(aliases.get(node.name), new Set([...seen, node.name]))));
-  const canonical = (node: Ast) => JSON.stringify(cleanTree(node, new Set([...pageNames, ...[...aliases.keys()].filter(name => isPage({ type: "Identifier", name, start: 0, end: 0 }))]), resolve));
+  const pageLabel = (node: Ast | undefined, seen = new Set<string>()): string | undefined => {
+    if (!node) return;
+    if (pageNames.has(nodePath(node))) return "Page";
+    if (node.type !== "Identifier" || seen.has(node.name)) return;
+    return popupPages.get(node.name) || pageLabel(aliases.get(node.name), new Set([...seen, node.name]));
+  };
+  const isPage = (node: Ast | undefined) => Boolean(pageLabel(node));
+  const canonical = (node: Ast) => JSON.stringify(cleanTree(node, new Set([...pageNames, ...[...aliases.keys()]
+    .filter(name => pageLabel({ type: "Identifier", name, start: 0, end: 0 }) === "Page")]), resolve));
   const recordedLocatorOptions = (node: Ast): Ast[] | undefined => {
     if (node.type !== "CallExpression" || node.optional || node.callee.type !== "MemberExpression" || node.callee.computed
       || node.callee.optional || methodName(node.callee) !== "resolveRecordedTarget" || identifier(node.callee.object) !== "web" || node.arguments.length !== 1) return;
@@ -110,15 +121,17 @@ export function buildReadableAutomationInstructions(code: string, context: Autom
   const targetFor = (original: Ast | undefined, seen = new Set<string>()): string => {
     if (!original) return "Page";
     const node = unawait(original);
-    if (isPage(node)) return "Page";
+    const page = pageLabel(node);
+    if (page) return page;
     if (node.type === "Identifier" && aliases.has(node.name) && !seen.has(node.name)) return targetFor(aliases.get(node.name), new Set([...seen, node.name]));
     const recordedLocators = recordedLocatorOptions(node);
     if (recordedLocators) return targetFor(recordedLocators[0], seen);
     if (node.type === "CallExpression" && node.callee.type === "MemberExpression") {
       const method = methodName(node.callee), receiver = node.callee.object;
       const exact = fieldFor("", node); if (exact) return exact;
+      if (["and", "or"].includes(method) && node.arguments.length === 1) return `(${targetFor(receiver, seen)} ${method} ${targetFor(node.arguments[0], seen)})`;
       if (["first", "last", "nth"].includes(method)) return `${targetFor(receiver, seen)} (${method === "nth" ? `item ${Number(value(node.arguments[0])) + 1}` : method})`;
-      const unscoped = isPage(receiver) || identifier(receiver) === "driver";
+      const unscoped = pageLabel(receiver) === "Page" || identifier(receiver) === "driver";
       if (["locator", "$", "$$"].includes(method)) {
         const selector = value(node.arguments[0], true);
         return (unscoped ? fieldFor(selector) : "") || (unscoped ? selector || "configured field" : `${targetFor(receiver, seen)} → ${selector || "configured field"}`);
@@ -132,7 +145,7 @@ export function buildReadableAutomationInstructions(code: string, context: Autom
         const options = node.arguments[0];
         const filters = options?.type === "ObjectExpression" ? options.properties.map((property: Ast) => {
           const key = property.key?.name || property.key?.value;
-          return key === "hasText" ? `with text ${quoted(value(property.value, true))}` : key === "hasNotText" ? `without text ${quoted(value(property.value, true))}`
+          return key === "hasText" ? `with text ${quoteValue(value(property.value, true), property.value)}` : key === "hasNotText" ? `without text ${quoteValue(value(property.value, true), property.value)}`
             : key === "has" ? `containing ${targetFor(property.value, seen)}` : key === "hasNot" ? `without ${targetFor(property.value, seen)}` : "with configured filter (see Source)";
         }) : ["with configured filter (see Source)"];
         return [targetFor(receiver, seen), ...filters].join(" ");
@@ -156,11 +169,21 @@ export function buildReadableAutomationInstructions(code: string, context: Autom
     if (recordedLocators) return recordedLocators.every(candidate => isLocator(candidate, seen));
     if (node.type !== "CallExpression" || node.callee.type !== "MemberExpression") return false;
     const method = methodName(node.callee), receiver = node.callee.object;
-    return ["locator", "$", "$$", "getByRole", "getByLabel", "getByPlaceholder", "getByText", "getByTestId", "getByTitle", "getByAltText", "first", "last", "nth", "filter", "frameLocator", "contentFrame"].includes(method)
+    return ["locator", "$", "$$", "getByRole", "getByLabel", "getByPlaceholder", "getByText", "getByTestId", "getByTitle", "getByAltText", "first", "last", "nth", "and", "or", "filter", "frameLocator", "contentFrame"].includes(method)
       && (isPage(receiver) || identifier(receiver) === "driver" || isLocator(receiver, seen));
   };
   const add = (label: string, args: string[], kind: ReadableAutomationInstruction["kind"], depth: number, contexts: string[], text?: string, detail?: string) => rows.push({ label, args: args.filter(Boolean), kind, depth, contexts: [...contexts], text: text || [label, ...args.filter(Boolean)].join(" "), ...(detail ? { detail } : {}) });
   const optionValue = (node: Ast | undefined, name: string) => node?.type === "ObjectExpression" ? node.properties.find((property: Ast) => property.type === "Property" && !property.computed && (property.key?.name ?? property.key?.value) === name)?.value : undefined;
+  const selection = (node: Ast | undefined): string => {
+    if (node?.type === "ArrayExpression") return node.elements.map(selection).join(", ") || "no options";
+    if (node?.type !== "ObjectExpression") return quoteValue(value(node), node);
+    const criteria = ["label", "value", "index"].flatMap(name => {
+      const option = optionValue(node, name);
+      if (!option) return [];
+      return [name === "index" && typeof option.value === "number" ? `option ${option.value + 1}` : `${name} ${quoteValue(value(option), option)}`];
+    });
+    return criteria.join(" and ") || "configured option";
+  };
   const expectedLiteral = (node: Ast | undefined) => Boolean(node && (node.type === "Literal" && typeof node.value === "string"
     || node.type === "MemberExpression" && identifier(node.object) === "params" && node.computed && node.property?.type === "Literal" && typeof node.property.value === "string"));
   const zeroArgumentRead = (node: Ast | undefined, method: string): Ast | null => {
@@ -189,7 +212,7 @@ export function buildReadableAutomationInstructions(code: string, context: Autom
     const body = callback.body;
     for (const [method, label] of [["url", "Page URL"], ["title", "Page title"]]) {
       const target = zeroArgumentRead(body, method);
-      if (target && isPage(target) && expectedLiteral(args[0]) && (matcher === "toBe" || method === "url" && matcher === "toContain")) return `${label} ${matcher === "toContain" ? "contains" : "equals"} ${quoted(value(args[0]))}`;
+      if (target && isPage(target) && expectedLiteral(args[0]) && (matcher === "toBe" || method === "url" && matcher === "toContain")) return `${label} ${matcher === "toContain" ? "contains" : "equals"} ${quoteValue(value(args[0]), args[0])}`;
     }
     if (matcher !== "toBe" || args[0].type !== "Literal" || args[0].value !== true || body.type !== "LogicalExpression" || body.operator !== "&&") return null;
     const visible = zeroArgumentRead(body.left, "isVisible");
@@ -200,7 +223,7 @@ export function buildReadableAutomationInstructions(code: string, context: Autom
     const target = normalizedTextRead(contains ? comparison.callee.object : comparison.left);
     const expected = normalizedExpected(contains ? comparison.arguments[0] : comparison.right);
     if (!target || !expected || code.slice(target.start, target.end) !== code.slice(visible.start, visible.end)) return null;
-    return `${targetFor(target)} is visible and rendered text ${contains ? "contains" : "equals"} ${quoted(value(expected))}`;
+    return `${targetFor(target)} is visible and rendered text ${contains ? "contains" : "equals"} ${quoteValue(value(expected), expected)}`;
   };
   const callAction = (original: Ast, depth: number, contexts: string[], savedAs = ""): boolean => {
     const call = unawait(original); if (call.type !== "CallExpression") return false;
@@ -230,21 +253,22 @@ export function buildReadableAutomationInstructions(code: string, context: Autom
     if (!helper && !nativePage && !keyboard && !locatorReceiver) return false;
     const locatorTarget = helper || nativePage ? targetFor(args[0]) : targetFor(receiver);
     const supplied = helper || nativePage ? args[1] : args[0];
-    const target = keyboard ? "Page keyboard" : locatorTarget;
+    const target = keyboard ? `${targetFor(receiver.object)} keyboard` : locatorTarget;
     const suffix = savedAs ? `Save as ${savedAs}` : "";
     const recordedLocators = recordedLocatorOptions(call);
     if (recordedLocators?.every(candidate => isLocator(candidate))) {
-      add("Find recorded field", [targetFor(recordedLocators[0])], "setup", depth, contexts, undefined,
+      if (context.includeTechnical) add("Find recorded field", [targetFor(recordedLocators[0])], "setup", depth, contexts, undefined,
         `Checks ${recordedLocators.length} recorded selectors and stops if they identify different elements.`);
       return true;
     }
     if (root === "web" && method === "waitForRecordedTarget" && args[1]?.type === "Literal" && typeof args[1].value === "string") {
       const states = Object.prototype.hasOwnProperty.call(recordedTargetStates, args[1].value) && recordedTargetStates[args[1].value];
       if (!states || !isLocator(args[0])) return false;
-      for (const state of states) add(elementWaitLabels[state], [target], "action", depth, contexts, `Wait for ${target} to be ${state}`);
+      if (context.includeTechnical) for (const state of states) add(elementWaitLabels[state], [target], "action", depth, contexts, `Wait for ${target} to be ${state}`);
       return true;
     }
     if (root === "web" && method === "waitForRecordedReadiness" && !args.length) {
+      if (!context.includeTechnical) return true;
       const detail = "Continues if the configured readiness allowance expires.";
       add("Wait for DOM content", [], "action", depth, contexts, undefined, detail);
       add("Wait for network idle", [], "action", depth, contexts, undefined, detail);
@@ -258,9 +282,13 @@ export function buildReadableAutomationInstructions(code: string, context: Autom
       const label = method === "click" && value(setting("button")) === "right" ? "Right click" : method === "click" && value(setting("clickCount")) === "2" ? "Double click" : basic[method];
       add(label, [target, suffix], "action", depth, contexts, undefined, options ? "Action options are retained in Source." : undefined);return true;
     }
-    if (["fill", "type", "setValue", "addValue", "pressSequentially"].includes(method)) { const content = value(supplied);add("Type", [target, content || '""', suffix], "action", depth, contexts, `Type ${quoted(content)} into ${target}${suffix ? `; ${suffix}` : ""}`);return true; }
-    if (method === "press") { const key = value(keyboard ? args[0] : supplied);add("Press", [key, target], "action", depth, contexts, `Press ${quoted(key)} in ${target}`);return true; }
-    if (["select", "selectOption"].includes(method)) { const option = supplied?.type === "ObjectExpression" ? supplied.properties.find((property: Ast) => ["label", "value", "index"].includes(property.key?.name || property.key?.value)) : null;add("Select", [target, value(option?.value || supplied)], "action", depth, contexts);return true; }
+    if (["fill", "type", "setValue", "addValue", "pressSequentially"].includes(method)) { const content = value(supplied);add("Type", [target, content || '""', suffix], "action", depth, contexts, `Type ${quoteValue(content, supplied)} into ${target}${suffix ? `; ${suffix}` : ""}`);return true; }
+    if (method === "press") { const keyNode = keyboard ? args[0] : supplied; const key = value(keyNode);add("Press", [key, target], "action", depth, contexts, `Press ${quoteValue(key, keyNode)} in ${target}`);return true; }
+    if (["select", "selectOption"].includes(method)) {
+      const description = selection(supplied);
+      add("Select", [target, description], "action", depth, contexts, `Select ${description} in ${target}`);
+      return true;
+    }
     if (method === "waitForSelector" || method === "waitFor" && locatorReceiver) {
       const condition = method === "waitForSelector" ? args[1] : args[0];
       const stateOption = condition?.type === "Literal" ? condition : optionValue(condition, "state");
@@ -271,9 +299,14 @@ export function buildReadableAutomationInstructions(code: string, context: Autom
       add(label, [target], "action", depth, contexts, conditionText ? `Wait for ${target} to be ${conditionText}` : undefined, conditionText ? undefined : "The wait condition is retained in Source.");
       return true;
     }
+    if (method === "close" && nativePage && pageLabel(receiver) !== "Page" && !args.length) {
+      add("Close", [targetFor(receiver)], "action", depth, contexts);
+      return true;
+    }
     if (["goto", "openTab", "switchTab", "closeTab", "waitForCurrentTabClosed", "reload", "goBack", "goForward", "waitForLoadState", "waitForURL", "wait", "waitForTimeout", "pause"].includes(method)) {
       const labels: Record<string, string> = { goto: "Open URL", openTab: "Open tab", switchTab: "Switch tab", closeTab: "Close tab", waitForCurrentTabClosed: "Wait for tab to close", reload: "Reload page", goBack: "Go back", goForward: "Go forward", waitForLoadState: "Wait for page", waitForURL: "Wait for URL", wait: "Wait", waitForTimeout: "Wait", pause: "Wait" };
-      add(labels[method], [value(args[0]), suffix], "action", depth, contexts);return true;
+      const scope = nativePage && pageLabel(receiver) !== "Page" ? `in ${targetFor(receiver)}` : "";
+      add(labels[method], [value(args[0]), scope, suffix], "action", depth, contexts);return true;
     }
     if (/^expect(?:Text|Visible|Hidden|Enabled|Displayed|NotDisplayed|Value|Url|Status|Json)$/.test(method)) {
       const labels: Record<string, string> = { expectText: "Verify text", expectVisible: "Verify visible", expectHidden: "Verify hidden", expectEnabled: "Verify enabled", expectDisplayed: "Verify visible", expectNotDisplayed: "Verify hidden", expectValue: "Verify value", expectUrl: "Verify URL", expectStatus: "Verify status", expectJson: "Verify JSON" };
@@ -327,6 +360,11 @@ export function buildReadableAutomationInstructions(code: string, context: Autom
     };
     const discardUncertainWrites = (node: Ast, snapshot: Map<string, Ast>) => { restoreAliases(snapshot);writtenNames(node).forEach(name => aliases.delete(name)); };
     const visit = (node: Ast, depth = 0, contexts: string[] = []) => {
+      const from = rows.length;
+      visitNode(node,depth,contexts);
+      for (let index=from;index<rows.length;index++) if (!rows[index].sourceRange && node) rows[index].sourceRange={start:node.start,end:node.end};
+    };
+    const visitNode = (node: Ast, depth: number, contexts: string[]) => {
       if (!node || depth > 30) { add("Run nested custom logic", [], "custom", depth, contexts, undefined, "Review Source for the full nested behavior.");return; }
       if (node.type === "Program") {
         const meaningful = node.body.filter((child: Ast) => !["ImportDeclaration", "EmptyStatement"].includes(child.type));
@@ -339,9 +377,14 @@ export function buildReadableAutomationInstructions(code: string, context: Autom
       }
       if (node.type === "BlockStatement") {
         const outer = new Map(aliases);
-        const locals = node.body.filter((child: Ast) => child.type === "VariableDeclaration" && child.kind !== "var").flatMap((child: Ast) => child.declarations.map((declaration: Ast) => identifier(declaration.id))).filter(Boolean);
+        const outerPopups = new Map(popupPages);
+        const locals = node.body.filter((child: Ast) => child.type === "VariableDeclaration" && child.kind !== "var")
+          .flatMap((child: Ast) => child.declarations.flatMap(({ id }: Ast) => id.type === "ArrayPattern" ? id.elements.map(identifier) : [identifier(id)])).filter(Boolean);
         (node.body || []).forEach((child: Ast) => visit(child, depth, contexts));
-        for (const name of locals) { if (outer.has(name)) aliases.set(name, outer.get(name)!);else aliases.delete(name); }
+        for (const name of locals) {
+          if (outer.has(name)) aliases.set(name, outer.get(name)!); else aliases.delete(name);
+          if (outerPopups.has(name)) popupPages.set(name, outerPopups.get(name)!); else popupPages.delete(name);
+        }
         return;
       }
       if (node.type === "CallExpression" && callAction(node, depth, contexts)) return;
@@ -359,10 +402,31 @@ export function buildReadableAutomationInstructions(code: string, context: Autom
       if (node.type === "VariableDeclaration") {
         for (const declaration of node.declarations) {
           const name = identifier(declaration.id) || "values", initial = declaration.init;
+          const popup = declaration.id.type === "ArrayPattern" && declaration.id.elements.length === 1 && identifier(declaration.id.elements[0]);
+          const popupPromise = initial?.type === "AwaitExpression" && initial.argument.type === "CallExpression" ? initial.argument : undefined;
+          if (node.kind === "const" && popup && /^popup[1-9]\d*$/.test(popup) && popupPromise && nodePath(popupPromise.callee) === "Promise.all"
+            && popupPromise.arguments.length === 1 && popupPromise.arguments[0].type === "ArrayExpression") {
+            const [event, trigger, ...other] = popupPromise.arguments[0].elements;
+            if (!other.length && event?.type === "CallExpression" && methodName(event.callee) === "waitForEvent"
+              && isPage(event.callee.object) && event.arguments.length === 1
+              && event.arguments[0].type === "Literal" && event.arguments[0].value === "popup"
+              && trigger?.type === "CallExpression" && ["click", "dblclick", "press"].includes(methodName(trigger.callee))
+              && callAction(trigger, depth, contexts)) {
+              const popupLabel = `Popup ${popup.slice(5)}`;
+              popupPages.set(popup, popupLabel);
+              const row = rows[rows.length - 1];
+              row.args.push(`and open ${popupLabel}`);
+              row.text += ` and open ${popupLabel}`;
+              continue;
+            }
+          }
           if (declaration.id.type === "ObjectPattern" && initial?.type === "CallExpression" && identifier(initial.callee) === "require" && ["@playwright/test", "playwright/test"].includes(initial.arguments[0]?.value)) continue;
           if (initial && declaration.id.type === "Identifier") aliases.set(name, initial);
           if (initial && callAction(initial, depth, contexts, name)) continue;
-          if (initial?.type === "CallExpression" && ["locator", "$", "$$"].includes(methodName(initial.callee)) || initial?.type === "CallExpression" && /^getBy/.test(methodName(initial.callee))) { add("Find field", [targetFor(initial), `as ${name}`], "setup", depth, contexts);continue; }
+          if (initial && isLocator(initial)) {
+            if (context.includeTechnical) add("Find field", [targetFor(initial), "as " + name], "setup", depth, contexts);
+            continue;
+          }
           add("Set value", [name, initial ? value(initial) : "not set"], "setup", depth, contexts);
         }return;
       }
@@ -408,8 +472,25 @@ export function readableAutomationInstructionText(instruction: ReadableAutomatio
 }
 
 export function readableApiInstructions(request: StepApiRequest): ReadableAutomationInstruction[] {
-  const row = (label: string, args: string[], kind: ReadableAutomationInstruction["kind"]): ReadableAutomationInstruction => ({ label, args, kind, depth: 0, text: [label, ...args].join(" ") });
+  const row = (label: string, args: string[], kind: ReadableAutomationInstruction["kind"], detail?:string): ReadableAutomationInstruction => ({ label, args, kind, depth: 0, text: [label, ...args].join(" "), ...(detail ? {detail} : {}) });
   const labels: Record<string, string> = { status: "Verify status", header: "Verify response header", header_present: "Verify response header exists", body_contains: "Verify response body contains", body_not_contains: "Verify response body excludes", json_path: "Verify JSON path", json_schema: "Verify JSON schema", response_time: "Verify response time" };
   const operators: Record<string, string> = { eq: "equals", ne: "does not equal", contains: "contains", matches: "matches", exists: "exists", lt: "less than", lte: "at most", gt: "greater than", gte: "at least" };
-  return [row("Send request", [request.method || "GET", request.url || "URL not configured"], "action"), ...(request.validations || []).map(validation => row(labels[validation.kind] || "Verify response", [validation.target || "", operators[validation.operator || "eq"], validation.expected || ""].filter(Boolean), "assertion")), ...(request.captures || []).map(capture => row("Capture response", [capture.path || "response path not configured", `as ${capture.parameter || "parameter not configured"}`], "action"))];
+  const requestDetails = [
+    request.query_params?.length ? request.query_params.length+" query parameters" : "",
+    request.body_mode && request.body_mode!=="none" ? request.body_mode.toUpperCase()+" request body" : "",
+    request.auth?.type && request.auth.type!=="none" ? "Configured "+request.auth.type.replace(/_/g," ")+" authentication" : "",
+  ].filter(Boolean).join(" · ");
+  return [
+    row("Send request", [request.method || "GET", request.url || "URL not configured"], "action", requestDetails),
+    ...(request.validations || []).map(validation => {
+      const label=labels[validation.kind] || "Verify response";
+      if (validation.kind==="json_schema") return row(label,["Matches the documented response schema"],"assertion");
+      if (validation.kind==="header_present") return row(label,[validation.target || "Header not configured"],"assertion");
+      const operator = validation.kind==="response_time" ? operators[validation.operator && validation.operator!=="eq" ? validation.operator : "lte"]
+        : validation.kind==="json_path" || validation.kind==="header" ? operators[validation.operator || "eq"] : "";
+      const expected = validation.kind==="response_time" && /^\d+(?:\.\d+)?$/.test(validation.expected || "") ? validation.expected+" ms" : validation.expected;
+      return row(label,[validation.target || "",operator,expected || ""].filter(Boolean),"assertion");
+    }),
+    ...(request.captures || []).map(capture => row("Capture response", [capture.path || "response path not configured", `as ${capture.parameter || "parameter not configured"}`], "action")),
+  ];
 }

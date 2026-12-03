@@ -1,4 +1,5 @@
 const { fail } = require('./endpointPolicy');
+const { incompleteAutomation } = require('./automationResult');
 
 const MAX_CHECKPOINT_BYTES = 4 * 1024 * 1024;
 const RECENT_BUILD_EVENTS = 6;
@@ -10,11 +11,13 @@ const stages = new Map([
   ['automation.agent.section.started', 'building'],
   ['automation.agent.section.completed', 'building'],
   ['automation.agent.generation.partitioned', 'retrying'],
+  ['automation.agent.prerequisite.approved', 'recovering'],
   ['automation.agent.browser.startup_retry', 'retrying'],
   ['automation.agent.model.transport.retry', 'retrying'],
   ['automation.agent.model.proposal.retry', 'retrying'],
   ['automation.agent.upstream.observation.retry', 'retrying'],
   ['automation.agent.section.blocked', 'needs_attention'],
+  ['automation.agent.generation.partial', 'needs_attention'],
   ['automation.agent.validation.blocked', 'needs_attention'],
   ['automation.agent.browser.failed', 'needs_attention'],
   ['automation.agent.save.failed', 'needs_attention'],
@@ -22,8 +25,8 @@ const stages = new Map([
   ['automation.agent.verification', 'verification']
 ]);
 
-// Workflow previews only publish complete cases. Interpret sparse progress
-// against the authored plan and keep any reported section count monotonic.
+// Interpret sparse progress against the authored plan and keep the reported
+// completion count monotonic. A completed section can still need verification.
 function createBuildProgress(steps, projectMessage) {
   let completedSections, activeStepOrder, activeStage, percent = 0;
   const recentActivity = [];
@@ -107,8 +110,11 @@ function createAutomationCheckpointReporter({ builderContract, inputFingerprint,
   }
 
   function measure(packet, caseIndex, totalCases) {
-    return { completed: packet.automation.filter(Boolean).length, failed: rows(packet.automation_failures).length,
-      needs_input: rows(packet.automation_input_required).length, processed: caseIndex, total: totalCases };
+    const drafts = packet.automation.filter(Boolean);
+    const partial = drafts.filter(draft=>draft.completion_status === 'partial').length;
+    const blocked = drafts.filter(draft=>draft.completion_status === 'blocked').length;
+    return { completed: drafts.filter(draft=>!incompleteAutomation(draft)).length, failed: rows(packet.automation_failures).length,
+      ...(partial ? {partial} : {}), needs_input: rows(packet.automation_input_required).length + blocked, processed: caseIndex, total: totalCases };
   }
 
   async function publish(packet, storyIndex, caseIndex, totalCases, fraction, reported = {}) {

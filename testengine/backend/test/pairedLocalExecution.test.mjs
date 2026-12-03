@@ -1,10 +1,12 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID, createHmac } from "node:crypto";
 import Fastify from "fastify";
+const { compilePlaywrightCodegen } = createRequire(import.meta.url)("../../../services/automation/backend/lib/recording/automationCodegenImport");
 const root = await mkdtemp(path.join(tmpdir(), "hellotest-paired-native-"));
 process.env.ARTIFACT_ROOT = path.join(root, "artifacts");
 after(() => rm(root, { recursive: true, force: true }));
@@ -21,8 +23,18 @@ function envelope(executionId, base, order = 0) {
 async function fixture(t, options = {}) {
   const api = Fastify(), local = Fastify();
   const executionId = randomUUID(), dispatchId = randomUUID();
-  let claims = 0, targets = 0; const callbacks = [], targetQueries = [], bridge = {};
-  api.get("/web-target", async (_req, reply) => reply.type("text/html").send('<html><title>Local native fixture</title><button onclick="this.textContent=\"Clicked\"">Save locally</button><h1>Local native fixture</h1></html>'));
+  let claims = 0, targets = 0, webVisits = 0; const callbacks = [], targetQueries = [], bridge = {};
+  api.get("/web-target", async (_req, reply) => {
+    webVisits++;
+    return reply.type("text/html").send(`<!doctype html>
+    <title>Local native fixture</title><h1>Local native fixture</h1>
+    <button data-testid="save-local" disabled>Save locally</button><output></output>
+    <script>
+      const button = document.querySelector('button');
+      setTimeout(() => { button.disabled = false; }, 200);
+      button.addEventListener('click', () => { document.querySelector('output').textContent = 'Saved'; });
+    </script>`);
+  });
   api.get("/target", async req => { targets++; targetQueries.push(req.query); if (options.targetDelay) await new Promise(resolve => setTimeout(resolve, options.targetDelay)); return { token: "captured-on-user-machine" }; });
   api.get("/api/local-browser-bridges/:id/poll", async req => bridge.poll ? bridge.poll(req) : { state: "closed", command: null });
   api.post("/api/local-browser-bridges/:id/result", async (req, reply) => bridge.result ? bridge.result(req, reply) : { accepted: true });
@@ -38,8 +50,26 @@ async function fixture(t, options = {}) {
   });
   const base = await api.listen({ host: "127.0.0.1", port: 0 });
   const envelopes = [envelope(executionId, base)];
-  if (options.web) {
-    envelopes[0].steps = [{ id: "web-step", order: 1, step_type: "web", title: "Native browser assertion", automation_code: `await page.goto(${JSON.stringify(base + "/web-target")}); await expect(page.getByRole("heading", {name:"Local native fixture"})).toBeVisible();` }];
+  if (options.codegen) {
+    const target = base + "/web-target";
+    const recording = compilePlaywrightCodegen(`import { test, expect } from '@playwright/test';
+      test('Local imported recording', async ({page}) => {
+        await page.goto(${JSON.stringify(target)});
+        await page.getByTestId('save-local').click();
+        await expect(page.locator('output')).toHaveText('Saved');
+      });`);
+    assert.equal(recording.ready, true, JSON.stringify(recording.diagnostics));
+    envelopes[0].environment = { base_url: target };
+    envelopes[0].steps = recording.sections.map((section, index) => ({ ...section, id: `local-codegen-${index+1}`, order: index+1 }));
+  } else if (options.web) {
+    envelopes[0].environment = { base_url: base + "/web-target" };
+    envelopes[0].steps = [{ id: "web-step", order: 1, step_type: "web", title: "Save locally", automation_code: [
+      `await page.goto(${JSON.stringify(base + "/web-target")});`,
+      'const save = page.getByTestId("save-local");',
+      'await web.waitForRecordedTarget(save, "visible-enabled");',
+      'await save.click();',
+      'await expect(page.locator("output")).toHaveText("Saved");'
+    ].join("\n") }];
   }
   if (options.secondCase) { const second = envelope(executionId, base, 1); second.steps[0].api_request.url += "?from=@r.token"; envelopes.push(second); }
   const directory = path.join(root, randomUUID());
@@ -47,7 +77,7 @@ async function fixture(t, options = {}) {
   t.after(async () => { await local.close(); await api.close(); });
   const payload = { execution_id: executionId, grant_token: grant, claim_url: `${base}/api/executions/${executionId}/local-dispatch/claim` };
   const headers = { origin, "x-hellotest-agent-token": token };
-  return { local, api, base, payload, headers, executionId, envelopes, callbacks, directory, capabilities, bridge, targetQueries, claims: () => claims, targets: () => targets };
+  return { local, api, base, payload, headers, executionId, envelopes, callbacks, directory, capabilities, bridge, targetQueries, claims: () => claims, targets: () => targets, webVisits: () => webVisits };
 }
 
 test("paired dispatch executes immutable native envelopes once and signs its real result", async t => {
@@ -142,7 +172,25 @@ test("paired execution uses the real native Playwright source/assertion pipeline
   const accepted = await f.local.inject({ method: "POST", url: "/api/v1/local-executions", headers: f.headers, payload: f.payload }); assert.equal(accepted.statusCode, 202, accepted.body);
   const result = await waitFor(async () => { const result = (await f.local.inject({ url: `/api/v1/local-executions/${f.executionId}`, headers: f.headers })).json(); return ["completed", "failed"].includes(result.status) ? result : null; });
   assert.equal(result.status, "completed", JSON.stringify(f.callbacks)); assert.equal(f.callbacks.at(-1).case_result.status, "passed");
-  assert.ok(f.callbacks.at(-1).case_result.logs.stepWebDetails["web-step"]);
+  const logs = f.callbacks.at(-1).case_result.logs;
+  assert.equal(f.webVisits(), 1, 'Local playback visits its recorded start URL once even when its environment points to the same URL.');
+  assert.ok(logs.stepWebDetails["web-step"].readiness_waits.some(wait => wait.state === "element_enabled" && wait.status === "ready" && wait.line === 3));
+  assert.ok(logs.stepWebDetails["web-step"].readiness_waits.some(wait => wait.state === "actionability" && wait.status === "ready" && wait.line === 4));
+  assert.equal(logs.stepAutomationDetails["web-step"].line_results.find(result => result.line === 3)?.kind, "technical");
+});
+
+test("paired local Codegen plays an imported flow with one visit to its configured environment", { timeout: 30000 }, async t => {
+  const f = await fixture(t, { codegen: true });
+  const accepted = await f.local.inject({ method: "POST", url: "/api/v1/local-executions", headers: f.headers, payload: f.payload });
+  assert.equal(accepted.statusCode, 202, accepted.body);
+  const result = await waitFor(async () => {
+    const current = (await f.local.inject({ url: `/api/v1/local-executions/${f.executionId}`, headers: f.headers })).json();
+    return ["completed", "failed"].includes(current.status) ? current : null;
+  });
+  assert.equal(result.status, "completed", JSON.stringify(f.callbacks));
+  assert.equal(f.callbacks.at(-1).case_result.status, "passed");
+  assert.deepEqual(Object.values(f.callbacks.at(-1).case_result.logs.stepStatuses), ["passed", "passed", "passed"]);
+  assert.equal(f.webVisits(), 1);
 });
 
 test("local Build Agent verification runs the exact recorded program in a fresh native browser", { timeout: 30000 }, async t => {

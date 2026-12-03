@@ -61,10 +61,34 @@ export type ExecutionStepWebDetail = {
     timestamp?: string;
   }>;
   captures?: Record<string, string>;
+  readiness_waits?: ExecutionReadinessWait[];
+};
+
+export type ExecutionReadinessWait = {
+  state: string;
+  status: "ready" | "timed_out" | "skipped" | "failed";
+  duration_ms: number;
+  timeout_ms?: number;
+  timestamp?: string;
+  line?: number;
+  attempt?: number;
+  scope?: string;
+  message?: string;
+  checks?: string[];
+};
+
+export type ExecutionAutomationLineResult = {
+  line: number;
+  status: "passed" | "failed";
+  duration_ms: number;
+  attempt: number;
+  error?: string;
+  kind?: "technical" | "business";
+  label?: string;
 };
 
 export type ExecutionStepAutomationDetail = {
-  line_results?: Array<{ line: number; status: "passed" | "failed"; duration_ms: number; attempt: number; error?: string }>;
+  line_results?: ExecutionAutomationLineResult[];
   engine?: string;
   provider?: string | null;
   status?: ExecutionStepStatus | "queued" | "running" | "skipped";
@@ -76,6 +100,24 @@ export type ExecutionStepAutomationDetail = {
   started_at?: string | null;
   ended_at?: string | null;
 };
+
+const legacyRecorderOperations = [
+  [/^\s*await\s+web\.waitForRecordedReadiness\(\s*\)\s*;?\s*$/, "Check recorded page readiness"],
+  [/^\s*await\s+web\.waitForRecordedTarget\(target,\s*["'](?:attached|visible|visible-enabled|editable)["']\)\s*;?\s*$/, "Check recorded element readiness"],
+  [/^\s*const\s+target\s*=\s*await\s+web\.resolveRecordedTarget\(\[[^;]+\]\)\s*;?\s*$/, "Resolve the recorded locator"]
+] as const;
+
+export function executionLineResults(detail?: ExecutionStepAutomationDetail | null, code = detail?.code || "") {
+  const source = code.split(/\r?\n/);
+  const business: ExecutionAutomationLineResult[] = [];
+  const technical: ExecutionAutomationLineResult[] = [];
+  for (const result of detail?.line_results || []) {
+    const legacy = !result.kind && legacyRecorderOperations.find(([pattern]) => pattern.test(source[result.line - 1] || ""));
+    if (legacy) technical.push({ ...result, kind: "technical", label: legacy[1] });
+    else (result.kind === "technical" ? technical : business).push(result);
+  }
+  return { business, technical };
+}
 
 export type ExecutionStepCaptureMap = Record<string, string>;
 

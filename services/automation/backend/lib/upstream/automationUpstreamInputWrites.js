@@ -2,8 +2,73 @@ const {normalizeParameterKey} = require('@hellotest/platform/backend/src/utils/s
 const {tokenFor} = require('@hellotest/platform/backend/src/utils/parameterNames');
 const {parameterTemplateParts} = require("../parameters/automationParameterTemplates");
 const {parseNativeSourceAliases}=require("./automationUpstreamSourceAliases");
+const {authoredActionClauses}=require('./automationUpstreamAuthoredActions');
 
-function authoredInputValueReferences(action){
+/** Only enforce inputs with an unambiguous authored value. Free-form fixture
+ * preparation can still use observed data; the existing source audit covers
+ * compound parameter writes that cannot be reduced to one exact expression. */
+function authoredFixedInputs(action){
+ const fixed=[],flexibleKinds=new Set();
+ for(const clause of authoredActionClauses(action)){
+  const command=/^(?:(?:given|when|then|and|i|the user|user)\s+)*(fill|type|enter|select|choose)\s+([\s\S]+)$/i.exec(clause);
+  if(!command)continue;
+  const verb=command[1].toLowerCase(), text=command[2].replace(/[.!?]\s*$/,'');
+  const choice=verb==='select'||verb==='choose',kind=choice?'option':'text';
+  const candidate=choice?/^(.+?)\s+(?:from|in|on|for)\s+[^,;.]*\b(?:drop[ -]?down|combo[ -]?box|select field|list[ -]?box)\b/i.exec(text)?.[1]
+   :verb==='fill'?/\s+with\s+(.+)$/i.exec(text)?.[1]:/^(.+?)\s+(?:into|in|to|onto)\s+/.exec(text)?.[1];
+  if(typeof candidate!=='string'||candidate.length>500){flexibleKinds.add(kind);continue;}
+  const quoted=/^(?:"([^"\r\n]*)"|'([^'\r\n]*)'|“([^”\r\n]*)”|`([^`\r\n]*)`)$/.exec(candidate.trim());
+  const expression=quoted?quoted.slice(1).find(part=>part!==undefined):candidate.trim();
+  const parts=parameterTemplateParts(expression);
+  if(quoted||parts?.length===1&&parts[0].key){fixed.push({kind,expression,literal:!parts?.some(part=>part.key)});continue;}
+  // A named dropdown option is commonly authored without quotes. Keep fixture
+  // choices such as “any active plan” flexible and never infer a fixed value.
+  const named=expression.replace(/^the\s+/i,'').replace(/\s+option$/i,'');
+  if(choice&&/^[\p{L}\p{N}][\p{L}\p{N} /_+-]{0,100}$/u.test(named)
+   &&!/[\r\n]|\b(?:a|an|any|valid|available|enabled|appropriate|applicable|first|current|configured|matching|default|existing|random)\b/i.test(named))fixed.push({kind,expression:named,literal:true});
+  else flexibleKinds.add(kind);
+ }
+ return fixed.filter(input=>!flexibleKinds.has(input.kind));
+}
+
+function mismatchedFixedInput({inputs,name,args,targets,resolve}){
+ const selected=targets.find(target=>target.ref===(args.target??args.ref));
+ let writes;
+ if(name==='browser_type')writes=[['text',args.text]];
+ else if(name==='browser_fill_form')writes=(args.fields||[]).flatMap(field=>field.type==='combobox'?[['option',field.value]]
+  :field.type==='textbox'?[['text',field.value]]:[]);
+ else if(name==='browser_select_option')writes=(args.values||[]).map(value=>['option',value]);
+ else if(name==='browser_click'&&selected?.role==='option')writes=[['option',selected.name]];
+ if(!writes?.length)return null;
+ for(const [kind,value] of writes){
+  const candidates=inputs.filter(input=>input.kind===kind);
+  if(!candidates.length)continue;
+  if(candidates.some(input=>resolve(input.expression,kind)===value))continue;
+  return {kind};
+ }
+ return null;
+}
+
+function allowsObservedOption(action){
+ return authoredActionClauses(action).some(clause=>/^(?:(?:given|when|then|and|i|the user|user)\s+)*(?:select|choose)\s+(?:any|an?\s+(?:valid|available|enabled|applicable))\b[^;]*\b(?:from|in|on)\b[^;]*\b(?:drop[ -]?down|combo[ -]?box|select field|list[ -]?box)\b/i.test(clause));
+}
+
+function requiresFixtureWrite(action){
+ return authoredActionClauses(action).some(clause=>/^(?:(?:given|when|then|and|i|the user|user)\s+)*(?:fill\s+(?:out\s+)?|populate\s+|complete\s+)(?:the\s+)?(?:(?:required|known|requested|remaining|visible|mandatory)\s+)?(?:form|fields|details)\b(?!\s+submission\b)/i.test(clause));
+}
+
+function unobservedOptionProposal({name,args,nodes}){
+ const target=nodes.find(item=>item.ref===(args.target??args.ref));
+ const valid=item=>item.role==='option'&&!item.disabled&&item.name.trim()&&!/^(?:[-–—\s]*(?:please\s+)?(?:select|choose|pick)(?:\b.*)?[-–—\s]*|[-–—\s]+)$/i.test(item.name.trim());
+ if(name==='browser_click'&&target?.role==='option')return !valid(target);
+ const field=name==='browser_fill_form'&&args.fields?.find(item=>item.type==='combobox');
+ if(name!=='browser_select_option'&&!field)return false;
+ const owner=field?field.target??field.ref:args.target??args.ref;
+ const values=field?[field.value]:args.values;
+ return typeof owner!=='string'||!Array.isArray(values)||!values.length||values.some(value=>nodes.filter(item=>item.choice_owner===owner&&item.name===value&&valid(item)).length!==1);
+}
+
+function inputValueReferencesForClause(action){
  const command=/^(?:(?:given|when|then|and|i|the user|user)\s+)*(fill|type|enter)\b\s*([\s\S]*)$/i.exec(action);
  if(!command)return [];
  // These explicit prose forms identify which references are written values:
@@ -41,7 +106,7 @@ function authoredInputValueReferences(action){
  return [...required];
 }
 
-function authoredOptionValueReferences(action){
+function optionValueReferencesForClause(action){
  const command=/^(?:(?:given|when|then|and|i|the user|user)\s+)*(?:select|choose)\s+([\s\S]+)$/i.exec(action);
  if(!command)return [];
  const parts=parameterTemplateParts(command[1]);
@@ -54,17 +119,27 @@ function authoredOptionValueReferences(action){
  return [...new Set((parameterTemplateParts(command[1].slice(0,separator.index))||[]).flatMap(part=>part.key?[part.key]:[]))];
 }
 
+function authoredInputValueReferences(action){
+ return [...new Set(authoredActionClauses(action).flatMap(inputValueReferencesForClause))];
+}
+
+function authoredOptionValueReferences(action){
+ return [...new Set(authoredActionClauses(action).flatMap(optionValueReferencesForClause))];
+}
+
 /** Prove explicit, parameterized text/option writes from unconditional
  * awaited native Playwright statements. Assertions cannot establish writes. */
 function auditAuthoredInputWrites({step = {}, source = ';'} = {}) {
   const action = String(step.action || '').replace(/<[^>]*>/g, ' ').trim();
  const textReferences = authoredInputValueReferences(action);
  const optionReferences = authoredOptionValueReferences(action);
+ const literalInputs=authoredFixedInputs(action).filter(input=>input.literal);
+ const fixtureWrite=requiresFixtureWrite(action);
  const result = {
   required_parameter_references: [...textReferences, ...optionReferences].map(tokenFor),
   missing_parameter_references: [], text_write_count: 0, option_write_count: 0
  };
- if (!result.required_parameter_references.length) return result;
+ if (!result.required_parameter_references.length&&!literalInputs.length&&!fixtureWrite) return result;
   const tree = parseNativeSourceAliases(source);
   const member = node => node?.type === 'MemberExpression' ? node.computed ? node.property?.value : node.property?.name : null;
   const root = node => node?.type === 'Identifier' ? node.name : node?.type === 'CallExpression' ? root(node.callee)
@@ -102,6 +177,8 @@ function auditAuthoredInputWrites({step = {}, source = ';'} = {}) {
   if (type) result[`${type}_write_count`]++;
  });
  const written = {text:new Set(),option:new Set()};
+ const literalWrites={text:new Set(),option:new Set()};
+ let completedWrite=false;
  const optionValues = value => {
   if(value?.type==='ArrayExpression')return value.elements.flatMap(optionValues);
   if(value?.type==='ObjectExpression')return value.properties.filter(property=>!property.computed&&['label','value'].includes(property.key?.name??property.key?.value)).map(property=>property.value);
@@ -110,24 +187,32 @@ function auditAuthoredInputWrites({step = {}, source = ';'} = {}) {
   for (const statement of tree.body) {
     const call = statement.type === 'ExpressionStatement' && statement.expression?.type === 'AwaitExpression' ? statement.expression.argument : null;
     const type = writeType(call);
+    if(call?.type==='CallExpression'&&playwrightNames.has(root(call.callee))&&['check','uncheck','setChecked'].includes(member(call.callee)))completedWrite=true;
     if (!type) continue;
+    completedWrite=true;
     const method = member(call.callee);
     const direct = ['page', 'playwrightPage'].includes(call.callee.object?.name) && ['fill', 'type', 'selectOption'].includes(method);
     const value = method === 'click' ? choiceName(call.callee.object) : call.arguments[direct ? 1 : 0];
-    for(const input of type==='option'?optionValues(value):[value])walk(input, node => {
+    for(const input of type==='option'?optionValues(value):[value]){
+     if(input?.type==='Literal'&&typeof input.value==='string')literalWrites[type].add(input.value);
+     if(input?.type==='TemplateLiteral'&&!input.expressions.length)literalWrites[type].add(input.quasis[0].value.cooked);
+     walk(input, node => {
       if (node.type === 'Literal' && typeof node.value === 'string') for (const part of parameterTemplateParts(node.value) || []) if (part.key) written[type].add(part.key);
       if (node.type === 'MemberExpression' && node.object?.type === 'Identifier' && node.object.name === 'params') {
         const key = normalizeParameterKey(node.computed ? node.property?.value : node.property?.name, 't');
         if (key) written[type].add(key);
       }
-    });
+     });
+    }
   }
  result.missing_parameter_references = [
   ...textReferences.filter(key => !written.text.has(key)),
   ...optionReferences.filter(key => !written.option.has(key))
  ].map(tokenFor);
  if(optionReferences.length)result.input_kind='option';
+ if(literalInputs.length)result.missing_fixed_literal_count=literalInputs.filter(input=>!literalWrites[input.kind].has(input.expression)).length;
+ if(fixtureWrite)result.fixture_write_missing=!completedWrite;
   return result;
 }
 
-module.exports = {auditAuthoredInputWrites,authoredInputValueReferences,authoredOptionValueReferences};
+module.exports = {auditAuthoredInputWrites,authoredInputValueReferences,authoredOptionValueReferences,authoredFixedInputs,mismatchedFixedInput,allowsObservedOption,unobservedOptionProposal};

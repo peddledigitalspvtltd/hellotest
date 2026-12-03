@@ -104,5 +104,5 @@ export function mergeAutomationActivity(previous: AutomationActivity | null, nex
   if (nextOffset === previousOffset && (terminalBefore || olderSnapshot)) return previous;
   const events = new Map((previous.events || []).map(event => [event.id, event]));
   for (const event of next.events || []) events.set(event.id, event);
-  return { ...(terminalBefore ? previous : next), events_next_offset: nextOffset, events_has_more: next.events_has_more, events: [...events.values()].slice(-2000) };
+  return { ...(terminalBefore || olderSnapshot ? previous : next), events_next_offset: nextOffset, events_has_more: next.events_has_more, events: [...events.values()].slice(-2000) };
 }

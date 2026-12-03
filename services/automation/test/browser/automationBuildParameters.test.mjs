@@ -95,6 +95,12 @@ test('build data review keeps inherited defaults, accepts deliberate blanks, pro
   await start('?empty=1');await expect(dialog()).toBeVisible();await expect(row('r.email').locator('textarea')).toHaveValue('');await expect(row('r.password').locator('input[type="password"]')).toBeEnabled();
   await expect(row('r.password')).toContainText('The configured value is empty');await row('r.password').locator('input').fill('new-private-value');await expect(row('r.opaque_input').locator('input[type="password"]')).toBeEnabled();await row('r.opaque_input').locator('input').fill('another-private-value');await expect(dialog()).not.toContainText('another-private-value');await dialog().getByRole('button',{name:'Continue with 1 blank value',exact:true}).click();await page.waitForFunction(()=>window.builds.length===1);
   request=await page.evaluate(()=>window.builds[0]);assert.deepEqual(request.parameter_values_by_case,{case1:{'r.email':'','r.password':'new-private-value','r.opaque_input':'another-private-value'}});assert.equal(Object.hasOwn(request.parameter_values_by_case.case1,'r.credential'),false);
+  phase='build with unresolved inputs';await start();await expect(dialog()).toBeVisible();
+  await row('r.name').locator('textarea').fill('Available name');
+  await dialog().getByRole('button',{name:'Build with available data',exact:true}).click();
+  await page.waitForFunction(()=>window.builds.length===1);
+  request=await page.evaluate(()=>window.builds[0]);assert.deepEqual(request.parameter_values_by_case,{case1:{'r.name':'Available name'}});
+  assert.deepEqual(request.parameter_plan_keys_by_case,{case1:'reviewed:case1'});
   phase='queue failure';await page.goto(url+'?complete=1');await page.getByRole('tab',{name:/^Build tools/}).click();await page.evaluate(()=>window.rejectNextBuild=true);await page.getByRole('button',{name:'Build plan',exact:true}).click();
   await expect(page.locator('.automation-engineer-brief')).toHaveAttribute('open','');await expect(page.locator('.automation-engineer-brief').getByRole('alert')).toContainText('The build queue is unavailable. Retry this saved case.');
   phase='batch selection';await page.goto(url+'?batch=1');await page.getByRole('checkbox',{name:'Select Automation registration',exact:true}).check();await page.getByRole('checkbox',{name:'Select Second registration',exact:true}).check();

@@ -8,6 +8,7 @@ import Fastify from 'fastify';
 
 const require = createRequire(import.meta.url);
 const { inspectExecutablePlan, prepareExecutablePlan } = require('../../../../services/automation/backend/services/automationReadiness.service.js');
+const { compilePlaywrightCodegen } = require('../../../../services/automation/backend/lib/recording/automationCodegenImport');
 
 test('linked action sections preserve authored results and direct cancellation retains evidence', { timeout: 45_000 }, async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'hellotest-linked-sections-'));
@@ -164,6 +165,43 @@ test('linked action sections preserve authored results and direct cancellation r
     }
   }
   assert.equal(JSON.stringify(savedSteps), durableSnapshot);
+
+  await t.test('queued Codegen loads the matching environment once and submits through the actual runner', async () => {
+    const scenario = 'queued-codegen';
+    const target = `${base}/form/${scenario}`;
+    const recording = compilePlaywrightCodegen(`import { test, expect } from '@playwright/test';
+      test('Save one name', async ({page}) => {
+        await page.goto(${JSON.stringify(target)});
+        await page.getByLabel('First name').fill('Ada');
+        await page.getByLabel('Last name').fill('Lovelace');
+        await page.getByRole('button', {name: 'Save'}).click();
+        await expect(page.getByRole('status')).toHaveText('Saved Ada Lovelace');
+      });`);
+    assert.equal(recording.ready, true, JSON.stringify(recording.diagnostics));
+    const envelope = {
+      engine_run_id: scenario, hellotest_run_id: scenario, hellotest_test_case_id: 'queued-codegen-case', hellotest_test_case_title: 'Imported Codegen',
+      browser: 'chromium', headless: true, web_engine: { active: 'playwright' }, environment: { base_url: target }, run_timeout_seconds: 15,
+      max_repair_attempts: 0, timeouts: { assertion_timeout_ms: 1000 },
+      artifact_policy: { trace_mode: 'off', video_mode: 'off', screenshot_mode: 'off' },
+      steps: recording.sections.map((section, index) => ({ ...section, id: `codegen-${index+1}`, order: index+1 }))
+    };
+    completion = undefined;
+    await executeQueuedJob({ id: scenario, test_case_title: envelope.hellotest_test_case_title, payload: envelope, runtime_state: {} }, 'linked-sections-worker', logger);
+    assert.equal(completion?.status, 'passed', completion?.summary);
+    assert.equal(visits.get(scenario), 1, 'The remote worker opens the Codegen start page exactly once.');
+    assert.equal(submissions.get(scenario)?.length, 1);
+
+    const resumedId = `${scenario}-resumed`;
+    const entry = envelope.steps[0];
+    const resumed = { ...envelope, engine_run_id: resumedId, steps: [entry,
+      { id: 'observe-on-resume', order: 2, step_type: 'web', automation_code: 'await expect(page).toHaveTitle("Linked sections fixture");' }] };
+    completion = undefined;
+    await executeQueuedJob({ id: resumedId, test_case_title: resumed.hellotest_test_case_title, payload: resumed,
+      runtime_state: { logs: { stepStatuses: { [entry.id]: 'passed' } } } }, 'linked-sections-worker', logger);
+    assert.equal(completion?.status, 'passed', completion?.summary);
+    assert.equal(visits.get(scenario), 2, 'A fresh resumed browser starts from its environment when the recorded entry is already complete.');
+    assert.equal(submissions.get(scenario)?.length, 1);
+  });
 
   await t.test('direct cancellation waits for the active browser trace', async () => {
     callback = undefined;

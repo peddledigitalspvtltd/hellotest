@@ -16,6 +16,11 @@
 .automation-agent-activity-body { padding:0 16px 16px; display:grid; gap:16px; min-width:0; }
 .automation-agent-activity-body > * { min-width:0; max-width:100%; }
 .automation-agent-live-progress { margin:0; color:var(--app-text-muted); font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+.automation-agent-milestones { font-size:12px; color:var(--app-text-muted); }
+.automation-agent-milestones > summary { cursor:pointer; font-weight:600; }
+.automation-agent-milestones > ol { margin:8px 0 0; padding-inline-start:20px; display:grid; gap:6px; }
+.automation-build-downloads { display:flex; flex-wrap:wrap; gap:8px; }
+.automation-build-downloads > p { flex-basis:100%; margin:0; }
 .automation-agent-failure { border:1px solid var(--app-border); border-left:3px solid var(--app-danger,var(--ui-red-border)); border-radius:8px; padding:12px; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
 .automation-agent-failure > p { margin:6px 0 0; }
 .automation-agent-draft { border:1px solid var(--app-border); border-left:3px solid var(--ui-amber-border); border-radius:8px; padding:12px; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }

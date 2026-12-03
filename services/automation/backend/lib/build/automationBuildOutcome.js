@@ -42,12 +42,17 @@ function publicLiveValidation(validation) {
   const parameters = [...new Set(names.filter(name => typeof name === 'string' && name.length <= 200)
     .map(name => normalizeParameterKey(name, 'r')).filter(Boolean))].slice(0, 100);
   const kind = ['missing_input', 'runtime_dependency', 'outcome_mismatch', 'application_blocker', 'observation_unavailable'].includes(validation.kind) ? validation.kind : undefined;
+  const evidence = (Array.isArray(validation.evidence) ? validation.evidence : []).filter(item => /^native-[1-9]\d{0,5}$/.test(item?.id || '')
+    && /^browser_[a-z0-9_]{1,48}$/.test(item.tool || '') && ['observed', 'error'].includes(item.status))
+    .slice(0, 3).map(({ id, tool, status }) => ({ id, tool, status }));
   return {
     status: 'blocked', ...(kind ? { kind } : {}),
     ...(typeof validation.reason === 'string' ? { reason: validation.reason.slice(0, 500) } : {}),
     ...(safeIdentifier(validation.stopped_at_step_id) ? { stopped_at_step_id: validation.stopped_at_step_id } : {}),
     ...(Number.isSafeInteger(validation.stopped_at_step_order) ? { stopped_at_step_order: validation.stopped_at_step_order } : {}),
-    ...(parameters.length ? { required_parameters: parameters } : {})
+    ...(parameters.length ? { required_parameters: parameters } : {}),
+    ...(['parameter', 'runtime_fixture'].includes(validation.dependency_type) ? { dependency_type: validation.dependency_type } : {}),
+    ...(evidence.length ? { evidence } : {})
   };
 }
 
@@ -90,6 +95,7 @@ function caseBuildSuccess(result, duration) {
     test_case_id: result.test_case_id, source_test_case_id: result.source_test_case_id, title: result.title, status: 'generated',
     outcome_status: draftNeedsReview ? 'draft_needs_review' : 'generated', generated_step_count: result.generated_step_count,
     completion_attempts: result.completion_attempts, verification_status: result.verification_status, verification: result.verification, duration_ms: duration,
+    ...(result.automation_status === 'ready' && safeIdentifier(result.artifact_id) ? { artifact_id: result.artifact_id } : {}),
     ...(result.build_engine ? { build_engine: result.build_engine } : {}),
     ...(browserEvidence?.transport === 'upstream_playwright_mcp' ? {
       browser_driver: 'playwright_mcp_upstream', browser_evidence: { transport: browserEvidence.transport, interaction_mode: browserEvidence.interaction_mode,

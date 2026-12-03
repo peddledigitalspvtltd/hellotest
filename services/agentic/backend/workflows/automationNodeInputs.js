@@ -251,7 +251,8 @@ function caseInputs(draft, steps, inputs) {
     if (environmentNames.has(environmentKey)) bindings[key] = environmentKey;
   }
   const boundDraft = bindDraftParameters({ ...draft, parameter_values: parameterValues }, steps, bindings);
-  parameterValues = boundDraft.parameter_values;
+  const declaredValues = boundDraft.parameter_values;
+  parameterValues = Object.fromEntries(Object.entries(declaredValues).filter(([,value])=>!missingMarker(value)));
   steps = boundDraft.steps;
   const runtimeValues = { ...parameterValues, ...privateValues };
   const privateNames = [...new Set([...(boundDraft.test_data_options?.private_parameter_names || []), ...Object.keys(privateValues), ...environmentPrivateNames])];
@@ -271,7 +272,7 @@ function caseInputs(draft, steps, inputs) {
     runtimeValues: privateValues,
     // The source classifier sees actual protected availability without copying
     // those values into the durable draft or its lineage fingerprint.
-    inputDraft: { ...boundDraft, parameter_values: runtimeValues, steps },
+    inputDraft: { ...boundDraft, parameter_values: { ...declaredValues, ...privateValues }, steps },
     availableParameterNames: [...environmentNames],
     project: value => typeof value === 'string' ? resolver.projectPrivateText(value, { preserveReferences: true }) : JSON.parse(resolver.projectPrivateText(JSON.stringify(value), { preserveReferences: true })),
     redactError: error => {

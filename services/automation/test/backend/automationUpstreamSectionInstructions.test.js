@@ -1,5 +1,6 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
+const {createHash}=require('node:crypto');
 const {deterministicSectionInstructions,generateUpstreamSectionSource,mapGeneratedSectionInstructions}=require("../../backend/lib/upstream/automationUpstreamSectionSource");
 const {inspectExecutablePlan}=require('../../backend/services/automationReadiness.service');
 const {validSavedInstructionMapping,prepareSteps,RESPONSE_SCHEMA}=require("../../backend/lib/build/automationInstructionMapping");
@@ -12,12 +13,13 @@ test('complete native display mapping preserves exact arguments, waits, negation
  const mapping=result.automation_instructions;
  assert.equal(calls,0);assert.equal(guards,1);assert.ok(validSavedInstructionMapping(mapping,{source,stepId:step.id}));
  assert.equal(mapping.instructions.length,5);
- assert.deepEqual(mapping.instructions[1].args,['field','params["r.name"]','{timeout:3210}']);
+ assert.deepEqual(mapping.instructions[1].args,['iframe #frame → Name textbox','@r.name','timeout 3210 ms']);
  assert.match(mapping.instructions[2].label,/soft/);assert.match(mapping.instructions[2].label,/not/);
- assert.deepEqual(mapping.instructions[2].args,['field','"wrong"','{timeout:1234}','message: "Input state"']);
- assert.deepEqual(mapping.instructions[3].args,['field','{state:"visible",timeout:4567}']);
- assert.deepEqual(mapping.instructions[4].args,['{index:1,url:"https://fixture.test/product"}']);
- for(const [index,operation] of mapping.operations.entries())assert.equal(mapping.instructions[index].detail,source.slice(operation.start,operation.end));
+ assert.deepEqual(mapping.instructions[2].args,['iframe #frame → Name textbox','wrong','timeout 1234 ms','message Input state']);
+ assert.deepEqual(mapping.instructions[3].args,['iframe #frame → Name textbox','state visible, timeout 4567 ms']);
+ assert.deepEqual(mapping.instructions[4].args,['tab index 1, url https://fixture.test/product']);
+ for(const operation of mapping.operations)assert.equal(operation.source_sha256,createHash('sha256').update(source.slice(operation.start,operation.end)).digest('hex'));
+ assert.doesNotMatch(JSON.stringify(mapping.instructions),/await |getByRole\(|params\[/);
  assert.equal(validSavedInstructionMapping(mapping,{source:source.replace('1234','4321'),stepId:step.id}),null,'An edited timeout invalidates the old display mapping.');
 });
 
@@ -58,7 +60,7 @@ test('keyboard, navigation and recorded waits retain their exact operations with
  const mapping=result.automation_instructions;
  assert.ok(validSavedInstructionMapping(mapping,{source,stepId:step.id}));
  assert.deepEqual(mapping.instructions.map(item=>item.label),['Press key','Insert text using keyboard','Go back','Wait for recorded page readiness','Wait for recorded target readiness','Wait for popup to close']);
- assert.deepEqual(mapping.instructions[1].args,['params["r.search"]']);
+ assert.deepEqual(mapping.instructions[1].args,['@r.search']);
 });
 
 test('preview source cannot reorder or replace explicit named and scoped manual actions', async () => {

@@ -79,8 +79,9 @@ test('shared saved-build hooks commit one supported locator repair after the exa
   assert.equal(f.build().updates[0].automation_code, after.automation_code);
   const mapping = f.build().updates[0].automation_instructions;
   assert.ok(mapping);
-  assert.match(mapping.instructions[0].detail, /#new/);
-  assert.match(mapping.instructions[1].detail, /#old/);
+  assert.equal(mapping.instructions[0].args[0], '#new');
+  assert.equal(mapping.instructions[1].args[0], '#old');
+  assert.doesNotMatch(JSON.stringify(mapping.instructions), /await |\.locator\(/);
   assert.equal(f.build().browser_evidence.transport, 'upstream_playwright_mcp');
   assert.deepEqual(f.build().learned_locators, [{locator: '#retained'}]);
   assert.ok(f.calls.access.length > 6);

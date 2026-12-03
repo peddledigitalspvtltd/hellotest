@@ -2,6 +2,7 @@ import { formatDuration } from "../../lib/executionTiming";
 import { type BoardStatusTone, BOARD_STATUS_META } from "../../components/ExecutionRunListCard";
 import { executionStepText } from "../../components/ExecutionRunnerStep";
 import { ExecutionHookResults } from "../../components/ExecutionHookResults";
+import { ExecutionTechnicalChecksToggle } from "../../components/ExecutionTechnicalChecks";
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { MailIcon, PlayIcon } from "@hellotest/platform/frontend/src/platform/components/AppIcons";
@@ -390,19 +391,23 @@ export function ExecutionApiStepDialog({
   );
 }
 
-export function ExecutionAttemptDialog({ result, runName, canViewEvidence, onClose }: {
-  result: ExecutionResult; runName: string; canViewEvidence: boolean; onClose: () => void;
+export function ExecutionAttemptDialog({ result, runName, canViewAutomationCode, canViewEvidence, onClose }: {
+  result: ExecutionResult; runName: string; canViewAutomationCode: boolean; canViewEvidence: boolean; onClose: () => void;
 }) {
+  const [showTechnicalChecks, setShowTechnicalChecks] = useState(false);
   const run = useQuery({ queryKey: ["execution", result.execution_id], queryFn: () => api.executions.get(result.execution_id) });
   const steps = (run.data?.step_snapshots || []).filter(step => step.test_case_id === result.test_case_id).map(toStepView);
+  const logs = parseExecutionLogs(result.logs);
+  const canShowTechnicalChecks = Object.keys(logs.stepWebDetails || {}).length > 0 || Object.keys(logs.stepAutomationDetails || {}).length > 0;
   return <RunReviewDialog title="Case attempt" runName={runName} onClose={onClose}>
     <div className="execution-attempt-summary"><StatusBadge value={result.status} /><span>{formatDuration(result.duration_ms, "0s")} active time</span><span>{result.data_set_iteration_index != null ? `Data row ${result.data_set_iteration_index + 1}` : "Default case instance"}</span></div>
     {result.lifecycle_history?.length ? <ol className="execution-case-history-events" aria-label="Attempt activity">
       {result.lifecycle_history.slice().reverse().map((event, index) => <li key={`${event.at}-${index}`}><strong>{event.actor_name || event.actor_email || "Tester"}</strong><span>{event.action.replace(/_/g, " ")} · {BOARD_STATUS_META[event.to_status as BoardStatusTone]?.label || event.to_status}</span><time dateTime={event.at}>{formatExecutionTimestamp(event.at)}</time></li>)}
     </ol> : null}
     {run.isLoading ? <LoadingState label="Loading saved case steps" /> : run.isError ? <p role="alert">Saved steps could not be loaded. The recorded logs remain available.</p> : null}
-    <ExecutionHookResults logs={result.logs} canViewEvidence={canViewEvidence} />
-    <ExecutionStructuredLogView logsJson={result.logs} steps={steps} />
-    <CaseRunAttachmentPanel resultId={result.id} executionId={result.execution_id} testCaseId={result.test_case_id} iterationKey={result.data_set_iteration_key || undefined} canView={canViewEvidence} canUpload={false} canDelete={false} ensureResult={async () => result} legacyEvidence={parseExecutionLogs(result.logs).stepEvidence || {}} />
+    {canShowTechnicalChecks ? <ExecutionTechnicalChecksToggle checked={showTechnicalChecks} onChange={setShowTechnicalChecks} /> : null}
+    <ExecutionHookResults logs={result.logs} canViewAutomationCode={canViewAutomationCode} canViewEvidence={canViewEvidence} showTechnicalChecks={showTechnicalChecks} />
+    <ExecutionStructuredLogView canViewAutomationCode={canViewAutomationCode} logsJson={result.logs} showTechnicalChecks={showTechnicalChecks} steps={steps} />
+    <CaseRunAttachmentPanel resultId={result.id} executionId={result.execution_id} testCaseId={result.test_case_id} iterationKey={result.data_set_iteration_key || undefined} canView={canViewEvidence} canUpload={false} canDelete={false} ensureResult={async () => result} legacyEvidence={logs.stepEvidence || {}} />
   </RunReviewDialog>;
 }

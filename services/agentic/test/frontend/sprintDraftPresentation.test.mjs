@@ -134,6 +134,53 @@ test('a completed draft with blocked live validation explains the blocker withou
   assert.doesNotMatch(markup, /Automation generation failed|Execution passed|Test passed/);
 });
 
+test('Sprint and direct proposals show validated sections and blockers without whole-case export or acceptance', () => {
+  const row = {story_id:'story',story_revision:'revision'}, draft = {client_id:'case',title:'Read a product and its inventory'};
+  const automation = {client_id:draft.client_id,case_index:0,completion_status:'partial',completed_step_ids:['product'],completed_sections:1,total_sections:2,
+    validation:{status:'partial'},verification_status:'unverified',executable:{code:'INCOMPLETE_EXPORT'},
+    steps:[{id:'product',step_order:1,step_type:'api',action:'Read the product',expected_result:'HTTP 200',api_request:{method:'GET',url:'/products/one',validations:[{kind:'status',expected:'200'}]}},
+      {id:'inventory',step_order:2,step_type:'api',action:'Check inventory',expected_result:'Stock is available',api_request:{method:'GET',url:'/unvalidated'}}],
+    blocked_steps:[{step_id:'inventory',reason:'Supply a reviewed inventory route.',required_parameters:['@t.inventory_route']}]};
+  const run = {id:'run',project_id:'project',status:'needs_review',node_results:[
+    {node_id:'generate',node_type:'artifactTask',status:'completed',output:{data:[{...row,cases:[draft]}]}},
+    {node_id:'build',node_type:'artifactTask',status:'completed',output:{data:[{...row,case_index:0,client_id:draft.client_id,automation:[automation]}]}}
+  ]};
+  const drafts = results.collectSprintDrafts(run);
+  assert.deepEqual(drafts[0].packet.automation_progress,{completed:0,partial:1,failed:0,needs_input:0,processed:1,total:1});
+  assert.equal(drafts[0].automationTargets[0],undefined);
+  const views = [React.createElement(WorkflowSprintDrafts,{run,drafts}),React.createElement(WorkflowAutomationResult,{
+    projectId:'project',runId:'run',nodeId:'build',canAccept:true,value:{manual_case:{id:'case',title:draft.title},automation}
+  })];
+  for (const view of views) {
+    const markup = renderToStaticMarkup(view);
+    for (const label of ['Partial automation','1 of 2 sections generated','/products/one','Pending automation','reviewed inventory route','@t.inventory_route']) assert.ok(markup.includes(label),label);
+    assert.doesNotMatch(markup,/INCOMPLETE_EXPORT|\/unvalidated|Save automation draft|Accept automation into Library|Verified in an isolated browser check/);
+  }
+});
+
+test('script-only Build views render executable Web or native API artifacts without a prepared-data or agent evidence panel', () => {
+  const web = renderToStaticMarkup(React.createElement(WorkflowAutomationResult,{
+    projectId:'project',runId:'run',nodeId:'build',canAccept:true,scriptOnly:true,
+    value:{manual_case:{id:'web',title:'Open the catalog'},test_data:{status:'ready',source:'manual_case'},automation:{
+      validation:{status:'passed'},verification_status:'unverified',executable:{filename:'catalog.spec.ts',code:'VERIFIED_OUTPUT_SOURCE'},
+      browser_checks:[{step_id:'open',expected_result_evidence:'native_check_observed'}],execution_evidence:{grounding:'observed',verification:'not_requested'}
+    }}
+  }));
+  assert.match(web,/VERIFIED_OUTPUT_SOURCE/);
+  assert.match(web,/Save automation draft/);
+  assert.doesNotMatch(web,/Test data|Automation execution evidence|Browser check observed/);
+  const api = renderToStaticMarkup(React.createElement(WorkflowSprintAutomationResult,{
+    projectId:'project',scriptOnly:true,value:[{title:'Read invoice',test_data:{status:'ready',source:'dataset'},automation:[{
+      steps:[{id:'api',step_order:1,step_type:'api',action:'Read invoice',api_request:{method:'GET',url:'/invoices/one',
+        validations:[{kind:'status',expected:'200'}],captures:[{path:'$.id',parameter:'r.invoice_id'}]}}]
+    }]}]
+  }));
+  assert.match(api,/Native API request/);
+  assert.match(api,/\/invoices\/one/);
+  assert.match(api,/@r.invoice_id/);
+  assert.doesNotMatch(api,/Test data|Automation execution evidence/);
+});
+
 test('automation artifacts render mapped web instructions and source, or native API requests without diagnostics', () => {
   const renderArtifact = draft => renderToStaticMarkup(React.createElement(automationSections.WorkflowAutomationSections, { draft }));
   const web = renderArtifact({

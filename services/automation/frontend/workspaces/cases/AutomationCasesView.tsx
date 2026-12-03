@@ -125,7 +125,7 @@ return (<div className={`page-content page-content--automation${""}`}>
       </>}
       <ToastMessage message={message} onDismiss={() => setMessage("")} tone={messageTone}/>
 
-      {(<WorkspaceMasterDetail className="automation-cases-master-detail" isDetailOpen={false} browseView={(<Panel title="Automation cases" subtitle={engineer ? "Open a case to build its script, or create a case from a manual test." : "Your executable plans and their latest outcomes."} actions={(<div className="design-list-toolbar catalog-command-toolbar automation-catalog-toolbar">
+      {(<WorkspaceMasterDetail className="automation-cases-master-detail" isDetailOpen={false} browseView={(<Panel title="Automation cases" subtitle={engineer ? "Build a script from a manual test or describe the behavior you want to verify." : "Your executable plans and their latest outcomes."} actions={(<div className="design-list-toolbar catalog-command-toolbar automation-catalog-toolbar">
                 <div className="catalog-toolbar-discovery" aria-label="Automation case views, search, and selection">
                   <CatalogViewToggle onChange={setAutomationCatalogViewMode} value={automationCatalogViewMode}/>
                   <CatalogSearchFilter activeFilterCount={activeAutomationCaseSearchCount} ariaLabel="Search automation cases" onChange={search => filterCatalog({ search })} placeholder="Search automation cases" title="Automation filters" type="search" value={catalogFilters.search}>
@@ -168,7 +168,7 @@ return (<div className={`page-content page-content--automation${""}`}>
                   </> : null}
                   {canCreateAutomationDraft ? <button className="primary-button automation-choose-manual-toolbar-button" disabled={!appTypeId} onClick={() => setIsCreateAutomationOpen(true)} type="button">
                     <AddIcon />
-                    <span>{engineer ? "Build from a manual test" : "Create automation case"}</span>
+                    <span>{engineer ? "New automation build" : "Create automation case"}</span>
                   </button> : null}
                 </div>
               </div>)}>

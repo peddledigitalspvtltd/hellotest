@@ -35,3 +35,9 @@ test('structured request inputs preserve scoped bindings before an earlier API c
   assert.throws(() => assertApiParameterBindings(step, { ...step.api_request, url: '/invoices/@invoice_id' }, {}), { code: 'AUTOMATION_API_PARAMETER_BINDING_DROPPED' });
   assert.doesNotThrow(() => assertApiParameterBindings(step, step.api_request, {}));
 });
+
+test('an output declaration does not hide a separate assertion that consumes the same scoped name', () => {
+ const step={...source,expected_result:'Capture $.id as @r.prior_id; JSON $.id equals @r.prior_id'};
+ assert.deepEqual(apiParameterBindingContext(step,values).expected_result,['@r.prior_id']);
+ assert.throws(()=>assertApiParameterBindings(step,request(),values),{code:'AUTOMATION_API_PARAMETER_BINDING_DROPPED'});
+});

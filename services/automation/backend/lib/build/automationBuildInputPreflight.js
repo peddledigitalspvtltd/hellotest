@@ -2,6 +2,8 @@ const { normalizeParameterKey } = require('@hellotest/platform/backend/src/utils
 const { tokenFor } = require('@hellotest/platform/backend/src/utils/parameterNames');
 const { normalizeApiRequest, apiCaptureNames } = require('@hellotest/platform/backend/src/utils/testStepAutomation');
 
+const isUnresolvedBuildValue = value => typeof value === 'string' && /^\[\s*(?:missing|required)\s*:[^\]\r\n]*\]$/i.test(value.trim());
+
 function protectedEnvironmentParameters(environment) {
   return new Set((environment?.variables || []).filter(row => row?.is_secret).map(row => normalizeParameterKey(row.key, 'r')).filter(Boolean));
 }
@@ -48,7 +50,7 @@ function liveBuildInputBlocker({ references, choiceReferences, deferredNames, de
     const availability = privateAvailability[tokenFor(key)];
     if (availability) return availability === 'unavailable';
     const value = values[key];
-    return !Object.hasOwn(values, key) || (typeof value === 'string' && /^\[\s*(?:missing|required)\s*:[^\]\r\n]*\]$/i.test(value.trim()));
+    return !Object.hasOwn(values, key) || isUnresolvedBuildValue(value);
   });
   if (!required.length) return null;
   const runtimeDependency = required.some(key => deferredNames.has(key));
@@ -89,4 +91,4 @@ function assertCurrentBuildInputs({stepId,parameterReferences=[]},resolver){
     failure_stage:'context',automation_stage:'context',current_step_generation_provider_requests:0,current_step_browser_actions:0
   });
 }
-module.exports={missingBuildInputs,assertBuildInputs,assertCurrentBuildInputs,liveBuildInputBlocker,protectedEnvironmentParameters};
+module.exports={missingBuildInputs,assertBuildInputs,assertCurrentBuildInputs,liveBuildInputBlocker,protectedEnvironmentParameters,isUnresolvedBuildValue};

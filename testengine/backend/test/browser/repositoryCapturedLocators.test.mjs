@@ -5,12 +5,13 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
 import { chromium } from 'playwright';
-import { validateInspectionLocatorCandidates } from '../../dist/lib/inspectionLocatorCandidates.js';
+import { recorderInitScript as recorderInit } from '../../dist/lib/recorder.js';
+import { countCapturedLocatorMatches, normalizeCapturedCodegenLocator, validateInspectionLocatorCandidates } from '../../dist/lib/inspectionLocatorCandidates.js';
+import { portableCodegenLocator } from '../../dist/lib/recorderCodegenLocator.js';
 import { resolveRepositoryLocator } from '../../dist/lib/repositoryLocator.js';
 const require=createRequire(import.meta.url),ts=require('typescript');
 const source=await readFile(new URL('../../src/lib/recorder.ts',import.meta.url),'utf8');
 const declaration=source.slice(source.indexOf('const installInspectDocument ='),source.indexOf('const repositoryInspectModes'));
-const recorderInit=vm.runInNewContext(source.slice(source.indexOf('const recorderInitScript ='),source.indexOf('const recorderExtensionContentScript ='))+'\nrecorderInitScript;');
 const module={exports:{}};
 vm.runInNewContext(ts.transpileModule(declaration+'\nexports.installInspectMode=page => installInspectDocument(page.mainFrame(), randomUUID());',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,{exports:module.exports,randomUUID});
 
@@ -137,7 +138,7 @@ test('recording chooses durable local scope for repeated clicks and skips librar
     return observed;
   };
 
-  const edit = await verify('form[name=billing] button', 'form[name="billing"] button:has(:text-is("Edit"))');
+  const edit = await verify('form[name=billing] button', 'locator("form[name=\\"billing\\"]").getByRole("button", { name: "Edit", exact: true })');
   await page.locator('form[name=billing]').evaluate(form => {
     form.prepend(Object.assign(document.createElement('button'), { textContent: 'Back' }));
     form.before(form.ownerDocument.querySelector('form[name=shipping]').cloneNode(true));
@@ -160,6 +161,134 @@ test('recording chooses durable local scope for repeated clicks and skips librar
   await verify('[href="/help/details"]', 'a[href="\\/help\\/details"]');
   await verify('[data-test-id=preferences]', '[data-test-id="preferences"]');
   assert.doesNotMatch(await observe('[contenteditable]'), /editable fixture content/);
+});
+
+test('shared capture extracts and verifies escaped CSS, relative XPath and full XPath for the selected node', async t => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`<section><p>Context</p><div><span>Sibling</span><button aria-label="Review" class="review:later"></button>
+    <button aria-label="Review" class="review:now" data-capture="selected">Review</button></div></section>`);
+  await page.locator('section').evaluate(node => { node.id = 'panel\'s "review"'; });
+  await page.evaluate(recorderInit);
+  await module.exports.installInspectMode(page);
+  const selected = page.locator('[data-capture=selected]');
+  await selected.click();
+  const field = await page.evaluate(() => window.__hellotestInspectSelections.at(-1));
+  const actual = await validateInspectionLocatorCandidates(page, field.locator_candidates, field.selection_token);
+  const { candidates, primary } = await selected.evaluate(element => ({ candidates: window.__hellotestRecorderLocatorCandidates(element), primary: window.__hellotestRecorderLocatorFor(element) }));
+  assert.equal(primary, actual[0].locator, 'Inspect and record rank the same verified candidates.');
+  const optimized = actual.find(candidate => candidate.strategy === 'optimized CSS');
+  const relative = actual.find(candidate => candidate.strategy === 'relative XPath');
+  const absolute = actual.find(candidate => candidate.strategy === 'full XPath');
+  assert.match(optimized?.locator, /#panel\\'s\\ \\"review\\" > div > button\.review\\:now/);
+  assert.match(relative?.locator, /^xpath=\/\/\*\[@id=concat\(/);
+  assert.match(relative.locator, /\/div\/button\[2\]$/);
+  assert.equal(absolute?.locator, 'xpath=/html/body/section/div/button[2]');
+  for (const candidate of [optimized, relative, absolute]) {
+    assert.equal(candidate.matchCount, 1);
+    assert.equal(candidate.recommended, false);
+    assert.ok(candidate.warning);
+    assert.equal(await resolveRepositoryLocator(page, candidate.locator).getAttribute('data-capture'), 'selected');
+    assert.ok(candidates.some(row => row.locator === candidate.locator));
+  }
+});
+
+test('structural CSS counts all sibling elements while XPath distinguishes namespaces and stops at open shadow roots', async t => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`<section id="panel"><p>First</p><button aria-label="Action"></button><button aria-label="Action" data-capture="positional">Action</button></section>
+    <svg><defs><linearGradient id="gradient"></linearGradient></defs></svg><my-example id="host"></my-example>`);
+  await page.locator('#host').evaluate(element => { element.attachShadow({ mode: 'open' }).innerHTML = '<span>Context</span><button>Inside</button>'; });
+  await page.evaluate(recorderInit);
+  const observed = selector => page.locator(selector).evaluate(element => window.__hellotestRecorderLocatorCandidates(element, true));
+  const positional = await observed('[data-capture=positional]');
+  assert.ok(positional.some(candidate => candidate.strategy === 'optimized CSS' && candidate.locator.endsWith('button:nth-child(3)')));
+  assert.ok(positional.some(candidate => candidate.strategy === 'full XPath' && candidate.locator.endsWith('button[2]')));
+  const svg = await observed('#gradient');
+  const svgXPath = svg.find(candidate => candidate.strategy === 'full XPath');
+  assert.match(svgXPath?.locator, /local-name\(\)='linearGradient'/);
+  assert.equal(await resolveRepositoryLocator(page, svgXPath.locator).getAttribute('id'), 'gradient');
+  const shadow = await observed('#host button');
+  const shadowCss = shadow.find(candidate => candidate.strategy === 'optimized CSS');
+  assert.match(shadowCss?.locator, /#host button/);
+  assert.equal(await resolveRepositoryLocator(page, shadowCss.locator).innerText(), 'Inside');
+  assert.ok(!shadow.some(candidate => candidate.strategy.includes('XPath')));
+});
+
+test('a delayed capture cannot verify a new document’s node through its previous action token', async t => {
+  const browser = await chromium.launch({ headless: true });
+  const pending = [];
+  t.after(async () => {
+    pending.forEach(complete => complete());
+    await browser.close();
+  });
+  const page = await browser.newPage();
+  const captures = [];
+  let receiveClick;
+  await page.exposeBinding('__hellotestRecorderEmit', ({ frame }, action) => {
+    if (action.type !== 'click') return;
+    captures.push({ frame, action });
+    receiveClick();
+    return new Promise(complete => pending.push(complete));
+  });
+  await page.addInitScript(recorderInit);
+  for (const title of ['Original', 'Replacement']) {
+    await page.goto('data:text/html,' + encodeURIComponent(`<title>${title}</title><button id="review">Review</button>`));
+    const clicked = new Promise(complete => { receiveClick = complete; });
+    await page.getByRole('button', { name: 'Review' }).click();
+    await clicked;
+  }
+  const [original, replacement] = captures;
+  assert.equal(original.frame, replacement.frame);
+  assert.equal(original.action.locator, replacement.action.locator);
+  assert.notEqual(original.action.target_token, replacement.action.target_token);
+  const prove = action => countCapturedLocatorMatches(original.frame, action.locator, { kind: 'recording', token: action.target_token });
+  assert.equal(await prove(original.action), null);
+  assert.equal(await prove(replacement.action), 1);
+});
+
+test('Codegen emits an exact portable locator only for the actual captured node', async t => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent('<button id="decoy">Confirm order</button><iframe id="workspace"></iframe>');
+  const frame = page.frames()[1];
+  await frame.setContent('<button id="target">Confirm order</button><input id="secret" type="password" data-testid="secret-fixture">'
+    + '<input id="code" aria-label="Review code Private fixture value" value="Private fixture value">'
+    + '<input id="otp" autocomplete="one-time-code" aria-label="Confirmation code">'
+    + '<div data-private><button id="hidden-label">Private named control</button></div>');
+  for (const id of ['target', 'secret', 'code', 'otp', 'hidden-label']) {
+    await frame.locator('#' + id).evaluate((element, token) => {
+      window.__hellotestInspectTargets ??= new Map();
+      window.__hellotestInspectTargets.set(token, element);
+    }, id);
+  }
+  const normalize = (seed, token) => normalizeCapturedCodegenLocator(frame, seed, { kind: 'inspection', token });
+  const original = await normalize('#target', 'target');
+  assert.deepEqual(original, { locator: 'getByRole("button", { name: "Confirm order", exact: true })', strength: 'semantic' });
+  assert.equal(await normalize('#secret', 'secret'), null, 'Password locator generation must remain in the safe capture path.');
+  assert.equal(await normalize('#otp', 'otp'), null, 'OTP fields must remain in the safe capture path.');
+  assert.equal(await normalize('#code', 'code'), null, 'A generated label cannot copy a current editable value.');
+  assert.equal(await normalize('#hidden-label', 'hidden-label'), null);
+  await frame.locator('#target').evaluate(element => element.replaceWith(element.cloneNode(true)));
+  assert.equal(await normalize('#target', 'target'), null, 'An identical matching replacement does not own the captured token.');
+  await frame.locator('#target').evaluate(element => { element.id = 'refactored'; });
+  assert.equal(await resolveRepositoryLocator(frame, original.locator).getAttribute('id'), 'refactored');
+});
+
+test('Codegen locator translation excludes positional targets, unsafe identities, and unsupported predicates', () => {
+  const fromFrame = portableCodegenLocator(`locator('#outer').contentFrame().locator('#inner').contentFrame().getByTestId('submit-action')`);
+  assert.equal(fromFrame?.locator, 'getByTestId("submit-action")');
+  assert.equal(portableCodegenLocator(`getByTestId('contact').getByRole('button', { name: 'Save' })`)?.locator,
+    'locator("[data-testid=\\"contact\\"]").getByRole("button", { name: "Save", exact: true })');
+  for (const source of [
+    `getByRole('button', { name: 'Save' }).nth(1)`, `getByRole('button', { name: /Save/i })`,
+    `getByRole('button', { name: 'Save', disabled: true })`, `getByText('qa@example.test')`,
+    `getByTestId('fixture-123456789')`, `locator('#private').getByText('Save')`,
+    `getByRole('button', { name: 'Save' }).click()`, `getByLabel('Name'); getByLabel('Other')`
+  ]) assert.equal(portableCodegenLocator(source), null, source);
 });
 
 test('repeated row and list actions follow a visible item key through insertion and reordering', async t => {

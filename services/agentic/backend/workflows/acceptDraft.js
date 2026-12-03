@@ -5,7 +5,7 @@ const tasks = require('./artifactTasks');
 const { fail } = require('./connections');
 const { normalizeDataOptions } = require('@hellotest/platform/backend/src/utils/scopedTestData');
 const { manualCaseSource } = require('./automationNodeInputs');
-const { needsExecutionReview } = require('./automationResult');
+const { incompleteAutomation, needsExecutionReview } = require('./automationResult');
 
 const manualAcceptanceSlot = (nodeId, path, sourceId) => `manual-case:${tasks.fingerprint([nodeId,path || [],sourceId])}`;
 const manualAcceptanceDigest = (source, automation, appTypeId) => tasks.fingerprint({source,automation,app_type_id:appTypeId});
@@ -289,6 +289,7 @@ async function publishNodeArtifacts({ run, node, user, signal }) {
       const automated = packet.automation?.[caseIndex] || packet.automation_by_case?.[draft.client_id];
       if (task === 'automation-engineer') {
         if (automated == null) continue;
+        if (incompleteAutomation(automated)) continue;
         const assessed = packet.case_assurance?.[caseIndex];
         if (assessed?.verification?.status !== 'passed' || assessed.case_fingerprint !== tasks.fingerprint(draft)
           || (definition.data.readinessPolicy === 'require-ready' && assessed.assurance_review?.automation_readiness?.status !== 'ready')

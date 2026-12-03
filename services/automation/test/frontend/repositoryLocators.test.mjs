@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildAttributeLocator, changeRepositoryFieldLocator, isRepositoryMemberUsed, collectRouteScopedLocatorKeys } from '../../frontend/lib/repositoryLocators.ts';
+import { buildAttributeLocator, changeRepositoryFieldLocator, findUniqueRepositoryAlternate, isRepositoryMemberUsed, collectRouteScopedLocatorKeys } from '../../frontend/lib/repositoryLocators.ts';
 test('combines captured attributes, scope and explicit zero-based index without losing escaping', () => {
   assert.equal(buildAttributeLocator('INPUT', [['name', 'email'], ['data-label', 'say "hello"']], 'form#login', 1), 'form#login input[name="email"][data-label="say \\"hello\\""] >> nth=1');
   assert.equal(buildAttributeLocator('button', [], '', 0), 'button >> nth=0');
@@ -13,6 +13,17 @@ test('changing a field locator keeps one primary, distinct fallbacks and require
   assert.equal(next.locatorCandidates.filter(row=>row.isPrimary).length,1);assert.ok(next.locatorCandidates.every(row=>row.matchCount===undefined));
   const custom=changeRepositoryFieldLocator(old,'form input','css');
   assert.deepEqual(custom.locatorCandidates.map(row=>row.locator),['form input','#email','input[name="email"]']);assert.equal(custom.validationStatus,'unverified');
+});
+test('automatic locator alternates require unique capture evidence and a distinct selector', () => {
+  const selected = [{ locator: 'getByLabel("Email", {exact:true})' }];
+  const candidates = [
+    { locator: 'getByLabel("Email")', matchCount: 1 },
+    { locator: 'input[name="email"]', matchCount: 2 },
+    { locator: 'form input' },
+    { locator: 'getByTestId("billing-email")', matchCount: 1 }
+  ];
+  assert.equal(findUniqueRepositoryAlternate(candidates.slice(0, 3), selected), undefined);
+  assert.equal(findUniqueRepositoryAlternate(candidates, selected), candidates[3]);
 });
 test('case repository bindings exclude unrelated objects and similarly named fields', () => {
   const member = { ref: 'Login.Email', entry: { id: 'field', locator: '[name="email"]' } };

@@ -5,7 +5,7 @@ const { fail } = require('./connections');
 const inputs = require('./automationNodeInputs');
 const testData = require('./testDataGenerator');
 const { failureInfo } = require('./runtimeEvents');
-const { needsExecutionReview } = require('./automationResult');
+const { needsExecutionReview, incompleteAutomation } = require('./automationResult');
 const { createBuildProgress } = require('./automationBuildProgress');
 
 async function loadSource({run,node,user,access,automationSteps}) {
@@ -58,7 +58,7 @@ async function prepareInputs({run,node,user,access,draft,resolved,briefRuntime,s
     ...Object.values(preparedData.parameter_bindings || {}),...preparedData.pending_authored_intents || []] };
 }
 
-async function execute({run,node,user,signal,onProgress,access,automationSteps,fingerprint,taskGuidance,dataPreparationGap,draftParameterInputGap,generateCase,manualAutomationBuildIssue,agentPresentation}) {
+async function execute({run,node,user,signal,onProgress,access,automationSteps,fingerprint,taskGuidance,hardAutomationInputGap,deferredInputGaps,generateCase,manualAutomationBuildIssue,agentPresentation}) {
   const loaded = await loadSource({run,node,user,access,automationSteps});
   const {source,draft,appTypeKind,startUrlFallback,nativeSteps,briefRuntime,inspectBrowser,interactive,verificationMode,verificationDriver,requestedVerification} = loaded;
   const sourceFingerprint = fingerprint(draft);
@@ -67,11 +67,12 @@ async function execute({run,node,user,signal,onProgress,access,automationSteps,f
   const prepared = await prepareInputs({run,node,user,access,draft,resolved,briefRuntime,signal});
   const { supplied } = prepared;
   let { preparedData } = prepared;
-  const findInputGap = input => dataPreparationGap(input.preparedData,draft,source.id,0)
-    || draftParameterInputGap(input.supplied.inputDraft,input.inputSteps,source.id,0,input.availableNames);
+  const findInputGap = input => hardAutomationInputGap(input.preparedData,input.supplied,input.inputSteps,draft,source.id,0,input.availableNames);
+  const findDeferredGaps = input => deferredInputGaps(input.preparedData,input.supplied,input.inputSteps,draft,source.id,0,input.availableNames);
   const inputGap = findInputGap(prepared);
   const wrap = (data, status) => {
     const output = {artifact_task:'automation-engineer',generation_mode:'native',publication_status:'proposal',requires_human_review:true,
+      ...(incompleteAutomation(data.automation) ? {outcome:data.automation.completion_status === 'partial' ? 'automation_partial' : 'automation_input_required'} : {}),
       processed:1,verification:{status,limitation:'Build validation checks the generated source. Application execution has its own verification receipt.'},
       data:{manual_case:manualCase,test_data:preparedData,...data}};
     return {__workflow_result:{output,context:output}};
@@ -92,10 +93,10 @@ async function execute({run,node,user,signal,onProgress,access,automationSteps,f
     generated = await generateCase({run,node,user,signal,interactive,briefRuntime,requestedVerification,identity:{manual_test_case_id:source.id,source_fingerprint:sourceFingerprint,browser_mode:resolved.browserMode,
       ...(briefRuntime ? {brief_runtime:briefRuntime} : {}),
       ...(preparedData.test_data_set_revision ? {test_data_set_revision:preparedData.test_data_set_revision} : {})},
-      iterationPath:['manual_case',source.id],supplied,
+      iterationPath:['manual_case',source.id],supplied,inputGaps:findDeferredGaps(prepared),
       ...(preparedData.pending_authored_intents?.length ? { prepareBuildInputs: async () => {
         const input = await prepareInputs({run,node,user,access,draft,resolved,briefRuntime,signal,authoredIntentMode:'execute'});
-        return { ...input, inputGap:findInputGap(input) };
+        return { ...input, inputGap:findInputGap(input), inputGaps:findDeferredGaps(input) };
       } } : {}), builderInput:{
         project_id:run.project_id,app_type_id:run.app_type_id,app_type_kind:appTypeKind || briefRuntime,user_id:user.id,
         integration_id:node.data.llmIntegrationId || run.input_payload.integration_id || undefined,
@@ -131,8 +132,11 @@ async function execute({run,node,user,signal,onProgress,access,automationSteps,f
     };
     automation.verification_status = 'unverified';
   }
-  await onProgress({percent:100,current_item:1,total_items:1,automation_progress:{completed:1,total:1,processed:1}});
   const needsReview = needsExecutionReview(automation);
+  const incomplete = incompleteAutomation(automation);
+  await onProgress({percent:100,current_item:1,total_items:1,automation_progress:{completed:incomplete ? 0 : 1,total:1,processed:1,
+    ...(incomplete ? {completed_sections:automation.completed_sections,total_sections:automation.total_sections,
+      ...(automation.completion_status === 'partial' ? {partial:1} : {needs_input:1})} : {})}});
   return wrap({automation},needsReview ? 'needs_input' : 'passed');
 }
 

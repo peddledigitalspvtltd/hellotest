@@ -1,5 +1,22 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { parse } from "acorn";
-export type AutomationLineResult = { line: number; status: "passed" | "failed"; duration_ms: number; attempt: number; error?: string };
+import type { HelloTestExecutionStepAutomationDetail } from "../contracts/hellotest.js";
+
+export type AutomationLineResult = NonNullable<HelloTestExecutionStepAutomationDetail["line_results"]>[number];
+const traceLocation = new AsyncLocalStorage<Pick<AutomationLineResult, "line" | "attempt">>();
+export const currentAutomationTraceLocation = () => traceLocation.getStore();
+const recordedHelpers = new Map([
+  ["waitForRecordedReadiness", "Check recorded page readiness"],
+  ["resolveRecordedTarget", "Resolve the recorded locator"],
+  ["waitForRecordedTarget", "Check recorded element readiness"]
+]);
+
+function recordedHelperLabel(argument: any): string | undefined {
+  const callee = argument.type === "CallExpression" ? argument.callee : undefined;
+  if (callee?.type !== "MemberExpression" || callee.object.type !== "Identifier" || callee.object.name !== "web") return;
+  return recordedHelpers.get(callee.computed ? callee.property.value : callee.property.name);
+}
+
 /** Instrument awaited operations with an AST; comments, strings and multiline expressions stay intact. */
 export function instrumentAutomationLines(source: string) {
   let prefix = "async function __hellotest_source__() {\n";
@@ -15,8 +32,9 @@ export function instrumentAutomationLines(source: string) {
   function visit(node: any) {
     if (!node || typeof node !== "object") return;
     if (node.type === "AwaitExpression") {
+      const label = recordedHelperLabel(node.argument);
       insertions.push({ position: node.argument.start - prefix.length, text: `__hellotestTrace(${node.loc.start.line - 1}, async () => (`, order: 1 });
-      insertions.push({ position: node.argument.end - prefix.length, text: "))", order: 0 });
+      insertions.push({ position: node.argument.end - prefix.length, text: label ? `), ${JSON.stringify(label)})` : "))", order: 0 });
     }
     for (const [key, value] of Object.entries(node)) {
       if (key === "loc") continue;
@@ -30,14 +48,15 @@ export function instrumentAutomationLines(source: string) {
   return output;
 }
 export function createAutomationLineTracer(results: AutomationLineResult[], attempt: number) {
-  return async (line: number, operation: () => Promise<unknown>) => {
+  return async (line: number, operation: () => Promise<unknown>, label?: string) => {
     const start = Date.now();
+    const technical = label ? { kind: "technical" as const, label } : {};
     try {
-      const value = await operation();
-      if (results.length < 1000) results.push({ line, status: "passed", duration_ms: Date.now() - start, attempt });
+      const value = await traceLocation.run({ line, attempt }, operation);
+      if (results.length < 1000) results.push({ line, status: "passed", duration_ms: Date.now() - start, attempt, ...technical });
       return value;
     } catch (error) {
-      const result: AutomationLineResult = { line, status: "failed", duration_ms: Date.now() - start, attempt, error: error instanceof Error ? error.message.slice(0, 2000) : "Operation failed" };
+      const result: AutomationLineResult = { line, status: "failed", duration_ms: Date.now() - start, attempt, ...technical, error: error instanceof Error ? error.message.slice(0, 2000) : "Operation failed" };
       if (results.length >= 1000) results[results.length - 1] = result; else results.push(result);
       if (error instanceof Error) (error as Error & { hellotestLine?: number }).hellotestLine ??= line;
       throw error;

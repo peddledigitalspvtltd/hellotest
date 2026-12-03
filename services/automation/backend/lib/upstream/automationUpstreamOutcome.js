@@ -12,7 +12,7 @@ const matchers = {
   enabled: ['toBeEnabled', '!toBeDisabled'], disabled: ['toBeDisabled', '!toBeEnabled'],
   checked: ['toBeChecked'], unchecked: ['!toBeChecked'], editable: ['toBeEditable'],
   focused: ['toBeFocused'], 'not editable': ['!toBeEditable'], 'not focused': ['!toBeFocused'],
-  'exact value': ['toHaveValue'], 'exact URL': ['toHaveURL']
+  'exact value': ['toHaveValue'], 'exact text': ['toHaveText'], 'exact URL': ['toHaveURL']
 };
 const negativeStates = { visible: 'hidden', hidden: 'visible', enabled: 'disabled', disabled: 'enabled', checked: 'unchecked' };
 const namedControl = /^(?:the\s+)?(?:["“'`]([^"”'`\r\n]{1,100})["”'`]|([\p{L}\p{N}][\p{L}\p{N} _-]{0,99}?))\s+(input field|radio button|button|link|checkbox|radio|textbox|input|field|control)\s+(.+)$/iu;
@@ -79,6 +79,9 @@ function authoredOutcomeRequirements(step = {}) {
     const value = /^(?:the\s+)?([\p{L}\p{N}][\p{L}\p{N} _-]{0,99}?)\s+(?:retains|(?:field )?value (?:is|equals))\s+(.+)$/iu.exec(clause);
     const expectedValue = value && authoredValue(value[2]);
     if (expectedValue) requirements.push({ kind: 'exact value', target: value[1].replace(/\s+(?:input field|input|textbox|field)$/i, ''), expected: expectedValue });
+    const businessText = /^(?:the\s+)?(?:(?:current|final)\s+)?((?:[\p{L}\p{N}][\p{L}\p{N} _-]{0,70}\s+)?(?:price|amount|total|status|message))\s+(?:is exactly|should be exactly|must equal|equals|is)\s+(.+)$/iu.exec(clause);
+    const expectedText = businessText && authoredValue(businessText[2]);
+    if (expectedText) { requirements.push({ kind: 'exact text', target: businessText[1], expected: expectedText }); continue; }
     if (!control) {
       const choice = choiceAction && /^(?:the\s+)?(.+?)\s+(?:is|must be|should be)\s+(not\s+checked|checked|unchecked)$/i.exec(clause);
       const name = choiceAction?.[1].replace(/^["'“`]|["'”`]$/g, '');
@@ -92,7 +95,10 @@ function authoredOutcomeRequirements(step = {}) {
       if (kind && Object.hasOwn(matchers, kind)) requirements.push({ kind, target: label || name, control: type.toLowerCase(), ...(label ? { exact_name: true } : {}) });
     }
   }
-  return requirements.slice(0, 20).map((item, index) => ({ id: `outcome-${index + 1}`, ...item, required_matchers: matchers[item.kind] }));
+  if(requirements.length>20)throw Object.assign(new Error('One section can contain up to 20 explicit browser outcomes. Split the section and preserve all expected results.'),{
+    code:'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_LIMIT',statusCode:422,nonRetryable:true,failure_stage:'context'
+  });
+  return requirements.map((item, index) => ({ id: `outcome-${index + 1}`, ...item, required_matchers: matchers[item.kind] }));
 }
 
 function rootedLocator(node) {
@@ -112,17 +118,26 @@ function locatorMatches(node, requirement) {
   if (['first', 'last', 'nth', 'filter'].includes(method)) return !['first', 'last', 'nth'].includes(method) && locatorMatches(node.callee.object, requirement);
   const comparison = requirement.exact_name ? value => String(value || '').replace(/\s+/g, ' ').trim() : nameKey;
   const named = value => comparison(value) === comparison(requirement.target);
+  const textIdentity = value => requirement.kind==='exact text'&&nameKey(value?.replace(/[-_]/g,' '))===nameKey(requirement.target);
   if (method === 'getByRole') {
     const options = exactOptions(node.arguments[1]);
     const role = quoted(node.arguments[0]), subject = options?.get('name');
     const allowed = roles[requirement.control];
+    const textRoles = {status:['status'],message:['alert','status'],'error message':['alert'],'success message':['status']};
+    if(requirement.kind==='exact text'&&node.arguments.length===1&&textRoles[nameKey(requirement.target)]?.includes(role))return true;
     return (!allowed || allowed.includes(role)) && named(quoted(subject));
   }
+  if (method==='getByTestId') return textIdentity(quoted(node.arguments[0]));
   if (method === 'getByLabel' || ['visible', 'hidden'].includes(requirement.kind) && method === 'getByText') {
     return Boolean(exactOptions(node.arguments[1])) && named(quoted(node.arguments[0]));
   }
   if (method === 'locator') {
     const selector = quoted(node.arguments[0]), identity = /^(?:[a-z][\w-]*)?\[(?:aria-label|name)=["']([^"']+)["']\]$/i.exec(selector);
+    if(requirement.kind==='exact text'){
+      const id=/^(?:[a-z][\w-]*)?#([a-z][\w-]*)$/i.exec(selector)?.[1];
+      const contract=/^(?:[a-z][\w-]*)?\[data-test(?:-?id)?=["']([^"']+)["']\]$/i.exec(selector)?.[1];
+      if(textIdentity(id||contract))return true;
+    }
     return named(identity?.[1]);
   }
   return false;
@@ -144,7 +159,7 @@ function sourceCheck(call) {
   if (member(expectCall) === 'not') { negated = true; expectCall = expectCall.object; }
   if (expectCall?.type !== 'CallExpression' || expectCall.optional || expectCall.callee?.name !== 'expect') return null;
   const matcher = callMethod(call);
-  const takesValue = ['toHaveURL', 'toHaveValue'].includes(matcher);
+  const takesValue = ['toHaveURL', 'toHaveValue', 'toHaveText'].includes(matcher);
   const options = call.arguments[takesValue ? 1 : 0];
   if (call.arguments.length > (takesValue ? 2 : 1) || options && (options.type !== 'ObjectExpression'
     || options.properties.some(property => optionName(property) !== 'timeout'))) return null;

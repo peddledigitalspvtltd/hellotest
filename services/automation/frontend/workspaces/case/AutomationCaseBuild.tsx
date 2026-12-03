@@ -171,7 +171,7 @@ return <><section className="automation-agent-workspace automation-case-build" a
                                 bindRecordingParameter(index, parameter.token);
                                 return null;
                             } : undefined}/>
-                      {recordsBrowser ? <details className="automation-case-build__record-help"><summary>Web recording guide</summary><p className="automation-case-build__hint">Record one page at a time and bind uploads to file parameters. Use Automation Build Agent for popups, embedded frames, or drag and drop.</p></details> : null}
+                      {recordsBrowser ? <details className="automation-case-build__record-help"><summary>Web recording guide</summary><p className="automation-case-build__hint">You can switch tabs and record inside same-origin frames and open shadow roots. Bind uploads to file parameters. To convert an existing Playwright recording, choose Import Playwright Codegen in the Plan.</p></details> : null}
                     </div>}
                   </section>{isExecutionContextOpen ? <AutomationOverlay title="Execution context" icon={<IconSettings size={20}/>} onClose={() => setIsExecutionContextOpen(false)}>
         <ExecutionContextSelector appTypeId={appTypeId} projectId={projectId} onConfigurationChange={setSelectedExecutionConfigurationId} onDataSetChange={setSelectedExecutionDataSetId} onEnvironmentChange={setSelectedExecutionEnvironmentId} selectedConfigurationId={selectedExecutionConfigurationId} selectedDataSetId={selectedExecutionDataSetId} selectedEnvironmentId={selectedExecutionEnvironmentId}/>

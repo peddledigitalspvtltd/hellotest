@@ -7228,6 +7228,70 @@ paths:
         "200": { description: The matching reservation was released. A repeat returns the same outcome. }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "409": { $ref: "#/components/responses/ErrorResponse" }
+  /test-cases/{id}/automation/codegen/preview:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [Automation]
+      summary: Preview Playwright Codegen source as Web Plan sections
+      operationId: previewAutomationCodegen
+      description: >-
+        Statically translates one Playwright Test Codegen case or its action statements for a saved automation Plan that supports Web sections.
+        The preview performs no execution, target application or model requests, or Plan writes. Unsupported statements, snapshot assertions, recognized unbound private input, and sections that fail managed Test Engine source validation appear as diagnostics.
+      x-required-permissions: [testcase.view, automation.build, automation.code.view, step.manage]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AutomationCodegenPreviewRequest"
+      responses:
+        "200":
+          description: A ready preview with a Plan-bound review key, or diagnostics with no translated sections.
+          headers:
+            Cache-Control:
+              schema: { type: string, example: "private, no-store" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AutomationCodegenPreview"
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse" }
+        "403": { $ref: "#/components/responses/ErrorResponse" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "413": { $ref: "#/components/responses/ErrorResponse" }
+        "422": { $ref: "#/components/responses/ErrorResponse" }
+  /test-cases/{id}/automation/codegen/import:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [Automation]
+      summary: Append reviewed Playwright Codegen sections to a Web Plan
+      operationId: importAutomationCodegen
+      description: >-
+        Revalidates the supplied source and review key against the current saved Plan, then appends all translated sections in one transaction.
+        A changed source or Plan, an active build, or an active recording can cause a conflict. Creating sections does not run them or publish Object Repository fields.
+      x-required-permissions: [testcase.view, automation.build, automation.code.view, step.manage]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AutomationCodegenImportRequest"
+      responses:
+        "201":
+          description: The reviewed Web sections were appended to the Plan.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AutomationCodegenImportResult"
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse" }
+        "403": { $ref: "#/components/responses/ErrorResponse" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "409": { $ref: "#/components/responses/ErrorResponse" }
+        "413": { $ref: "#/components/responses/ErrorResponse" }
+        "422": { $ref: "#/components/responses/ErrorResponse" }
   /test-cases/{id}/review:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -9672,7 +9736,7 @@ paths:
       tags: [Automation]
       summary: Check the Automation Engineer browser and authored inputs
       operationId: review_post_automation_browser_preflight
-      description: Opens the reviewed Start URL in an isolated Test Engine browser. Checks configured build inputs and model selection before generation.
+      description: Opens the reviewed Start URL in an isolated Test Engine browser. Reports unresolved protected inputs for section-level review and checks model selection before generation.
       x-required-permissions: [automation.build, automation.ai]
       requestBody:
         required: true
@@ -9692,6 +9756,22 @@ paths:
       responses:
         "200":
           description: The selected browser opened the application.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, browser]
+                properties:
+                  status: { type: string, enum: [ready] }
+                  browser: { type: string, enum: [reachable] }
+                  environment:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      name: { type: string }
+                  pending_parameter_references:
+                    type: array
+                    items: { type: string }
         "403":
           $ref: "#/components/responses/ErrorResponse"
         "422":
@@ -15933,6 +16013,92 @@ components:
         - step_id
         - source_call_id
       additionalProperties: false
+    AutomationCodegenPreviewRequest:
+      type: object
+      required: [source]
+      properties:
+        source:
+          type: string
+          minLength: 1
+          description: One Playwright Test Codegen case or equivalent action statements. Accepted source is limited to 64,000 UTF-8 bytes, 150 actions and assertions, and 100 Plan sections.
+    AutomationCodegenImportRequest:
+      allOf:
+        - $ref: "#/components/schemas/AutomationCodegenPreviewRequest"
+        - type: object
+          required: [preview_key]
+          properties:
+            preview_key:
+              type: string
+              pattern: '^[0-9a-f]{64}$'
+              description: Review key returned by a ready preview of this exact source and saved Plan.
+    AutomationCodegenPreview:
+      type: object
+      required: [ready, sections, diagnostics, required_parameters, requires_base_url, repository_candidates, operation_count, action_count, assertion_count]
+      properties:
+        ready: { type: boolean, description: Indicates whether the entire source can be imported. }
+        title: { type: string, maxLength: 120, description: Extracted test title when a Playwright Test wrapper supplies one. }
+        preview_key:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Present only when ready is true. Binds the source and conversion to the saved Plan snapshot.
+        sections:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            required: [step_type, step_order, action, expected_result, automation_code, source_line, source_end_line, operation_count]
+            properties:
+              step_type: { type: string, enum: [web] }
+              step_order: { type: integer, minimum: 1, maximum: 100, description: Relative order within this preview. }
+              action: { type: string }
+              expected_result: { type: string }
+              automation_code: { type: string }
+              source_line: { type: integer, minimum: 1 }
+              source_end_line: { type: integer, minimum: 1 }
+              operation_count: { type: integer, minimum: 1, maximum: 150 }
+        diagnostics:
+          type: array
+          items:
+            type: object
+            required: [code, line, column, message]
+            properties:
+              code: { type: string, enum: [CODEGEN_SOURCE_LIMIT, CODEGEN_SYNTAX, CODEGEN_PRIVATE_INPUT, CODEGEN_SECTION_UNEXECUTABLE, UNSUPPORTED_CODEGEN_SOURCE] }
+              line: { type: integer, minimum: 1 }
+              column: { type: integer, minimum: 1 }
+              message: { type: string }
+        required_parameters:
+          type: array
+          description: Scoped parameter keys referenced by the translated source, without values.
+          items: { type: string, example: t.customer }
+        requires_base_url:
+          type: boolean
+          description: True when an imported relative navigation needs the base URL of the selected Test Environment.
+        repository_candidates:
+          type: array
+          description: Compatible locator suggestions for the main page. These candidates do not create repository entries.
+          items:
+            type: object
+            required: [locator, label, source_line]
+            properties:
+              locator: { type: string }
+              label: { type: string }
+              source_line: { type: integer, minimum: 1 }
+        operation_count: { type: integer, minimum: 0, maximum: 150 }
+        action_count: { type: integer, minimum: 0, maximum: 150 }
+        assertion_count: { type: integer, minimum: 0, maximum: 150 }
+        start_url: { type: string, format: uri, description: Absolute HTTP start URL when present in the first operation. }
+    AutomationCodegenImportResult:
+      type: object
+      required: [ids, created, automation_status, case_revision]
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { type: string }
+        created: { type: integer, minimum: 1, maximum: 100 }
+        automation_status: { type: string, enum: [ready, incomplete] }
+        case_revision: { type: integer, minimum: 1 }
     BrowserBridgeCreate:
       type: object
       properties:

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { automationExecutionIssue, automationNeedsReconciliation, automationVerificationId, type SprintDraftResult, type SprintPacket } from "./sprintDraftResults";
+import { automationExecutionIssue, automationNeedsReconciliation, automationVerificationId, incompleteAutomation, type SprintDraftResult, type SprintPacket } from "./sprintDraftResults";
 import "./WorkflowSprintOutcome.css";
 
 function caseOutcome(packet: SprintPacket, index: number) {
@@ -10,12 +10,13 @@ function caseOutcome(packet: SprintPacket, index: number) {
   const failure = packet.automation_failures?.[index];
   const required = packet.automation_input_required?.[index];
   const verificationIssue = automationExecutionIssue(draft);
+  const incomplete = incompleteAutomation(draft);
   const verified = Boolean(automationVerificationId(draft));
   const readiness = assurance?.assurance_review?.automation_readiness;
   const needsInput = !draft && readiness?.status === "needs_input";
   const unknownAction = automationNeedsReconciliation(draft) || failure?.outcome_unknown || failure?.reconciliation_required || required?.review_prior_actions;
   const automation = unknownAction ? "Reconcile browser state" : failure ? "Build failed" : required ? "Needs input"
-    : verified ? "Verified in isolation" : verificationIssue ? `Draft · ${verificationIssue}`
+    : incomplete ? verificationIssue : verified ? "Verified in isolation" : verificationIssue ? `Draft · ${verificationIssue}`
     : draft ? "Draft · Unverified" : "No result";
   return {
     assurance: assuranceFailure ? "Needs review" : assurance?.analysis ? "Assessed" : "No result",
@@ -23,10 +24,11 @@ function caseOutcome(packet: SprintPacket, index: number) {
       : data ? "Needs input" : "No result",
     automation,
     verified,
-    generated: Boolean(draft),
+    generated: Boolean(draft) && !incomplete,
+    partial: draft?.completion_status === 'partial',
     attention: Boolean(unknownAction || failure || required || verificationIssue || needsInput || assuranceFailure || (data && data.status !== "ready")),
     reason: unknownAction ? "Review the application state before rerunning this case."
-      : failure?.message || required?.message || (verificationIssue && (draft?.live_validation?.reason || draft?.verification?.message || verificationIssue))
+      : failure?.message || required?.message || (verificationIssue && (draft?.live_validation?.reason || draft?.blocked_steps?.[0]?.reason || draft?.verification?.message || verificationIssue))
       || (data?.status === "needs_input" && (data.message || data.failure?.message || "Provide the missing Test Case data."))
       || assuranceFailure?.message || (needsInput && readiness?.summary) || undefined
   };
@@ -50,6 +52,7 @@ export function WorkflowSprintOutcome({ drafts, caseId }: {
   const rows = onlyAttention ? attention : cases;
   const verified = cases.filter(item => item.verified).length;
   const unverified = cases.filter(item => item.generated && !item.verified).length;
+  const partial = cases.filter(item => item.partial).length;
   const openCase = (id: string) => {
     const heading = document.getElementById(id);
     const disclosure = heading?.closest("details");
@@ -59,7 +62,7 @@ export function WorkflowSprintOutcome({ drafts, caseId }: {
   return <div className="studio-sprint-outcome">
     {cases.length > 0 && <>
       <div className="studio-sprint-outcome-toolbar">
-        <p>{cases.length} {cases.length === 1 ? "Test Case" : "Test Cases"} · {verified} verified in isolation · {unverified} unverified drafts · {attention.length} need attention</p>
+        <p>{cases.length} {cases.length === 1 ? "Test Case" : "Test Cases"} · {verified} verified in isolation · {unverified} unverified drafts{partial ? ` · ${partial} partial` : ""} · {attention.length} need attention</p>
         <label><input type="checkbox" checked={onlyAttention} onChange={event => setOnlyAttention(event.target.checked)} /> Needs attention only</label>
       </div>
       {rows.length ? <div className="studio-sprint-outcome-scroll" role="region" aria-label="Sprint Test Case outcomes" tabIndex={0}>

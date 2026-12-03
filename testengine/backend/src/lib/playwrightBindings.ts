@@ -1,6 +1,7 @@
 import { errors, type Page, type Frame, type FrameLocator, type Locator, type ElementHandle, type JSHandle, type Request } from "playwright";
 import { expect as playwrightExpect } from "playwright/test";
 import { resolveRepositoryLocator, splitRepositoryFrameLocator } from "./repositoryLocator.js";
+import { nativeActionReadiness, observeReadiness, type ReportReadiness } from "./playwrightReadiness.js";
 
 export const PARAMETER_EXPRESSIONS_MARKER = "// @hellotest-parameter-bindings expressions-v1";
 const FRAME_SCOPE_VERIFICATION_TIMEOUT_MS = 2000;
@@ -13,6 +14,7 @@ export type PlaywrightNavigationWait = {
   duration_ms: number;
   timestamp: string;
   message: string;
+  scope?: "iframe";
 };
 
 function completedClickNavigationLog(message: string): boolean {
@@ -36,10 +38,13 @@ export async function runPlaywrightClick<T>(page: Page, action: () => Promise<T>
   actionOptions?: unknown;
   afterNavigation?: (frame: Frame) => Promise<void>;
   onNavigationWait?: (wait: PlaywrightNavigationWait) => void;
+  onActionOutcome?: ReturnType<typeof nativeActionReadiness>;
 }): Promise<T> {
   const authored = options.actionOptions as { timeout?: number; noWaitAfter?: boolean; trial?: boolean } | undefined;
   if (!Number.isFinite(options.navigationTimeout) || options.navigationTimeout <= 0
-    || authored?.timeout !== undefined || authored?.noWaitAfter !== undefined || authored?.trial) return action();
+    || authored?.timeout !== undefined || authored?.noWaitAfter !== undefined || authored?.trial) {
+    return completePlaywrightAction(action, options.onActionOutcome);
+  }
   const mainFrame = page.mainFrame();
   const childFrame = options.navigationFrame;
   const childOrigin = childFrame ? new URL(childFrame.url()).origin : undefined;
@@ -90,12 +95,16 @@ export async function runPlaywrightClick<T>(page: Page, action: () => Promise<T>
       // or committed document navigation. Commit may arrive before the native
       // timeout response. Actionability failures and other errors stay failures.
       const message = error instanceof Error ? error.message.replace(/\u001b\[[0-9;]*m/g, "") : "";
-      if (!(error instanceof errors.TimeoutError) || (!pending && !committedAt) || closed
-        || !completedClickNavigationLog(message)) throw error;
+      const completedClick = error instanceof errors.TimeoutError && completedClickNavigationLog(message);
+      if (!completedClick || (!pending && !committedAt) || closed) {
+        if (error instanceof errors.TimeoutError) options.onActionOutcome?.(completedClick ? "ready" : "timed_out");
+        throw error;
+      }
       nativeTimeout = error;
       nativeTimeoutMessage = "\n" + message;
       result = undefined as T;
     }
+    options.onActionOutcome?.("ready");
     // The native click can finish before a child document commits. If it
     // actually started an iframe navigation, bind the following step to that
     // observed commit rather than letting it pin the outgoing document.
@@ -116,6 +125,7 @@ export async function runPlaywrightClick<T>(page: Page, action: () => Promise<T>
       const wait: PlaywrightNavigationWait = {
         state: "navigation", status: timedOut ? "timed_out" : "ready", timeout_ms: options.navigationTimeout,
         duration_ms: (committedAt || Date.now()) - navigationStarted, timestamp: new Date().toISOString(),
+        ...(observedFrame !== mainFrame && { scope: "iframe" }),
         message: `Click completed; used its observed ${observedFrame === mainFrame ? "main-document" : "iframe"} navigation without repeating the action.`
       };
       options.onNavigationWait?.(wait);
@@ -130,6 +140,18 @@ export async function runPlaywrightClick<T>(page: Page, action: () => Promise<T>
     page.off("requestfailed", failed);
     page.off("close", terminated);
     page.off("crash", terminated);
+  }
+}
+
+export async function completePlaywrightAction<T>(action: () => Promise<T>, report?: ReturnType<typeof nativeActionReadiness>) {
+  if (!report) return action();
+  try {
+    const result = await action();
+    report("ready");
+    return result;
+  } catch (error) {
+    if (error instanceof errors.TimeoutError) report("timed_out");
+    throw error;
   }
 }
 
@@ -167,11 +189,16 @@ export function createPlaywrightCodeBindings(page: Page, options: {
   beforeFrameAction?: (frame: Frame, timeoutMs: number) => Promise<void>;
   afterNavigation?: () => Promise<void>;
   onNavigationWait?: (wait: PlaywrightNavigationWait) => void;
+  onReadinessWait?: ReportReadiness;
   parameterExpressions?: boolean;
   literalRoleName?: boolean;
 }) {
-  const click = <T>(action: () => Promise<T>, actionOptions: unknown, navigationFrame?: Frame) => options.navigationTimeout === undefined ? action()
+  const observeAction = (name: string, settings: unknown, frame?: Frame) =>
+    nativeActionReadiness(name, settings, options.actionTimeout ?? 0, options.onReadinessWait, frame ? "iframe" : undefined);
+  const click = <T>(action: () => Promise<T>, actionOptions: unknown, navigationFrame?: Frame, settings = actionOptions) => options.navigationTimeout === undefined
+    ? completePlaywrightAction(action, observeAction("click", settings, navigationFrame))
     : runPlaywrightClick(page, action, { navigationTimeout: options.navigationTimeout, actionOptions, navigationFrame,
+      onActionOutcome: observeAction("click", settings, navigationFrame),
       afterNavigation: async frame => {
         if (frame === page.mainFrame()) return options.afterNavigation?.();
         if (options.beforeFrameAction && frameOrigin && httpOrigin(frame.url()) === frameOrigin
@@ -338,7 +365,9 @@ export function createPlaywrightCodeBindings(page: Page, options: {
       if (action || ["evaluate", "evaluateHandle", "elementHandle"].includes(name)) {
         // Wait for a late-rendered target before pinning it to the verified frame.
         // The locator stays strict and the owner/document identity is rechecked.
-        await context.locator.waitFor({ state: "attached", timeout: context.remaining() });
+        const attachmentTimeout = context.remaining();
+        await observeReadiness("element_attached", attachmentTimeout,
+          () => context.locator.waitFor({ state: "attached", timeout: attachmentTimeout }), options.onReadinessWait, "iframe");
         if (await context.locator.count() !== 1) throw frameFailure();
         const handle: ElementHandle | null = await context.locator.elementHandle({ timeout: context.remaining() });
         if (!handle) throw frameFailure();
@@ -350,8 +379,9 @@ export function createPlaywrightCodeBindings(page: Page, options: {
           const method = (handle as any)[name === "pressSequentially" ? "type" : name === "clear" ? "fill" : name];
           if (typeof method !== "function") throw frameFailure();
           const callArgs = operationArgs();
-          return await (name === "click" ? click(() => method.apply(handle, callArgs), args[0], context.frame)
-            : method.apply(handle, name === "clear" ? ["", ...callArgs] : callArgs));
+          return await (name === "click" ? click(() => method.apply(handle, callArgs), args[0], context.frame, callArgs[0])
+            : completePlaywrightAction(() => method.apply(handle, name === "clear" ? ["", ...callArgs] : callArgs),
+              observeAction(name, callArgs[optionsIndex ?? 0], context.frame)));
         } finally { if (name !== "elementHandle") await handle.dispose().catch(() => undefined); }
       }
       if (!frameReads.has(name)) throw frameFailure();
@@ -490,7 +520,8 @@ export function createPlaywrightCodeBindings(page: Page, options: {
               const method = (locator as any)[name];
               const invoke = () => {
                 repositoryGuard?.();
-                return name === "click" ? click(() => method.apply(locator, args.slice(1)), args[1]) : method.apply(locator, args.slice(1));
+                return name === "click" ? click(() => method.apply(locator, args.slice(1)), args[1])
+                  : completePlaywrightAction(() => method.apply(locator, args.slice(1)), observeAction(name, args[frameActionsWithValue.has(name) ? 2 : 1]));
               };
               const result = pageAndLocatorActions.has(name) ? afterReadiness(args, invoke) : invoke();
               return result && typeof result.then === "function" ? result.then(wrap) : wrap(result);
@@ -514,8 +545,14 @@ export function createPlaywrightCodeBindings(page: Page, options: {
           }
           const invoke = () => {
             repositoryGuard?.();
-            return name === "click" && (isLocator || isPageOrFrame)
-              ? click(() => value.apply(native, args), args[isPageOrFrame ? 1 : 0]) : value.apply(native, args);
+            if (defaultNavigationWait && options.onReadinessWait) {
+              return observeReadiness("commit", authoredTimeout(args) ?? options.navigationTimeout ?? 0,
+                () => value.apply(native, args), options.onReadinessWait);
+            }
+            if (!(isLocator || isPageOrFrame) || !pageAndLocatorActions.has(name)) return value.apply(native, args);
+            const settings = args[Number(isPageOrFrame) + Number(frameActionsWithValue.has(name) || name === "dragAndDrop" || name === "dragTo")];
+            return name === "click" ? click(() => value.apply(native, args), settings)
+              : completePlaywrightAction(() => value.apply(native, args), observeAction(name, settings));
           };
           const action = (isLocator || isPageOrFrame) && pageAndLocatorActions.has(name) || inputDevices.has(native) && directInputActions.has(name);
           const result = action ? afterReadiness(args, invoke) : invoke();

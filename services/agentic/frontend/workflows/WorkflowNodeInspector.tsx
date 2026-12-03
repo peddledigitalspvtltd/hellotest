@@ -32,7 +32,6 @@ import { WorkflowExecutionLog, executionDuration } from "./WorkflowExecutionLog"
 import { WorkflowFailureDetails, WorkflowFailureResolution } from './WorkflowFailureDetails';
 import { WorkflowAutomationResult, WorkflowSprintAutomationResult } from './WorkflowAutomationResult';
 import { AutomationReconciliationNotice } from './WorkflowAutomationEvidence';
-import { automationBuildProgress } from './sprintDraftResults';
 import { WorkflowTestDataResult } from './WorkflowTestDataResult';
 import { EXECUTABLE_NODE_KINDS } from "./WorkflowCanvas";
 import {
@@ -133,8 +132,6 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
   const recordedInput = result && Object.prototype.hasOwnProperty.call(result, "input") ? result.input : result?.input_context;
   const inputContext = recordedInput && typeof recordedInput === "object" && !Array.isArray(recordedInput) ? recordedInput as Record<string, unknown> : undefined;
   const progress = result?.progress as { percent?: number } | undefined;
-  const automationProgress = automationAgent && (result?.status === 'running' || result?.status === 'failed' || result?.status === 'interrupted')
-    ? automationBuildProgress(progress) : undefined;
   const output = result?.output as Record<string, unknown> | undefined;
   const failure = result?.error_details as AgenticWorkflowFailureDetails | undefined;
   const titledResult = kind === "output" && typeof output?.title === "string" ? output.title : '';
@@ -143,7 +140,7 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
   const mergeReceipts = Array.isArray(mergeInputs) ? mergeInputs as MergeInput[] : [];
   const qualityAgentId = kind === 'qualityAgent' && typeof output?.agent_id === 'string' ? output.agent_id : '';
   const qualityRunId = qualityAgentId.startsWith('browser-') && typeof output?.quality_run_id === 'string' ? output.quality_run_id : '';
-  const automationCounts = output?.automation_counts as {verified:number;unverified:number;failed:number;needs_input:number} | undefined;
+  const automationCounts = output?.automation_counts as {verified:number;unverified:number;failed:number;needs_input:number;partial?:number} | undefined;
   const executionReviewCount = typeof output?.automation_execution_review_count === 'number' ? output.automation_execution_review_count : 0;
   const batchFailures = Array.isArray(output?.iteration_failures) ? output.iteration_failures : [];
   const template = (run?.workflow_snapshot.settings as {template_id?: string} | undefined)?.template_id;
@@ -224,13 +221,14 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
       {automationAgent && (failure?.reconciliation_required || failure?.outcome_unknown) && (failure.code === 'AGENT_LIBRARY_PUBLICATION_OUTCOME_UNKNOWN'
         ? <p className="studio-notice" role="status">Check the Test Automation Library for the saved case before rerunning the workflow.</p>
         : <AutomationReconciliationNotice />)}
-      {automationCounts && <p role="status">{automationCounts.verified} verified · {automationCounts.unverified} generated, unverified · {automationCounts.failed} failed · {automationCounts.needs_input} need input</p>}
+      {automationCounts && <p role="status">{automationCounts.verified} verified · {automationCounts.unverified} generated, unverified{automationCounts.partial ? ` · ${automationCounts.partial} partial` : ''} · {automationCounts.failed} failed · {automationCounts.needs_input} need input</p>}
       {executionReviewCount > 0 && <p role="status">{executionReviewCount} generated {executionReviewCount === 1 ? 'draft needs' : 'drafts need'} execution review.</p>}
       {run && automationAgent && output?.data != null && (Array.isArray(output.data)
-        ? <WorkflowSprintAutomationResult value={output.data} publication={output.library_publication} projectId={run.project_id} />
+        ? <WorkflowSprintAutomationResult value={output.data} publication={output.library_publication} projectId={run.project_id} scriptOnly={output.format === 'automation-scripts-v1'} />
         : <WorkflowAutomationResult key={JSON.stringify([run.id,node.id,result?.iteration_path])}
           value={output.data} runId={run.id} nodeId={node.id} projectId={run.project_id}
           iterationPath={Array.isArray(result?.iteration_path) ? result.iteration_path : undefined}
+          scriptOnly={output.format === 'automation-scripts-v1'}
           canAccept={result?.status==='completed' && ['completed','needs_review'].includes(run.status)}/>)}
       {kind === 'artifactTask' && node.data.artifactTask === 'test-data-generator' && <WorkflowTestDataResult value={output?.data} />}
       {batchFailures.length > 0 && <section aria-label="Failed loop batches"><h4>Failed loop batches</h4><ol>{batchFailures.map((failure,index)=><li key={index}>
@@ -249,16 +247,7 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
       {kind === "condition" && typeof output?.matched === "boolean" && <p role="status">Selected branch <strong>{output.matched ? "True" : "False"}</strong></p>}
       {kind === "errorHandler" && output?.recovery_status === "failure_routed" && <p role="status">Upstream failure recorded and passed to this branch.</p>}
       {titledResult && <h4>{titledResult}</h4>}
-      {automationProgress && (automationProgress.message || automationProgress.detail || result?.status === 'running') && <section aria-label="Automation progress">
-        <h4>Automation progress</h4>
-        {automationProgress.message && <p role="status">{automationProgress.message}</p>}
-        {automationProgress.detail && <p className="studio-caption">{automationProgress.detail}</p>}
-        {result?.status === 'running' && <progress max={100} value={progress?.percent} aria-label="Automation generation progress" />}
-        {automationProgress.activity && <details><summary>Recent build activity</summary><ol>{automationProgress.activity.map((entry, index) => <li key={index}>
-          {entry.message}{entry.detail && <span className="studio-caption"> · {entry.detail}</span>}
-        </li>)}</ol></details>}
-      </section>}
-      {result?.status === 'running' && !automationProgress && <progress max={100} value={progress?.percent} aria-label="Workflow step progress" />}
+      {result?.status === 'running' && !automationAgent && <progress max={100} value={progress?.percent} aria-label="Workflow step progress" />}
       {artifactOutput ? !output && !result?.error && <p>{result?.status === 'running' ? 'Completed automation code appears here when this case finishes.'
         : result?.status === 'skipped' ? String(result.skip_reason || 'This step was not reached.') : 'No automation draft was recorded.'}</p> : presentedResult ? <>
           <WorkflowDataView key={`${node.id}-result`} value={output.data} jsonLabel="Result data JSON" />

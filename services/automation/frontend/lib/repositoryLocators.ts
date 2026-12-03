@@ -29,6 +29,11 @@ export function buildAttributeLocator(tag: string, attributes: Array<[string, st
 
 type FieldLocatorCandidate = {locator:string;strategy:string;confidenceScore:number;isPrimary?:boolean;isFallback?:boolean;matchCount?:number;lastValidatedStatus?:string};
 const frameLocatorPrefix = /^(?:page\.)?(?:frameLocator\(\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*\)\.){1,3}/;
+
+export function findUniqueRepositoryAlternate<T extends Pick<FieldLocatorCandidate, "locator" | "matchCount">>(candidates: T[] | undefined, selected: Array<{ locator: string }>) {
+  return candidates?.find(candidate => candidate.matchCount === 1 && !selected.some(field => sameRepositoryLocator(field.locator, candidate.locator)));
+}
+
 /** Keep exactly one primary and preserve distinct alternatives when it changes. */
 export function changeRepositoryFieldLocator(field:{locator:string;locatorKind:string;locatorCandidates?:FieldLocatorCandidate[];fallbackLocators:FieldLocatorCandidate[]}, locator:string, strategy = field.locatorKind) {
   const frame = field.locator.match(frameLocatorPrefix)?.[0];

@@ -20,6 +20,7 @@ function builderFunctions({markers=false}={}) {
     if (name.endsWith("/automationApiParameterContract")) return require("../../backend/lib/build/automationApiParameterContract");
     if (name.endsWith("/automationApiIntent")) return require("../../backend/lib/build/automationApiIntent");
     if (name.endsWith("/automationGeneratedProgram")) return require("../../backend/lib/build/automationGeneratedProgram");
+    if (name.endsWith("/automationUpstreamSectionSource")) return require("../../backend/lib/upstream/automationUpstreamSectionSource");
     if (name.endsWith("/automationKnowledgeContext")) return require("../../backend/lib/build/automationKnowledgeContext");
     if (name.endsWith("/automationGenerationGrounding")) return require("../../backend/lib/build/automationGenerationGrounding");
     if (name.endsWith("/aiInstructionBlocks")) return markers?require("../../../platform/backend/src/utils/aiInstructionBlocks"):{aiInstructionBlock:(feature,key)=>require("../../../platform/shared/aiFeatureCatalog.json").find(item=>item.id===feature)?.defaults.instruction_blocks[key] || ""};

@@ -29,7 +29,7 @@ test("instruction preview preserves full recorded/custom program order and comme
     "// Prepare user", 'const user = params["t.user"];', 'await web.fill("Login.Email", user);',
     "if (user) {", "  await page.evaluate(() => document.title);", "}"
   ]);
-  const html = render({ code });
+  const html = render({ code,view:"source" });
   assert.equal((html.match(/class="automation-instruction-line(?: is-comment)?"/g) || []).length, 6);
   assert.ok(html.indexOf("Prepare user") < html.indexOf("const user"));
   assert.ok(html.indexOf("const user") < html.indexOf("web.fill"));
@@ -68,7 +68,7 @@ test("an executable API override takes precedence over the stored request previe
   });
   assert.match(html, /current-orders/);
   assert.doesNotMatch(html, /previous-request/);
-  assert.match(html, /aria-label="Sign in implementation"/);
+  assert.match(html, /aria-label="Sign in instructions"/);
 });
 
 
@@ -96,4 +96,34 @@ test("mapped instructions render in Instructions while Source retains the author
     assert.doesNotMatch(stale,/Click checkout button/,'source edits, foreign steps and stale operation hashes must use the source parser');
     assert.match(stale,/Click/);
   }
+});
+
+test("legacy raw and incomplete operation descriptions resolve to readable business rows without hiding nested actions", () => {
+ const source='await web.waitForRecordedReadiness(); if (ready) { await page.getByRole("button",{name:"Send"}).click(); await customHandler(); }';
+ const start=source.indexOf('if (ready)');
+ const operations=[
+  {operation_id:'technical',start:0,end:start-1,kind:'action',depth:0},
+  {operation_id:'branch',start,end:source.length,kind:'control',depth:0}
+ ].map(operation=>({...operation,source_sha256:instructionMapping.automationSourceSha256(source.slice(operation.start,operation.end))}));
+ const mapping={schema:'hellotest.playwrightInstructions.v1',step_id:'entry',source_sha256:instructionMapping.automationSourceSha256(source),operations,
+  instructions:[{operation_id:'technical',label:'Wait for recorded page readiness',args:[],kind:'action',depth:0},
+   {operation_id:'branch',label:'Describe operation',args:[],detail:source.slice(start),kind:'control',depth:0}]};
+ const instructions=render({code:source,stepId:'entry',instructionMapping:mapping});
+ assert.match(instructions,/Send button/);
+ assert.match(instructions,/Run custom instruction/);
+ assert.doesNotMatch(instructions,/await |getByRole|recorded page readiness|Describe operation/);
+ const sourcePanel=render({code:source,stepId:'entry',instructionMapping:mapping,view:'source'});
+ assert.match(sourcePanel,/waitForRecordedReadiness|getByRole/);
+});
+
+test("structured API instructions summarize schemas without rendering JSON implementation", () => {
+ const apiRequest={method:'GET',url:'/orders',validations:[{kind:'json_schema',expected:'{"type":"object","properties":{"secret":{"type":"string"}}}'},
+  {kind:'header_present',target:'location'},{kind:'response_time',expected:'500'}],captures:[{path:'$.id',parameter:'@r.order'}]};
+ const instructions=render({apiRequest});
+ assert.match(instructions,/Verify JSON schema/);
+ assert.match(instructions,/Verify response header exists/);
+ assert.match(instructions,/Verify response time.*at most.*500 ms/);
+ assert.match(instructions,/Capture response/);
+ assert.doesNotMatch(instructions,/properties|secret|&quot;type&quot;/);
+ assert.match(render({apiRequest,view:'source'}),/properties/);
 });

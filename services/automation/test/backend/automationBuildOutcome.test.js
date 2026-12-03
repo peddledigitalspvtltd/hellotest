@@ -55,6 +55,17 @@ test('direct and batch outcomes durably identify saved drafts that still need re
   }
 });
 
+test('the final activity receipt offers the complete script without embedding source or exposing a partial export', async () => {
+  for (const automationStatus of ['ready', 'incomplete']) {
+    const fixture = builder({ build: async () => ({ ...blockedDraft(), automation_status: automationStatus,
+      artifact_id: 'script-1', automation_code: 'private generated source' }) });
+    await fixture.buildAutomationBatch({ app_type_id: 'app', test_case_ids: ['manual'] });
+    const [outcome] = fixture.updates.at(-1).metadata.case_outcomes;
+    assert.equal(outcome.artifact_id, automationStatus === 'ready' ? 'script-1' : undefined);
+    assert.doesNotMatch(JSON.stringify(outcome), /private generated source/);
+  }
+});
+
 test('failure to record activity completion preserves committed source and protects against a second mutation', async () => {
   const error = Object.assign(new Error('Activity storage temporarily unavailable'), { statusCode: 503 });
   const fixture = builder({

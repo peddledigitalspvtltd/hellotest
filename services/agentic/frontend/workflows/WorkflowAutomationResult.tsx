@@ -4,7 +4,7 @@ import { useCapabilityAccess } from '@hellotest/platform/frontend/src/platform/h
 import { agenticApi } from '../api.client';
 import { WorkflowAutomationSections } from './WorkflowAutomationSections';
 import { WorkflowFailureResolution } from './WorkflowFailureDetails';
-import { isPreparedCaseData, workflowPublicationReceipts, type AutomationInputRequired, type SprintAutomation, type SprintAutomationRow, type SprintTestData } from './sprintDraftResults';
+import { automationExecutionIssue, automationVerificationId, isPreparedCaseData, workflowPublicationReceipts, type AutomationInputRequired, type SprintAutomation, type SprintAutomationRow, type SprintTestData } from './sprintDraftResults';
 import { AutomationReconciliationNotice, AutomationRequiredInputs, AutomationVerificationStatus } from './WorkflowAutomationEvidence';
 import { WorkflowTestDataDetails } from './WorkflowTestDataResult';
 
@@ -31,8 +31,19 @@ function SprintAutomationCaseData({row, index, clientId}: {row: SprintAutomation
   return isPreparedCaseData(data) ? <AutomationCaseData data={data} /> : null;
 }
 
-export function WorkflowAutomationResult({value,runId,nodeId,projectId,iterationPath,canAccept}:{
-  value:unknown;runId:string;nodeId:string;projectId:string;iterationPath?:Array<string|number>;canAccept:boolean;
+function ScriptOutcome({draft}: {draft:SprintAutomation}) {
+  const issue = automationExecutionIssue(draft);
+  return <>
+    <p role="status">{issue || (automationVerificationId(draft) ? 'Verified in an isolated browser check' : 'Generated, unverified')}</p>
+    {(draft.blocked_steps?.length || draft.required_inputs?.required_parameters?.length)
+      ? <AutomationRequiredInputs input={{...draft.required_inputs,blocked_steps:draft.blocked_steps}} /> : null}
+    {draft.live_validation?.status === 'blocked' && draft.live_validation.reason ? <p>{draft.live_validation.reason}</p> : null}
+    {draft.side_effects?.browser_effect_dispatched && draft.completion_status === 'partial' ? <AutomationReconciliationNotice /> : null}
+  </>;
+}
+
+export function WorkflowAutomationResult({value,runId,nodeId,projectId,iterationPath,canAccept,scriptOnly=false}:{
+  value:unknown;runId:string;nodeId:string;projectId:string;iterationPath?:Array<string|number>;canAccept:boolean;scriptOnly?:boolean;
 }) {
   const {can}=useCapabilityAccess(projectId);
   const [saved,setSaved]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState('');
@@ -54,14 +65,14 @@ export function WorkflowAutomationResult({value,runId,nodeId,projectId,iteration
   return <section aria-label="Manual Test Case automation">
     <h4>{result.manual_case.title || result.manual_case.display_id || 'Manual Test Case'}</h4>
     {result.manual_case.id && can('testcase.view') && <a href={`/test-cases?case=${encodeURIComponent(result.manual_case.id)}`}>Open manual Test Case</a>}
-    {result.test_data && <AutomationCaseData data={result.test_data} />}
+    {!scriptOnly && result.test_data && <AutomationCaseData data={result.test_data} />}
     {input && <AutomationRequiredInputs input={input} />}
     {result.automation_failure && <div role="status"><p>{result.automation_failure.message}</p><WorkflowFailureResolution value={result.automation_failure.resolution}/>
       {(result.automation_failure.reconciliation_required || result.automation_failure.outcome_unknown) && <AutomationReconciliationNotice />}
     </div>}
     {draft && <>
-      <AutomationVerificationStatus draft={draft}/>
-      {can('automation.code.view') && <WorkflowAutomationSections draft={draft}/>}
+      {scriptOnly ? <ScriptOutcome draft={draft}/> : <AutomationVerificationStatus draft={draft}/>}
+      {can('automation.code.view') && <WorkflowAutomationSections draft={draft} scriptOnly={scriptOnly}/>}
       {savedCaseId ? <p role="status">Saved for review · Verify the Library case in a Test Run · <a href={`/automation?case=${encodeURIComponent(savedCaseId)}`}>Open in Test Automation</a></p>
         : canAccept && draft.validation?.status === 'passed' && can('testcase.view') && can('testcase.create') && can('automation.view') && can('automation.build') && can('automation.code.view') &&
           <button type="button" className="primary-button" disabled={busy} onClick={()=>void save()}>{busy ? 'Saving…' : 'Save automation draft'}</button>}
@@ -70,7 +81,7 @@ export function WorkflowAutomationResult({value,runId,nodeId,projectId,iteration
   </section>;
 }
 
-export function WorkflowSprintAutomationResult({ value, publication, projectId }: { value: unknown; publication?: unknown; projectId: string }) {
+export function WorkflowSprintAutomationResult({ value, publication, projectId, scriptOnly = false }: { value: unknown; publication?: unknown; projectId: string; scriptOnly?:boolean }) {
   const { can } = useCapabilityAccess(projectId);
   if (!Array.isArray(value)) return null;
   const savedCases = can('testcase.view') && can('automation.view')
@@ -83,20 +94,20 @@ export function WorkflowSprintAutomationResult({ value, publication, projectId }
   </details>}
   {(value as SprintAutomationRow[]).map((row, index) => <section key={index}>
     {(row.title || row.story?.title) && <h4>{row.title || row.story?.title}</h4>}
-    {isPreparedCaseData(row.test_data) && <AutomationCaseData data={row.test_data} />}
+    {!scriptOnly && isPreparedCaseData(row.test_data) && <AutomationCaseData data={row.test_data} />}
     {row.automation?.map((draft, draftIndex) => draft && <section key={draftIndex}>
       {draft.title && draft.title !== row.title && <h5>{draft.title}</h5>}
-      <AutomationVerificationStatus draft={draft}/>
-      <SprintAutomationCaseData row={row} index={draft.case_index ?? draftIndex} clientId={draft.client_id} />
-      {can('automation.code.view') && <WorkflowAutomationSections draft={draft}/>}
+      {scriptOnly ? <ScriptOutcome draft={draft}/> : <AutomationVerificationStatus draft={draft}/>}
+      {!scriptOnly && <SprintAutomationCaseData row={row} index={draft.case_index ?? draftIndex} clientId={draft.client_id} />}
+      {can('automation.code.view') && <WorkflowAutomationSections draft={draft} scriptOnly={scriptOnly}/>}
     </section>)}
     {row.automation_input_required?.map((item, itemIndex) => item && <div key={itemIndex}>
       <AutomationRequiredInputs input={item} />
-      <SprintAutomationCaseData row={row} index={item.case_index} clientId={item.client_id} />
+      {!scriptOnly && <SprintAutomationCaseData row={row} index={item.case_index} clientId={item.client_id} />}
     </div>)}
     {row.automation_failures?.map((item, itemIndex) => item && <div role="status" key={itemIndex}>
       <p>{item.message}</p>
-      <SprintAutomationCaseData row={row} index={item.case_index} clientId={item.client_id} />
+      {!scriptOnly && <SprintAutomationCaseData row={row} index={item.case_index} clientId={item.client_id} />}
       <WorkflowFailureResolution value={item.resolution}/>
       {(item.reconciliation_required || item.outcome_unknown) && <AutomationReconciliationNotice />}
     </div>)}

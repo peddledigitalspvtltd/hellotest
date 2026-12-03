@@ -1,10 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { automationActivityBrowserMetadata, automationActivityFailureReasons, automationActivityForSubmission, automationActivityLiveValidation, automationActivityPollingDelay, automationActivityStepErrors, automationSemanticIssueMessage, mergeAutomationActivityHistory } from '../../frontend/lib/automationActivityMonitoring.ts';
+import { automationActivityBrowserMetadata, automationActivityFailureReasons, automationActivityForSubmission, automationActivityLiveValidation, automationActivityMilestones, automationActivityPollingDelay, automationActivityStepErrors, automationSemanticIssueMessage, mergeAutomationActivityHistory } from '../../frontend/lib/automationActivityMonitoring.ts';
 const require = createRequire(import.meta.url);
 const { reduceActivityProgress } = require("../../backend/lib/build/automationActivityProgress");
 const { buildFailureProgress } = require("../../backend/lib/build/automationBuildFailureProgress");
+
+test('stream milestones use committed section and replay status without projecting model text or another case', () => {
+  const metadata = { case_outcomes: [{ test_case_id: 'built', source_test_case_id: 'manual' }],
+    step_progress: [{ test_case_id: 'built', step_id: 'api-request', step_type: 'api', step_order: 2 }] };
+  const event = (id, phase, details) => ({ id, phase: 'automation.agent.' + phase, details, message: 'Untrusted trace text' });
+  assert.deepEqual(automationActivityMilestones(metadata, [
+    event('plan', 'flow.planned', { test_case_id: 'built' }),
+    event('unrelated', 'section.started', { test_case_id: 'other', step_order: 404 }),
+    event('trace', 'upstream.tool', { test_case_id: 'built' }),
+    event('validated', 'section.ready', { test_case_id: 'built', step_id: 'api-request' }),
+    event('saved', 'section.saved', { test_case_id: 'built', step_id: 'api-request' }),
+    event('verified', 'verification', { test_case_id: 'built', verification: {status:'passed',execution_driver:'playwright_test_cli'} }),
+  ], 'manual'), [
+    { id: 'plan', label: 'Test flow planned' }, { id: 'validated', label: 'Validated API section 2' },
+    { id: 'saved', label: 'Saved API section 2' }, { id: 'verified', label: 'Replay passed · Playwright Test CLI' }
+  ]);
+});
 
 test('submitting a new build keeps the prior failure in history without presenting it as the new outcome',()=>{
  const failed={id:'previous-failed',status:'failed',metadata:{outcome_status:'incomplete',retry_test_case_ids:['case']}};

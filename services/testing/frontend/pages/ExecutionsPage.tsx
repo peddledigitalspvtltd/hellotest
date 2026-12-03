@@ -3893,7 +3893,7 @@ export function ExecutionsPage() {
     );
   };
 
-  const renderExecutionStepCard = (step: TestStep) => {
+  const renderExecutionStepCard = (step: TestStep, showTechnicalChecks: boolean) => {
     const parameters = resolveExecutionParameterContext({ execution: selectedExecution, caseSnapshot: selectedExecutionCaseSnapshot,
       stepSnapshot: snapshotSteps.find(snapshot => snapshot.snapshot_step_id === step.id),
       steps: [step], dataSetRow: selectedExecutionCaseInstance?.data_set_row_snapshot, rowIndex: selectedExecutionCaseInstance?.data_set_iteration_index,
@@ -3947,6 +3947,7 @@ export function ExecutionsPage() {
       onUploadEvidence={(file) => void handleUploadStepEvidence(step, file)}
       onViewEvidence={() => openExecutionEvidence(step, stepEvidence[step.id] as ExecutionStepEvidence)}
       parameterValues={parameters.values}
+      showTechnicalChecks={showTechnicalChecks}
       unresolvedParameters={parameters.unresolved}
       protectedParameters={parameters.entries.filter(entry => entry.sensitive && entry.resolved).map(entry => entry.name)}
       status={stepStatuses[step.id] || "queued"}
@@ -4799,7 +4800,7 @@ export function ExecutionsPage() {
         />
       ) : null}
 
-      {historyResult ? <ExecutionAttemptDialog result={historyResult} runName={executionById[historyResult.execution_id]?.name || "Case run history"} canViewEvidence={canViewRunEvidence} onClose={() => setHistoryResult(null)} /> : null}
+      {historyResult ? <ExecutionAttemptDialog key={historyResult.id} result={historyResult} runName={executionById[historyResult.execution_id]?.name || "Case run history"} canViewAutomationCode={canViewRunAutomationCode} canViewEvidence={canViewRunEvidence} onClose={() => setHistoryResult(null)} /> : null}
 
       {selectedExecution && runConfigurationResource ? <RunConfigurationDialog resource={runConfigurationResource} projectId={selectedExecution.project_id} appTypeId={selectedExecution.app_type_id} resourceId={runConfigurationResource === "environment" ? selectedExecution.test_environment?.id : runConfigurationResource === "configuration" ? selectedExecution.test_configuration?.id : selectedExecutionCaseSnapshot?.test_data_set_id || selectedExecution.test_data_set?.id} snapshot={runConfigurationResource === "environment" ? selectedExecution.test_environment?.snapshot : runConfigurationResource === "configuration" ? selectedExecution.test_configuration?.snapshot : selectedExecutionCaseSnapshot?.test_data_set_snapshot || selectedExecution.test_data_set?.snapshot} onClose={() => setRunConfigurationResource(null)} /> : null}
 

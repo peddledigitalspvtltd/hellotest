@@ -1,6 +1,7 @@
 import { repositoryFrameLocator, resolveRepositoryLocator, splitRepositoryFrameLocator } from "./repositoryLocator.js";
 import { createPlaywrightCodeBindings } from "./playwrightBindings.js";
-import { validateInspectionLocatorCandidates } from "./inspectionLocatorCandidates.js";
+import { countCapturedLocatorMatches, normalizeCapturedCodegenLocator, validateInspectionLocatorCandidates } from "./inspectionLocatorCandidates.js";
+import { recorderLocatorCandidateScript, type CapturedLocatorCandidate } from "./recorderLocatorCandidates.js";
 import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -33,6 +34,8 @@ type RecorderAction = {
     | "drop";
   locator?: string | null;
   locator_alternatives?: string[];
+  locator_verification?: "capture-dom" | "playwright";
+  locator_origin?: "playwright-codegen";
   text?: string | null;
   value?: string | null;
   private_input?: boolean;
@@ -109,15 +112,7 @@ type RecorderInspectElement = {
   locator_kind: string;
   dom_structure: string;
   ancestor_dom: string | null;
-  locator_candidates: Array<{
-    locator: string;
-    strategy: string;
-    confidenceScore: number;
-    matchCount: number;
-    stabilitySignals: string[];
-    warning: string | null;
-    recommended: boolean;
-  }>;
+  locator_candidates: CapturedLocatorCandidate[];
   text: string | null;
   rect?: RecorderElementRect | null;
   ancestor_rect?: RecorderElementRect | null;
@@ -196,6 +191,7 @@ const RECORDER_CLEANUP_INTERVAL_MS = Math.max(15_000, Number.parseInt(process.en
 const recorderPageIds = new WeakMap<Page, string>();
 const recorderActionFrames = new WeakMap<RecorderAction, Frame>();
 const recorderActionTokens = new WeakMap<RecorderAction, string>();
+const recorderCaptureIdentities = new WeakMap<RecorderAction, string>();
 const pendingRecorderEvidence = new WeakMap<RecorderSession, Set<Promise<unknown>>>();
 const recorderAttachedPages = new WeakSet<Page>();
 
@@ -321,7 +317,8 @@ const touchSession = (session: RecorderSession) => {
 export const pushRecorderAction = (
   session: RecorderSession,
   action: Omit<RecorderAction, "index" | "timestamp"> & Partial<Pick<RecorderAction, "index" | "timestamp">>,
-  frame?: Frame
+  frame?: Frame,
+  captureIdentity?: string
 ): RecorderAction | null => {
   if (session.paused) {
     return null;
@@ -332,7 +329,7 @@ export const pushRecorderAction = (
   const actionPageId = normalizeText(action.page_id);
   const actionTimestamp = action.timestamp || new Date().toISOString();
 
-  if ((actionType === "fill" || actionType === "change" || actionType === "upload" || actionType === "select" || actionType === "check" || actionType === "uncheck") && actionLocator) {
+  if ((actionType === "fill" || actionType === "change" || actionType === "upload" || actionType === "select" || actionType === "check" || actionType === "uncheck") && (actionLocator || captureIdentity)) {
     // Collapse a typing burst only while it remains the latest action. Crossing a
     // click/navigation boundary changes the recorded workflow and loses evidence.
     const candidate = session.actions.at(-1);
@@ -342,7 +339,7 @@ export const pushRecorderAction = (
       const nextTime = Date.parse(actionTimestamp);
 
       return (candidateType === "fill" || candidateType === "change" || candidateType === "upload" || candidateType === "select" || candidateType === "check" || candidateType === "uncheck")
-        && candidate.locator === actionLocator
+        && (captureIdentity ? recorderCaptureIdentities.get(candidate) === captureIdentity : candidate.locator === actionLocator)
         && candidate.page_id === actionPageId
         && candidate.frame_scope === action.frame_scope && recorderActionFrames.get(candidate) === frame
         && Number.isFinite(candidateTime) && Number.isFinite(nextTime) && nextTime >= candidateTime && nextTime - candidateTime <= 12_000;
@@ -350,6 +347,7 @@ export const pushRecorderAction = (
 
     if (recentEditableAction) {
       recentEditableAction.type = action.type;
+      recentEditableAction.locator = actionLocator;
       recentEditableAction.text = action.text ?? recentEditableAction.text;
       recentEditableAction.value = action.value ?? recentEditableAction.value;
       if (action.private_input) recentEditableAction.private_input = true;
@@ -386,6 +384,7 @@ export const pushRecorderAction = (
   };
 
   if (frame) recorderActionFrames.set(entry, frame);
+  if (captureIdentity) recorderCaptureIdentities.set(entry, captureIdentity);
   pushBounded(session.actions, entry, MAX_ACTIONS);
   return entry;
 };
@@ -440,331 +439,12 @@ const serializeSession = (session: RecorderSession, options: { includeLiveViewPa
   error: session.error
 });
 
-const recorderInitScript = `
+export const recorderInitScript = `
 (() => {
   if (window.__hellotestRecorderDocument === document) return;
   window.__hellotestRecorderDocument = document;
 
-  const clean = (value) => String(value || "").replace(/\\s+/g, " ").trim();
-  const cssEscape = (value) => {
-    if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(value);
-    return String(value || "").replace(/[^A-Za-z0-9_-]/g, "\\\\$&");
-  };
-  const visibleText = (element) => clean(element?.innerText || element?.textContent || "").slice(0, 120);
-  const attr = (element, name) => clean(element.getAttribute(name) || "");
-  const testAttributes = ["data-testid", "data-test", "data-qa", "data-cy", "data-test-id", "data-pw"];
-  const attributeSelector = (name, value) => "[" + name + '="' + cssEscape(value) + '"]';
-  const tagOf = (element) => element.tagName.toLowerCase();
-  const queryRoots = (start) => {
-    const roots = [start];
-    if (start.shadowRoot) roots.push(start.shadowRoot);
-    for (const scope of roots) {
-      if (typeof scope.querySelectorAll !== "function") continue;
-      for (const node of scope.querySelectorAll("*")) if (node.shadowRoot) roots.push(node.shadowRoot);
-    }
-    return roots;
-  };
-  const find = (selector, roots) => roots.flatMap(root => Array.from(root.querySelectorAll(selector)));
-  const identifies = (selector, element, roots) => {
-    try {
-      const matches = find(selector, roots);
-      return matches.length === 1 && matches[0] === element;
-    } catch {
-      return false;
-    }
-  };
-  const stableId = (element) => {
-    const id = element.getAttribute("id");
-    const generated = /^:|^_r_|^«r[a-z0-9]+»$|^(?:radix-|headlessui-|react-aria-|react-select-\\d|mui-\\d|ember\\d|__BVID__\\d|ext-gen\\d)|^(?:(?:cdk|mat)-[a-z-]+-|v-)\\d+(?:-|$)|(?:^|[-_])(?:[0-9]{4,}|[0-9a-f]{8,})(?:$|[-_])/i;
-    return id && id.length <= 160 && !generated.test(id)
-      ? "#" + cssEscape(id) : "";
-  };
-  const testSelectors = (element) => testAttributes.flatMap((key) => {
-    const value = element.getAttribute(key);
-    if (!value || value.length > 160) return [];
-    const css = attributeSelector(key, value);
-    return [{ css, source: key === "data-testid" ? "getByTestId(" + JSON.stringify(value) + ")" : css }];
-  });
-  const safeIdentityText = value => Boolean(value && value.length <= 120 && /\\p{L}/u.test(value)
-    && !/[@\\u0000-\\u001f\\u007f]|:\\/\\/|\\d{7,}/.test(value));
-  const formSelectors = (element) => {
-    const tag = tagOf(element);
-    if (!["input", "textarea", "select", "button"].includes(tag)) return [];
-    const candidates = [];
-    const add = (attribute, value) => {
-      if (value?.length && value.length <= 160) candidates.push({ attribute, css: tag + attributeSelector(attribute, value) });
-    };
-    const name = element.getAttribute("name");
-    add("name", name);
-    const autocomplete = element.getAttribute("autocomplete");
-    if (autocomplete && /^[a-z0-9][a-z0-9 -]*$/i.test(autocomplete) && !/^(?:on|off)$/i.test(autocomplete)) add("autocomplete", autocomplete);
-    const type = element.getAttribute("type");
-    if ((tag === "input" && /^(?:email|password|file|search|checkbox|radio|submit|tel|url)$/i.test(type))
-      || (tag === "button" && /^submit$/i.test(type))) add("type", type);
-    const action = tag === "button" || tag === "input" && /^(?:button|submit|reset)$/i.test(type)
-      ? element.getAttribute("value") : "";
-    if (name?.length && name.length <= 160) {
-      const purpose = action?.length <= 160 && safeIdentityText(action)
-        ? attributeSelector("value", action)
-        : candidates.find(item => item.attribute === "autocomplete" || item.attribute === "type")?.css.slice(tag.length);
-      if (purpose) candidates.push({ attribute: "name", css: tag + attributeSelector("name", name) + purpose });
-    }
-    return candidates;
-  };
-  const referencedLabels = (element) => {
-    const reference = attr(element, "aria-labelledby");
-    const root = element.getRootNode?.() || document;
-    return reference && typeof root.getElementById === "function"
-      ? reference.split(/\\s+/).map(id => root.getElementById(id)).filter(Boolean)
-      : [];
-  };
-  const accessibleText = (node, referenced = false) => {
-    if (!referenced && (node.hidden || node.getAttribute?.("aria-hidden") === "true")) return "";
-    if (!node.childNodes) return node.innerText || node.textContent || "";
-    return [...node.childNodes].map(child => child.nodeType === Node.ELEMENT_NODE ? accessibleText(child) : child.textContent || "").join("");
-  };
-  const roleName = (element) => {
-    const labels = referencedLabels(element);
-    if (labels.length) return clean(labels.map(label => accessibleText(label, true)).join(" "));
-    const nativeLabels = Array.from(element.labels || []);
-    // For button inputs, the markup value is the label. Never read the
-    // live value of an editable field when constructing its locator.
-    const buttonValue = tagOf(element) === "input" && /^(?:button|submit|reset)$/i.test(element.type)
-      ? attr(element, "value") : "";
-    const content = element.isContentEditable || /^(?:input|select|textarea)$/.test(tagOf(element)) ? "" : accessibleText(element);
-    return clean(attr(element, "aria-label") || nativeLabels.map(label => accessibleText(label)).join(" ")
-      || attr(element, "alt") || buttonValue || content || attr(element, "title"));
-  };
-  const labelText = (element) => {
-    const labels = referencedLabels(element);
-    const text = node => node.textContent || node.innerText || "";
-    return clean(labels.length ? labels.map(text).join(" ") : attr(element, "aria-label") || Array.from(element.labels || []).map(text).join(" "));
-  };
-  const controls = "button,a[href],input,select,textarea,summary,option,img,dialog,[role],[aria-label],[aria-labelledby]";
-  const roleFor = (element) => {
-    const declared = attr(element, "role").split(" ")[0];
-    if (declared) return declared;
-    const tag = tagOf(element);
-    const type = clean(element.type || element.getAttribute("type")).toLowerCase() || "text";
-    if (tag === "button" || tag === "summary" || tag === "input" && ["button", "submit", "reset", "image"].includes(type)) return "button";
-    if (tag === "a" && element.getAttribute("href")) return "link";
-    if (tag === "select") return element.multiple || Number(element.size) > 1 ? "listbox" : "combobox";
-    if (tag === "textarea") return "textbox";
-    if (tag === "option") return "option";
-    if (tag === "img") return "img";
-    if (tag === "dialog") return "dialog";
-    if (tag !== "input") return "";
-    if (type === "number") return "spinbutton";
-    if (["checkbox", "radio"].includes(type)) return type;
-    if (!["text", "search", "email", "tel", "url"].includes(type)) return "";
-    return element.getAttribute("list") ? "combobox" : type === "search" ? "searchbox" : "textbox";
-  };
-  const positionSelector = (element) => {
-    const tag = tagOf(element);
-    const siblings = Array.from(element.parentNode?.children || element.parentElement?.children || []).filter(sibling => sibling.tagName === element.tagName);
-    return siblings.length > 1 ? tag + ":nth-of-type(" + (siblings.indexOf(element) + 1) + ")" : tag;
-  };
-  const composedParent = (element) => element.parentElement || element.getRootNode?.()?.host || null;
-  const visibleRolePeer = element => {
-    if (window.getComputedStyle?.(element).visibility === "hidden") return false;
-    for (let node = element; node; node = composedParent(node)) {
-      // aria-hidden suppresses a role even if the element itself is rendered.
-      if (node.getAttribute("aria-hidden") === "true" || window.getComputedStyle?.(node).display === "none") return false;
-    }
-    return true;
-  };
-  const scopeAnchors = element => {
-    const tag = tagOf(element);
-    const name = element.getAttribute("name");
-    const label = element.getAttribute("aria-label");
-    const landmark = /^(?:form|fieldset|section|dialog|article|aside|nav|main|table|tr|li|menu|ul|ol)$/.test(tag)
-      || /^(?:dialog|region|group|row|listitem|menu|list|form)$/.test(attr(element, "role"));
-    const labelRef = landmark && element.getAttribute("aria-labelledby");
-    const refs = labelRef && referencedLabels(element);
-    return [...testSelectors(element).map(item => item.css), stableId(element),
-      ["form", "fieldset"].includes(tag) && name?.length <= 160 && name && tag + attributeSelector("name", name),
-      landmark && safeIdentityText(label) && tag + attributeSelector("aria-label", label),
-      refs?.length && labelRef.length <= 160 && refs.every(stableId) && tag + attributeSelector("aria-labelledby", labelRef)].filter(Boolean);
-  };
-  const exactTextSelector = (element, name) => {
-    const tag = tagOf(element);
-    const exact = ":text-is(" + JSON.stringify(name) + ")";
-    return Array.from(element.childNodes).some(node => node.nodeType === Node.TEXT_NODE && clean(node.textContent) === name)
-      ? tag + exact : tag + ":has(" + exact + ")";
-  };
-  const collectionKey = (item, target, roots) => {
-    const tag = tagOf(item);
-    if (!["tr", "li"].includes(tag) || item.closest("form,thead,[data-private],[data-sensitive],[contenteditable]")) return "";
-    const children = Array.from(item.children);
-    const keyNodes = tag === "tr"
-      ? children.filter(child => child.matches("th:not([scope=col]):not([scope=colgroup])")).concat(children[0]?.matches("td") ? [children[0]] : [])
-      : children.filter(child => child.matches("h1,h2,h3,h4,h5,h6,strong,b,span,[role=heading]"));
-    const sensitive = "input,select,textarea,button,[role=button],[data-private],[data-sensitive],[contenteditable]";
-    const peers = keyNodes.length ? find(tag, roots) : [];
-    for (const key of keyNodes.slice(0, 4)) {
-      if (key.contains(target) || key.matches(sensitive) || key.querySelector(sensitive) || !visibleRolePeer(key)) continue;
-      const value = clean(key.innerText);
-      if (value !== clean(key.textContent) || !safeIdentityText(value)
-        || /^(?:actions?|details|edit|item|name|none|n\\/a|status|active|pending|untitled)$/i.test(value)
-        || /password|credential|secret|(?:access|auth)[- ]token|api[- ]?key|one[- ]time code/i.test(value)) continue;
-      const duplicate = peers.some(peer => peer !== item && Array.from(peer.children).some(child => child.tagName === key.tagName
-        && clean(child.textContent) === value));
-      if (!duplicate) return tag + ":has(> " + exactTextSelector(key, value) + ")";
-    }
-    return "";
-  };
-  const scopedCandidateGroups = (element, targetSelectors, weakSelectors, name, roots) => {
-    const path = [positionSelector(element)];
-    const contracts = [];
-    const descriptive = [];
-    const fallback = [];
-    let collection = "";
-    const tag = tagOf(element);
-    let depth = 0;
-    for (let parent = composedParent(element); parent; parent = composedParent(parent)) {
-      // Ancestor contracts should describe a nearby component rather than the
-      // application root. Keep an independent structural fallback for simple DOM.
-      const anchors = depth++ < 10 && contracts.length < 2 ? scopeAnchors(parent) : [];
-      let children;
-      for (const anchor of anchors) {
-        if (!identifies(anchor, parent, roots)) continue;
-        children ||= queryRoots(parent);
-        // Playwright CSS combinators pierce open roots. The browser's own
-        // querySelectorAll needs an explicit list of those scopes.
-        const contract = targetSelectors.find(selector => identifies(selector, element, children));
-        if (contract) contracts.push(anchor + " " + contract);
-        if (!descriptive.length) {
-          const comparable = name && find(tag, children).filter(candidate => clean(candidate.textContent) === name);
-          if (comparable?.length === 1 && comparable[0] === element) {
-            descriptive.push(anchor + " " + exactTextSelector(element, name));
-          }
-          const weak = weakSelectors.find(selector => identifies(selector, element, children));
-          if (weak) descriptive.push(anchor + " " + weak);
-        }
-        const relative = path.join(" > ");
-        if (!fallback.length && (identifies(relative, element, children) || element.getRootNode?.()?.host)) fallback.push(anchor + " > " + relative);
-        if (contracts.length >= 2) break;
-      }
-      if (!collection && !contracts.length && depth <= 10 && (name || targetSelectors.length) && ["tr", "li"].includes(tagOf(parent))) {
-        const key = collectionKey(parent, element, roots);
-        if (key) {
-          children ||= queryRoots(parent);
-          const selector = targetSelectors.find(candidate => identifies(candidate, element, children));
-          const comparable = name && find(tag, children).filter(candidate => clean(candidate.textContent) === name);
-          if (selector || (comparable?.length === 1 && comparable[0] === element)) {
-            collection = key + " " + (selector || exactTextSelector(element, name));
-          }
-        }
-      }
-      path.unshift(positionSelector(parent));
-    }
-    const structural = path.join(" > ");
-    if (identifies(structural, element, roots) || element.getRootNode?.()?.host) fallback.push(structural);
-    return { contracts, descriptive, collection, fallback };
-  };
-  const scopedSelectors = (element, targetSelectors, roots = queryRoots(document)) => {
-    const { contracts, fallback } = scopedCandidateGroups(element, targetSelectors, [], "", roots);
-    return contracts[0] || fallback[0] || "";
-  };
-  const scopedSemanticSelectors = (element, roots) => {
-    const role = roleFor(element);
-    const name = role && roleName(element);
-    const label = labelText(element);
-    if (!name && !label) return [];
-    const selectors = [];
-    let depth = 0;
-    for (let parent = composedParent(element); parent && depth++ < 10; parent = composedParent(parent)) {
-      if (["html", "body"].includes(tagOf(parent))) break;
-      const [anchor, alternative] = scopeAnchors(parent).filter(selector => identifies(selector, parent, roots));
-      if (!anchor) continue;
-      const peers = find(controls, queryRoots(parent));
-      const matchesRole = peer => roleFor(peer) === role && roleName(peer) === name && visibleRolePeer(peer);
-      const roleSelector = name && name.length <= 120 && matchesRole(element) && !peers.some(peer => peer !== element && matchesRole(peer))
-        ? "getByRole(" + JSON.stringify(role) + ", { name: " + JSON.stringify(name) + ", exact: true })" : null;
-      const labelSelector = label && label.length <= 120 && !peers.some(peer => peer !== element && labelText(peer) === label)
-        ? "getByLabel(" + JSON.stringify(label) + ", { exact: true })" : null;
-      const descendant = roleSelector || labelSelector;
-      if (!descendant) continue;
-      const scoped = (owner, selector) => "locator(" + JSON.stringify(owner) + ")." + selector;
-      selectors.push(scoped(anchor, descendant));
-      if (alternative) selectors.push(scoped(alternative, descendant));
-      if (roleSelector && labelSelector) selectors.push(scoped(anchor, labelSelector));
-      if (selectors.length >= 3) break;
-    }
-    return selectors.slice(0, 3);
-  };
-  const locatorCandidatesFor = (element) => {
-    if (!element || element.nodeType !== Node.ELEMENT_NODE) return [];
-    const roots = queryRoots(document);
-    const contracts = testSelectors(element);
-    const tag = tagOf(element);
-    const forms = formSelectors(element);
-    const candidates = [];
-    const exact = (method, value) => method + "(" + JSON.stringify(value) + ", { exact: true })";
-    const unique = selector => identifies(selector, element, roots);
-    const id = stableId(element);
-    const uniqueId = id && (unique(id) || typeof document.querySelectorAll !== "function");
-    if (uniqueId) candidates.push(tag + id);
-    candidates.push(...contracts.filter(candidate => unique(candidate.css)).map(candidate => candidate.source));
-    candidates.push(...forms.filter(candidate => candidate.attribute === "name" && unique(candidate.css)).map(candidate => candidate.css));
-
-    const peers = typeof document.querySelectorAll === "function" ? find(controls, roots) : [element];
-    const role = roleFor(element);
-    const accessibleName = role && roleName(element);
-    if (accessibleName && accessibleName.length <= 120 && !peers.some(candidate => candidate !== element
-      && roleFor(candidate) === role && roleName(candidate) === accessibleName && visibleRolePeer(candidate)))
-      candidates.push("getByRole(" + JSON.stringify(role) + ", { name: " + JSON.stringify(accessibleName) + ", exact: true })");
-    const label = labelText(element);
-    if (label && label.length <= 120 && peers.filter(candidate => labelText(candidate) === label).length === 1)
-      candidates.push(exact("getByLabel", label));
-    const placeholder = element.getAttribute("placeholder");
-    const placeholderSelector = safeIdentityText(placeholder) && attributeSelector("placeholder", placeholder);
-    if (placeholderSelector && unique(placeholderSelector)) candidates.push(exact("getByPlaceholder", placeholder));
-    const aria = element.getAttribute("aria-label");
-    const ariaSelector = safeIdentityText(aria) && tag + attributeSelector("aria-label", aria);
-    const alt = element.getAttribute("alt");
-    const title = element.getAttribute("title");
-    const description = element.getAttribute("aria-description");
-    const descriptionSelector = safeIdentityText(description) && tag + attributeSelector("aria-description", description);
-    const href = tag === "a" && element.getAttribute("href");
-    const linkSelector = href && /^\\/[a-z][a-z-]*(?:\\/[a-z][a-z-]*)*\\/?$/i.test(href) && tag + attributeSelector("href", href);
-    const text = /^(?:body|html|input|textarea|select|option)$/.test(tag) || element.isContentEditable
-      || element.closest?.("[data-private],[data-sensitive],[contenteditable]:not([contenteditable=false])") ? "" : clean(element.textContent);
-    const name = safeIdentityText(text) ? text : "";
-    const strongScope = [id && tag + id, ...contracts.map(item => item.css), ...forms.filter(item => item.attribute === "name").map(item => item.css),
-      ariaSelector, placeholderSelector, linkSelector].filter(Boolean);
-    const weakScope = [...forms.filter(item => item.attribute !== "name").map(item => item.css), descriptionSelector].filter(Boolean);
-    // A lone type can be present on another form later. Prefer a stable form
-    // or component ancestor and an identifying relationship before a type.
-    const scoped = scopedCandidateGroups(element, strongScope, weakScope, name, roots);
-    candidates.push(...scoped.contracts, ...scoped.descriptive);
-    candidates.push(...scopedSemanticSelectors(element, roots));
-    if (ariaSelector && unique(ariaSelector)) candidates.push(ariaSelector);
-    if (safeIdentityText(alt) && unique(attributeSelector("alt", alt))) candidates.push(exact("getByAltText", alt));
-    if (safeIdentityText(title) && unique(attributeSelector("title", title))) candidates.push(exact("getByTitle", title));
-    if (name && find(tag, roots).filter(candidate => clean(candidate.textContent) === name).length === 1) candidates.push(exact("getByText", name));
-    if (linkSelector && unique(linkSelector)) candidates.push(linkSelector);
-    if (scoped.collection) candidates.push(scoped.collection);
-    if (descriptionSelector && unique(descriptionSelector)) candidates.push(descriptionSelector);
-    candidates.push(...forms.filter(candidate => candidate.attribute !== "name" && unique(candidate.css)).map(candidate => candidate.css));
-    candidates.push(...scoped.fallback);
-    return [...new Set(candidates.filter(Boolean))];
-  };
-  const locatorFor = element => locatorCandidatesFor(element)[0] || null;
-  const frameOwnerCandidates = (element) => {
-    const tag = tagOf(element);
-    if (!["iframe", "frame"].includes(tag)) return [];
-    const attrs = ["name", "title"].map(key => ({ key, value: element.getAttribute(key) }));
-    const src = element.getAttribute("src");
-    if (src && !/[?#]/.test(src) && !/^(?:about:|data:|blob:|javascript:)/i.test(src)) attrs.push({ key: "src", value: src });
-    const candidates = [...testSelectors(element).map(candidate => tag + candidate.css), stableId(element),
-      ...attrs.filter(({ value }) => value && value.length <= 160).map(({ key, value }) => tag + attributeSelector(key, value))].filter(Boolean);
-    // Scope repeated owner attributes under a unique ancestor. A positional
-    // fallback may change when another application frame is inserted.
-    const scoped = scopedSelectors(element, candidates);
-    if (scoped && !scoped.includes(":nth-of-type(") && !scoped.startsWith("html") && scoped.includes(" ")) candidates.push(scoped);
-    return candidates;
-  };
+  ${recorderLocatorCandidateScript}
   const originalEventElement = event => event.composedPath?.().find(node => node?.nodeType === Node.ELEMENT_NODE) || event.target;
   const clickControl = "button,a[href],input,select,textarea,label,summary,[contenteditable=true],[role=button],[role=link],[role=option],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=combobox],[role=switch],[role=checkbox],[role=radio],[role=tab],[role=slider],[aria-haspopup]";
   const clickableTarget = (element) => {
@@ -778,22 +458,31 @@ const recorderInitScript = `
   window.__hellotestRecorderLocatorFor = locatorFor;
   window.__hellotestRecorderClickableTargetFor = clickableTarget;
   window.__hellotestRecorderVisibleTextFor = visibleText;
-  window.__hellotestRecorderLocatorSemantics = { roleFor, roleName, labelText, stableId, formSelectors, queryRoots, scopedSelectors, scopedSemanticSelectors };
+  window.__hellotestRecorderLocatorCandidates = collectLocatorCandidates;
+  window.__hellotestRecorderQueryRoots = queryRoots;
   window.__hellotestRecorderFrameOwnerCandidates = frameOwnerCandidates;
   const pendingEmissions = new Set();
   const actionTargets = new Map();
+  const captureIdentities = new WeakMap();
+  // The same Frame can survive a document navigation. A new document's first
+  // click must never occupy a previous document's pending proof token.
+  const actionTargetEpoch = window.crypto?.randomUUID?.() || Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
   let actionTargetSequence = 0;
+  let captureIdentitySequence = 0;
   window.__hellotestRecorderActionTarget = token => actionTargets.get(token);
   const emit = (event, target) => {
     if (typeof window.__hellotestRecorderEmit === "function") {
-      const candidates = target ? locatorCandidatesFor(target) : [];
-      const token = candidates.length && actionTargets.size < 120 ? String(++actionTargetSequence) : null;
+      const candidates = target ? collectLocatorCandidates(target).slice(0, 12) : [];
+      const token = candidates.length && actionTargets.size < 120 ? actionTargetEpoch + ":" + (++actionTargetSequence) : null;
+      if (target?.nodeType === Node.ELEMENT_NODE && !captureIdentities.has(target)) captureIdentities.set(target, actionTargetEpoch + ":" + (++captureIdentitySequence));
       if (token) actionTargets.set(token, target);
       const pending = window.__hellotestRecorderEmit({
         ...event,
-        ...(target ? { locator: candidates[0] || null } : {}),
+        ...(target ? { locator: candidates[0]?.locator || null } : {}),
         ...(target && target.nodeType === Node.ELEMENT_NODE && !["body", "html", "canvas"].includes(tagOf(target)) ? { semantic_target: true } : {}),
-        ...(token ? { locator_candidates: candidates, target_token: token } : {}),
+        ...(candidates.length ? { locator_candidates: candidates.map(({ locator, strategy }) => ({ locator, strategy })) } : {}),
+        ...(token ? { target_token: token } : {}),
+        ...(captureIdentities.has(target) ? { capture_identity: captureIdentities.get(target) } : {}),
         source: "page-recorder",
         remote_input_id: window.__hellotestRecorderRemoteInputId || null,
         url: window.location.href,
@@ -812,18 +501,19 @@ const recorderInitScript = `
   let keyboardActivationTimer = null;
   let keyboardActivationSequence = 0;
   const keyboardActivationKeys = new Map();
-  let pendingScrollTarget = null;
+  let pendingScroll = null;
+  let scrollGesture = null;
+  const isDocumentScroll = target => !!target && (target === document || target === document.documentElement || target === document.body);
   const flushScroll = () => {
     if (scrollTimer) clearTimeout(scrollTimer);
     scrollTimer = null;
-    const target = pendingScrollTarget;
-    pendingScrollTarget = null;
-    if (!target) return;
-    const viewport = target === document || target === document.documentElement || target === document.body;
+    if (!pendingScroll) return;
+    const { target, viewport, x, y } = pendingScroll;
+    pendingScroll = null;
     emit({ type: "scroll", locator: viewport ? "viewport" : null, text: "Scroll",
-      value: JSON.stringify({ x: viewport ? window.scrollX || 0 : target.scrollLeft || 0,
-        y: viewport ? window.scrollY || 0 : target.scrollTop || 0, target: viewport ? "viewport" : "element" }) }, viewport ? null : target);
+      value: JSON.stringify({ x, y, target: viewport ? "viewport" : "element" }) }, viewport ? null : target);
   };
+  const endScrollGesture = () => { flushScroll(); scrollGesture = null; };
   const lastInputValues = new WeakMap();
   const controlLabel = (target) => attr(target, "name") || attr(target, "placeholder") || attr(target, "aria-label") || visibleText(target);
   const selectedOptions = (target) => Array.from(target.selectedOptions || []).map((option) => ({
@@ -905,7 +595,7 @@ const recorderInitScript = `
   };
 
   const flushInputs = () => {
-    flushScroll();
+    endScrollGesture();
     for (const [target, timer] of inputTimers) {
       clearTimeout(timer);
       recordInput(target, "fill");
@@ -972,8 +662,10 @@ const recorderInitScript = `
   }, true);
 
   document.addEventListener("keydown", (event) => {
+    if (event.isTrusted) endScrollGesture();
     const key = event.key === " " ? "Space" : String(event.key || "");
-    if (!["Enter", "Space", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(key)) return;
+    const scrollKey = ["PageUp", "PageDown", "Home", "End"].includes(key);
+    if (scrollKey ? !event.isTrusted : !["Enter", "Space", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(key)) return;
     const target = originalEventElement(event);
     const tag = String(target?.tagName || "").toLowerCase();
     const inputType = String(target?.type || "").toLowerCase();
@@ -985,10 +677,11 @@ const recorderInitScript = `
       keyboardActivationKeys.set(key, keyboardActivation);
       keyboardActivationTimer = setTimeout(() => { keyboardActivation = null; keyboardActivationTimer = null; }, 0);
     }
+    const keyChord = scrollKey ? [event.ctrlKey && "Control", event.altKey && "Alt", event.shiftKey && "Shift", event.metaKey && "Meta", key].filter(Boolean).join("+") : key;
     emit({
       type: key === "Tab" ? "tab" : "press",
-      text: key,
-      value: key,
+      text: keyChord,
+      value: keyChord,
       keyboard_activation_id: keyboardActivation
     }, target);
   }, true);
@@ -1015,8 +708,15 @@ const recorderInitScript = `
 
   const scroll = (event) => {
     const target = originalEventElement(event);
-    if (pendingScrollTarget && pendingScrollTarget !== target) flushScroll();
-    pendingScrollTarget = target;
+    const viewport = isDocumentScroll(target);
+    // Browsers also emit trusted scroll events for app transitions, focus and
+    // scroll restoration. Record positions only for a matching user gesture.
+    if (!event.isTrusted || !scrollGesture || scrollGesture.until < Date.now()
+      || !scrollGesture.targets.has(viewport ? document : target)) return;
+    scrollGesture.until = Date.now() + 500;
+    if (pendingScroll && pendingScroll.target !== target) flushScroll();
+    pendingScroll = { target, viewport, x: viewport ? window.scrollX || 0 : target.scrollLeft || 0,
+      y: viewport ? window.scrollY || 0 : target.scrollTop || 0 };
     if (scrollTimer) clearTimeout(scrollTimer);
     scrollTimer = setTimeout(flushScroll, 150);
   };
@@ -1047,7 +747,29 @@ const recorderInitScript = `
       root.addEventListener("submit", locally(submit), true);
     }
   };
-  for (const event of ["pointerdown", "focusin", "wheel"]) document.addEventListener(event, observeInteractionRoots, { capture: true, passive: true });
+  const beginScrollGesture = event => {
+    observeInteractionRoots(event);
+    if (!event.isTrusted || event.ctrlKey || event.metaKey) return;
+    const targets = new Set((event.composedPath?.() || [event.target, document]).map(target => isDocumentScroll(target) ? document : target));
+    scrollGesture = { targets, until: Date.now() + 500 };
+  };
+  document.addEventListener("pointerdown", event => {
+    observeInteractionRoots(event);
+    if (!event.isTrusted) return;
+    endScrollGesture();
+    if (event.button !== 0 || event.pointerType !== "mouse") return;
+    const target = originalEventElement(event);
+    if (isDocumentScroll(target)) {
+      const root = document.documentElement;
+      if (event.clientX >= root.clientWidth || event.clientY >= root.clientHeight) beginScrollGesture(event);
+    } else if (target?.getBoundingClientRect) {
+      const rect = target.getBoundingClientRect();
+      if (event.clientX >= rect.left + target.clientLeft + target.clientWidth && target.scrollHeight > target.clientHeight
+        || event.clientY >= rect.top + target.clientTop + target.clientHeight && target.scrollWidth > target.clientWidth) beginScrollGesture(event);
+    }
+  }, { capture: true, passive: true });
+  document.addEventListener("focusin", observeInteractionRoots, { capture: true, passive: true });
+  for (const event of ["wheel", "touchmove"]) document.addEventListener(event, beginScrollGesture, { capture: true, passive: true });
 
   if (window.__hellotestRecorderPopstate) window.removeEventListener("popstate", window.__hellotestRecorderPopstate);
   window.__hellotestRecorderPopstate = () => emit({ type: "navigation", locator: "location", text: document.title });
@@ -1112,11 +834,11 @@ const recorderOrigin = (value: string) => {
   } catch { return null; }
 };
 
-async function boundedRecorderEvidence<T>(task: Promise<T>): Promise<T | undefined> {
+async function boundedRecorderEvidence<T>(task: Promise<T>, timeoutMs = RECORDER_EVIDENCE_TIMEOUT_MS): Promise<T | undefined> {
   let cancelTimeout: (() => void) | undefined;
   try {
     return await Promise.race([task, new Promise<undefined>(resolve => {
-      const timer = setEvidenceTimeout(resolve, RECORDER_EVIDENCE_TIMEOUT_MS);
+      const timer = setEvidenceTimeout(resolve, timeoutMs);
       cancelTimeout = () => clearEvidenceTimeout(timer);
     })]);
   } catch {
@@ -1170,19 +892,30 @@ const isDurableRecorderAlternative = (selector: string) => (
     && !/[\s>]\s*[a-z][\w-]*$/i.test(selector)
 ) && !/:nth-(?:child|of-type|match)\(|^xpath=|\.(?:first|last|nth)\(/.test(selector);
 
-async function validateRecorderActionLocator(frame: Frame, token: string, candidates: string[]): Promise<string[] | null | undefined> {
+const codegenPriority = (strength: "contract" | "semantic" | "text", existingStrategy?: string) => {
+  if (strength === "contract") return true;
+  if (strength === "text") return !existingStrategy || ["optimized CSS", "full CSS path", "relative XPath", "full XPath", "css", "dynamic id"].includes(existingStrategy);
+  return !existingStrategy || !/^(?:stable id|data-\w[\w-]*|name attribute|scoped CSS|scoped Playwright|record-scoped CSS)/i.test(existingStrategy);
+};
+
+async function validateRecorderActionLocator(frame: Frame, token: string, candidates: Array<{ locator: string; strategy?: string }>) {
+  const selection = { kind: "recording", token } as const;
   const verified = await Promise.all(candidates.map(async candidate => {
     try {
-      return await resolveRepositoryLocator(frame, candidate).evaluateAll((elements, key) => {
-        const recorderWindow = window as typeof window & { __hellotestRecorderActionTarget?: (token: string) => Element | undefined };
-        const target = recorderWindow.__hellotestRecorderActionTarget?.(key);
-        if (!target?.isConnected) return null;
-        return elements.length === 1 && elements[0] === target;
-      }, token);
+      const count = await countCapturedLocatorMatches(frame, candidate.locator, selection);
+      return count === null ? null : count === 1;
     } catch { return null; }
   }));
   const matched = candidates.filter((_candidate, index) => verified[index] === true);
-  if (matched.length) return matched;
+  if (matched.length) {
+    const locators = matched.map(candidate => candidate.locator);
+    const native = await boundedRecorderEvidence(normalizeCapturedCodegenLocator(frame, locators[0], selection), 300);
+    if (native) {
+      if (codegenPriority(native.strength, matched[0].strategy)) locators.unshift(native.locator);
+      else locators.push(native.locator);
+    }
+    return { locators: [...new Set(locators)], codegenLocator: native?.locator };
+  }
   // A target that disappears during the very action just captured can no
   // longer be compared. Retain its synchronous DOM evidence in that case.
   return verified.includes(false) ? null : undefined;
@@ -1358,16 +1091,8 @@ const installInspectDocument = async (frame: Frame, generation: string) => {
       __hellotestInspectSelections?: unknown[];
       __hellotestInspectTargets?: Map<string, Element>;
       __hellotestRecorderVisibleTextFor?: (element: Element | null) => string | null;
-      __hellotestRecorderLocatorSemantics?: {
-        roleFor: (element: Element) => string;
-        roleName: (element: Element) => string;
-        labelText: (element: Element) => string;
-        stableId: (element: Element) => string;
-        formSelectors: (element: Element) => { attribute: string; css: string }[];
-        queryRoots: (document: Document) => ParentNode[];
-        scopedSelectors: (element: Element, selectors: string[]) => string;
-        scopedSemanticSelectors: (element: Element, roots: ParentNode[]) => string[];
-      };
+      __hellotestRecorderLocatorCandidates?: (element: Element, includeAmbiguous?: boolean) => CapturedLocatorCandidate[];
+      __hellotestRecorderQueryRoots?: (start: Document | Element) => ParentNode[];
     };
 
     if (inspectWindow.__hellotestInspectGeneration === sessionGeneration) return;
@@ -1378,10 +1103,6 @@ const installInspectDocument = async (frame: Frame, generation: string) => {
     inspectWindow.__hellotestInspectTargets = new Map();
 
     const clean = (value: unknown) => String(value || "").replace(/\s+/g, " ").trim();
-    const cssEscape = (value: string) => {
-      if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(value);
-      return String(value || "").replace(/[^A-Za-z0-9_-]/g, "\\$&");
-    };
     const friendlyName = (element: Element) => {
       const text = clean(
         element.getAttribute("aria-label")
@@ -1400,82 +1121,6 @@ const installInspectDocument = async (frame: Frame, generation: string) => {
         .filter(Boolean)
         .map((part, index) => index ? part.charAt(0).toUpperCase() + part.slice(1) : part.charAt(0).toLowerCase() + part.slice(1))
         .join("") || "element";
-    };
-    const locatorCandidates = (element: Element) => {
-      const parts: string[] = [];
-      for (let current: Element | null = element; current; current = current.parentElement) {
-        const siblings = current.parentElement ? [...current.parentElement.children].filter(child => child.tagName === current!.tagName) : [];
-        parts.unshift(current.tagName.toLowerCase() + (siblings.length > 1 ? `:nth-of-type(${siblings.indexOf(current) + 1})` : ""));
-      }
-      const structuralLocator = parts.join(" > ");
-      const attributeSelector = (attribute: string, value: string) => `[${attribute}="${cssEscape(value)}"]`;
-      const testContracts = ["data-testid", "data-test", "data-qa", "data-cy", "data-test-id", "data-pw"].flatMap(attribute => {
-        const value = element.getAttribute(attribute);
-        return value && value.length <= 160 ? [{ attribute, value, css: attributeSelector(attribute, value) }] : [];
-      });
-      const semantics = inspectWindow.__hellotestRecorderLocatorSemantics;
-      const semanticRole = semantics?.roleFor(element);
-      const accessibleName = semanticRole && semantics?.roleName(element);
-      const label = semantics?.labelText(element);
-      const id = element.getAttribute("id");
-      const stableId = semantics?.stableId(element);
-      const text = inspectWindow.__hellotestRecorderVisibleTextFor?.(element);
-      const tag = element.tagName.toLowerCase();
-      const qualifiedId = stableId && tag + stableId;
-      const forms = semantics?.formSelectors(element) || [];
-      const placeholder = element.getAttribute("placeholder");
-      const placeholderSelector = placeholder && attributeSelector("placeholder", placeholder);
-      const aria = element.getAttribute("aria-label");
-      const ariaSelector = aria && `${tag}${attributeSelector("aria-label", aria)}`;
-      const quoted = (value: string) => JSON.stringify(value);
-      const roots = semantics?.queryRoots(document) || [document];
-      const safeCount = (selector: string) => {
-        try {
-          return roots.reduce((count, root) => count + root.querySelectorAll(selector).length, 0);
-        } catch {
-          return 0;
-        }
-      };
-      const scopeTargets = [...testContracts.map(item => item.css), ...forms.map(item => item.css), placeholderSelector, ariaSelector]
-        .filter((selector): selector is string => Boolean(selector));
-      const contracts = [stableId, ...testContracts.map(item => item.css), ...forms.filter(item => item.attribute === "name").map(item => item.css)];
-      const scoped = !contracts.some(selector => selector && safeCount(selector) === 1)
-        && semantics?.scopedSelectors(element, [...scopeTargets, tag]);
-      const scopedContract = Boolean(scoped && scopeTargets.some(selector => scoped.endsWith(" " + selector)));
-      return [
-        qualifiedId ? { locator: qualifiedId, strategy: "stable id", confidenceScore: 1, matchCount: safeCount(qualifiedId), stabilitySignals: ["stable id", "element tag"], warning: null } : null,
-        ...testContracts.map(({ attribute, value, css }) => ({
-          locator: attribute === "data-testid" ? `getByTestId(${quoted(value)})` : css,
-          strategy: attribute, confidenceScore: 0.99, matchCount: safeCount(css), stabilitySignals: ["explicit test contract", attribute], warning: null
-        })),
-        ...forms.map(({attribute, css}) => ({ locator: css, strategy: attribute + " attribute", confidenceScore: attribute === "name" ? 0.98 : attribute === "autocomplete" ? 0.88 : 0.84,
-          matchCount: safeCount(css), stabilitySignals: ["semantic form attribute", attribute], warning: null })),
-        // The engine supplies the match count for Playwright's semantic selectors.
-        semanticRole && accessibleName && accessibleName.length <= 160 ? {
-          locator: `getByRole(${quoted(semanticRole)}, { name: ${quoted(accessibleName)}, exact: true })`, strategy: "playwright role + name", confidenceScore: 0.97,
-          matchCount: 1,
-          stabilitySignals: ["user-facing role", "accessible name"], warning: null
-        } : null,
-        label && label.length <= 160 ? { locator: `getByLabel(${quoted(label)}, { exact: true })`, strategy: "playwright label", confidenceScore: 0.95, matchCount: 1, stabilitySignals: ["form label", "user-facing"], warning: null } : null,
-        scoped && scoped !== structuralLocator && !scoped.includes(":nth-of-type(") ? { locator: scoped, strategy: "scoped CSS", confidenceScore: scopedContract ? 0.94 : 0.86, matchCount: safeCount(scoped), stabilitySignals: ["unique ancestor", "target selector"], warning: null } : null,
-        ...(semantics?.scopedSemanticSelectors(element, roots) || []).map(locator => ({
-          locator, strategy: locator.includes(".getByRole(") ? "scoped Playwright role + name" : "scoped Playwright label",
-          confidenceScore: 0.92, matchCount: 1, stabilitySignals: ["unique ancestor", "exact accessible target"], warning: null
-        })),
-        placeholder ? { locator: `getByPlaceholder(${quoted(placeholder)}, { exact: true })`, strategy: "playwright placeholder", confidenceScore: 0.91, matchCount: 1, stabilitySignals: ["user-facing placeholder"], warning: null } : null,
-        ariaSelector ? { locator: ariaSelector, strategy: "aria-label", confidenceScore: 0.9, matchCount: safeCount(ariaSelector), stabilitySignals: ["accessible name"], warning: null } : null,
-        id && !stableId ? { locator: `#${cssEscape(id)}`, strategy: "dynamic id", confidenceScore: 0.42, matchCount: safeCount(`#${cssEscape(id)}`), stabilitySignals: ["unique in current DOM"], warning: "ID appears generated and may change between builds." } : null,
-        text && ["button", "a"].includes(tag) ? { locator: `getByText(${quoted(text)}, { exact: true })`, strategy: "playwright text", confidenceScore: 0.72, matchCount: 1, stabilitySignals: ["user-facing text"], warning: "Visible copy can change with content or localization." } : null,
-        { locator: structuralLocator, strategy: "css", confidenceScore: 0.55, matchCount: safeCount(structuralLocator), stabilitySignals: ["DOM fallback"], warning: "Structural selectors are a last-resort fallback." }
-      ].filter((candidate): candidate is { locator: string; strategy: string; confidenceScore: number; matchCount: number; stabilitySignals: string[]; warning: string | null } => Boolean(candidate))
-        .filter((candidate, index, candidates) => candidates.findIndex((other) => other.locator === candidate.locator) === index)
-        .map((candidate) => ({
-          ...candidate,
-          confidenceScore: candidate.matchCount === 1 ? candidate.confidenceScore : Math.max(0.25, candidate.confidenceScore - 0.24),
-          warning: candidate.matchCount > 1 ? `Matches ${candidate.matchCount} elements on this screen.` : candidate.warning,
-          recommended: candidate.matchCount === 1 && candidate.confidenceScore >= 0.9 && !candidate.warning
-        }))
-        .sort((left, right) => Number(right.matchCount === 1) - Number(left.matchCount === 1) || right.confidenceScore - left.confidenceScore);
     };
     const restoreInspectStyle = (target: HTMLElement) => {
       const isRepositoryHighlighted = target.dataset.hellotestRepositoryHighlight === "true";
@@ -1498,7 +1143,7 @@ const installInspectDocument = async (frame: Frame, generation: string) => {
       delete target.dataset.hellotestPreviousOutline;
       delete target.dataset.hellotestPreviousBoxShadow;
     };
-    const matchingHighlights = (selector: string) => (inspectWindow.__hellotestRecorderLocatorSemantics?.queryRoots(document) || [document])
+    const matchingHighlights = (selector: string) => (inspectWindow.__hellotestRecorderQueryRoots?.(document) || [document])
       .flatMap(root => Array.from(root.querySelectorAll(selector)));
     const clearHoverHighlight = () => {
       matchingHighlights("[data-hellotest-inspect-highlight='true']").forEach((node) => {
@@ -1539,10 +1184,6 @@ const installInspectDocument = async (frame: Frame, generation: string) => {
       element.style.borderRadius = "1px";
       element.style.boxShadow = "none";
       if (selection) {
-        const bounds = element.getBoundingClientRect();
-        if (bounds.top < 0 || bounds.left < 0 || bounds.bottom > window.innerHeight || bounds.right > window.innerWidth) {
-          element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
-        }
         window.setTimeout(() => {
           if (element.dataset.hellotestInspectHighlightToken !== highlightToken) return;
           delete element.dataset.hellotestInspectSelection;
@@ -1584,7 +1225,8 @@ const installInspectDocument = async (frame: Frame, generation: string) => {
       event.stopPropagation();
       const tag = element.tagName.toLowerCase();
       const role = clean(element.getAttribute("role") || element.getAttribute("type") || tag);
-      const candidates = locatorCandidates(element);
+      const candidates = inspectWindow.__hellotestRecorderLocatorCandidates?.(element, true) || [];
+      if (!candidates.length) return;
       const locator = candidates[0].locator;
       const ancestor = element.closest("form,[role=dialog],section,fieldset,main,article") || element.parentElement;
       const rect = element.getBoundingClientRect();
@@ -1652,6 +1294,8 @@ const installInspectMode = async (page: Page) => {
   const install = async (frame: Frame) => {
     if (frame !== page.mainFrame() && !await boundedRecorderEvidence(captureRecorderFramePath(frame, origin))) return;
     if (repositoryInspectModes.get(page)?.generation !== generation || recorderOrigin(page.url()) !== origin) return;
+    await installRecorderDocument(frame);
+    if (repositoryInspectModes.get(page)?.generation !== generation) return;
     frames.add(frame);
     await installInspectDocument(frame, generation);
     if (repositoryInspectModes.get(page)?.generation !== generation) await cleanupInspectDocument(frame, generation);
@@ -1661,7 +1305,8 @@ const installInspectMode = async (page: Page) => {
   page.on("framenavigated", navigate);
   try {
     const main = page.mainFrame();
-    await Promise.all([install(main), ...page.frames().filter(frame => frame !== main).map(frame => install(frame).catch(() => undefined))]);
+    await install(main);
+    await Promise.all(page.frames().filter(frame => frame !== main).map(frame => install(frame).catch(() => undefined)));
   } catch (error) {
     await stopInspectMode(page);
     throw error;
@@ -1673,6 +1318,39 @@ const resolveInspectionRepositoryLocator = (page: Page, expression: string) => {
   const bindings = createPlaywrightCodeBindings(page, {resolveLocator: value => value, resolveUrl: value => value,
     interpolate: value => value, assertionTimeout: 1_200, actionTimeout: 1_200});
   return bindings.resolveScopedRepository(expression);
+};
+
+const captureRepositoryViewportClip = async (page: Page, rect: RecorderElementRect | null) => {
+  if (!rect) return null;
+  try {
+    const viewport = page.viewportSize() || await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+    const x = Math.max(0, rect.x), y = Math.max(0, rect.y);
+    const width = Math.min(viewport.width, rect.x + rect.width) - x;
+    const height = Math.min(viewport.height, rect.y + rect.height) - y;
+    if (width < 1 || height < 1) return null;
+    return await page.screenshot({ type: "jpeg", quality: SCREENCAST_QUALITY, clip: { x, y, width, height }, caret: "initial", timeout: 2_000 });
+  } catch { return null; }
+};
+
+const captureRepositoryElementScreenshot = async (page: Page, target: Locator) => {
+  try {
+    // IntersectionObserver clips against nested scroll containers and iframe
+    // viewports. Locator.screenshot() scrolls the inspected application.
+    const visibleRect = await target.evaluate(element => new Promise<RecorderElementRect | null>(resolve => {
+      const observer = new IntersectionObserver(([entry]) => {
+        observer.disconnect();
+        clearTimeout(timer);
+        if (!entry?.isIntersecting) { resolve(null); return; }
+        const { intersectionRect: clip, boundingClientRect: bounds } = entry;
+        resolve({ x: clip.left - bounds.left, y: clip.top - bounds.top, width: clip.width, height: clip.height });
+      });
+      const timer = setTimeout(() => { observer.disconnect(); resolve(null); }, 250);
+      observer.observe(element);
+    }), undefined, { timeout: 1_200 });
+    if (!visibleRect) return null;
+    const bounds = await target.boundingBox({ timeout: 1_200 });
+    return bounds ? captureRepositoryViewportClip(page, { ...visibleRect, x: bounds.x + visibleRect.x, y: bounds.y + visibleRect.y }) : null;
+  } catch { return null; }
 };
 
 const captureValidatedRepositoryLocator = async (
@@ -1732,11 +1410,7 @@ const captureValidatedRepositoryLocator = async (
         ancestor_dom: cleanClone(ancestor, 30_000)
       };
     });
-    const screenshot = await target.screenshot({
-      type: "jpeg",
-      quality: SCREENCAST_QUALITY,
-      timeout: 5_000
-    }).catch(() => null);
+    const screenshot = await captureRepositoryElementScreenshot(page, target);
 
     return {
       ...base,
@@ -1758,13 +1432,14 @@ const captureValidatedRepositoryLocator = async (
   }
 };
 
-const highlightRepositoryElement = async (page: Page, expression: string, label?: string | null, retainExisting = false) => {
+const highlightRepositoryElement = async (page: Page, expression: string, label?: string | null, retainExisting = false, scrollIntoView = !retainExisting) => {
   const locator = resolveInspectionRepositoryLocator(page, expression);
   const count = await locator.count();
   if (!count) return { found: false, locator: expression, match_count: 0 };
   if (count !== 1) throw new Error(`Locator matches ${count} elements. Refine and validate a unique locator before highlighting.`);
   if (!await locator.isVisible()) return { found: false, locator: expression, match_count: 1, visible: false, message: 'The locator matches one element, but it is hidden. Make the field visible before highlighting.' };
   if (!retainExisting) await clearRepositoryHighlights(page);
+  if (scrollIntoView) await locator.scrollIntoViewIfNeeded({ timeout: 1_200 }).catch(() => undefined);
   return locator.evaluate((element, input) => {
     if (!(element instanceof HTMLElement || element instanceof SVGElement)) return { found: false, locator: input.locator };
     const document = element.ownerDocument;
@@ -1784,8 +1459,6 @@ const highlightRepositoryElement = async (page: Page, expression: string, label?
     element.dataset.hellotestRepositoryHighlightToken = token;
     element.style.outline = '2px solid #2f6df6';
     element.style.outlineOffset = '2px';
-    const bounds = element.getBoundingClientRect();
-    if (bounds.top < 0 || bounds.left < 0 || bounds.bottom > window.innerHeight || bounds.right > window.innerWidth) element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
     let badge: HTMLDivElement | undefined;
     if (!input.retainExisting) {
       badge = document.createElement('div');
@@ -1979,6 +1652,7 @@ const renderLiveViewHtml = (session: RecorderSession) => {
       white-space: nowrap;
     }
     header > .status {
+      flex: 0 1 clamp(96px, 20vw, 230px);
       min-width: 0;
       margin-left: auto;
       max-width: 230px;
@@ -2050,7 +1724,7 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     .recorder-tabs[hidden] { display: none; }
     .recorder-tabs select {
       min-height: 36px;
-      max-width: min(200px, 42vw);
+      inline-size: min(180px, 32vw);
       padding: 4px 8px;
       border: 1px solid #dfe4dc;
       border-radius: 8px;
@@ -2060,6 +1734,7 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     }
     #dimensionText {
       margin-left: 2px;
+      min-inline-size: 12ch;
       font-variant-numeric: tabular-nums;
     }
     .action-panel[hidden],
@@ -2172,12 +1847,14 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     .viewport {
       min-width: 0;
       min-height: 0;
-      overflow: auto;
+      overflow: hidden;
+      overflow-anchor: none;
       display: grid;
       place-items: safe center;
       padding: 4px;
       position: relative;
     }
+    .viewport.is-actual-size { overflow: auto; }
     #screen {
       display: block;
       max-width: none;
@@ -2378,7 +2055,7 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     const closeTabButton = document.getElementById("closeTabButton");
     let stream = null;
     let streamPageId = "";
-    let streamReady = inspectMode;
+    let streamReady = false;
     let changingTab = false;
     let refreshingTabs = false;
     let tabEpoch = 0;
@@ -2389,7 +2066,9 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     let wheelDeltaX = 0;
     let wheelDeltaY = 0;
     let wheelPoint = null;
-    let frameSequence = 0;
+    let streamGeneration = 0;
+    let decodingFrame = false;
+    let pendingFrame = null;
     let clickMarkerTimer = null;
     let actualSize = false;
     let lastInputError = "";
@@ -2419,6 +2098,7 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     new ResizeObserver(resizeScreen).observe(viewport);
     const setActualSize = (value) => {
       actualSize = value;
+      viewport.classList.toggle("is-actual-size", actualSize);
       scaleToggle.textContent = actualSize ? "Fit" : "100%";
       scaleToggle.setAttribute("aria-pressed", String(actualSize));
       scaleToggle.setAttribute("aria-label", actualSize ? "Fit browser to available space" : "Show browser at actual size");
@@ -2435,10 +2115,15 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     const inputUrl = () => withToken(sessionPath + "/input");
 
     const setStatus = (text, isError = false) => {
-      statusText.textContent = text;
-      statusText.title = text;
-      statusText.classList.toggle("error", Boolean(isError));
-      statusError = isError ? text : "";
+      if (statusText.textContent !== text) {
+        statusText.textContent = text;
+        statusText.title = text;
+      }
+      const error = isError ? text : "";
+      if (statusError !== error) {
+        statusText.classList.toggle("error", Boolean(error));
+        statusError = error;
+      }
       reportState();
     };
 
@@ -2456,7 +2141,8 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     };
 
     const send = async (payload) => {
-      if (!token || !inspectMode && (!selectedPageId || changingTab || !streamReady)) {
+      const viewportInput = payload.type === "click" || payload.type === "scroll";
+      if (!token || !inspectMode && (!selectedPageId || changingTab) || (!inspectMode || viewportInput) && !streamReady) {
         lastInputError = token ? "Wait for the selected browser tab to appear" : "Live session unavailable";
         setStatus(lastInputError, true);
         return false;
@@ -2490,13 +2176,19 @@ const renderLiveViewHtml = (session: RecorderSession) => {
       return inputQueue;
     };
 
-    const renderFrame = (frame) => {
-      if (!frame?.data || !screenContext) return;
-      const sequence = ++frameSequence;
+    const paintNextFrame = () => {
+      if (decodingFrame || !pendingFrame || !screenContext) return;
+      const { frame, generation } = pendingFrame;
+      pendingFrame = null;
+      decodingFrame = true;
       const image = new Image();
+      const complete = () => {
+        decodingFrame = false;
+        paintNextFrame();
+      };
 
       image.addEventListener("load", () => {
-        if (sequence !== frameSequence) return;
+        if (generation !== streamGeneration) return complete();
         const width = Math.round(frame.metadata?.deviceWidth || image.naturalWidth || image.width || 0);
         const height = Math.round(frame.metadata?.deviceHeight || image.naturalHeight || image.height || 0);
 
@@ -2508,16 +2200,17 @@ const renderLiveViewHtml = (session: RecorderSession) => {
 
         screenContext.drawImage(image, 0, 0, screen.width || image.width, screen.height || image.height);
         streamReady = true;
-        dimensionText.textContent = screen.width && screen.height ? screen.width + " x " + screen.height : "";
-        reportState();
-
+        const dimensions = screen.width && screen.height ? screen.width + " x " + screen.height : "";
+        if (dimensionText.textContent !== dimensions) dimensionText.textContent = dimensions;
         if (!pendingInputs) {
           setStatus(lastInputError || readyStatus, Boolean(lastInputError));
-        }
+        } else reportState();
+        complete();
       }, { once: true });
 
       image.addEventListener("error", () => {
-        setStatus("Stream frame failed", true);
+        if (generation === streamGeneration) setStatus("Stream frame failed", true);
+        complete();
       }, { once: true });
 
       image.src = "data:image/jpeg;base64," + frame.data;
@@ -2538,9 +2231,9 @@ const renderLiveViewHtml = (session: RecorderSession) => {
       stream?.close();
       stream = null;
       streamPageId = selectedPageId;
-      streamReady = inspectMode;
-      frameSequence += 1;
-      if (!inspectMode) screenContext?.clearRect(0, 0, screen.width, screen.height);
+      streamReady = false;
+      pendingFrame = null;
+      streamGeneration += 1;
       if (!inspectMode && !selectedPageId) return setStatus("No open browser tabs", true);
       if (!window.EventSource || !token) {
         setStatus("Live stream unavailable", true);
@@ -2561,7 +2254,9 @@ const renderLiveViewHtml = (session: RecorderSession) => {
         if (stream !== source) return;
         try {
           const frame = JSON.parse(event.data);
-          renderFrame(frame);
+          if (!frame?.data) return;
+          pendingFrame = { frame, generation: streamGeneration };
+          paintNextFrame();
         } catch {
           setStatus("Stream frame failed", true);
         }
@@ -2569,7 +2264,9 @@ const renderLiveViewHtml = (session: RecorderSession) => {
 
       source.addEventListener("error", () => {
         if (stream !== source) return;
-        streamReady = inspectMode;
+        streamReady = false;
+        pendingFrame = null;
+        streamGeneration += 1;
         setStatus("Reconnecting live stream", true);
       });
     };
@@ -2659,7 +2356,7 @@ const renderLiveViewHtml = (session: RecorderSession) => {
         send({ type: "type", text: event.key });
         return;
       }
-      if (["Enter", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) {
+      if (["Enter", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End"].includes(event.key)) {
         event.preventDefault();
         send({ type: "press", key: event.key });
       }
@@ -2677,6 +2374,7 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     };
 
     screen.addEventListener("wheel", (event) => {
+      if (event.ctrlKey || event.metaKey) return;
       event.preventDefault();
       if (!streamReady || changingTab) return;
       const rect = screen.getBoundingClientRect();
@@ -2684,8 +2382,9 @@ const renderLiveViewHtml = (session: RecorderSession) => {
         x: Math.max(0, Math.round((event.clientX - rect.left) * screen.width / rect.width)),
         y: Math.max(0, Math.round((event.clientY - rect.top) * screen.height / rect.height))
       };
-      wheelDeltaX += event.deltaX;
-      wheelDeltaY += event.deltaY;
+      const linePixels = 16;
+      wheelDeltaX += event.deltaX * (event.deltaMode === 1 ? linePixels : event.deltaMode === 2 ? screen.width : 1);
+      wheelDeltaY += event.deltaY * (event.deltaMode === 1 ? linePixels : event.deltaMode === 2 ? screen.height : 1);
       if (!wheelTimer) wheelTimer = window.setTimeout(flushWheel, 80);
     }, { passive: false });
 
@@ -3054,7 +2753,7 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
 
   app.post("/api/v1/recorder/sessions/:id/highlight", async (request, reply) => {
     const params = request.params as { id: string };
-    const body = request.body as { page_id?: string | null; expected_page_url?: string | null; locator?: string | null; label?: string | null; retain_existing?: boolean; clear_existing?: boolean } | null;
+    const body = request.body as { page_id?: string | null; expected_page_url?: string | null; locator?: string | null; label?: string | null; retain_existing?: boolean; clear_existing?: boolean; scroll_into_view?: boolean } | null;
     const session = sessions.get(params.id);
     const locator = normalizeText(body?.locator);
 
@@ -3080,7 +2779,8 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
         touchSession(session);
         return { cleared: true };
       }
-      const result = await highlightRepositoryElement(page, locator as string, normalizeText(body?.label), body?.retain_existing === true);
+      const scrollIntoView = typeof body?.scroll_into_view === "boolean" ? body.scroll_into_view : body?.retain_existing !== true;
+      const result = await highlightRepositoryElement(page, locator as string, normalizeText(body?.label), body?.retain_existing === true, scrollIntoView);
       touchSession(session);
       if (!result.found) {
         reply.code(404);
@@ -3157,6 +2857,7 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
           type: "jpeg",
           quality: SCREENCAST_QUALITY,
           fullPage: false,
+          caret: "initial",
           timeout: 5_000
         }).catch(() => null)
       ]);
@@ -3274,46 +2975,46 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
           type: "jpeg",
           quality: SCREENCAST_QUALITY,
           fullPage: true,
+          caret: "initial",
           timeout: 5_000
         }).catch(() => null)
       ]);
-      const screenshotClip = async (rect: RecorderInspectElement["rect"]) => {
-        if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-        return page.screenshot({
-          type: "jpeg",
-          quality: SCREENCAST_QUALITY,
-          clip: {
-            x: Math.max(0, rect.x),
-            y: Math.max(0, rect.y),
-            width: Math.max(1, rect.width),
-            height: Math.max(1, rect.height)
-          },
-          timeout: 5_000
-        }).catch(() => null);
-      };
       const checkedSelections = await Promise.all(validElements.map(async ({ frame, framePath, element }) => {
         const validatedCandidates = await validateInspectionLocatorCandidates(frame, element.locator_candidates || [], element.selection_token);
-        const primary = validatedCandidates[0];
-        const capturedElement = primary?.locator || element.locator;
-        element = { ...element, locator: primary?.locator || element.locator, locator_kind: primary?.strategy || element.locator_kind,
-          locator_candidates: primary ? validatedCandidates : (element.locator_candidates || []).map(candidate => ({ ...candidate, matchCount: 0, recommended: false,
-            warning: "The captured field is no longer available. Reinspect it before using this locator." })) };
+        const seed = validatedCandidates.find(candidate => candidate.matchCount === 1);
+        if (seed && element.selection_token) {
+          const native = await boundedRecorderEvidence(normalizeCapturedCodegenLocator(frame, seed.locator, { kind: "inspection", token: element.selection_token }), 300);
+          if (native) {
+            const existing = validatedCandidates.findIndex(candidate => candidate.locator === native.locator);
+            const preferred = codegenPriority(native.strength, seed.strategy);
+            const confidenceScore = native.strength === "contract" ? 0.99 : native.strength === "semantic" ? 0.96 : 0.72;
+            const warning = native.strength === "text" ? "Visible copy can change with content or localization." : null;
+            const codegenCandidate = { locator: native.locator, strategy: "Playwright Codegen", matchCount: 1, confidenceScore, warning,
+              recommended: !warning, stabilitySignals: ["Playwright-generated locator", "verified against the selected element"] };
+            if (existing !== -1) validatedCandidates.splice(existing, 1);
+            validatedCandidates.splice(preferred ? 0 : existing === -1 ? validatedCandidates.length : existing, 0, codegenCandidate);
+          }
+        }
+        const primary = validatedCandidates.find(candidate => candidate.matchCount === 1);
         if (element.selection_token) await frame.evaluate(token => {
           (window as typeof window & { __hellotestInspectTargets?: Map<string, Element> }).__hellotestInspectTargets?.delete(token);
         }, element.selection_token).catch(() => undefined);
-        let elementScreenshot: Buffer | null, ancestorScreenshot: Buffer | null;
+        if (!primary) return null;
+        element = { ...element, locator: primary.locator, locator_kind: primary.strategy, locator_candidates: validatedCandidates };
         if (framePath.length) {
           const currentPath = await boundedRecorderEvidence(captureRecorderFramePath(frame, pageOrigin));
-          if (!primary || JSON.stringify(currentPath) !== JSON.stringify(framePath) || page.url() !== pageUrl) return null;
+          if (JSON.stringify(currentPath) !== JSON.stringify(framePath) || page.url() !== pageUrl) return null;
           const scope = (locator: string) => repositoryFrameLocator(framePath, locator);
-          element = { ...element, locator: scope(capturedElement), locator_candidates: validatedCandidates.map(candidate => ({ ...candidate, locator: scope(candidate.locator) })) };
-          elementScreenshot = await resolveInspectionRepositoryLocator(page, element.locator).screenshot({
-            type: "jpeg", quality: SCREENCAST_QUALITY, timeout: 2_000
-          }).catch(() => null);
-          ancestorScreenshot = null;
-        } else {
-          [elementScreenshot, ancestorScreenshot] = await Promise.all([screenshotClip(element.rect), screenshotClip(element.ancestor_rect)]);
+          element = { ...element, locator: scope(primary.locator), locator_candidates: validatedCandidates.map(candidate => ({ ...candidate, locator: scope(candidate.locator) })) };
         }
+        const target = resolveInspectionRepositoryLocator(page, element.locator);
+        const [elementScreenshot, ancestorScreenshot] = await Promise.all([
+          captureRepositoryElementScreenshot(page, target),
+          framePath.length ? null : target.evaluate(selected => {
+            const ancestor = selected.closest("form,[role=dialog],section,fieldset,main,article") || selected.parentElement;
+            return ancestor?.getBoundingClientRect().toJSON() as RecorderElementRect | undefined;
+          }, undefined, { timeout: 1_200 }).then(rect => captureRepositoryViewportClip(page, rect || null)).catch(() => null)
+        ]);
         return {
           element,
           element_screenshot_url: elementScreenshot ? `data:image/jpeg;base64,${elementScreenshot.toString("base64")}` : null,
@@ -3322,8 +3023,7 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
       }));
       const selections = checkedSelections.filter((selection): selection is RecorderInspectSelectionResult => selection !== null);
       if (!selections.length) {
-        reply.code(204);
-        return "";
+        throw new Error("The captured field could not be verified in the current browser. Inspect the field again before saving.");
       }
       const primarySelection = selections.at(-1) as RecorderInspectSelectionResult;
       const popup = await page.opener().catch(() => null);
@@ -3405,15 +3105,26 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
     let client: Awaited<ReturnType<BrowserContext["newCDPSession"]>> | null = null;
     let closed = false;
     let keepAlive: NodeJS.Timeout | null = null;
+    let pendingFrame: { data: string; metadata: object } | null = null;
+    let waitingForDrain = false;
 
+    const canWrite = () => !closed && !reply.raw.destroyed && !reply.raw.writableEnded;
     const writeEvent = (event: string, payload: unknown) => {
-      if (closed || reply.raw.destroyed || reply.raw.writableEnded) {
+      if (canWrite()) reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const publishFrame = () => {
+      if (!pendingFrame || waitingForDrain || !canWrite()) return;
+      if (reply.raw.writableNeedDrain) {
+        waitingForDrain = true;
+        reply.raw.once("drain", onDrain);
         return;
       }
-
-      reply.raw.write(`event: ${event}\n`);
-      reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+      const frame = pendingFrame;
+      pendingFrame = null;
+      writeEvent("frame", frame);
     };
+    const onDrain = () => { waitingForDrain = false; publishFrame(); };
 
     const cleanup = async () => {
       if (closed) {
@@ -3421,6 +3132,8 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
       }
 
       closed = true;
+      pendingFrame = null;
+      reply.raw.off("drain", onDrain);
 
       if (keepAlive) {
         clearInterval(keepAlive);
@@ -3434,6 +3147,7 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
       const page = await resolveRecorderPage(session, normalizeText(query?.page_id));
       touchSession(session);
       client = await session.context.newCDPSession(page);
+      if (reply.raw.destroyed || request.raw.aborted) return await cleanup();
 
       reply.hijack();
       reply.raw.writeHead(200, {
@@ -3444,14 +3158,14 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
       });
       reply.raw.write(": connected\n\n");
 
-      request.raw.on("close", () => {
+      reply.raw.once("close", () => {
         void cleanup();
       });
 
       keepAlive = setInterval(() => {
-        if (!closed && !reply.raw.destroyed && !reply.raw.writableEnded) {
+        if (canWrite()) {
           touchSession(session);
-          reply.raw.write(": keep-alive\n\n");
+          if (!reply.raw.writableNeedDrain) reply.raw.write(": keep-alive\n\n");
         }
       }, 15_000);
 
@@ -3474,10 +3188,8 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
           return;
         }
 
-        writeEvent("frame", {
-          data: frame.data,
-          metadata: frame.metadata || {}
-        });
+        pendingFrame = { data: frame.data, metadata: frame.metadata || {} };
+        publishFrame();
         touchSession(session);
         void client?.send("Page.screencastFrameAck", { sessionId: frame.sessionId }).catch(() => undefined);
       });
@@ -3534,6 +3246,7 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
         type: "jpeg",
         quality: SCREENCAST_QUALITY,
         fullPage: false,
+        caret: "initial",
         timeout: 5_000
       });
 
@@ -3885,7 +3598,8 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
         const child = sourceFrame && sourcePage && sourceFrame !== sourcePage.mainFrame();
         const pageUrl = sourcePage?.url() || null;
         const locator = normalizeText(payload.locator);
-        const token = typeof payload.target_token === "string" && /^\d{1,10}$/.test(payload.target_token) ? payload.target_token : null;
+        const captureToken = (value: unknown) => typeof value === "string" && /^[a-z0-9-]{8,64}:[1-9]\d{0,9}$/.test(value) ? value : undefined;
+        const token = captureToken(payload.target_token);
 
         const recorded = pushRecorderAction(session, {
           type: normalizedType,
@@ -3906,13 +3620,19 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
           y: normalizePositiveNumber(payload.y),
           source: normalizeText(payload.source) === "page-recorder" ? "page-recorder" : "browser",
           timestamp: normalizeText(payload.timestamp) || new Date().toISOString()
-        }, sourceFrame);
+        }, sourceFrame, captureToken(payload.capture_identity));
         if (!recorded) return;
         if (token) recorderActionTokens.set(recorded, token);
         else recorderActionTokens.delete(recorded);
         delete recorded.locator_alternatives;
-        const candidates = Array.isArray(payload.locator_candidates) ? payload.locator_candidates
-          .filter((candidate): candidate is string => typeof candidate === "string" && candidate.length > 0 && candidate.length <= 1_000).slice(0, 12) : [];
+        if (locator) recorded.locator_verification = "capture-dom";
+        else delete recorded.locator_verification;
+        delete recorded.locator_origin;
+        const proposed = Array.isArray(payload.locator_candidates) ? payload.locator_candidates.slice(0, 12) : [];
+        const candidates = proposed.flatMap((candidate): Array<{ locator: string; strategy?: string }> => typeof candidate?.locator === "string" && candidate.locator.length > 0
+          && candidate.locator.length <= 1_000 ? [{ locator: candidate.locator, strategy: typeof candidate.strategy === "string" ? candidate.strategy : undefined }] : []);
+        const structural = new Set(proposed.filter(candidate => ["optimized CSS", "full CSS path", "relative XPath", "full XPath", "css"].includes(candidate?.strategy)).map(candidate => candidate.locator));
+        const durableLocator = (candidate: string) => !structural.has(candidate) && isDurableRecorderAlternative(candidate);
         const evidence = Promise.all([
           boundedRecorderEvidence(resolvePageTitle(sourcePage)),
           child ? boundedRecorderEvidence(captureRecorderFramePath(sourceFrame, recorderOrigin(pageUrl || ""))) : undefined,
@@ -3921,14 +3641,18 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
           recorded.page_title = title || null;
           if (token && recorderActionTokens.get(recorded) !== token) return;
           if (framePath) recorded.frame_path = framePath;
-          if (verifiedLocator?.length) {
-            const [primary, ...alternatives] = verifiedLocator;
+          if (verifiedLocator?.locators.length) {
+            const [primary, ...alternatives] = verifiedLocator.locators;
             recorded.locator = primary;
-            const durable = alternatives.filter(isDurableRecorderAlternative).slice(0, 3);
+            recorded.locator_verification = "playwright";
+            if (primary === verifiedLocator.codegenLocator) recorded.locator_origin = "playwright-codegen";
+            delete recorded.unverified_target;
+            const durable = alternatives.filter(durableLocator).slice(0, 3);
             if (durable.length) recorded.locator_alternatives = durable;
           }
-          if (verifiedLocator === null && payload.semantic_target === true) {
+          if (payload.semantic_target === true && (verifiedLocator === null || verifiedLocator === undefined && locator && !durableLocator(locator))) {
             recorded.locator = null;
+            delete recorded.locator_verification;
             recorded.unverified_target = true;
           }
         });

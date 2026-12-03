@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
 import { chromium } from "playwright";
 import Fastify from "fastify";
 import { registerRecorderRoutes } from "../../dist/lib/recorder.js";
@@ -106,55 +107,150 @@ test("remote browser proxy blocks redirect and WebSocket access to non-allowlist
   assert.equal(connectStatus, 403, "TLS/WebSocket CONNECT tunnels must also enforce private-network policy");
 });
 
-test("inspector captures and validates an open-shadow target inside the captured iframe, with a top-page decoy", { timeout: 30_000 }, async t => {
+for (const mode of ["remote", "local"]) test(`${mode} inspector keeps frame scope and the browser viewport while validating captures`, { timeout: 30_000 }, async t => {
   const previous = process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
+  const previousAgent = process.env.HELLOTEST_INSPECTOR_TOKEN;
+  const agentToken = "repository-test-paired-local-token";
   process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = "127.0.0.1";
-  t.after(() => { if (previous === undefined) delete process.env.RECORDER_ALLOWED_PRIVATE_HOSTS; else process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = previous; });
+  if (mode === "local") process.env.HELLOTEST_INSPECTOR_TOKEN = agentToken;
+  else delete process.env.HELLOTEST_INSPECTOR_TOKEN;
+  t.after(() => {
+    if (previous === undefined) delete process.env.RECORDER_ALLOWED_PRIVATE_HOSTS; else process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = previous;
+    if (previousAgent === undefined) delete process.env.HELLOTEST_INSPECTOR_TOKEN; else process.env.HELLOTEST_INSPECTOR_TOKEN = previousAgent;
+  });
   const engine = Fastify();
   let ready;
+  let replaced;
+  let reportPosition;
+  let popupReady;
   const fixtureReady = new Promise(resolve => { ready = resolve; });
+  const topTargetReplaced = new Promise(resolve => { replaced = resolve; });
+  const popupOpened = new Promise(resolve => { popupReady = resolve; });
   engine.get("/fixture", async (_req, reply) => reply.type("text/html").send(`<!doctype html>
     <button data-testid="approve">Approve</button>
+    <button id="below" style="position:absolute;left:20px;top:1800px">Far below</button>
+    <a href="/review?view=draft#receipt" target="_blank" rel="noopener" style="position:absolute;left:180px;top:1800px">Open review</a>
+    <script>
+    window.reportPosition = () => {
+      const below = document.querySelector('#below').getBoundingClientRect();
+      fetch('/position', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({top:scrollY,child:document.querySelector('iframe').contentWindow.scrollY,below:below.top+below.height/2})});
+    };
+    document.addEventListener('keydown', event => {
+      if (event.key === 'F2') return reportPosition();
+      if (event.key !== 'Escape') return;
+      const target = document.querySelector('[data-testid=approve]');
+      target.replaceWith(target.cloneNode(true));
+      fetch('/replaced', {method:'POST'});
+    });</script>
     <iframe id="workspace" src="/widget" style="position:absolute;left:80px;top:70px;width:250px;height:180px;border:0"></iframe>`));
   engine.get("/widget", async (_req, reply) => reply.type("text/html").send(`<!doctype html>
     <div id="target" role="button" style="position:absolute;left:0;top:0"></div>
+    <button id="framed-below" style="position:absolute;top:560px">Below inside frame</button>
     <script>const shadow = document.querySelector('#target').attachShadow({mode:'open'});
     shadow.innerHTML='<button data-testid="approve">Approve</button>';
+    document.addEventListener('keydown', event => { if (event.key === 'F2') window.top.reportPosition(); });
     fetch('/ready',{method:'POST'});</script>`));
   engine.post("/ready", async () => { ready(); return { ready: true }; });
+  engine.post("/replaced", async () => { replaced(); return { ready: true }; });
+  engine.post("/position", async request => { reportPosition(request.body); return { ready: true }; });
+  engine.get("/review", async (_req, reply) => reply.type("text/html").send(`<!doctype html><title>Review popup</title>
+    <button data-testid="approve-popup">Approve review</button><script>fetch('/popup-ready',{method:'POST'});</script>`));
+  engine.post("/popup-ready", async () => { popupReady(); return { ready: true }; });
   await registerRecorderRoutes(engine);
   const origin = await engine.listen({ host: "127.0.0.1", port: 0 });
   const fixtureUrl = origin + "/fixture";
   t.after(() => engine.close());
-  const created = await engine.inject({ method: "POST", url: "/api/v1/recorder/sessions", headers: {
-    "x-hellotest-testengine-secret": resolveTestEngineSharedSecret().secret
-  }, payload: {
-    start_url: fixtureUrl, purpose: "repository-inspect", recorder_mode: "remote"
+  const created = await engine.inject({ method: "POST", url: "/api/v1/recorder/sessions", headers: mode === "local"
+    ? { "x-hellotest-agent-token": agentToken } : { "x-hellotest-testengine-secret": resolveTestEngineSharedSecret().secret },
+  payload: {
+    start_url: fixtureUrl, purpose: "repository-inspect", recorder_mode: mode
   } });
   assert.equal(created.statusCode, 202, created.body);
   const session = created.json();
   const route = "/api/v1/recorder/sessions/" + session.id;
   const headers = { "x-hellotest-recorder-token": new URL(session.live_view_path, origin).searchParams.get("token") };
-  const operation = (path, payload) => engine.inject({ method: payload ? "POST" : "GET", url: route + path, headers, payload });
+  const operation = (path, payload) => engine.inject({
+    method: payload ? "POST" : "GET",
+    url: route + path + (path === "/input" && payload?.page_id ? `?page_id=${encodeURIComponent(payload.page_id)}` : ""),
+    headers,
+    payload
+  });
   await fixtureReady;
   const started = await operation("/inspect/start", {});
   assert.equal(started.statusCode, 200, started.body);
   const pageId = started.json().page.id;
+  const position = async () => {
+    const observed = new Promise(resolve => { reportPosition = resolve; });
+    await operation("/input", { type: "press", key: "F2", page_id: pageId });
+    return observed;
+  };
   const clicked = await operation("/input", { type: "click", x: 100, y: 80, page_id: pageId });
   assert.equal(clicked.statusCode, 200, clicked.body);
   const inspected = await operation("/inspect/result?page_id=" + encodeURIComponent(pageId));
   assert.equal(inspected.statusCode, 200, inspected.body);
   const result = inspected.json();
   assert.equal(result.element.locator, 'frameLocator("#workspace").getByTestId("approve")');
+  assert.equal(result.element.locator_kind, 'Playwright Codegen');
+  assert.match(result.element_screenshot_url, /^data:image\/jpeg;base64,/);
   assert.ok(result.element.locator_candidates.every(candidate => candidate.locator.startsWith('frameLocator("#workspace").')));
-  const validated = await operation("/inspect/validate", { page_id: pageId, expected_page_url: fixtureUrl, fields: [{ locator: result.element.locator }] });
+  const framedBelow = 'frameLocator("#workspace").locator("#framed-below")';
+  const validated = await operation("/inspect/validate", { page_id: pageId, expected_page_url: fixtureUrl,
+    fields: [{ locator: result.element.locator }, { locator: "#below" }, { locator: framedBelow }] });
   assert.equal(validated.statusCode, 200, validated.body);
-  assert.equal(validated.json().fields[0].validation_status, "unique");
+  assert.equal(validated.json().all_unique, true);
+  assert.match(validated.json().fields[0].element_screenshot_url, /^data:image\/jpeg;base64,/);
+  assert.ok(validated.json().fields.slice(1).every(field => field.element_screenshot_url === null));
+  const afterValidation = await position();
+  assert.equal(afterValidation.top, 0);
+  assert.equal(afterValidation.child, 0);
   const highlighted = await operation("/highlight", { page_id: pageId, expected_page_url: fixtureUrl, locator: result.element.locator });
   assert.equal(highlighted.statusCode, 200, highlighted.body);
   assert.equal(highlighted.json().found, true);
+  await operation("/highlight", { page_id: pageId, locator: "#below", retain_existing: true });
+  await operation("/highlight", { page_id: pageId, locator: framedBelow, scroll_into_view: false });
+  const afterPassiveHighlight = await position();
+  assert.equal(afterPassiveHighlight.top, 0);
+  assert.equal(afterPassiveHighlight.child, 0);
   const stale = await operation("/inspect/validate", { page_id: pageId, expected_page_url: fixtureUrl + "?old", fields: [{ locator: result.element.locator }] });
   assert.equal(stale.statusCode, 409);
   assert.match(stale.json().message, /has navigated/);
+  const selectingTop = await operation("/input", { type: "click", x: 35, y: 18, page_id: pageId });
+  assert.equal(selectingTop.statusCode, 200, selectingTop.body);
+  const replacingTop = await operation("/input", { type: "press", key: "Escape", page_id: pageId });
+  assert.equal(replacingTop.statusCode, 200, replacingTop.body);
+  await topTargetReplaced;
+  const disconnected = await operation("/inspect/result?page_id=" + encodeURIComponent(pageId));
+  assert.equal(disconnected.statusCode, 409, disconnected.body);
+  assert.match(disconnected.json().message, /captured field could not be verified/);
+  const explicit = await operation("/highlight", { page_id: pageId, locator: "#below", retain_existing: true, scroll_into_view: true });
+  assert.equal(explicit.statusCode, 200, explicit.body);
+  const afterReveal = await position();
+  assert.ok(afterReveal.top > 0, JSON.stringify(afterReveal));
+  const scrolled = await operation("/input", { type: "click", x: 45, y: afterReveal.below, page_id: pageId });
+  assert.equal(scrolled.statusCode, 200, scrolled.body);
+  const scrolledCapture = await operation("/inspect/result?page_id=" + encodeURIComponent(pageId));
+  assert.equal(scrolledCapture.statusCode, 200, scrolledCapture.body);
+  assert.match(scrolledCapture.json().element_screenshot_url, /^data:image\/jpeg;base64,/);
+  assert.equal((await position()).top, afterReveal.top);
+  const leaveInspect = await operation("/inspect/stop", { page_id: pageId });
+  assert.equal(leaveInspect.statusCode, 200, leaveInspect.body);
+  const openReview = await operation("/input", { type: "click", x: 210, y: afterReveal.below, page_id: pageId });
+  assert.equal(openReview.statusCode, 200, openReview.body);
+  await popupOpened;
+  const popupUrl = origin + "/review?view=draft#receipt";
+  const tabs = await operation("/tabs");
+  const popup = tabs.json().tabs.find(tab => tab.url === popupUrl);
+  assert.ok(popup, tabs.body);
+  const popupInspect = await operation("/inspect/start", { page_id: popup.id });
+  assert.equal(popupInspect.statusCode, 200, popupInspect.body);
+  const popupClick = await operation("/input", { type: "click", x: 45, y: 18, page_id: popup.id });
+  assert.equal(popupClick.statusCode, 200, popupClick.body);
+  const popupCapture = await operation("/inspect/result?page_id=" + encodeURIComponent(popup.id));
+  assert.equal(popupCapture.statusCode, 200, popupCapture.body);
+  const popupField = popupCapture.json();
+  assert.equal(popupField.repository_page_scope, "popup");
+  assert.equal(popupField.repository_page_url, origin + "/review");
+  assert.equal(popupField.observed_route_sha256, createHash("sha256").update(popupUrl).digest("hex"));
+  assert.equal(popupField.element.locator, 'getByTestId("approve-popup")');
   await operation("/stop", {});
 });

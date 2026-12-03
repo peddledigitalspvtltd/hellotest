@@ -1,22 +1,28 @@
 const { authoredActionClauses, targetMatches } = require('./automationUpstreamAuthoredActions');
 
 const snapshotHeader = /(?:^|\n)### Snapshot[^\S\n]*\n/;
+const findHeader = /(?:^|\n)### (?:Result|Find results)[^\S\n]*\n/;
 const nativeNode = /^(\s*)-\s+([a-z][a-z0-9-]*)(?:\s+("(?:[^"\\]|\\.)*"))?((?:\s+\[[^\]\r\n]+\])*)(?=\s*(?::|$))/;
 const nativeRef = /\[ref=((?:f\d+)?e\d+)\]/g;
 
-function nativeSnapshotTargets(result) {
+function nativeSnapshotTargets(result, { states = false, options = false, source = 'snapshot' } = {}) {
   if (!result || result.isError) return [];
-  const nodes = [], seen = new Set(), duplicates = new Set();
+  const nodes = [], seen = new Map(), duplicates = new Set();
   for (const block of result.content || []) {
     if (block.type !== 'text' || typeof block.text !== 'string') continue;
-    const header = snapshotHeader.exec(block.text);
+    const header = (source === 'find' ? findHeader : snapshotHeader).exec(block.text);
     if (!header) continue;
     const ancestors = [];
     const lines = block.text.slice(header.index + header[0].length).split(/\r?\n/);
     if (/^```(?:yaml|yml)?\s*$/i.test(lines[0])) lines.shift();
+    if (source === 'find' && !/^Found \d+ match(?:es)? for [^\r\n]+:\s*$/.test(lines.shift() || '')) continue;
     for (const line of lines) {
       if (/^(?:```|### )/.test(line)) break;
-      if (/^\[\d+ native page lines omitted/.test(line)) ancestors.length = 0;
+      if (/^\[\d+ native page lines omitted/.test(line) || source === 'find' && /^\s*----\s*$/.test(line)) ancestors.length = 0;
+      if (source === 'find' && /^\s*\.\.\.\s*$/.test(line)) {
+        const omittedIndent = /^\s*/.exec(line)[0].length;
+        while (ancestors.at(-1)?.indent >= omittedIndent) ancestors.pop();
+      }
       // Playwright quotes YAML list keys when their accessible name contains a colon.
       const plainNode = line.replace(/^(\s*-\s+)'((?:[^']|'')*)'(\s*:.*|\s*)$/, (_, prefix, key, suffix) =>
         prefix + key.replaceAll("''", "'") + suffix);
@@ -30,14 +36,25 @@ function nativeSnapshotTargets(result) {
       }
       while (ancestors.at(-1)?.indent >= indent.length) ancestors.pop();
       const refs = [...attributes.matchAll(nativeRef)];
-      if (refs.length === 1) {
-        const ref = refs[0][1];
-        if (seen.has(ref)) duplicates.add(ref);
-        seen.add(ref);
-        nodes.push({ ref, role, name, disabled: /\[disabled\]/.test(attributes),
-          context: ancestors.slice(-3).map(({ role, name }) => ({ role, name })) });
+      const ref = refs.length === 1 ? refs[0][1] : null;
+      if (ref || options && role === 'option' && name) {
+        const entry = { ref, role, name, disabled: /\[disabled\]/.test(attributes),
+          ...(states ? { expanded: /\[expanded(?:=true)?\]/.test(attributes) ? true : /\[expanded=false\]/.test(attributes) ? false : undefined,
+            selected: /\[selected(?:=true)?\]/.test(attributes) } : {}),
+          ...(options ? { choice_owner: ancestors.findLast(parent => ['combobox', 'listbox'].includes(parent.role))?.ref || null } : {}),
+          context: ancestors.slice(-3).map(({ role, name }) => ({ role, name })) };
+        if (ref) {
+          if (seen.has(ref)) {
+            if (source !== 'find' || JSON.stringify(seen.get(ref)) !== JSON.stringify(entry)) duplicates.add(ref);
+          } else {
+            seen.set(ref, entry);
+            nodes.push(entry);
+          }
+        } else {
+          nodes.push(entry);
+        }
       }
-      if (name) ancestors.push({ indent: indent.length, role, name });
+      if (name || options && ['combobox', 'listbox'].includes(role)) ancestors.push({ indent: indent.length, role, name, ref });
     }
   }
   return nodes.filter(node => !duplicates.has(node.ref));
@@ -80,8 +97,8 @@ function subjectScore(node, goal, action) {
   return matches * 10 + (matches === subject.length ? 5 : 0) + scope.filter(term => goal.includes(term)).length;
 }
 
-function rankNativeNextActions({ snapshot, step, catalog, confirmedActions = [], verificationOnly = false, nextAuthoredAction }) {
-  const nodes = nativeSnapshotTargets(snapshot);
+function rankNativeNextActions({ snapshot, targets, step, catalog, confirmedActions = [], verificationOnly = false, nextAuthoredAction }) {
+  const nodes = targets ?? nativeSnapshotTargets(snapshot);
   if (nextAuthoredAction && !verificationOnly) {
     const { tool } = nextAuthoredAction;
     if (!catalog.has(tool)) return [];

@@ -5,6 +5,7 @@ const { parameterReference, referenceKey, referencedParameterNames: flowParamete
 const { safeAutomationSampleTemplate } = require('@hellotest/platform/backend/src/utils/testDataGenerators');
 const { authoredActionClauses, authoredActionRequirements } = require('../upstream/automationUpstreamAuthoredActions');
 const { authoredOutcomeRequirements } = require('../upstream/automationUpstreamOutcome');
+const { authoredApiIntent, matchesEndpoint, explicitApiFlow } = require('./automationApiIntent');
 
 const failure = message => Object.assign(new Error(message), { code: 'AUTOMATION_FLOW_PLAN_INVALID', statusCode: 422 });
 const platformTypes = new Set(['web', 'api', 'android', 'ios']);
@@ -80,6 +81,26 @@ function validateProposedWebActions(rows, userRequest) {
       &&(!target.context||candidate.context?.name===target.context.name&&(!target.context.role||candidate.context.role===target.context.role)))index++;
   }
   if(index<expected.length)throw failure(`Preserve the authored action on ${JSON.stringify(expected[index].target)} with its control and scope, in the order stated in the brief.`);
+}
+
+function validateProposedApiActions(rows, userRequest) {
+  const apiRows=rows.filter(row=>row.step_type==='api');
+  if (!apiRows.length) return;
+  const proposed=apiRows.map(authoredApiIntent);
+  if (proposed.some(intent=>intent.requests.length>1)) {
+    throw failure('Give each declared HTTP request its own ordered API section, with its matching response checks and captures.');
+  }
+  const authored=authoredApiIntent({action:userRequest,expected_result:''});
+  if (!authored.requests.length) return;
+  const planned=proposed.flatMap(intent=>intent.requests);
+  if (planned.length!==authored.requests.length || authored.requests.some((request,index)=>{
+    const candidate=planned[index];
+    return request.method!==candidate.method || !matchesEndpoint(request.url,candidate);
+  })) throw failure('Preserve every documented HTTP method and endpoint from the brief exactly once and in order.');
+  const captures=new Set(proposed.flatMap(intent=>intent.captures.map(capture=>JSON.stringify(capture))));
+  if (authored.captures.some(capture=>!captures.has(JSON.stringify(capture)))) {
+    throw failure('Preserve every explicitly authored API response capture and its exact scoped output reference.');
+  }
 }
 
 /** Keep authored data bindings symbolic. General task projection materializes
@@ -175,6 +196,17 @@ function normalizeFlowPlan(payload, { allowedTypes = ['web'], authored = false }
 async function planAutomationFlow({ featureKey, context, allowedTypes = ['web'], browser, startUrl, complete, parse, observations = [], onObservation = () => {}, onProgress = async () => {}, deadlineMs, signal, requiredParameterNames = [], referencedParameterNames, draftOnly = false }) {
   assertFlowPlanningFeature(featureKey);
   const parameterContract = flowPlanningParameterContract(requiredParameterNames, referencedParameterNames, featureKey);
+  if (allowedTypes.length===1 && allowedTypes[0]==='api') {
+    const authored=explicitApiFlow(context?.user_request);
+    if (authored) {
+      signal?.throwIfAborted();
+      const rows=normalizeFlowPlan({flow_steps:authored},{allowedTypes});
+      parameterContract.validate(rows);
+      await onProgress({phase:'automation.agent.flow.planning',message:'Mapped the explicitly documented HTTP requests to ordered API sections.',
+        details:{flow_source:'authored_http_contract',total_sections:rows.length,verification_status:'unverified'}});
+      return rows;
+    }
+  }
   const readTools = new Set(FLOW_PLANNING_READ_TOOLS);
   const protocol = createAutomationFlowPlanningProtocol({ featureKey, allowedTypes, toolNames: browser?.tools?.map(tool => tool.name) || [] });
   const limits = { model_calls: 6, browser_calls: 4, validation_attempts: 3 };
@@ -228,6 +260,7 @@ async function planAutomationFlow({ featureKey, context, allowedTypes = ['web'],
         : parsePlanning(await completePlanning(prompt, deadline - Date.now()));
       const rows = normalizeFlowPlan(response, { allowedTypes });
       validateProposedWebActions(rows,context?.user_request);
+      validateProposedApiActions(rows,context?.user_request);
       parameterContract.validate(rows);
       validateProposedSyntheticSamples(rows,context,requiredParameterNames);
       return rows;

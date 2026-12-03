@@ -3,7 +3,7 @@ import type { AgenticWorkflowRun, AiArtifactAssuranceReview } from "@hellotest/p
 import { ArtifactAssuranceWorkspace } from "@hellotest/ai/frontend/components/ArtifactAssuranceWorkspace";
 import { useCapabilityAccess } from "@hellotest/platform/frontend/src/platform/hooks/useCapabilityAccess";
 import { agenticApi } from "../api.client";
-import { automationExecutionIssue, automationVerificationId, savedSprintCaseIds, sprintTaskRecords, workflowPublicationReceipts, type SprintDraftResult } from "./sprintDraftResults";
+import { automationExecutionIssue, automationVerificationId, incompleteAutomation, savedSprintCaseIds, sprintTaskRecords, workflowPublicationReceipts, type SprintDraftResult } from "./sprintDraftResults";
 import { WorkflowLibraryReviewActions } from "./WorkflowLibraryReviewActions";
 import { WorkflowDataView } from "./WorkflowDataView";
 import { WorkflowAutomationSections } from "./WorkflowAutomationSections";
@@ -72,7 +72,7 @@ export const WorkflowSprintDrafts = memo(function WorkflowSprintDrafts({ run, dr
         <WorkflowFailureDetails value={packet.test_case_generation.failure} />
       </div>}
       {packet.automation_progress && <div className="studio-notice" role="status">
-        <strong>{packet.automation_progress.completed} automation draft{packet.automation_progress.completed === 1 ? "" : "s"} · {packet.automation_progress.failed} failed · {packet.automation_progress.needs_input} need input</strong>
+        <strong>{packet.automation_progress.completed} automation draft{packet.automation_progress.completed === 1 ? "" : "s"}{packet.automation_progress.partial ? ` · ${packet.automation_progress.partial} partial` : ""} · {packet.automation_progress.failed} failed · {packet.automation_progress.needs_input} need input</strong>
       </div>}
       {packet.story_assurance?.analysis && <details><summary>Story quality metrics and evidence</summary><ArtifactAssuranceWorkspace analysis={packet.story_assurance.analysis} title="AI Story Assurance" reviewState="review-required" analysisSource="ai" criteriaKey="metric.assurance.story" /></details>}
       {packet.cases.map((draft, caseIndex) => {
@@ -100,7 +100,7 @@ export const WorkflowSprintDrafts = memo(function WorkflowSprintDrafts({ run, dr
           {failure.reconciliation_required || failure.outcome_unknown ? <AutomationReconciliationNotice />
             : <p>Completed drafts are retained. Review this case’s inputs and instructions before retrying.</p>}
         </div>}
-        {automation && <details><summary>{executionIssue ? `Draft generated · ${executionIssue} · unverified`
+        {automation && <details><summary>{incompleteAutomation(automation) ? executionIssue : executionIssue ? `Draft generated · ${executionIssue} · unverified`
           : automationVerificationId(automation) ? "Generated draft · Verified in an isolated browser check" : "Generated draft · Unverified"}</summary>
           <AutomationVerificationStatus draft={automation} showStatus={false} />
           {can("automation.code.view") && <WorkflowAutomationSections draft={automation} />}

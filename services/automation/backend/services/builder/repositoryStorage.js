@@ -396,6 +396,7 @@ const persistLearning = async ({
           page_identity: field.page_identity || null,
           ...(field.observed_route_sha256 ? { observed_route_sha256: field.observed_route_sha256 } : {}),
           ...(field.repository_page_scope ? { repository_page_scope: field.repository_page_scope } : {}),
+          ...(field.action?.locator_origin === 'playwright-codegen' ? { locator_origin: 'playwright-codegen' } : {}),
           ...(field.action?.repository_locator_candidates?.length ? {
             fallback_locators: field.action.repository_locator_candidates.map(locator => ({
               locator, strategy: inferLocatorStrategy(locator, "recorder"), confidenceScore: 0.8, isFallback: true, recorded: true

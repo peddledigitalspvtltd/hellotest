@@ -27,6 +27,13 @@ if(new URLSearchParams(location.search).has('workflow-progress')){
   build.progress={percent:36,automation_progress:{active_step_order:2,active_runtime:'api',stage:'retrying',total_sections:4,
     active_message:'Retrying the provider request.',recent_activity:[{stage:'building',step_order:2,message:'Drafting the reviewed API request.'}]}};
 }
+if(new URLSearchParams(location.search).has('workflow-script')){
+  const build=window.layoutRun.node_results.find(node=>node.node_id==='automation-engineer');
+  build.output={artifact_task:'automation-engineer',generation_mode:'native',format:'automation-scripts-v1',data:[{
+    story_id:'layout-story',title:'Refund one line item',automation:[{title:'Refund one line item',validation:{status:'passed'},verification_status:'unverified',
+      executable:{filename:'refund.spec.ts',language:'typescript',framework:'playwright',code:'await page.getByRole("button", { name: "Refund" }).click();'}}]
+  }]};
+}
 window.previewRecord=window.layoutRun;
 api.agenticWorkflows.getRun=async()=>structuredClone(window.layoutRun);
 api.agenticWorkflows.listRuns=async()=>[structuredClone(window.layoutRun)];
@@ -197,12 +204,17 @@ test('execution layout baseline and interaction regression use the real eight-st
    await page.goto(fixtureUrl+'&workflow-progress=1');
    await dialog.waitFor();
    await dialog.locator('.studio-execution-steps button').filter({hasText:'AI Automation Engineer'}).click();
-   const progress=dialog.getByRole('region',{name:'Automation progress'});
-   await progress.getByText('Retrying the provider request.',{exact:true}).waitFor();
-   await progress.getByText('Retrying generation · Section 2 of 4 (API)',{exact:true}).waitFor();
-   await progress.getByText('Recent build activity',{exact:true}).click();
-   await progress.getByText('Drafting the reviewed API request.',{exact:false}).waitFor();
-   assert.equal(await progress.getByRole('progressbar',{name:'Automation generation progress'}).getAttribute('value'),'36');
+   await dialog.getByText('Completed automation code appears here when this case finishes.',{exact:true}).waitFor();
+   assert.doesNotMatch(await dialog.innerText(),/Retrying the provider request|Drafting the reviewed API request|Recent build activity/);
+   assert.equal(await dialog.getByRole('textbox',{name:'Executable Playwright code'}).count(),0);
+   await page.goto(fixtureUrl+'&workflow-script=1');
+   await dialog.waitFor();
+   await dialog.locator('.studio-execution-steps button').filter({hasText:'AI Automation Engineer'}).click();
+   const script=dialog.getByRole('textbox',{name:'Executable Playwright code',exact:true});
+   await script.waitFor();
+   assert.match(await script.inputValue(),/getByRole\("button".*Refund/);
+   assert.equal(await script.evaluate(element=>element.readOnly),true);
+   assert.equal(await dialog.getByRole('region',{name:'Automation execution evidence'}).count(),0);
    assert.deepEqual(errors,[]);return;
   }
   const measurements={phase,desktopInitial:await capture(page,phase+'-desktop-initial')};

@@ -44,7 +44,7 @@ test('a known navigation failure can produce a draft with confirmed prefix and p
   parameterBindings:{parameterValues:{'r.price':'353'}},validate:inspectExecutablePlan,
   browser:{tools,call:async name=>{calls.push(name);return native(goto,'- heading "503 Service Unavailable"');},close:async()=>{}},
   complete:async request=>{if(request.phase==='upstream_browser_actor')return {blocked_reason:'The document is a 503 Service Unavailable page.'};
-   sourceCalls.push(JSON.parse(request.prompt));return {automation_code:[goto,price].join('\n')};}});
+   sourceCalls.push(JSON.parse(request.prompt));return {automation_code:[goto,price.replace('"price"','"product-price"')].join('\n')};}});
  assert.deepEqual(calls,['browser_navigate']);assert.equal(sourceCalls.length,1);
  assert.equal(result.browser_evidence.live_validation.status,'blocked');assert.match(result.updates[0].automation_code,/toHaveText/);
 });
@@ -58,4 +58,28 @@ test('unavailable executable contracts remain explicit input gaps instead of inv
   assert.equal(error.code,'AUTOMATION_DEPENDENCY_MISSING');assert.deepEqual(error.blocked_steps[0].required_context,['Custom tenant URL']);return true;
  });
  assert.deepEqual(calls,['browser_navigate']);
+});
+
+test('a later static preflight stops at its original section after the earlier section is validated',async()=>{
+ const steps=[{id:'entry',step_order:1,action:'Open the product view',expected_result:'Search is visible'},
+  {id:'input',step_order:2,action:'Enter @t.query in Search',expected_result:'Search retains @t.query',parameter_references:['t.query']},
+  {id:'results',step_order:3,action:'Click Search',expected_result:'Results is visible'}];
+ const calls=[],actors=[],saved=[];
+ const result=await buildWithUpstreamPlaywright({steps,startUrl,interactive:true,validate:inspectExecutablePlan,
+  sectionPreflights:[{step_id:'input',dependency_type:'parameter',reason:'Configure the authored search query.',required_parameters:['t.query']}],
+  parameterBindings:{parameterValues:{'t.query':''},defaultedParameterNames:['t.query']},
+  browser:{tools,call:async name=>{calls.push(name);return native(goto,'- textbox "Search" [ref=e1]\n- button "Search" [ref=e2]');},close:async()=>{}},
+  onSection:async(update,evidence)=>saved.push({id:update.step.id,evidence}),
+  complete:async request=>{
+   if(request.phase==='upstream_browser_actor'){actors.push(request.step.id);return {done:true};}
+   if(request.phase!=='upstream_source')return {};
+   if(request.step.id==='entry')return {automation_code:goto+'\nawait expect(page.getByRole("textbox",{name:"Search",exact:true})).toBeVisible();'};
+   if(request.step.id==='input')return {automation_code:'await page.getByRole("textbox",{name:"Search",exact:true}).fill(params["t.query"]);\nawait expect(page.getByRole("textbox",{name:"Search",exact:true})).toHaveValue(params["t.query"]);'};
+   return {automation_code:click+'\nawait expect(page.getByRole("heading",{name:"Results",exact:true})).toBeVisible();'};
+  }});
+ assert.deepEqual(calls,['browser_navigate']);
+ assert.deepEqual(actors,['entry']);
+ assert.deepEqual(saved.map(({id,evidence})=>[id,evidence.execution_status]),[['entry','observed'],['input','not_executed'],['results','not_executed']]);
+ assert.deepEqual(result.browser_evidence.live_validation,{status:'blocked',kind:'missing_input',reason:'Configure the authored search query.',
+  stopped_at_step_id:'input',stopped_at_step_order:2,dependency_type:'parameter',required_parameters:['t.query']});
 });

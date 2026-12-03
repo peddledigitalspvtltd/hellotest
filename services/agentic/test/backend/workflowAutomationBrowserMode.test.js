@@ -435,7 +435,7 @@ test('offline API and mixed builds of saved manual cases retain requested inputs
   });
 });
 
-test('manual workflow generation stops before dispatch when a selected runtime dataset column is incomplete', async t => {
+test('manual workflow retains achievable sections and the exact input gap for an incomplete runtime dataset', async t => {
   t.mock.method(permissions, 'hasPermission', async () => true);
   t.mock.method(flags, 'areEnabled', async () => true);
   t.mock.method(require('@hellotest/testing/backend/services/testCase.service'), 'getTestCase', async () => ({
@@ -444,12 +444,20 @@ test('manual workflow generation stops before dispatch when a selected runtime d
   }));
   t.mock.method(require('@hellotest/testing/backend/services/testCaseScope.service'), 'resolveTestCaseProjectIds', async () => ['project']);
   t.mock.method(require('@hellotest/testing/backend/services/testStep.service'), 'getTestSteps', async () => [
-    { ...step('Search for @r.product', 'web'), id: 'search', step_order: 1 }
+    { ...step('Open the catalog', 'web'), id: 'open', step_order: 1 },
+    { ...step('Search for @r.product', 'web'), id: 'search', step_order: 2 }
   ]);
   t.mock.method(require('@hellotest/testing/backend/services/testDataSet.service'), 'getTestDataSet', async id => ({
     id, project_id: 'project', app_type_id: 'app', mode: 'table', rows: [{ product: 'fixture value' }, { region: 'Other' }]
   }));
-  const build = t.mock.method(builder, 'previewAutomationDraft', async () => { throw new Error('An incomplete selected dataset must block generation.'); });
+  const build = t.mock.method(builder, 'previewAutomationDraft', async input => {
+    assert.equal(input.allow_browser_actions, false);
+    const [open, search] = input.draft.steps;
+    return { completion_status:'partial', completed_step_ids:[open.id], completed_sections:1, total_sections:2,
+      steps:[{...open,automation_code:'await page.getByRole("heading", {name: "Catalog"}).waitFor();'}, {...search,automation_code:null}],
+      validation:{status:'partial'}, blocked_steps:[{step_id:search.id,reason:'The selected dataset does not supply the product.',required_parameters:['@r.product']}],
+      executable:{code:'MUST_NOT_EXPORT_PARTIAL'}, verification_status:'unverified' };
+  });
   const result = await tasks.execute({
     run: { id: 'run', project_id: 'project', app_type_id: 'app', input_payload: { manual_test_case_id: 'manual-case' } },
     node: { id: 'build', data: { kind: 'artifactTask', artifactTask: 'automation-engineer', automationRuntime: 'web',
@@ -457,11 +465,39 @@ test('manual workflow generation stops before dispatch when a selected runtime d
     user: { id: 'actor' }, onProgress: async () => {}, context: { input: {} }
   });
   const output = result.__workflow_result.output;
-  assert.equal(build.mock.callCount(), 0);
+  assert.equal(build.mock.callCount(), 1);
   assert.equal(output.verification.status, 'needs_input');
-  assert.deepEqual(output.data.automation_input_required.required_parameters, ['@r.product']);
-  assert.deepEqual(output.data.test_data.missing_parameter_details, [{ parameter: 'r.product', reason: 'dataset_binding_missing', step_orders: [1] }]);
-  assert.doesNotMatch(JSON.stringify(output), /fixture value/);
+  assert.equal(output.outcome, 'automation_partial');
+  assert.deepEqual(output.data.automation.required_inputs.required_parameters, ['@r.product']);
+  assert.deepEqual(output.data.automation.completed_step_ids, ['open']);
+  assert.deepEqual(output.data.automation.pending_step_ids, ['search']);
+  assert.equal(output.data.automation.executable,null);
+  assert.deepEqual(output.data.test_data.missing_parameter_details, [{ parameter: 'r.product', reason: 'dataset_binding_missing', step_orders: [2] }]);
+  assert.doesNotMatch(JSON.stringify(output), /fixture value|MUST_NOT_EXPORT_PARTIAL/);
+});
+
+test('Sprint case loops retain native API drafting progress without publishing pending requests or verification', async t => {
+  const fixture = progressFixture(t, [step('GET https://catalog.example/products/one', 'api'), step('Resolve the current inventory endpoint', 'api')]);
+  const events = [];
+  t.mock.method(builder,'previewAutomationDraft',async input=>{
+    const [lookup,inventory] = input.draft.steps;
+    return {completion_status:'partial',validation:{status:'partial'},completed_step_ids:[lookup.id],completed_sections:1,total_sections:2,
+      steps:[{...lookup, api_request:{method:'GET',url:'https://catalog.example/products/one',validations:[{kind:'status',expected:'200'}]}},
+        {...inventory,api_request:{method:'GET',url:'https://catalog.example/invented'},automation_code:null}],
+      verification_status:'verified',verification:{status:'passed',verification_id:'unrelated'},executable:{code:'UNVALIDATED_EXPORT'},
+      blocked_steps:[{step_id:inventory.id,reason:'Inventory endpoint needs product evidence.'}]};
+  });
+  const returned = await tasks.execute({run:fixture.run,node:fixture.node,user:{id:'actor'},context:{input:[fixture.packet],item:fixture.draft},onProgress:async event=>events.push(event)});
+  const {output,context} = returned.__workflow_result;
+  const partial = output.data[0].automation[0];
+  assert.equal(output.verification.status,'needs_input');
+  assert.equal(output.outcome,'automation_partial');
+  assert.equal(partial.verification_status,'unverified');
+  assert.equal(partial.steps[0].api_request.url,'https://catalog.example/products/one');
+  assert.equal(partial.steps[1].api_request == null,true);
+  assert.equal(events.at(-1).completed_items[0].automation_progress.partial,1);
+  assert.equal(context.data[0].automation_by_case.case.completion_status,'partial');
+  assert.doesNotMatch(JSON.stringify(output), /UNVALIDATED_EXPORT|unrelated|invented/);
 });
 
 test('manual automation prepares authored synthetic data only on dispatch and reuses the same input evidence', async t => {
@@ -792,13 +828,13 @@ test('automation hydrates Story attachments only for admitted cases and once per
   const blocked = { ...fixture.draft, steps: [step('Fill product with @t.productKey', 'manual')] };
   const assessment = draft => ({ ...fixture.packet.case_assurance[0], case_fingerprint: tasks.fingerprint(draft) });
   const args = { node: fixture.node, user: { id: 'actor' }, signal: new AbortController().signal, onProgress: async () => {} };
-  const result = await tasks.execute({ ...args, run, context: { input: [{ ...fixture.packet, cases: [blocked], case_assurance: [assessment(blocked)] }], item: blocked } });
+  const result = await tasks.execute({ ...args, run, context: { input: [{ ...fixture.packet, cases: [blocked], case_assurance: [{...assessment(blocked), verification:{status:'needs_input'}}] }], item: blocked } });
   assert.equal(result.__workflow_result.output.verification.status, 'needs_input');
   assert.equal(attachments.mock.callCount(), 0);
   assert.equal(evidence.mock.callCount(), 0);
   assert.equal(generate.mock.callCount(), 0);
 
-  const cases = [fixture.draft, { ...fixture.draft, client_id: 'second-case' }];
+  const cases = [blocked, { ...fixture.draft, client_id: 'second-case' }];
   await tasks.execute({ ...args, run: { ...run, loop_owner: undefined, iteration_path: undefined },
     context: { input: [{ ...fixture.packet, cases, case_assurance: cases.map(assessment) }] } });
   assert.equal(attachments.mock.callCount(), 1);

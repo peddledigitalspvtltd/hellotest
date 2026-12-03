@@ -1,4 +1,4 @@
-import { changeRepositoryFieldLocator, sameRepositoryLocator } from "../../lib/repositoryLocators";
+import { changeRepositoryFieldLocator, findUniqueRepositoryAlternate, sameRepositoryLocator } from "../../lib/repositoryLocators";
 import { type InspectSessionMode } from "@hellotest/automation/frontend/components/RepositoryInspectControls";
 import { loadRepositoryInspectTabs, normalizeRepositoryInspectStartUrl, stopRepositoryInspectSession } from "@hellotest/automation/frontend/lib/repositoryInspectSession";
 import { useDialogFocus } from "@hellotest/platform/frontend/src/shared/hooks/useDialogFocus";
@@ -120,7 +120,7 @@ const stageInspectField = (field: RepositoryExtractedField) => {
     const collision = selected.find(item => sameRepositoryLocator(item.locator, field.locator)
         && (item.sourceLocator || item.locator) !== field.locator);
     if (collision) {
-        const alternative = (field.locatorCandidates || []).find(candidate => !selected.some(item => sameRepositoryLocator(item.locator, candidate.locator)));
+        const alternative = findUniqueRepositoryAlternate(field.locatorCandidates, selected);
         if (!alternative) {
             setInspectMessage(`${field.name} shares its locator with ${collision.name}. Choose a distinct validated locator before selecting both fields.`);
             return;
@@ -500,7 +500,7 @@ const highlightRepositoryLocator = async (locator: string, label: string, entryI
     if (captured && captured.inspectionPageId !== pageId) throw new Error("Select the captured browser tab before highlighting this field.");
     await readInspectSessionJson(targetSession, "/highlight", {
         method: "POST",
-        body: JSON.stringify({ page_id: pageId, expected_page_url: captured?.pageUrl, locator, label, retain_existing: options.retainExisting === true })
+        body: JSON.stringify({ page_id: pageId, expected_page_url: captured?.pageUrl, locator, label, retain_existing: options.retainExisting === true, scroll_into_view: options.silent !== true })
     });
     setSelectedInspectTabId(pageId);
     setHighlightedRepositoryId(entryId);
@@ -528,7 +528,7 @@ const syncInspectHighlights = async (selectedFields: RepositoryExtractedField[],
     }).catch(() => null);
     const relevantFields = [...candidateFields, ...selectedFields].filter(field => !field.inspectionPageId || field.inspectionPageId === pageId);
     const highlights = relevantFields.filter((field, index) => relevantFields.findIndex((item) => item.locator === field.locator) === index).slice(-12);
-    await Promise.all(highlights.map((field) => readInspectSessionJson(inspectRecorderSession, "/highlight", { method: "POST", body: JSON.stringify({ page_id: pageId, expected_page_url: field.inspectionPageId ? field.pageUrl : undefined, locator: field.locator, label: field.name, retain_existing: true }) }).catch(() => null)));
+    await Promise.all(highlights.map((field) => readInspectSessionJson(inspectRecorderSession, "/highlight", { method: "POST", body: JSON.stringify({ page_id: pageId, expected_page_url: field.inspectionPageId ? field.pageUrl : undefined, locator: field.locator, label: field.name, retain_existing: true, scroll_into_view: false }) }).catch(() => null)));
     const latestHighlight = highlights[highlights.length - 1];
     if (latestHighlight) {
         setHighlightedInspectLocator(latestHighlight.locator);
@@ -567,7 +567,7 @@ const selectAllBrowserInspectFields = () => {
         let candidate = field;
         const collision = nextSelected.some(item => sameRepositoryLocator(item.locator, field.locator));
         if (collision) {
-            const alternative = (field.locatorCandidates || []).find(value => !nextSelected.some(item => sameRepositoryLocator(item.locator, value.locator)));
+            const alternative = findUniqueRepositoryAlternate(field.locatorCandidates, nextSelected);
             if (!alternative) {
                 duplicateCount++;
                 continue;

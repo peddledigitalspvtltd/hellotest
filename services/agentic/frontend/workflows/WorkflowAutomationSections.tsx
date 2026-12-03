@@ -1,6 +1,6 @@
 import { WorkflowCodeView } from './WorkflowCodeView';
 import { WorkflowDataView } from './WorkflowDataView';
-import { automationArtifactSections, type SprintAutomation } from './sprintDraftResults';
+import { automationArtifactSections, incompleteAutomation, type SprintAutomation } from './sprintDraftResults';
 import type { StepApiRequest, StepApiValidation } from '@hellotest/platform/frontend/src/types';
 
 const evidenceLabels = {
@@ -40,21 +40,31 @@ function ApiAutomationSection({api}: {api: StepApiRequest}) {
   </>;
 }
 
-export function WorkflowAutomationSections({ draft }: { draft: SprintAutomation }) {
+export function WorkflowAutomationSections({ draft, scriptOnly = false }: { draft: SprintAutomation; scriptOnly?: boolean }) {
   const sections = automationArtifactSections(draft);
   const apiOnly = sections.length > 0 && sections.every(step => (step.step_type || step.runtime) === 'api');
   const evidence = new Map(draft.browser_checks?.map(check => [check.step_id, evidenceLabels[check.expected_result_evidence]]));
+  const completedSteps = new Set(draft.completed_step_ids || []);
+  const blockedByStep = new Map(draft.blocked_steps?.map(blocker=>[blocker.step_id,blocker.reason]));
+  if (scriptOnly && !incompleteAutomation(draft) && draft.executable?.code) {
+    return <WorkflowCodeView code={draft.executable.code} filename={draft.executable.filename} />;
+  }
   return <>
     {sections.map((step, index) => {
-      const api = (step.step_type || step.runtime) === 'api' ? step.api_request : undefined;
-      const instructions = step.automation_instructions?.instructions;
+      const pending = incompleteAutomation(draft) && !completedSteps.has(step.id || '');
+      const api = !pending && (step.step_type || step.runtime) === 'api' ? step.api_request : undefined;
+      const instructions = pending || scriptOnly ? undefined : step.automation_instructions?.instructions;
+      const source = !pending && !api && !instructions?.length ? step.automation_code : null;
+      const runtime = step.step_type || step.runtime;
       const check = step.id ? evidence.get(step.id) : undefined;
-      if (!api && !instructions?.length && !step.action && !step.expected_result && !check) return null;
+      if (!api && !instructions?.length && !source && !step.action && !step.expected_result && !check) return null;
       return <section key={step.id ?? step.step_order ?? index} aria-label={`Automation section ${step.step_order ?? index + 1}`}>
         {step.action && <h4>{step.action}</h4>}
         {step.expected_result && <p><strong>Expected result</strong> {step.expected_result}</p>}
+        {pending && <p className="studio-caption">Pending automation{blockedByStep.get(step.id) ? ` · ${blockedByStep.get(step.id)}` : ''}</p>}
         {check && <p className="studio-caption">{check}</p>}
         {api && <ApiAutomationSection api={api}/>}
+        {source && (scriptOnly || !draft.executable?.code) && <WorkflowCodeView code={source} filename={`section-${step.step_order ?? index + 1}.js`} framework={runtime === 'android' || runtime === 'ios' ? 'Appium' : 'Playwright'} />}
         {Boolean(instructions?.length) && <ol aria-label="HelloTest instructions">
           {instructions?.map(instruction => <li key={instruction.operation_id}>
             <strong>{instruction.label}</strong>{instruction.args.length > 0 && <> <code>{instruction.args.join(' ')}</code></>}
@@ -63,10 +73,10 @@ export function WorkflowAutomationSections({ draft }: { draft: SprintAutomation 
         </ol>}
       </section>;
     })}
-    {draft.synthetic_test_data?.length ? <ul aria-label="Synthetic test inputs">{draft.synthetic_test_data.map(({parameter}) => <li key={parameter}>
+    {!scriptOnly && draft.synthetic_test_data?.length ? <ul aria-label="Synthetic test inputs">{draft.synthetic_test_data.map(({parameter}) => <li key={parameter}>
       <code>@{parameter}</code> · Synthetic test value{draft.parameter_values?.[parameter] && <> · <code>{draft.parameter_values[parameter]}</code></>}
     </li>)}</ul> : null}
-    {draft.executable?.code && (!apiOnly || draft.executable.framework === 'playwright') &&
+    {!incompleteAutomation(draft) && draft.executable?.code && (!apiOnly || draft.executable.framework === 'playwright') &&
       <WorkflowCodeView code={draft.executable.code} filename={draft.executable.filename} />}
   </>;
 }

@@ -1,4 +1,5 @@
 import type { Frame, Page, Request } from "playwright";
+import type { HelloTestWebReadinessWait } from "../contracts/hellotest.js";
 
 const MAX_ACTION_PROBE_MS = 500;
 const ACTIVE_NETWORK_QUIET_MS = 50;
@@ -14,6 +15,62 @@ export type PlaywrightReadinessWait = {
   scope?: "iframe";
   message?: string;
 };
+
+export type ReportReadiness = (wait: HelloTestWebReadinessWait) => void;
+
+/** Observe an existing condition without changing its timeout or adding a second probe. */
+export async function observeReadiness<T>(
+  state: HelloTestWebReadinessWait["state"],
+  timeoutMs: number,
+  operation: () => Promise<T>,
+  report?: ReportReadiness,
+  scope?: HelloTestWebReadinessWait["scope"]
+): Promise<T> {
+  if (!report) return operation();
+  const started = Date.now();
+  let status: HelloTestWebReadinessWait["status"] = "ready";
+  try {
+    return await operation();
+  } catch (error) {
+    status = error instanceof Error && (error.name === "TimeoutError" || /\b(?:timeout|timed out)\b/i.test(error.message))
+      ? "timed_out" : "failed";
+    throw error;
+  } finally {
+    report({ state, status, timeout_ms: timeoutMs, duration_ms: Date.now() - started,
+      timestamp: new Date().toISOString(), ...(scope && { scope }) });
+  }
+}
+
+type Check = NonNullable<HelloTestWebReadinessWait["checks"]>[number];
+const attachmentCheck: Check[] = ["attached"];
+const pointerChecks: Check[] = ["attached", "visible", "stable", "receives_events"];
+const enabledPointerChecks: Check[] = [...pointerChecks, "enabled"];
+const editChecks: Check[] = ["attached", "visible", "enabled", "editable"];
+const actionChecks = new Map<string, Check[]>([
+  ...["click", "dblclick", "tap"].map(name => [name, enabledPointerChecks] as const),
+  ...["hover", "dragAndDrop", "dragTo"].map(name => [name, pointerChecks] as const),
+  ["fill", editChecks], ["clear", editChecks],
+  ["selectOption", ["attached", "visible", "enabled"]],
+  ["selectText", ["attached", "visible"]],
+  ["scrollIntoViewIfNeeded", ["attached", "stable"]],
+  ...["check", "uncheck", "setChecked", "focus", "blur", "press", "type", "pressSequentially", "setInputFiles", "dispatchEvent"]
+    .map(name => [name, attachmentCheck] as const)
+]);
+
+export function nativeActionReadiness(name: string, settings: unknown, timeoutMs: number,
+  report?: ReportReadiness, scope?: HelloTestWebReadinessWait["scope"]) {
+  const checks = actionChecks.get(name);
+  const authored = settings as { force?: boolean; timeout?: number } | undefined;
+  if (!report || !checks || authored?.force) return;
+  const started = Date.now();
+  // Playwright reports readiness through the action itself. A second actionability
+  // round can scroll the target or race with the action on a re-render.
+  return (status: "ready" | "timed_out") => report({ state: "actionability", status,
+    ...(status === "ready" && { checks }), timeout_ms: authored?.timeout ?? timeoutMs,
+    duration_ms: Date.now() - started, timestamp: new Date().toISOString(), ...(scope && { scope }),
+    message: status === "ready" ? "Checks completed during the Playwright action."
+      : "Playwright did not complete the action within its timeout. Review the step error for details." });
+}
 
 /** Advisory application readiness. Native locators and authored waits still
  * control actionability, assertions, and the result of each instruction. */

@@ -19,6 +19,7 @@ import { AddIcon, CopyIcon, LayersIcon, MousePointerIcon, PencilIcon, RefreshIco
 import { CatalogActionMenu } from "@hellotest/platform/frontend/src/shared/components/CatalogActionMenu";
 import { hasPermission } from "@hellotest/platform/frontend/src/platform/lib/permissions";
 import { AutomationInstructionPreview } from "../../components/AutomationInstructionPreview";
+import { AutomationCodegenImportDialog } from "../../components/AutomationCodegenImportDialog";
 import { AutomationParameterInput, AutomationReferencedParameters, AutomationRepositoryFieldPicker } from "../../components/AutomationAuthoringInputs";
 import { collectStepParameters } from "@hellotest/platform/frontend/src/shared/lib/stepParameters";
 import { GherkinStepTextField } from "@hellotest/testing/frontend/components/GherkinStepTextField";
@@ -35,6 +36,7 @@ export type AutomationCaseStepsProps = Pick<Controller, "showSuccess" | "refresh
 export function AutomationCaseSteps({ showSuccess, refreshAutomationStepAfterSave, currentAutomationSelectionRef, queryClient, activeAutomationCaseType, activeCase, allowedStepTypes, appTypeId, automatedSteps, automatedStepsQuery, automationDraftStore, automationGherkin, automationStepGroups, automationStepView, canEditAutomationCode, canUpdateAutomationCase, canUseAutomationAi, canUseMobileAppium, canUseRecorder, canViewAutomationCode, canViewTestData, caseDataSetId, dataSettingsChanged, saveAutomationDataSettings, caseDraft, caseSelection, completeAutomationCode, copyAutomationSections, deleteAutomationStep, detectedStepParameters, effectiveCaseDataSetId, expandedAutomationStepIds, exportContextError, exportContextLoading, exportSourceInvalid, exportSourceSnapshot, exportSteps, learningCache, linkedManualCases, mergedParameterValues, openSectionGroupDialog, overrideSharedSteps, pasteAutomationSections, projectId, recorderSession, removeAutomationPlanStep, reorderAutomationStep, rephraseAutomationStep, resolvedParameterValues, retryExportContext, sectionClipboard, selectAutomationWorkspaceTab, selectedAutomationStepIds, session, setApiSourceDrafts, setAutomationStepView, setAutomationStudioStep, selectBuildMethod, setCaseDataSetId, setInputBindingStep, setIsAutomationCodePreviewOpen, setIsParameterDialogOpen, setIsSharedGroupLibraryOpen, setOverrideSharedSteps, setRecordingTargetStepId, setSelectedExecutionDataSetId, setStepCodeDrafts, setStepDrafts, setStepOptionDrafts, showError, startRecorder, syncAutomationStepDrafts, testDataSets, testDataSetsQuery, toggleAutomationStep, ungroupAutomationSteps, updateAutomationStep, updateAutomationStepCode, visibleInstructionIds }: AutomationCaseStepsProps) {
 const [flowExpanded,setFlowExpanded]=useState(() => ({preconditions:automatedSteps.some(isAutomationPrecondition),steps:true,dataSets:false}));
 const [newSection,setNewSection]=useState<NewSectionRequest|null>(null);
+const [codegenCaseId,setCodegenCaseId]=useState<string | null>(null);
 const canManageShared = hasPermission(session, "shared_step.manage", projectId);
 const planRowRendererRef = useRef<(input: AutomationPlanRowInput) => ReactNode>(() => null);
 const renderPlanRow = useCallback((input: AutomationPlanRowInput) => planRowRendererRef.current(input), []);
@@ -129,7 +131,13 @@ planRowRendererRef.current = ({ step, group, precondition }) => {
                                 <label className="form-field"><span>Section name</span><GherkinStepTextField ariaLabel={`Step ${step.step_order} action`} availableParameters={detectedStepParameters} parameterValues={mergedParameterValues} onChange={(name) => updateDraft({ name })} value={draft.name}/></label>
                                 <label className="form-field"><span>Expected result</span><GherkinStepTextField ariaLabel={`Step ${step.step_order} expected result`} availableParameters={detectedStepParameters} parameterValues={mergedParameterValues} onChange={(expected_result) => updateDraft({ expected_result })} value={draft.expected_result}/></label>
                               </div></div>
-                              {step.step_type === "api" ? <label className="form-field"><span>API request JSON</span><textarea className="automation-code-input" disabled={!canEditAutomationCode} rows={12} spellCheck={false} value={apiSource ?? JSON.stringify(step.api_request || { method: "GET", url: "", validations: [] }, null, 2)} onChange={(event) => setApiSourceDrafts((current) => ({ ...current, [step.id]: event.target.value }))}/><small>Requests, assertions and captures execute through the API runner.</small></label> : automationStepView === "code" ? <label className="form-field"><span>Executable code</span><textarea className="automation-code-input" disabled={!canEditAutomationCode} rows={8} spellCheck={false} onChange={(event) => setStepCodeDrafts((current) => ({ ...current, [step.id]: event.target.value }))} value={automationDraftStore.read("code")[step.id] ?? step.automation_code ?? ""}/></label> : draft.step_type !== "api" ? <AutomationCodeLines mode="instructions" value={sourceCode} onChange={code => setStepCodeDrafts(current => ({ ...current, [step.id]: code }))}/> : <div className="automation-plan-mapping automation-instruction-composer">
+                              {step.step_type === "api" ? <>
+                                {automationStepView !== "code" ? <AutomationInstructionPreview code="" apiRequest={step.api_request} sectionName={sectionName} /> : null}
+                                <details open={automationStepView === "code"}>
+                                  <summary>API request source</summary>
+                                  <label className="form-field"><span>API request JSON</span><textarea className="automation-code-input" disabled={!canEditAutomationCode} rows={12} spellCheck={false} value={apiSource ?? JSON.stringify(step.api_request || { method: "GET", url: "", validations: [] }, null, 2)} onChange={(event) => setApiSourceDrafts((current) => ({ ...current, [step.id]: event.target.value }))}/></label>
+                                </details>
+                              </> : automationStepView === "code" ? <label className="form-field"><span>Executable code</span><textarea className="automation-code-input" disabled={!canEditAutomationCode} rows={8} spellCheck={false} onChange={(event) => setStepCodeDrafts((current) => ({ ...current, [step.id]: event.target.value }))} value={automationDraftStore.read("code")[step.id] ?? step.automation_code ?? ""}/></label> : draft.step_type !== "api" ? <AutomationCodeLines mode="instructions" value={sourceCode} context={{ repository:learningCache, parameterValues:resolvedParameterValues, platform:draft.step_type }} onChange={code => setStepCodeDrafts(current => ({ ...current, [step.id]: code }))}/> : <div className="automation-plan-mapping automation-instruction-composer">
                                 <label className="form-field"><span>Platform</span><select disabled={!canEditAutomationCode} onChange={(event) => { const nextType = event.target.value as TestStepType; updateDraft({ step_type: nextType, keyword: AUTOMATION_KEYWORDS_BY_TYPE[nextType][0], objectRef: "", value: "" }); }} value={draft.step_type}>{[...new Set([...allowedStepTypes, draft.step_type])].map((type) => <option key={type} value={type} disabled={!allowedStepTypes.includes(type)}>{type === "ios" ? "iOS" : type.toUpperCase()}</option>)}</select></label>
                                 <label className="form-field"><span>Keyword</span><select disabled={!canEditAutomationCode} onChange={(event) => updateDraft({ keyword: event.target.value, objectRef: "", value: "" })} value={draft.keyword}>{AUTOMATION_KEYWORDS_BY_TYPE[draft.step_type].map((keyword) => <option key={keyword} value={keyword}>{formatKeywordDisplay(keyword)}</option>)}</select></label>
                                 {draft.step_type === "api" ? <div className="automation-plan-target automation-plan-behavior-fields">
@@ -171,6 +179,10 @@ return (<><section className="automation-plan-workspace automation-program-works
                       <div className="automation-plan-utilities" role="group" aria-label="Plan tools">
                         {canEditAutomationCode ? <AutomationIconButton label="Shared Section Group" onClick={() => setIsSharedGroupLibraryOpen(true)}><LayersIcon size={17}/></AutomationIconButton> : null}
                         {canEditAutomationCode ? <AutomationIconButton label="Paste sections" disabled={!sectionClipboard || sectionClipboard.appTypeId !== appTypeId || sectionClipboard.projectId !== projectId || pasteAutomationSections.isPending} onClick={() => pasteAutomationSections.mutate(undefined)}><IconClipboard size={17}/></AutomationIconButton> : null}
+                        {canEditAutomationCode && allowedStepTypes.includes("web") && hasPermission(session, "step.manage", projectId) ? (
+                          <button className="ghost-button compact" disabled={Boolean(recorderSession)} type="button"
+                            onClick={() => setCodegenCaseId(activeCase.id)}>Import Playwright Codegen</button>
+                        ) : null}
                         <AutomationIconButton label="Parameters" onClick={() => setIsParameterDialogOpen(true)}><IconBraces size={17}/></AutomationIconButton>
                         {canViewAutomationCode ? <AutomationIconButton label="Full source" disabled={!automatedSteps.length} onClick={() => setIsAutomationCodePreviewOpen(true)}><IconCode size={17}/></AutomationIconButton> : null}
                       </div>
@@ -214,5 +226,16 @@ return (<><section className="automation-plan-workspace automation-program-works
                     </div>
                     </div>
 
-                  </section>{newSection ? <AutomationNewSectionDialog request={newSection} onClose={()=>setNewSection(null)} {...{activeCase,automatedSteps,allowedStepTypes,activeAutomationCaseType,canEditAutomationCode,queryClient,currentAutomationSelectionRef,syncAutomationStepDrafts,caseSelection,refreshAutomationStepAfterSave,showSuccess,showError,detectedStepParameters,mergedParameterValues}}/> : null}</>);
+                  </section>{newSection ? <AutomationNewSectionDialog request={newSection} onClose={()=>setNewSection(null)} {...{activeCase,automatedSteps,allowedStepTypes,activeAutomationCaseType,canEditAutomationCode,queryClient,currentAutomationSelectionRef,syncAutomationStepDrafts,caseSelection,refreshAutomationStepAfterSave,showSuccess,showError,detectedStepParameters,mergedParameterValues}}/> : null}
+                    {codegenCaseId === activeCase.id ? <AutomationCodegenImportDialog key={codegenCaseId} caseId={codegenCaseId} repository={learningCache}
+                      onClose={() => setCodegenCaseId(null)} onImported={ids => {
+                        setCodegenCaseId(null);
+                        if (currentAutomationSelectionRef.current.selectedCaseId === activeCase.id) {
+                          setFlowExpanded(current => ({ ...current, steps: true }));
+                          if (ids[0]) caseSelection.expandSteps([ids[0]]);
+                        }
+                        void queryClient.invalidateQueries({ queryKey: ["test-steps"] });
+                        void queryClient.invalidateQueries({ queryKey: ["test-cases"] });
+                        showSuccess("Codegen sections added to the plan.");
+                      }}/>: null}</>);
 }

@@ -119,6 +119,7 @@ test('login capture falls through to a test attribute when its preferred CSS ID 
   const { actions } = stopped.json();
   const click = actions.find(action => action.type === 'click' && action.source === 'page-recorder');
   assert.equal(click?.locator, 'getByTestId("email-field")', JSON.stringify(actions));
+  assert.equal(click.locator_origin, 'playwright-codegen');
   assert.ok(click.locator_alternatives?.includes('input[name="email"]'), 'An independently verified form locator survives serialization.');
   assert.ok(!click.locator_alternatives.includes('input#login-email'), 'A reused ID cannot become an alternative.');
   assert.equal(click.unverified_target, undefined);

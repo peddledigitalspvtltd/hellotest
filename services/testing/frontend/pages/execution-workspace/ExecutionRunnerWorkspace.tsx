@@ -1,8 +1,9 @@
-import { type ReactNode, Fragment, type Dispatch, type SetStateAction } from "react";
+import { type ReactNode, Fragment, useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { formatDuration, DEFAULT_DURATION_LABEL } from "../../lib/executionTiming";
 import { type ExecutionCaseInstanceView, type BoardStatusTone, BOARD_STATUS_META, ExecutionRunIcon } from "../../components/ExecutionRunListCard";
 import { ExecutionAutomationStepCard } from "../../components/ExecutionRunnerStep";
 import { ExecutionHookResults } from "../../components/ExecutionHookResults";
+import { ExecutionTechnicalChecksToggle } from "../../components/ExecutionTechnicalChecks";
 import { capabilityView } from "@hellotest/platform/frontend/src/platform/capabilities/CapabilityView";
 import { getAdminFeatureUrl } from "@hellotest/platform/frontend/src/platform/lib/adminFeatureLinks";
 import { IconActivity, IconArrowLeft, IconArrowRight, IconBug, IconCheck, IconCheckbox, IconChevronDown, IconChevronRight, IconDots, IconCircleCheck, IconCircleX, IconClock, IconCode, IconExternalLink, IconFileReport, IconInfoCircle, IconLink, IconListDetails, IconMail, IconPhoto, IconPlayerPlay, IconPlayerPause, IconRefresh, IconTerminal2, IconUser, IconX } from "@tabler/icons-react";
@@ -122,7 +123,7 @@ export interface RunnerActions {
   handleRerunExecution: (failedOnly: boolean) => Promise<void>;
   caseLifecycleAction: string | null;
   handleCaseLifecycle: (action: ExecutionCaseLifecycleAction) => Promise<void>;
-  renderExecutionStepCard: (step: TestStep) => ReactNode;
+  renderExecutionStepCard: (step: TestStep, showTechnicalChecks: boolean) => ReactNode;
   openHookEvidence: (evidence: ExecutionStepEvidence, stepId: string) => Promise<void>;
   handleBulkStepStatus: (status: "failed" | "passed", scope: "selected" | "all") => Promise<void>;
   openExecutionGroupAutomationPreview: (groupName: string, steps: TestStep[]) => void;
@@ -191,6 +192,12 @@ export function ExecutionRunnerWorkspace({ snapshot, view, access, actions, prog
   const { selectedCaseStatusLabel, selectedCaseDurationMs, isSelectedResultDerived, isSelectedCaseAutomated, isExecutionStarted, isExecutionLocked, isSelectedCaseTimerActive, selectedStepProgress, selectedRuntimeTelemetry, resolvedEvidenceArtifactCount } = progress;
   const { focusedExecutionSuite, closeCaseDrilldown, focusExecutionCase, previousExecutionCaseInstance, focusNeighborExecutionCase, selectedExecutionCaseInstanceIndex, executionCaseInstanceOrder, nextExecutionCaseInstance } = navigation;
   const { selectedExecutionCaseAssignmentHint, updateExecutionCaseAssignment, caseAssignmentDraft, setCaseAssignmentDraft, hasCaseAssignmentChange, handleSaveCaseAssignment, updateResult, createResult, caseReferenceDraft, setCaseReferenceDraft, setCaseDefectDraft, caseDefectDraft, hasCaseReferenceChange, handleSaveCaseReferences } = assignment;
+  const caseScope = JSON.stringify([selectedExecution?.id, selectedTestCaseId, selectedExecutionCaseInstance?.instance_key]);
+  const [technicalChecksScope, setTechnicalChecksScope] = useState<string | null>(null);
+  useEffect(() => setTechnicalChecksScope(null), [caseScope]);
+  const showTechnicalChecks = technicalChecksScope === caseScope;
+  const canShowTechnicalChecks = hasSelectedStepAutomationCode || Object.keys(stepWebDetails).length > 0 || Object.keys(stepAutomationDetails).length > 0;
+  const renderStep = (step: TestStep) => renderExecutionStepCard(step, showTechnicalChecks);
   return (
 <section className="execution-case-run-workspace" aria-labelledby="execution-case-run-title">
               {selectedExecution && selectedExecutionCase ? (
@@ -401,7 +408,9 @@ export function ExecutionRunnerWorkspace({ snapshot, view, access, actions, prog
 
                   <div className={activeTab === "overview" ? "execution-case-run-body" : "execution-case-run-body is-tab-focused"}>
                     <main className="execution-case-run-primary">
-
+                      {canShowTechnicalChecks && (activeTab === "overview" || activeTab === "logs") ? (
+                        <ExecutionTechnicalChecksToggle checked={showTechnicalChecks} onChange={checked => setTechnicalChecksScope(checked ? caseScope : null)} />
+                      ) : null}
 
                       {activeTab === "overview" ? (
                         <div className="execution-overview-tab execution-case-run-overview">
@@ -441,14 +450,14 @@ export function ExecutionRunnerWorkspace({ snapshot, view, access, actions, prog
                         </button>
                         {expandedExecutionStepSections.preconditions ? (
                           <div className="execution-step-card-list execution-case-run-precondition-list" role="list" aria-label="Preconditions for this case">
-                            {executionPreconditionSteps.map(renderExecutionStepCard)}
+                            {executionPreconditionSteps.map(renderStep)}
                             {!executionPreconditionSteps.length ? <div className="empty-state compact" role="listitem">No preconditions were captured in this run snapshot.</div> : null}
                           </div>
                         ) : null}
                       </section>
                         ) : null}
 
-                        <ExecutionHookResults logs={selectedExecutionResult?.logs || null} canViewEvidence={canViewRunEvidence} canViewAutomationCode={canViewRunAutomationCode} onOpenEvidence={openHookEvidence} />
+                        <ExecutionHookResults logs={selectedExecutionResult?.logs || null} canViewEvidence={canViewRunEvidence} canViewAutomationCode={canViewRunAutomationCode} onOpenEvidence={openHookEvidence} showTechnicalChecks={showTechnicalChecks} />
                         {!selectedSteps.length ? <div className="empty-state compact">No snapshot steps are available for this case.</div> : null}
 
                         {selectedSteps.length ? (
@@ -592,7 +601,7 @@ export function ExecutionRunnerWorkspace({ snapshot, view, access, actions, prog
                                     {expandedExecutionStepSections.testSteps ? (
                                       <div className="execution-step-card-list execution-step-section-body" role="list" aria-label="Test steps for this case">
                                         {executionStepBlocks.map((block) => {
-                                          if (!block.groupId) return block.steps.map(renderExecutionStepCard);
+                                          if (!block.groupId) return block.steps.map(renderStep);
                                           const isExpanded = expandedExecutionStepGroupIds.includes(block.groupId);
                                           return (
                                             <Fragment key={block.key}>
@@ -611,7 +620,7 @@ export function ExecutionRunnerWorkspace({ snapshot, view, access, actions, prog
                                                 }
                                                 stepCount={block.steps.length}
                                               />
-                                              {isExpanded ? block.steps.map(renderExecutionStepCard) : null}
+                                              {isExpanded ? block.steps.map(renderStep) : null}
                                             </Fragment>
                                           );
                                         })}
@@ -640,6 +649,7 @@ export function ExecutionRunnerWorkspace({ snapshot, view, access, actions, prog
                                       code={code}
                                       key={step.id}
                                       note={stepNotes[step.id] || ""}
+                                      showTechnicalChecks={showTechnicalChecks}
                                       status={detail?.status || stepStatuses[step.id] || "queued"}
                                       step={step}
                                       webDetail={stepWebDetails[step.id] || null}
@@ -669,11 +679,13 @@ export function ExecutionRunnerWorkspace({ snapshot, view, access, actions, prog
                               <span>{selectedExecutionResult.error || "Structured evidence and notes for the focused case."}</span>
                             </div>
                             <ExecutionStructuredLogView
+                              canViewAutomationCode={canViewRunAutomationCode}
                               logsJson={selectedExecutionResult.logs}
                               onOpenEvidence={openExecutionEvidence}
+                              showTechnicalChecks={showTechnicalChecks}
                               steps={selectedSteps}
                             />
-                            <ExecutionHookResults logs={selectedExecutionResult.logs} canViewEvidence={canViewRunEvidence} canViewAutomationCode={canViewRunAutomationCode} onOpenEvidence={openHookEvidence} />
+                            <ExecutionHookResults logs={selectedExecutionResult.logs} canViewEvidence={canViewRunEvidence} canViewAutomationCode={canViewRunAutomationCode} onOpenEvidence={openHookEvidence} showTechnicalChecks={showTechnicalChecks} />
                           </div>
                         ) : (
                           <div className="empty-state compact">No logs yet for the selected case.</div>

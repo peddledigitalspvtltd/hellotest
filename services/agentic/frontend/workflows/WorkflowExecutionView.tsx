@@ -13,7 +13,7 @@ import { WorkflowReviewSummary } from "../agents/WorkflowReviewSummary";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 import { WorkflowNodeInspector } from "./WorkflowNodeInspector";
 import { decorateFlowEdge } from "./workflowGraph";
-import { automationBuildProgress, collectSprintDrafts, savedSprintCaseIds } from './sprintDraftResults';
+import { collectSprintDrafts, savedSprintCaseIds } from './sprintDraftResults';
 import "./WorkflowStudio.css";
 
 const WorkflowSprintDrafts = lazy(() => import("./WorkflowSprintDrafts").then(module => ({ default: module.WorkflowSprintDrafts })));
@@ -127,8 +127,6 @@ export function WorkflowExecutionView({
     .flatMap(result => (Array.isArray(result.logs) ? result.logs : []).map(entry => ({ ...entry as Record<string, unknown>, node_id: result.node_id, node_name: result.node_name })))
     .sort((a, b) => String((a as Record<string, unknown>).at || "").localeCompare(String((b as Record<string, unknown>).at || ""))) : [], [tab, run.node_results, automationNodes]);
   const runningNode = nodes.find(node => node.data.runStatus === "running");
-  const runningAutomation = run.node_results.find(item => item.status === "running" && automationNodes.has(String(item.node_id)));
-  const automationProgress = runningAutomation && automationBuildProgress(runningAutomation.progress);
   const followNode = runningNode || (active ? nodes.find(node => ["pending", "queued"].includes(String(node.data.runStatus))) : undefined);
   const inputRequiredNode = run.node_results.find(item => {
     const output = item.output as Record<string, unknown> | undefined;
@@ -272,7 +270,7 @@ export function WorkflowExecutionView({
       </details>
       {active && <div className="studio-run-progress">
         <progress aria-label="Recorded execution progress" aria-valuetext={sprintProgress?.message} max={Math.max(1, storyLoop ? totalStories ?? 1 : run.node_results.length)} value={storyLoop ? processedStories : processedSteps} />
-        <span>{[sprintProgress?.message, automationProgress?.message].filter(Boolean).join(" · ") || (run.status === "queued" ? "Waiting for a worker" : "Execution in progress")}</span>
+        <span>{sprintProgress?.message || (run.status === "queued" ? "Waiting for a worker" : "Execution in progress")}</span>
       </div>}
       {hasSprintResults && openedResultsRunId === run.id && <div className="studio-execution-document" hidden={tab !== "results"}>
         <Suspense fallback={<p role="status">Loading Sprint results…</p>}><WorkflowSprintDrafts key={run.id} run={run} drafts={sprintDrafts} /></Suspense>

@@ -226,5 +226,30 @@ test('full web recording commits through real nested step transactions without c
       assert.deepEqual(await read(automation.id), after);
       assert.equal(await imports.load(failed), null);
     });
+
+    await t.test('a reviewed Codegen import appends one ordered set of native rows under competing saves', async () => {
+      const codegen = require('../../backend/services/automationCodegenImport.service');
+      const caseRow = await codegen.loadCase(automation.id);
+      const before = await read(automation.id);
+      const input = `import { test, expect } from '@playwright/test';
+test('Confirm receipt', async ({ page }) => {
+  await page.goto('https://fixture.test/receipt');
+  await page.getByTestId('confirm-receipt').click();
+  await expect(page.getByRole('status')).toHaveText('Confirmed');
+});`;
+      const preview = await codegen.preview(caseRow, input);
+      assert.equal(preview.ready, true);
+      assert.deepEqual(await read(automation.id), before);
+      const writes = await Promise.allSettled([
+        codegen.append(caseRow, input, preview.preview_key), codegen.append(caseRow, input, preview.preview_key)
+      ]);
+      const saved = writes.find(write => write.status === 'fulfilled')?.value;
+      assert.equal(saved?.created, 3);
+      assert.equal(writes.find(write => write.status === 'rejected')?.reason.code, 'AUTOMATION_CODEGEN_PLAN_CHANGED');
+      const after = await read(automation.id);
+      assert.deepEqual(after.slice(0, before.length), before);
+      assert.deepEqual(after.slice(before.length).map(row => row.id), saved.ids);
+      assert.deepEqual(after.slice(before.length).map(row => row.automation_code), preview.sections.map(section => section.automation_code));
+    });
   } finally { await Promise.all([db.close(), obs.close()]); }
 });

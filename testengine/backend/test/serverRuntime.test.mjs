@@ -131,6 +131,51 @@ test("real server exposes split health, protects run APIs, enforces CORS, and ex
     assert.equal(frames.length,1,'An expired grant stops polling instead of retrying authorization forever');
     assert.match(nodes.get('empty').textContent,/Reopen Live Run View from this Test Case execution/);
 
+    const visible = { style: {}, alt: 'Live browser', removeAttribute() { delete this.src; } };
+    const picture = { current: visible, swaps: [] };
+    visible.replaceWith = next => { picture.current = next; picture.swaps.push(next.src); };
+    const previewNodes = { shot: visible, empty: { style: {} }, state: {} };
+    const revoked = [];
+    let objectUrl = 0, releaseLastFrame;
+    class PreviewURL extends URL {
+      static createObjectURL() { return `blob:frame-${++objectUrl}`; }
+      static revokeObjectURL(url) { revoked.push(url); }
+    }
+    class PreviewImage {
+      style = {};
+      replaceWith(next) { visible.replaceWith(next); }
+      removeAttribute() { delete this.src; }
+      decode() {
+        if (this.src === 'blob:frame-2') return Promise.reject(new Error('Corrupt pixels'));
+        return this.src === 'blob:frame-3' ? new Promise(resolve => { releaseLastFrame = resolve; }) : Promise.resolve();
+      }
+    }
+    const statuses = [200, 204, 500, 200, 200, 401];
+    const runPreview = vm.runInNewContext(`${viewerScript}\nrefresh;`, {
+      window: { location: { href: 'https://runner.example/api/v1/live-session?run_id=case' }, addEventListener() {} },
+      URL: PreviewURL, Image: PreviewImage, AbortController,
+      document: { getElementById: id => previewNodes[id] },
+      fetch: async () => { const status = statuses.shift(); return { status, ok: status < 300, blob: async () => ({ type: 'image/jpeg', size: 100 }) }; },
+      setTimeout() {}, clearTimeout() {}
+    });
+    await runPreview();
+    for (const expected of [204, 500, 'bad image']) {
+      await runPreview();
+      assert.equal(picture.current.src, 'blob:frame-1', `The previous image remains visible during ${expected}`);
+      assert.equal(previewNodes.empty.style.display, 'none');
+    }
+    assert.deepEqual(revoked, ['blob:frame-2']);
+    const decoding = runPreview();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(picture.current.src, 'blob:frame-1', 'The usable frame stays displayed until its replacement has decoded');
+    releaseLastFrame();
+    await decoding;
+    assert.deepEqual(picture.swaps, ['blob:frame-1', 'blob:frame-3']);
+    assert.deepEqual(revoked, ['blob:frame-2', 'blob:frame-1']);
+    await runPreview();
+    assert.equal(picture.current.src, undefined);
+    assert.deepEqual(revoked, ['blob:frame-2', 'blob:frame-1', 'blob:frame-3']);
+
     for (const request of [
       { url: `${baseUrl}/api/v1/runs`, options: {} },
       { url: `${baseUrl}/api/v1/runs/missing`, options: {} },

@@ -17,9 +17,31 @@ test('native Playwright locators and aliased imported test callbacks describe ac
  assert.doesNotMatch(rows.map(text).join('\n'),/await |browserPage\.|scenario\(/);
 });
 
+test('imported popup dependencies and expression-only literals are readable without raw source', () => {
+ const code=`// @hellotest-parameter-bindings expressions-v1
+const [popup1] = await Promise.all([page.waitForEvent("popup"), page.getByRole("link", {name:"Open receipt"}).click()]);
+await popup1.getByLabel("Password").fill(params["t.password"]);
+await popup1.getByLabel("@t.user").fill("@t.user");
+await expect(popup1.getByRole("heading").and(popup1.getByText("Receipt"))).toBeVisible();
+await popup1.close();`;
+ const rows=read(code,context);
+ assert.deepEqual(rows.map(text),[
+  'Click Open receipt link and open Popup 1',
+  'Type @t.password into Popup 1 → Password field',
+  'Type "@t.user" into Popup 1 → @t.user field',
+  'Verify visible (Popup 1 → heading and Popup 1 → Receipt text)',
+  'Close Popup 1'
+ ]);
+});
+
+test('native multi-select instructions retain labels, parameterized values and option positions', () => {
+ const [row] = read('await page.getByLabel("Regions").selectOption([{ label:"East" }, { value:params["t.region"] }, { index:2 }]);');
+ assert.equal(text(row), 'Select label "East", value @t.region, option 3 in Regions field');
+});
+
 test('locator variables, bindings and keyboard calls retain object and value context',()=>{
  const rows=read('const email=bindings.page.locator("#email");await email.fill(params["t.user"]);await playwrightPage.keyboard.press("Enter");',context);
- assert.deepEqual(rows.map(row=>row.label),['Find field','Type','Press']);assert.equal(rows[1].args[0],'Login.Email');assert.deepEqual(rows[2].args,['Enter','Page keyboard']);
+ assert.deepEqual(rows.map(row=>row.label),['Type','Press']);assert.equal(rows[0].args[0],'Login.Email');assert.deepEqual(rows[1].args,['Enter','Page keyboard']);
 });
 
 test('conditional and repeated actions retain their control flow instead of becoming unconditional',()=>{
@@ -130,7 +152,7 @@ test('recorded readiness stays readable in order with field, iframe and absence 
    await web.waitForRecordedReadiness();
    { const target = page.locator("#email"); await web.waitForRecordedTarget(target, "editable"); await target.fill("@t.user"); }
    { const target = page.frameLocator("#login-frame").getByRole("button", { name: "Sign in" }); await web.waitForRecordedTarget(target, "visible-enabled"); await target.click(); }
-   await page.locator("#loader").waitFor({ state: "detached", timeout: 1500 });`, context);
+   await page.locator("#loader").waitFor({ state: "detached", timeout: 1500 });`, {...context,includeTechnical:true});
  assert.deepEqual(rows.map(row => row.label), [
   'Open URL', 'Wait for DOM content', 'Wait for network idle', 'Wait for loading indicator to be absent',
   'Find field', 'Wait for attached', 'Wait for visible', 'Wait for enabled', 'Wait for editable', 'Type',
@@ -151,8 +173,18 @@ test('verified selector alternatives preserve readable scoped target waits and o
    const target = await web.resolveRecordedTarget([page.frameLocator("#details").locator("button#confirm"), page.frameLocator("#details").getByRole("button", { name: "Confirm", exact: true })]);
    await web.waitForRecordedTarget(target, "visible-enabled");
    await target.click();
- }`, context);
+ }`, {...context,includeTechnical:true});
  assert.deepEqual(rows.map(row => row.label), ['Find recorded field', 'Wait for attached', 'Wait for visible', 'Wait for enabled', 'Click']);
  assert.ok(rows.every(row => row.args[0] === 'iframe #details → button#confirm'));
  assert.match(rows[0].detail, /2 recorded selectors/);
+});
+
+test('default business instructions omit recorder readiness and keep authored waits and locators', () => {
+ const rows=read(`await web.waitForRecordedReadiness();
+   { const target=await web.resolveRecordedTarget([page.frameLocator("#pane").getByRole("button",{name:"Open"}),page.frameLocator("#pane").locator("#open")]);
+     await web.waitForRecordedTarget(target,"visible-enabled"); await target.click(); }
+   await page.waitForLoadState("networkidle"); await page.locator("#results").waitFor({state:"visible"});`);
+ assert.deepEqual(rows.map(row=>row.label),['Click','Wait for page','Wait for visible']);
+ assert.equal(rows[0].args[0],'iframe #pane → Open button');
+ assert.ok(rows.every(row=>row.sourceRange.start<row.sourceRange.end));
 });

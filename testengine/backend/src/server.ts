@@ -204,19 +204,21 @@ app.get("/api/v1/live-session", async (request, reply) => {
   <title>HelloTest Test Case Live View</title>
   <style>
     body { margin: 0; font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0e1726; color: #f8fafc; }
-    .bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 14px; background: #121f33; border-bottom: 1px solid rgba(255,255,255,.12); }
+    .bar { box-sizing: border-box; height: 45px; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 14px; background: #121f33; border-bottom: 1px solid rgba(255,255,255,.12); }
+    .bar strong, .bar span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .bar strong { font-size: 14px; }
     .bar span { color: #adc0d6; font-size: 12px; }
-    .stage { height: calc(100vh - 45px); display: grid; place-items: center; overflow: hidden; }
-    img { max-width: 100%; max-height: 100%; object-fit: contain; }
+    .stage { height: calc(100vh - 45px); display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; overflow: hidden; }
+    #shot, .empty { grid-area: 1 / 1; }
+    #shot { width: 100%; height: 100%; object-fit: contain; display: none; }
     .empty { text-align: center; color: #adc0d6; padding: 32px; }
   </style>
 </head>
 <body>
   <div class="bar"><strong>HelloTest ${provider === "selenium" ? "Selenium" : "Playwright"} test case live view</strong><span id="state">${status.available ? "Connected" : "Waiting for this test case"}</span></div>
-  <div class="stage"><img id="shot" alt="Live browser for the selected test case" /><div class="empty" id="empty">Waiting for this test case's browser session. The view closes when its browser stops.</div></div>
+  <div class="stage"><img id="shot" alt="Live browser for the selected test case" /><div class="empty" id="empty">The live browser will appear here when this test case starts.</div></div>
   <script>
-    const shot = document.getElementById("shot");
+    let shot = document.getElementById("shot");
     const empty = document.getElementById("empty");
     const state = document.getElementById("state");
     const screenshotUrl = new URL(window.location.href);
@@ -225,10 +227,15 @@ app.get("/api/v1/live-session", async (request, reply) => {
     let imageUrl;
     let timer;
     let closed = false;
+    function releaseImage() {
+      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      imageUrl = undefined;
+      shot.removeAttribute("src");
+    }
     window.addEventListener("pagehide", () => {
       closed = true;
       clearTimeout(timer);
-      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      releaseImage();
     });
     async function refresh() {
       if (document.visibilityState === "hidden" || closed) return;
@@ -245,7 +252,7 @@ app.get("/api/v1/live-session", async (request, reply) => {
           empty.style.display = "block";
           empty.textContent = "Live link expired. Reopen Live Run View from this Test Case execution.";
           state.textContent = "Authorization expired";
-          if (imageUrl) URL.revokeObjectURL(imageUrl);
+          releaseImage();
           return;
         }
         if (response.ok && response.status !== 204) frame = await response.blob();
@@ -253,21 +260,30 @@ app.get("/api/v1/live-session", async (request, reply) => {
         if (renewed && frame) screenshotUrl.searchParams.set("view_token", renewed);
       } catch { /* A temporary worker/proxy failure is retried by the next frame. */ }
       finally { clearTimeout(deadline); }
+      if (closed) return;
       if (!frame || !/^image\\/(?:jpeg|png)$/.test(frame.type) || frame.size > 8 * 1024 * 1024) {
-        if (imageUrl) URL.revokeObjectURL(imageUrl);
-        imageUrl = undefined;
-        shot.removeAttribute("src");
-        shot.style.display = "none";
-        empty.style.display = "block";
-        state.textContent = "Waiting for this test case";
+        state.textContent = imageUrl ? "Waiting for the next frame" : "Waiting for this test case";
         return;
       }
-      if (closed) return;
       const nextImageUrl = URL.createObjectURL(frame);
-      shot.src = nextImageUrl;
+      const next = new Image();
+      next.src = nextImageUrl;
+      try { await next.decode(); } catch {
+        URL.revokeObjectURL(nextImageUrl);
+        if (!closed) state.textContent = imageUrl ? "Waiting for the next frame" : "Waiting for this test case";
+        return;
+      }
+      if (closed) {
+        URL.revokeObjectURL(nextImageUrl);
+        return;
+      }
+      next.id = "shot";
+      next.alt = shot.alt;
+      next.style.display = "block";
+      shot.replaceWith(next);
+      shot = next;
       if (imageUrl) URL.revokeObjectURL(imageUrl);
       imageUrl = nextImageUrl;
-      shot.style.display = "block";
       empty.style.display = "none";
       state.textContent = "Connected";
     }

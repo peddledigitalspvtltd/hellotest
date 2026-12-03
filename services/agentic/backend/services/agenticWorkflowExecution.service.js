@@ -669,9 +669,9 @@ async function runStep(run, node, user, signal, persist, shouldRun) {
     // execution checkpoint. The public node output contains only that node's
     // result; downstream native tasks explicitly hydrate the internal context.
     const native = kindOf(node) === "artifactTask" ? returned?.__workflow_result : null;
-    const output = native ? native.output : returned;
+    const output = native ? require('../workflows/automationScriptOutput').projectAutomationScriptOutput(native.output) : returned;
     if (native && (!native.output || !native.context || typeof native.output !== "object" || typeof native.context !== "object")) throw error("The native task returned an invalid execution checkpoint.", 502);
-    assertNodeOutputLimit(run, native || output);
+    assertNodeOutputLimit(run, native ? {output,context:native.context} : output);
     result.output = output;
     if (native) result.execution_context = native.context;
     else if (["condition", "log", "wait", "aggregator", "output"].includes(kindOf(node))) {
@@ -684,7 +684,7 @@ async function runStep(run, node, user, signal, persist, shouldRun) {
     failure = events.withNode(failure, run, node);
     if (![401, 403].includes(failure.statusCode) && kindOf(node) === 'artifactTask' && node.data.artifactTask === 'automation-engineer') {
       const completed = agentInvocation.completedAutomationDrafts(result.progress?.automation_checkpoint);
-      if (completed) result.output = completed;
+      if (completed) result.output = require('../workflows/automationScriptOutput').projectAutomationScriptOutput(completed);
     }
     if (signal.aborted || events.unknownOutcome(failure) || [401,403,499].includes(failure.statusCode) || node.data?.onError !== "errorOutput") throw failure;
     result.status = "failed";

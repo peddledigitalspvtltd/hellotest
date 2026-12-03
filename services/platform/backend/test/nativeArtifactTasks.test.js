@@ -322,27 +322,30 @@ test('known missing automation inputs preserve assessed manual drafts and bounde
   assert.doesNotMatch(JSON.stringify(output),/fixture-private-token|fixture-secret|PRIVATE_PROVIDER_BODY|PRIVATE_STACK|Stale blocker/);
 });
 
-test('explicit missing draft parameter markers stop automation before model dispatch and retain assessed case lineage', async t => {
+test('explicit missing markers stay unresolved while the agent drafts available steps and enforces assessed lineage', async t => {
   setup(t);
   const item={...draft(),parameter_values:{Endpoint:'[Missing: PRIVATE_ENDPOINT_DETAILS]',fixture:'  [required: PRIVATE_FIXTURE_CONTRACT]  ','@R.Auth':'[Missing: PRIVATE_AUTH_DETAILS]'}};
   const assessed={...packet(),cases:[item],case_assurance:[{...review('Assessed case'),case_fingerprint:tasks.fingerprint(item)}]};
-  const build=t.mock.method(automation,'previewAutomationDraft',async()=>{throw new Error('A missing declared input must not reach the provider');});
+  const build=t.mock.method(automation,'previewAutomationDraft',async input=>{
+    assert.deepEqual(input.draft.parameter_values,{});
+    assert.doesNotMatch(JSON.stringify(input.draft),/PRIVATE_/);
+    return {steps:input.draft.steps,validation:{status:'passed'},verification_status:'unverified'};
+  });
   const output=await execute('automation-engineer',[assessed]);
-  assert.equal(build.mock.callCount(),0);
+  assert.equal(build.mock.callCount(),1);
   assert.equal(output.verification.status,'needs_input');
-  assert.equal(output.input_required_count,1);
-  assert.deepEqual(output.data[0].automation,[null]);
+  assert.equal(output.data[0].automation[0].verification_status,'unverified');
   assert.deepEqual(output.data[0].cases,assessed.cases);
   assert.deepEqual(output.data[0].case_assurance,assessed.case_assurance);
-  const gap=output.data[0].automation_input_required[0];
-  assert.equal(gap.case_fingerprint,tasks.fingerprint(item));
+  const gap=output.data[0].automation[0].required_inputs;
+  assert.equal(output.data[0].automation[0].case_fingerprint,tasks.fingerprint(item));
   assert.deepEqual(gap.required_parameters,['@r.auth','@t.endpoint','@t.fixture']);
   assert.doesNotMatch(JSON.stringify(gap),/PRIVATE_/,'only parameter names, not placeholder descriptors or input values, are exposed in the gap');
   const changed=structuredClone(assessed);changed.cases[0].description='Changed after assessment';
   const stale=await execute('automation-engineer',[changed]);
   assert.equal(stale.verification.status,'needs_input');
   assert.equal(stale.data[0].automation_input_required[0].code,'TEST_CASE_ASSURANCE_STALE');
-  assert.equal(build.mock.callCount(),0,'input gaps must not bypass assessed case lineage');
+  assert.equal(build.mock.callCount(),1,'unresolved inputs cannot bypass assessed case lineage');
 });
 
 test('concrete values, intentional empty inputs, JSON and embedded marker text continue to native automation', async t => {
@@ -358,7 +361,7 @@ test('concrete values, intentional empty inputs, JSON and embedded marker text c
   assert.equal(output.data[0].automation[0].verification_status,'unverified');
 });
 
-test('native reference grammar blocks self references, cycles and missing static bindings before automation', async t => {
+test('native reference grammar blocks self references and cycles while deferring unresolved static bindings', async t => {
   setup(t);
   const cases=[
     {...draft(),client_id:'self',parameter_values:{Order_ID:'@t.order_id','@T.[Line Item ID]':'params["t.[Line Item ID]"]'}},
@@ -367,13 +370,19 @@ test('native reference grammar blocks self references, cycles and missing static
     {...draft(),client_id:'missing-authored',steps:[{action:'Read @t.[Customer ID] using @s.region and capture @r.future_id',expected_result:'The saved amount is returned',step_type:'api'}]}
   ];
   const assessed={...packet(),cases,case_assurance:cases.map(item=>({...review('Assessed case'),case_fingerprint:tasks.fingerprint(item)}))};
-  const build=t.mock.method(automation,'previewAutomationDraft',async()=>{throw new Error('Unresolved static inputs must not reach the provider');});
+  const build=t.mock.method(automation,'previewAutomationDraft',async input=>{
+    assert.deepEqual(input.draft.parameter_values,{},'dangling aliases cannot become concrete browser or API data');
+    return {steps:input.draft.steps,validation:{status:'passed'},verification_status:'unverified'};
+  });
   const output=await execute('automation-engineer',[assessed]);
-  assert.equal(build.mock.callCount(),0);
+  assert.equal(build.mock.callCount(),2);
   assert.equal(output.verification.status,'needs_input');
-  assert.deepEqual(output.data[0].automation,[null,null,null,null]);
+  assert.deepEqual(output.data[0].automation.slice(0,2),[null,null]);
   assert.deepEqual(output.data[0].automation_input_required.map(item=>item.required_parameters),[
-    ['@t.[line item id]','@t.order_id'],['@t.one','@t.three','@t.two'],['@t.absent','@t.primary'],['@s.region','@t.[customer id]']
+    ['@t.[line item id]','@t.order_id'],['@t.one','@t.three','@t.two']
+  ]);
+  assert.deepEqual(output.data[0].automation.slice(2).map(item=>item.required_inputs.required_parameters),[
+    ['@t.absent','@t.primary'],['@s.region','@t.[customer id]']
   ]);
   assert.ok(output.data[0].automation_input_required.every((gap,index)=>gap.case_fingerprint===tasks.fingerprint(cases[index])));
   assert.doesNotMatch(JSON.stringify(output.data[0].automation_input_required),/params\[/,'gap messages include names rather than configured reference expressions');

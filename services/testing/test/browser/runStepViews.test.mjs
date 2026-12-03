@@ -40,14 +40,27 @@ for (const [resource, methods] of Object.entries(api)) if (methods && typeof met
 const project = { id: "project", name: "Step view project", description: "", app_type_ids: ["app"] };
 const app = { id: "app", project_id: "project", name: "Browser app", type: "web" };
 const testCase = { id: "case", display_id: "TC-STEP", title: "Saved checkout case", description: "Review the saved run steps.", app_type_id: "app", project_id: "project", priority: 2, status: "approved", suite_ids: [], requirement_ids: [], external_references: [], parameter_values: { email: "run-customer@example.test" }, steps: [] };
+const loginCode = [
+ 'await web.waitForRecordedReadiness();',
+ 'await page.getByText("Customer account recognized").waitFor({ state: "visible" });',
+ 'console.log("RUN_CODE_VISIBLE_TO_AUTHORIZED");'
+].join("\\n");
 const steps = [
- { execution_id: "run", test_case_id: "case", snapshot_step_id: "saved-step-login", step_order: 1, action: "Enter customer @email", expected_result: "Customer account is recognized", step_type: "web", automation_code: 'console.log("RUN_CODE_VISIBLE_TO_AUTHORIZED");', automation_language: "javascript" },
+ { execution_id: "run", test_case_id: "case", snapshot_step_id: "saved-step-login", step_order: 1, action: "Enter customer @email", expected_result: "Customer account is recognized", step_type: "web", automation_code: loginCode, automation_language: "javascript" },
  { execution_id: "run", test_case_id: "case", snapshot_step_id: "saved-step-checkout", step_order: 2, action: "Submit the checkout request", expected_result: "Order confirmation appears", step_type: "web", automation_code: 'console.log("SECOND_SAVED_STEP_CODE");', automation_language: "javascript" }
 ];
 const run = { id: "run", display_id: "RUN-STEP", project_id: "project", app_type_id: "app", revision: 1, name: "Saved step presentation run", status: "failed", trigger: "manual", run_mode: "manual", test_case_ids: ["case"], direct_test_case_ids: ["case"], suite_ids: [], created_by: "reviewer", created_at: "2026-09-09T08:00:00Z", updated_at: "2026-09-09T10:00:00Z", started_at: "2026-09-09T09:00:00Z", ended_at: "2026-09-09T09:15:00Z", assigned_to_ids: ["reviewer"], assigned_users: [{ id: "reviewer", name: "Run Reviewer" }],
   metrics: { total_cases: 1, passed_cases: 0, failed_cases: 1, blocked_cases: 0, running_cases: 0, pending_cases: 0, defect_count: 0, story_count: 0, failed_story_count: 0 },
   case_snapshots: [{ execution_id: "run", test_case_id: "case", test_case_title: testCase.title, test_case_description: testCase.description, priority: 2, status: "approved", sort_order: 0, requirement_ids: [], external_references: [], parameter_values: testCase.parameter_values }], step_snapshots: steps, suite_snapshots: [], module_snapshots: [], requirement_snapshots: [] };
-const result = { id: "result", execution_id: "run", test_case_id: "case", test_case_title: testCase.title, app_type_id: "app", status: "failed", duration_ms: 1500, error: "Confirmation did not appear", logs: JSON.stringify({ stepStatuses: { "saved-step-login": "passed", "saved-step-checkout": "failed" }, stepNotes: { "saved-step-login": "Customer was recognized.", "saved-step-checkout": "Confirmation did not appear." } }), defects: [], executed_by: "reviewer", created_at: "2026-09-09T09:15:00Z", external_references: [] };
+const result = { id: "result", execution_id: "run", test_case_id: "case", test_case_title: testCase.title, app_type_id: "app", status: "failed", duration_ms: 1500, error: "Confirmation did not appear", logs: JSON.stringify({
+  stepStatuses: { "saved-step-login": "passed", "saved-step-checkout": "failed" },
+  stepNotes: { "saved-step-login": "Customer was recognized.", "saved-step-checkout": "Confirmation did not appear." },
+  stepWebDetails: { "saved-step-login": { provider: "playwright", readiness_waits: [{ state: "element_enabled", status: "ready", duration_ms: 16, checks: ["enabled"] }, { state: "networkidle", status: "timed_out", duration_ms: 30, attempt: 2 }] } },
+  stepAutomationDetails: {
+    "saved-step-login": { code: loginCode, status: "passed", engine: "web", line_results: [{ line: 1, kind: "technical", label: "Generated browser readiness", status: "passed", attempt: 1, duration_ms: 16 }, { line: 2, status: "passed", attempt: 1, duration_ms: 7 }] },
+    "saved-step-checkout": { status: "failed", engine: "web", error_message: "The confirmation panel failed to render", error_line: 1 }
+  }
+}), defects: [], executed_by: "reviewer", created_at: "2026-09-09T09:15:00Z", external_references: [] };
 const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 60_000 } } });
 api.auth.session = async () => structuredClone(currentSession);
 api.featureFlags.snapshot = async () => ({ flags: Object.fromEntries(["hellotest.manual.runs", "hellotest.manual.run_gherkin", "hellotest.manual.test_cases", "hellotest.manual.test_data", "hellotest.manual.requirements", "hellotest.automation.workspace", "hellotest.automation.step_code"].map(name => [name, !disabledFlags.has(name)])) });
@@ -128,8 +141,31 @@ test("saved run steps default to Structured and preserve evidence across permitt
     assert.deepEqual(await evidence(), savedEvidence, "Gherkin changes presentation without replacing step IDs, outcomes, or resolved parameters");
     assert.deepEqual(await cards().first().locator(".gherkin-keyword").allTextContents(), ["When", "Then"]);
     await tab("Coded steps").click();
-    await page.getByRole("list", { name: "Coded steps for this case", exact: true }).waitFor();
-    assert.match(await page.getByRole("list", { name: "Coded steps for this case", exact: true }).innerText(), /RUN_CODE_VISIBLE_TO_AUTHORIZED/);
+    const codedSteps = page.getByRole("list", { name: "Coded steps for this case", exact: true });
+    await codedSteps.waitFor();
+    const technical = page.getByRole("checkbox", { name: "Show technical checks", exact: true });
+    const authoredWait = codedSteps.getByRole("list", { name: "Automation instructions" }).getByText(/wait.*customer account recognized/i);
+    assert.equal(await technical.isChecked(), false);
+    await authoredWait.waitFor();
+    await codedSteps.getByText("The confirmation panel failed to render", { exact: true }).waitFor();
+    assert.doesNotMatch(await codedSteps.innerText(), /RUN_CODE_VISIBLE_TO_AUTHORIZED|Generated browser readiness|Element enabled|Network idle/);
+    await technical.check();
+    await codedSteps.getByText("Generated browser readiness", { exact: true }).waitFor();
+    await codedSteps.getByText("Element enabled", { exact: true }).waitFor();
+    await codedSteps.getByText("Network idle", { exact: true }).waitFor();
+    assert.match(await codedSteps.innerText(), /RUN_CODE_VISIBLE_TO_AUTHORIZED/);
+    assert.match(await codedSteps.innerText(), /attempt 2/);
+    await authoredWait.waitFor();
+    const caseTabs = page.getByRole("tablist", { name: "Case run sections", exact: true });
+    await caseTabs.getByRole("tab", { name: "Logs", exact: true }).click();
+    await page.getByText("Generated browser readiness", { exact: true }).waitFor();
+    assert.equal(await technical.isChecked(), true);
+    await technical.uncheck();
+    assert.equal(await page.getByRole("list", { name: "Technical checks", exact: true }).count(), 0);
+    await caseTabs.getByRole("tab", { name: "Overview", exact: true }).click();
+    await authoredWait.waitFor();
+    assert.doesNotMatch(await codedSteps.innerText(), /RUN_CODE_VISIBLE_TO_AUTHORIZED|Generated browser readiness|Element enabled|Network idle/);
+    await technical.check();
     await page.evaluate(() => window.fixtureChangeAccess({ revokePermission: "automation.code.view" }));
     await structured();
     assert.equal(await tab("Coded steps").count(), 0);
@@ -148,12 +184,14 @@ test("saved run steps default to Structured and preserve evidence across permitt
     await open("deny=automation.code.view");
     assert.equal(await tab("Coded steps").count(), 0);
     assert.doesNotMatch(await page.locator("body").innerText(), /RUN_CODE_VISIBLE_TO_AUTHORIZED|SECOND_SAVED_STEP_CODE/);
+    await technical.check();
+    await cards().first().locator(".execution-step-card-toggle").click();
+    await cards().first().getByText("Element enabled", { exact: true }).waitFor();
+    assert.equal(await cards().first().locator(".execution-automation-code-block").count(), 0);
     await open("deny=run.gherkin.view");
     assert.equal(await tab("Gherkin steps").count(), 0);
-    for (const feature of ["hellotest.manual.run_gherkin", "hellotest.manual.runs"]) {
-      await open(`disable=${feature}`);
-      assert.equal(await tab("Gherkin steps").count(), 0, `${feature} is required for Gherkin`);
-    }
+    await open("disable=hellotest.manual.run_gherkin");
+    assert.equal(await tab("Gherkin steps").count(), 0);
     for (const feature of ["hellotest.automation.workspace", "hellotest.automation.step_code"]) {
       await open(`disable=${feature}`);
       assert.equal(await tab("Coded steps").count(), 0, `${feature} is required for coded steps`);

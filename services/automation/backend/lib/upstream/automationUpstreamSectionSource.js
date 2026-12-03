@@ -2,7 +2,7 @@ const {parse}=require('acorn');
 const {mapPlaywrightInstructions,prepareSteps,validateMappingResponse,RESPONSE_SCHEMA}=require("../build/automationInstructionMapping");
 const {assertGeneratedBrowserSourceQuality,assertionContracts,preserveGeneratedAssertions}=require('../build/automationGeneratedProgram');
 const {bindUpstreamSourceParameters}=require("./automationUpstreamSourceBindings");
-const {auditAuthoredInputWrites}=require("./automationUpstreamInputWrites");
+const {auditAuthoredInputWrites,authoredFixedInputs}=require("./automationUpstreamInputWrites");
 const { authoredOutcomeRequirements, assertAuthoredOutcomes } = require("./automationUpstreamOutcome");
 const { authoredActionRequirements, countAuthoredActionsFromSource, assertAuthoredActionSource } = require('./automationUpstreamAuthoredActions');
 const fail=(message,code='AUTOMATION_UPSTREAM_BUILD_INCOMPLETE')=>Object.assign(new Error(message),{code,statusCode:422,nonRetryable:true});
@@ -24,16 +24,15 @@ function checkSourceResponse(proposal, step, redact) {
  throw fail('Return either one executable automation_code string or one input_required response with a concrete missing context item or scoped parameter.','AUTOMATION_UPSTREAM_SOURCE_RESPONSE_INVALID');
 }
 
-/** Map a closed straight-line source grammar without executing or rewriting it.
- * Every statement, locator and argument is retained verbatim; complex programs
- * continue through the configured display model rather than a partial summary. */
+/** Present a closed straight-line grammar while preserving source identity.
+ * Complex programs continue through the configured mapping model. */
 function deterministicSectionInstructions(step,source){
  try{
   const prepared=prepareSteps([{...step,automation_code:source}]),entry=prepared[0];
   const tree=parse(source,{ecmaVersion:'latest',allowAwaitOutsideFunction:true});
   const statements=tree.body.filter(node=>node.type!=='EmptyStatement');
   if(statements.length!==entry.operations.length)return null;
-  const aliases=new Map(),reserved=new Set(['page','playwrightPage','web','expect','params','String','Number','Boolean']);
+  const aliases=new Map(),descriptions=new Map(),reserved=new Set(['page','playwrightPage','web','expect','params','String','Number','Boolean']);
   const member=node=>node?.type==='MemberExpression'&&!node.computed&&!node.optional?node.property?.name:null;
   const raw=node=>source.slice(node.start,node.end);
   const call=node=>node?.type==='CallExpression'&&!node.optional;
@@ -57,6 +56,44 @@ function deterministicSectionInstructions(step,source){
    return call(node)&&['locator','getByRole','getByLabel','getByText','getByPlaceholder','getByTitle','getByAltText','getByTestId','frameLocator','first','last','nth','filter'].includes(member(node.callee))
     &&(page(node.callee.object)||locator(node.callee.object,depth+1))&&node.arguments.every(item=>value(item,depth+1));
   };
+  const propertyName=property=>property.key.name??property.key.value;
+  const option=(node,name)=>node?.type==='ObjectExpression'?node.properties.find(property=>propertyName(property)===name)?.value:undefined;
+  const describe=node=>{
+   if(!node)return '';
+   if(node.type==='Literal')return node.regex?'matching pattern '+node.regex.pattern:node.value===null?'null':String(node.value);
+   if(node.type==='Identifier')return descriptions.get(node.name)||(page(node)?'Page':node.name);
+   if(node.type==='MemberExpression'&&node.object?.name==='params'&&typeof node.property?.value==='string'){
+    const {normalizeParameterKey}=require('@hellotest/platform/backend/src/utils/stepParameterResolution');
+    return require('@hellotest/platform/backend/src/utils/parameterNames').tokenFor(normalizeParameterKey(node.property.value));
+   }
+   if(node.type==='ArrayExpression')return node.elements.map(describe).join(', ');
+   if(node.type==='ObjectExpression')return node.properties.map(property=>{
+    const name=propertyName(property);
+    const label=name==='waitUntil'?'wait until':name==='index'?'tab index':name;
+    const summary=describe(property.value);
+    return label+' '+summary+(name==='timeout'&&property.value?.type==='Literal'&&typeof property.value.value==='number'?' ms':'');
+   }).join(', ');
+   if(call(node)&&node.callee?.type==='Identifier'&&['String','Number','Boolean'].includes(node.callee.name))return describe(node.arguments[0]);
+   if(call(node)&&locator(node)){
+    const method=member(node.callee), receiver=node.callee.object;
+    const first=describe(node.arguments[0]);
+    const prefix=page(receiver)?'':describe(receiver)+' → ';
+    switch(method){
+     case 'getByRole': return prefix+[describe(option(node.arguments[1],'name')),first].filter(Boolean).join(' ');
+     case 'getByLabel':case 'getByPlaceholder':return prefix+first+' field';
+     case 'getByText': return prefix+'Text '+first;
+     case 'getByTestId':return prefix+'Test ID '+first;
+     case 'getByTitle':return prefix+'Title '+first;
+     case 'getByAltText':return prefix+'Image '+first;
+     case 'frameLocator':return prefix+'iframe '+first;
+     case 'nth':return describe(receiver)+' item '+(node.arguments[0]?.type==='Literal'&&typeof node.arguments[0].value==='number'?node.arguments[0].value+1:first);
+     case 'first':case 'last':return describe(receiver)+' '+method+' item';
+     case 'filter':return describe(receiver)+' filtered by '+first;
+     default:return prefix+first;
+    }
+   }
+   return 'calculated value';
+  };
   const labels={goto:'Open URL',goBack:'Go back',goForward:'Go forward',reload:'Reload page',click:'Click',dblclick:'Double click',fill:'Type',type:'Type',pressSequentially:'Type',press:'Press',selectOption:'Select',check:'Check',uncheck:'Uncheck',setChecked:'Set checked',hover:'Hover',focus:'Focus',scrollIntoViewIfNeeded:'Scroll to',waitFor:'Wait for element',waitForURL:'Wait for URL',waitForTimeout:'Wait',waitForLoadState:'Wait for page',waitForSelector:'Wait for element',setInputFiles:'Upload file'};
   const keyboardLabels={press:'Press key',type:'Type using keyboard',insertText:'Insert text using keyboard',down:'Hold key',up:'Release key'};
   const webLabels={switchTab:'Switch tab',waitForCurrentTabClosed:'Wait for popup to close',waitForRecordedReadiness:'Wait for recorded page readiness',waitForRecordedTarget:'Wait for recorded target readiness'};
@@ -69,10 +106,12 @@ function deterministicSectionInstructions(step,source){
     for(const declaration of node.declarations){
      if(declaration.id?.type!=='Identifier'||reserved.has(declaration.id.name)||aliases.has(declaration.id.name))return null;
      const type=locator(declaration.init)?'locator':value(declaration.init)?'value':null;
-     if(!type)return null;aliases.set(declaration.id.name,type);
+     if(!type)return null;
+     descriptions.set(declaration.id.name,describe(declaration.init));
+     aliases.set(declaration.id.name,type);
     }
     label=node.declarations.length===1&&aliases.get(node.declarations[0].id.name)==='locator'?'Find field':'Set value';
-    args=node.declarations.map(raw);kind='setup';
+    args=node.declarations.map(declaration=>declaration.id.name+' = '+descriptions.get(declaration.id.name));kind='setup';
    }else{
     if(node.type!=='ExpressionStatement'||node.expression?.type!=='AwaitExpression'||!call(node.expression.argument))return null;
     const expression=node.expression.argument,method=member(expression.callee),receiver=expression.callee.object;
@@ -84,16 +123,16 @@ function deterministicSectionInstructions(step,source){
       ||!(page(expectation.arguments[0])||locator(expectation.arguments[0])||value(expectation.arguments[0]))
       ||!expectation.arguments.slice(1).every(item=>value(item))||!expression.arguments.every(item=>value(item)))return null;
      label=`Verify ${method.replace(/^to(?:Be|Have)?/,'').replace(/([a-z])([A-Z])/g,'$1 $2').toLowerCase()}${soft?' (soft)':''}${negated?' (not)':''}`;
-     args=[raw(expectation.arguments[0]),...expression.arguments.map(raw),...expectation.arguments.slice(1).map(item=>`message: ${raw(item)}`)];kind='assertion';
+     args=[describe(expectation.arguments[0]),...expression.arguments.map(describe),...expectation.arguments.slice(1).map(item=>'message '+describe(item))];kind='assertion';
     }else{
      const isLocator=locator(receiver),isKeyboard=member(receiver)==='keyboard'&&page(receiver.object);
      const methods=page(receiver)||isLocator?labels:isKeyboard?keyboardLabels:receiver?.name==='web'?webLabels:null;
      if(!methods||!Object.hasOwn(methods,method)||!expression.arguments.every((item,index)=>value(item)||methods===webLabels&&method==='waitForRecordedTarget'&&index===0&&locator(item)))return null;
-     label=methods[method];args=[...(isLocator?[raw(receiver)]:[]),...expression.arguments.map(raw)];kind='action';
+     label=methods[method];args=[...(isLocator?[describe(receiver)]:[]),...expression.arguments.map(describe)];kind='action';
     }
    }
    if(operation.kind!==kind||args.length>12||args.some(argument=>argument.length>2000))return null;
-   instructions.push({operation_id:operation.operation_id,kind:operation.kind,depth:operation.depth,label,args,detail:raw(node)});
+   instructions.push({operation_id:operation.operation_id,kind:operation.kind,depth:operation.depth,label,args:args.filter(Boolean)});
   }
   return validateMappingResponse({schema:RESPONSE_SCHEMA,steps:[{step_id:entry.step_id,source_sha256:entry.source_sha256,instructions}]},prepared);
  }catch{return null;}
@@ -139,10 +178,27 @@ async function mapGeneratedSectionInstructions({step,source,complete,guard=async
  return {...(mapping?{automation_instructions:mapping.steps[0]}:{}),...(mappingWarning?{instruction_mapping_warning:mappingWarning}:{})};
 }
 
+function validateAuthoredSource(source, step, {
+ actions = authoredActionRequirements(step.action),
+ outcomes = authoredOutcomeRequirements(step),
+ retainedSource = ''
+} = {}) {
+ if (actions.length) assertAuthoredActionSource(source, actions, retainedSource);
+ assertAuthoredOutcomes(source, outcomes);
+ const inputAudit = auditAuthoredInputWrites({ step, source });
+ if (inputAudit.fixture_write_missing) throw fail('The executable section must include an awaited native input or selection for the authored form action. Use the configured values and observed controls, or report the unresolved input.', 'AUTOMATION_UPSTREAM_AUTHORED_INPUT_REQUIRED');
+ if (inputAudit.missing_fixed_literal_count) throw fail('The executable section must retain the exact authored text or dropdown option as an awaited write. An observed alternative or matching default cannot substitute for the fixed input.', 'AUTOMATION_UPSTREAM_AUTHORED_INPUT_REQUIRED');
+ if (inputAudit.missing_parameter_references.length) throw fail(inputAudit.input_kind === 'option'
+  ? 'The executable section must select the explicitly configured option using its scoped parameter. Use selectOption for a native select or an observed role=option locator for a custom control. A default value or assertion cannot replace the selection.'
+  : 'The executable section must perform its explicitly authored Fill/Type/Enter action with the scoped input parameter. A default value or assertion cannot replace that write.', 'AUTOMATION_UPSTREAM_AUTHORED_INPUT_REQUIRED');
+}
+
 /** Source/model work only. Native execution and persistence belong to callers. */
 async function generateUpstreamSectionSource({step,emitted,brief='',taskContext,sourceContext,sourceBindings,privateScope,completed=[],interactive=true,authoringOnly=false,authoredActionReceipts,retainSavedAssertions=true,referenceImages=[],complete,validate,guard=async()=>{},redact=value=>value,onProgress=async()=>{},identity=id=>({step_id:id,active_step_id:id}),onStage=()=>{},signal}){
  const {validateSectionSource,preserveNativeActions}=require("./automationUpstreamEngineer");
  const outcomes = authoredOutcomeRequirements(step);
+ const fixedInputs=authoredFixedInputs(step.action).filter(input=>input.literal);
+ const fixedInputLiterals={text:fixedInputs.filter(input=>input.kind==='text').map(input=>input.expression),option:fixedInputs.filter(input=>input.kind==='option').map(input=>input.expression)};
  const actions = authoredActionRequirements(redact(String(step.action || '')));
  const confirmedActionCount = interactive ? Number.isSafeInteger(authoredActionReceipts) && authoredActionReceipts >= 0 && authoredActionReceipts <= actions.length
   ? authoredActionReceipts : countAuthoredActionsFromSource(emitted,actions) : 0;
@@ -204,20 +260,16 @@ async function generateUpstreamSectionSource({step,emitted,brief='',taskContext,
     try{
      const proposedSource=checkSourceResponse(proposal,step,redact);
      privateScope.assertSource(proposedSource);
-     const bound=bindUpstreamSourceParameters({source:proposedSource,parameterValues:sourceBindings.parameterValues,privateNames:Object.values(sourceBindings.secretBindings||{}),secretBindings:sourceBindings.secretBindings,parameterExpressions:true,fixedAssertions,fixedOutcomeNames});
+     const bound=bindUpstreamSourceParameters({source:proposedSource,parameterValues:sourceBindings.parameterValues,privateNames:Object.values(sourceBindings.secretBindings||{}),secretBindings:sourceBindings.secretBindings,parameterExpressions:true,fixedAssertions,fixedOutcomeNames,fixedInputLiterals});
      privateScope.assertSource(bound.source);
      source=validateSectionSource(bound.source,step,validate);
      assertGeneratedBrowserSourceQuality(source, { expectedResult: step.expected_result });
-     preserveNativeActions(source,emitted,sourceBindings,interactive,{allowPlannedSuffix:authoringOnly});
-     if (!interactive || authoringOnly) {
-      assertAuthoredActionSource(source,actions.slice(confirmedActionCount),authoringOnly?emitted:'');
-     }
-     assertAuthoredOutcomes(source, outcomes);
+     preserveNativeActions(source,emitted,{...sourceBindings,fixedInputLiterals},interactive,{allowPlannedSuffix:authoringOnly});
+     validateAuthoredSource(source, step, {
+       actions: !interactive || authoringOnly ? actions.slice(confirmedActionCount) : [],
+       outcomes, retainedSource: authoringOnly ? emitted : ''
+     });
      if (retainedAssertions.length) preserveGeneratedAssertions(step.automation_code, source, preservationOptions);
-     const inputAudit=auditAuthoredInputWrites({step,source});
-     if(inputAudit.missing_parameter_references.length)throw fail(inputAudit.input_kind==='option'
-      ?'The executable section must select the explicitly configured option using its scoped parameter. Use selectOption for a native select or an observed role=option locator for a custom control. A default value or assertion cannot replace the selection.'
-      :'The executable section must perform its explicitly authored Fill/Type/Enter action with the scoped input parameter. A default value or assertion cannot replace that write.','AUTOMATION_UPSTREAM_AUTHORED_INPUT_REQUIRED');
      break;
     }catch(error){
      if(error.code==='AUTOMATION_DEPENDENCY_MISSING'||attempt===2)throw error;
@@ -230,4 +282,4 @@ async function generateUpstreamSectionSource({step,emitted,brief='',taskContext,
    const mapping=await mapGeneratedSectionInstructions({step,source,complete,guard,onProgress,identity,onStage,signal});
  return {step,step_type:'web',automation_code:source,api_request:null,...mapping};
 }
-module.exports={generateUpstreamSectionSource,mapGeneratedSectionInstructions,deterministicSectionInstructions};
+module.exports={generateUpstreamSectionSource,mapGeneratedSectionInstructions,deterministicSectionInstructions,validateAuthoredSource};

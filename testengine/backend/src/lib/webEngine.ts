@@ -1,9 +1,9 @@
 import { automationStepOptions } from "./automationStepOptions.js";
 import { liveViewSessions, type LiveViewEntry } from "./liveViewSessions.js";
-import { instrumentAutomationLines, createAutomationLineTracer, type AutomationLineResult } from "./automationLineTrace.js";
+import { instrumentAutomationLines, createAutomationLineTracer, currentAutomationTraceLocation, type AutomationLineResult } from "./automationLineTrace.js";
 import { resolveRepositoryLocator, splitRepositoryFrameLocator } from "./repositoryLocator.js";
-import { createPlaywrightCodeBindings, runPlaywrightClick, usesExpressionParameterBindings, type PlaywrightLocatorBinding, type PlaywrightNavigationWait } from "./playwrightBindings.js";
-import { createPlaywrightReadiness, type PlaywrightReadinessWait } from "./playwrightReadiness.js";
+import { completePlaywrightAction, createPlaywrightCodeBindings, runPlaywrightClick, usesExpressionParameterBindings, type PlaywrightLocatorBinding } from "./playwrightBindings.js";
+import { createPlaywrightReadiness, nativeActionReadiness, observeReadiness } from "./playwrightReadiness.js";
 import { recoverLegacyRecordedRequiredField } from "./legacyRecordedRequiredField.js";
 import { resolveRecordedTarget } from "./recordedLocatorResolution.js";
 import { normalizeAutomationAssertionTimeoutMs } from "./automationAssertionPolicy.js";
@@ -31,7 +31,7 @@ import {
   type Page,
   type Video
 } from "playwright";
-import type { EngineArtifactRef, EngineRunEnvelope, EngineRunStep, EngineStepOutcomeStatus, EngineWebEngineProvider, HelloTestWebFailureReport } from "../contracts/hellotest.js";
+import type { EngineArtifactRef, EngineRunEnvelope, EngineRunStep, EngineStepOutcomeStatus, EngineWebEngineProvider, HelloTestWebFailureReport, HelloTestWebReadinessWait } from "../contracts/hellotest.js";
 import {
   buildInitialContext,
   interpolateText,
@@ -71,8 +71,6 @@ type WebDiagnosticsMarker = {
   readiness_wait_index?: number;
 };
 
-type WebReadinessWait = PlaywrightNavigationWait | PlaywrightReadinessWait;
-
 type WebStepDetail = {
   provider: EngineWebEngineProvider;
   started_at: string;
@@ -82,7 +80,7 @@ type WebStepDetail = {
   console: WebConsoleEntry[];
   network: WebNetworkEntry[];
   captures: Record<string, string>;
-  readiness_waits?: WebReadinessWait[];
+  readiness_waits?: HelloTestWebReadinessWait[];
   capture_warnings?: string[];
   recovery?: AutomationRecoverySummary;
   first_failure?: HelloTestWebFailureReport;
@@ -249,7 +247,7 @@ type WebSession = {
   waitForDefaultReadiness?: (page?: Page) => Promise<void>;
   waitForActionReadiness?: (timeoutMs?: number, page?: Page) => Promise<void>;
   waitForFrameActionReadiness?: (frame: Frame, timeoutMs: number, page?: Page) => Promise<void>;
-  recordNavigationWait?: (wait: PlaywrightNavigationWait) => void;
+  recordReadinessWait: (wait: HelloTestWebReadinessWait) => void;
   startRetryTrace?: () => Promise<void>;
   goto: (target: string, options?: WebGotoOptions) => Promise<void>;
   reload: (options?: WebGotoOptions) => Promise<void>;
@@ -1190,7 +1188,7 @@ class PlaywrightWebSession implements WebSession {
   private ownsContext = true;
   private consoleEntries: WebConsoleEntry[] = [];
   private networkEntries: WebNetworkEntry[] = [];
-  private readinessWaits: WebReadinessWait[] = [];
+  private readinessWaits: HelloTestWebReadinessWait[] = [];
   private readonly readiness = new Map<Page, ReturnType<typeof createPlaywrightReadiness>>();
   private readinessDeadline = Number.POSITIVE_INFINITY;
   private readinessReportedIndex = 0;
@@ -1283,7 +1281,9 @@ class PlaywrightWebSession implements WebSession {
     if (remaining > 0) await this.readiness.get(page)?.beforeFrameAction(frame, Math.min(remaining, timeoutMs));
   }
 
-  recordNavigationWait(wait: PlaywrightNavigationWait) { this.readinessWaits.push(wait); }
+  recordReadinessWait = (wait: HelloTestWebReadinessWait) => {
+    this.readinessWaits.push({ ...wait, ...currentAutomationTraceLocation() });
+  };
 
   private usePage(page: Page) {
     this.browserPage = page;
@@ -1297,7 +1297,7 @@ class PlaywrightWebSession implements WebSession {
       const readiness = createPlaywrightReadiness(page, {
         domTimeoutMs: this.baseTimeouts.domcontentloadedWait,
         networkTimeoutMs: this.baseTimeouts.networkIdleWait,
-        onWait: wait => this.readinessWaits.push(wait)
+        onWait: this.recordReadinessWait
       });
       const dispose = () => {
         page.off("close", dispose);
@@ -1415,7 +1415,9 @@ class PlaywrightWebSession implements WebSession {
             type: "jpeg",
             quality: 45,
             timeout: 1500,
-            fullPage: false
+            fullPage: false,
+            scale: "css",
+            caret: "initial"
           });
         } catch {
           return null;
@@ -1516,6 +1518,7 @@ class PlaywrightWebSession implements WebSession {
     if (!bindings) {
       bindings = createPlaywrightCodeBindings(page, { resolveLocator: value => value, resolveUrl: value => value, interpolate: value => value,
         actionTimeout: this.baseTimeouts.action, assertionTimeout: this.baseTimeouts.assertion,
+        onReadinessWait: this.recordReadinessWait,
         beforeFrameAction: (frame, timeoutMs) => this.waitForFrameActionReadiness(frame, timeoutMs, page) });
       this.repositoryBindingsByPage.set(page, bindings);
     }
@@ -1575,7 +1578,12 @@ class PlaywrightWebSession implements WebSession {
     try {
       await this.waitForActionReadiness(normalized.timeoutMs);
       const locator = await this.resolveLocator(target, remaining());
-      if (options?.waitFor) await locator.waitFor({ state: options.waitFor, timeout: remaining() });
+      const state = options?.waitFor;
+      if (state === "attached" || state === "visible") {
+        const timeout = remaining();
+        await observeReadiness(state === "attached" ? "element_attached" : "element_visible", timeout,
+          () => locator.waitFor({ state, timeout }), this.recordReadinessWait);
+      } else if (state) await locator.waitFor({ state, timeout: remaining() });
       if (options?.scroll && options.scroll !== "none") await locator.scrollIntoViewIfNeeded({ timeout: remaining() });
       return { locator, options: normalized, remaining };
     } catch (error) {
@@ -1847,26 +1855,33 @@ class PlaywrightWebSession implements WebSession {
       navigationTimeout: this.timeouts.navigation,
       actionOptions: { timeout: authored?.timeoutMs, trial: settings?.trial },
       afterNavigation: () => this.waitForDefaultReadiness(),
-      onNavigationWait: wait => this.recordNavigationWait(wait)
+      onActionOutcome: nativeActionReadiness("click", settings, this.timeouts.action, this.recordReadinessWait),
+      onNavigationWait: this.recordReadinessWait
     });
+  }
+
+  private runLocatorAction<T>(name: string, settings: { timeout: number; force?: boolean }, action: () => Promise<T>) {
+    return completePlaywrightAction(action, nativeActionReadiness(name, settings, this.timeouts.action, this.recordReadinessWait));
   }
 
   async hover(target: string, options?: WebElementOptions) {
     const prepared = await this.prepareLocator(target, options);
-    await prepared.locator.hover({
+    const settings = {
       force: prepared.options.force,
       trial: prepared.options.trial,
       timeout: prepared.remaining()
-    });
+    };
+    await this.runLocatorAction("hover", settings, () => prepared.locator.hover(settings));
   }
 
   async dblclick(target: string, options?: WebElementOptions) {
     const prepared = await this.prepareLocator(target, options);
-    await prepared.locator.dblclick({
+    const settings = {
       force: prepared.options.force,
       trial: prepared.options.trial,
       timeout: prepared.remaining()
-    });
+    };
+    await this.runLocatorAction("dblclick", settings, () => prepared.locator.dblclick(settings));
   }
 
   async rightClick(target: string, options?: WebElementOptions) {
@@ -1883,32 +1898,41 @@ class PlaywrightWebSession implements WebSession {
     const [preparedSource, preparedDestination] = await Promise.all([
       this.prepareLocator(source, options), this.prepareLocator(destination, options)
     ]);
-    await preparedSource.locator.dragTo(preparedDestination.locator, {
+    const settings = {
       force: preparedSource.options.force,
       timeout: Math.min(preparedSource.remaining(), preparedDestination.remaining())
-    });
+    };
+    await this.runLocatorAction("dragTo", settings, () => preparedSource.locator.dragTo(preparedDestination.locator, settings));
   }
 
   async fill(target: string, value: string, options?: WebFillOptions) {
     const prepared = await this.prepareLocator(target, options);
     const locator = prepared.locator;
-    await locator.waitFor({ state: "attached", timeout: prepared.remaining() });
+    const attachmentTimeout = prepared.remaining();
+    await observeReadiness("element_attached", attachmentTimeout,
+      () => locator.waitFor({ state: "attached", timeout: attachmentTimeout }), this.recordReadinessWait);
     const editableDescendant = locator.locator("input, textarea, select, [contenteditable=true], [role=textbox]");
     const targetLocator = await editableDescendant.count() ? editableDescendant : locator;
 
     if (options?.type === "char-by-char") {
       if (options.clear !== false) {
-        await targetLocator.fill("", { timeout: prepared.remaining() });
+        const settings = { timeout: prepared.remaining() };
+        await this.runLocatorAction("fill", settings, () => targetLocator.fill("", settings));
       } else {
         // pressSequentially itself only resolves the element. Preserve fill
         // semantics for the append mode even when no initial fill is needed.
-        await targetLocator.waitFor({ state: "visible", timeout: prepared.remaining() });
-        await this.locatorExpect(targetLocator).toBeEditable({ timeout: prepared.remaining() });
+        const visibilityTimeout = prepared.remaining();
+        await observeReadiness("element_visible", visibilityTimeout,
+          () => targetLocator.waitFor({ state: "visible", timeout: visibilityTimeout }), this.recordReadinessWait);
+        const editTimeout = prepared.remaining();
+        await observeReadiness("element_editable", editTimeout,
+          () => this.locatorExpect(targetLocator).toBeEditable({ timeout: editTimeout }), this.recordReadinessWait);
       }
       await targetLocator.pressSequentially(value, { delay: Math.max(0, Number(options.delayMs || 0)), timeout: prepared.remaining() });
       return;
     }
-    await targetLocator.fill(value, { timeout: prepared.remaining() });
+    const settings = { timeout: prepared.remaining() };
+    await this.runLocatorAction("fill", settings, () => targetLocator.fill(value, settings));
   }
 
   async select(target: string, value: string, options?: WebElementOptions) {
@@ -1921,7 +1945,8 @@ class PlaywrightWebSession implements WebSession {
         return value;
       }
     })();
-    await prepared.locator.selectOption(optionValue, { timeout: prepared.remaining() });
+    const settings = { timeout: prepared.remaining() };
+    await this.runLocatorAction("selectOption", settings, () => prepared.locator.selectOption(optionValue, settings));
   }
 
   async check(target: string, options?: WebElementOptions) {
@@ -2076,7 +2101,7 @@ class PlaywrightWebSession implements WebSession {
   }
 
   async collectDiagnostics(marker: WebDiagnosticsMarker, captures: Record<string, string>, durationMs: number) {
-    const readinessWaits = this.readinessWaits.slice(marker.readiness_wait_index ?? 0).slice(-20);
+    const readinessWaits = this.readinessWaits.slice(Math.max(marker.readiness_wait_index ?? 0, this.readinessWaits.length - 80));
     this.readinessReportedIndex = Math.max(this.readinessReportedIndex, this.readinessWaits.length);
     return {
       provider: this.provider,
@@ -2184,7 +2209,7 @@ class SeleniumWebSession implements WebSession {
   private driverInstance: WebDriver | null = null;
   private liveSessionId: string | null = null;
   private networkEntries: WebNetworkEntry[] = [];
-  private readinessWaits: WebReadinessWait[] = [];
+  private readinessWaits: HelloTestWebReadinessWait[] = [];
   private readinessDeadline = 0;
   private readonly baseTimeouts: ReturnType<typeof resolveTimeoutPolicy>;
   private timeouts: ReturnType<typeof resolveTimeoutPolicy>;
@@ -2405,6 +2430,10 @@ class SeleniumWebSession implements WebSession {
 
   getTimeoutPolicy() { return this.timeouts; }
 
+  recordReadinessWait = (wait: HelloTestWebReadinessWait) => {
+    this.readinessWaits.push({ ...wait, ...currentAutomationTraceLocation() });
+  };
+
   async waitForDefaultReadiness() {
     const timeout = Math.min(this.baseTimeouts.domcontentloadedWait, Math.floor((this.readinessDeadline - Date.now()) / 2));
     const started = Date.now();
@@ -2413,7 +2442,7 @@ class SeleniumWebSession implements WebSession {
       try { await this.waitForLoadState("domcontentloaded", { timeoutMs: timeout }); status = "ready"; }
       catch { status = "timed_out"; }
     }
-    this.readinessWaits.push({ state: "domcontentloaded", status, timeout_ms: status === "skipped" ? 0 : timeout, duration_ms: Date.now() - started, timestamp: new Date().toISOString() });
+    this.recordReadinessWait({ state: "domcontentloaded", status, timeout_ms: status === "skipped" ? 0 : timeout, duration_ms: Date.now() - started, timestamp: new Date().toISOString() });
   }
 
   async goto(target: string, options?: WebGotoOptions) {
@@ -3074,11 +3103,13 @@ const buildBindings = (
       if (!providerBindings.playwrightPage) return candidates[0];
       const owner = nativeForCurrentPage();
       const scope = owner.recordedLocatorScope(candidates[0]);
-      if (!scope || candidates.some(candidate => owner.recordedLocatorScope(candidate) !== scope)) {
-        throw new Error("Recorded locator candidates must belong to the same document in the current browser page.");
-      }
       const timeout = session.getTimeoutPolicy?.().action ?? resolveTimeoutPolicy(envelope).action;
-      return resolveRecordedTarget(candidates, timeout, owner.countRecordedLocator);
+      return observeReadiness("locator_resolved", timeout, async () => {
+        if (!scope || candidates.some(candidate => owner.recordedLocatorScope(candidate) !== scope)) {
+          throw new Error("Recorded locator candidates must belong to the same document in the current browser page.");
+        }
+        return resolveRecordedTarget(candidates, timeout, owner.countRecordedLocator);
+      }, session.recordReadinessWait, scope && scope !== "[]" ? "iframe" : undefined);
     },
     waitForRecordedTarget: async (target: PageLocatorFacade, condition: RecordedTargetCondition) => {
       if (typeof target?.waitFor !== "function" || !["attached", "visible", "visible-enabled", "editable"].includes(condition)) {
@@ -3086,24 +3117,27 @@ const buildBindings = (
       }
       const timeout = session.getTimeoutPolicy?.().action ?? resolveTimeoutPolicy(envelope).action;
       const deadline = performance.now() + timeout;
-      const remaining = () => {
-        const ms = Math.ceil(deadline - performance.now());
-        if (ms <= 0) throw new Error(`The recorded target did not become ${condition} within ${timeout} ms.`);
-        return ms;
-      };
-      await target.waitFor({ state: "attached", timeout: remaining() });
-      if (condition === "attached") return;
-      await target.waitFor({ state: "visible", timeout: remaining() });
-      if (condition === "visible") return;
       const owner = nativeOwners.find(candidate => candidate.owns(target));
-      if (owner) {
-        const assertion = owner.expect(target as unknown as Locator);
-        if (condition === "editable") await assertion.toBeEditable({ timeout: remaining() });
-        else await assertion.toBeEnabled({ timeout: remaining() });
-        return;
-      }
-      if (!target.waitForActionability) throw new Error("The selected provider cannot verify readiness for this recorded locator.");
-      await target.waitForActionability(remaining(), condition === "editable");
+      const scope = owner?.recordedLocatorScope(target as unknown as Locator);
+      const wait = (state: HelloTestWebReadinessWait["state"], operation: (ms: number) => Promise<unknown>) => {
+        const ms = Math.max(0, Math.ceil(deadline - performance.now()));
+        return observeReadiness(state, ms, async () => {
+          if (ms === 0) throw new errors.TimeoutError(`The recorded target did not become ${condition} within ${timeout} ms.`);
+          await operation(ms);
+        }, session.recordReadinessWait, scope && scope !== "[]" ? "iframe" : undefined);
+      };
+      await wait("element_attached", ms => target.waitFor({ state: "attached", timeout: ms }));
+      if (condition === "attached") return;
+      await wait("element_visible", ms => target.waitFor({ state: "visible", timeout: ms }));
+      if (condition === "visible") return;
+      await wait(condition === "editable" ? "element_editable" : "element_enabled", async ms => {
+        if (owner) {
+          const assertion = owner.expect(target as unknown as Locator);
+          return condition === "editable" ? assertion.toBeEditable({ timeout: ms }) : assertion.toBeEnabled({ timeout: ms });
+        }
+        if (!target.waitForActionability) throw new Error("The selected provider cannot verify readiness for this recorded locator.");
+        return target.waitForActionability(ms, condition === "editable");
+      });
     },
     openTab: async (target?: string | null, options?: WebGotoOptions) => session.openTab(resolveTabTarget(target, true) as string | undefined, options),
     switchTab: async (target?: WebTabTarget | null) => session.switchTab(resolveTabTarget(target)),
@@ -3198,7 +3232,8 @@ const buildBindings = (
     beforeAction: timeoutMs => session.waitForActionReadiness?.(timeoutMs, current) || Promise.resolve(),
     beforeFrameAction: (frame, timeoutMs) => session.waitForFrameActionReadiness?.(frame, timeoutMs, current) || Promise.resolve(),
     afterNavigation: () => session.waitForDefaultReadiness?.(current) || Promise.resolve(),
-    onNavigationWait: wait => session.recordNavigationWait?.(wait)
+    onNavigationWait: session.recordReadinessWait,
+    onReadinessWait: session.recordReadinessWait
     });
     nativePages.set(current, bindings);
     nativeOwners.push(bindings);
@@ -3518,9 +3553,24 @@ const buildStepNote = ({
 export type EngineWebRunSession = {
   provider: EngineWebEngineProvider;
   context: RuntimeExecutionContext;
-  start: () => Promise<void>;
+  start: (firstPendingStep?: EngineRunStep | null) => Promise<void>;
   stop: (finalStatus?: EngineStepOutcomeStatus) => Promise<WebSessionArtifacts>;
   runStep: (step: EngineRunStep) => Promise<WebStepExecutionResult>;
+};
+
+const opensEnvironmentAtEntry = (step: EngineRunStep | null | undefined, baseUrl: string, envelope: EngineRunEnvelope) => {
+  if (step?.step_type !== "web" || !step.automation_code) return false;
+  try {
+    const program = parse(step.automation_code, { ecmaVersion: "latest", allowAwaitOutsideFunction: true });
+    const first: any = program.body.find(statement => statement.type !== "EmptyStatement");
+    const call = first?.type === "ExpressionStatement" && first.expression?.type === "AwaitExpression" && first.expression.argument;
+    const method = call?.type === "CallExpression" && !call.optional && call.callee;
+    const target = call?.arguments?.[0];
+    if (method?.type !== "MemberExpression" || method.optional || method.computed || method.object?.name !== "page"
+      || method.property?.name !== "goto" || target?.type !== "Literal" || typeof target.value !== "string") return false;
+    if (target.value.includes("@") && !usesExpressionParameterBindings(step.automation_code)) return false;
+    return new URL(resolveNavigationTarget(target.value, envelope)).href === new URL(baseUrl).href;
+  } catch { return false; }
 };
 
 export const createWebRunSession = (envelope: EngineRunEnvelope, capturedValues: Record<string, string> = {}): EngineWebRunSession => {
@@ -3535,13 +3585,22 @@ export const createWebRunSession = (envelope: EngineRunEnvelope, capturedValues:
   return {
     provider: session.provider,
     context,
-    start: async () => {
+    start: async (firstPendingStep) => {
       stopped = false;
       recoveryDeadline = Date.now() + Math.max(1_000, envelope.run_timeout_seconds * 1_000);
       await session.start();
       const baseUrl = normalizeText(envelope.environment?.base_url || null);
       if (baseUrl) {
-        await session.goto(baseUrl);
+        const first = firstPendingStep === undefined
+          ? [...(envelope.steps || [])].sort((left, right) => Number(left.order || 0) - Number(right.order || 0))
+            .find(step => !automationStepOptions(step).skip)
+          : firstPendingStep;
+        const startsWithNavigation = session.provider === "playwright" && (envelope.session_policy?.web?.mode ?? "new") === "new"
+          && !envelope.hooks?.some(hook => hook.phase === "pre" && hook.steps.some(step => !automationStepOptions(step).skip))
+          && opensEnvironmentAtEntry(first, baseUrl, envelope);
+        // Codegen and Recorder already own a leading navigation to this URL.
+        // Let that saved action load the page once and report its own timing.
+        if (!startsWithNavigation) await session.goto(baseUrl);
       }
     },
     stop: async (finalStatus?: EngineStepOutcomeStatus) => {

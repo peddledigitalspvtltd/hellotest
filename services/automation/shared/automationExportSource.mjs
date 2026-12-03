@@ -1,4 +1,17 @@
 import { parse } from "acorn";
+
+export function leadingLiteralPageNavigation(source) {
+    if (!source) return null;
+    try {
+        const statements = parse(source, { ecmaVersion: "latest", allowAwaitOutsideFunction: true }).body;
+        const first = statements.find(statement => statement.type !== "EmptyStatement");
+        const call = first?.type === "ExpressionStatement" && first.expression?.type === "AwaitExpression" && first.expression.argument;
+        const method = call?.type === "CallExpression" && !call.optional && call.callee;
+        const target = call?.arguments?.[0];
+        return method?.type === "MemberExpression" && !method.optional && !method.computed && method.object?.name === "page"
+            && method.property?.name === "goto" && target?.type === "Literal" && typeof target.value === "string" ? target.value : null;
+    } catch { return null; }
+}
 const playwrightModules = new Set(["@playwright/test", "playwright/test"]);
 const unsupportedSuiteCalls = new Set(["describe", "use", "beforeEach", "afterEach", "beforeAll", "afterAll", "extend", "only", "skip", "fixme"]);
 /** Conservative dependency discovery, never a saved-source rewrite. Unknown

@@ -22,12 +22,14 @@ module.exports = async ({workflow,node,user,payload,hasInput,warnOnce}) => {
       warnOnce('Linked Before/After cases require a full Test Run. The authoring browser will only inspect the application.');
     }
     const {preparedData,supplied,inputSteps,availableNames}=await require('../../manualAutomationTask').prepareInputs({run,node,user,access,draft:source.draft,resolved,briefRuntime:source.briefRuntime});
-    const gap=artifactTasks.dataPreparationGap(preparedData,source.draft,source.source.id,0)
-      || artifactTasks.draftParameterInputGap(supplied.inputDraft,inputSteps,source.source.id,0,availableNames);
+    const gap=artifactTasks.hardAutomationInputGap(preparedData,supplied,inputSteps,source.draft,source.source.id,0,availableNames);
     if (gap) throw Object.assign(new Error(gap.message),{statusCode:422,code:gap.code,effect_dispatched:false,
       publicMessage:gap.required_parameters.length
         ? `${gap.blocked_steps[0]?.reason || gap.message} Required Test Case parameters ${gap.required_parameters.join(', ')}.`
         : gap.blocked_steps[0]?.reason || gap.message});
+    if (artifactTasks.deferredInputGaps(preparedData,supplied,inputSteps,source.draft,source.source.id,0,availableNames).length) {
+      warnOnce('Some Test Case inputs are unresolved. The agent will attempt grounded automation and report any remaining dependencies.');
+    }
   }
   if (resolved.browserMode === 'offline' || manual && !source) return;
   if (source && !source.hasWeb) return;

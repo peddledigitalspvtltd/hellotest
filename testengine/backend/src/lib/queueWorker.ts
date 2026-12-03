@@ -529,7 +529,8 @@ ${payload.note || ""}`;
     applicationStarted = true;
     if (webRunSession) {
       try {
-        try { await webRunSession.start(); } finally { webStartupFinished = true; }
+        try { await webRunSession.start(remainingSteps.find(step => !automationStepOptions(step).skip) || null); }
+        finally { webStartupFinished = true; }
         control.signal.throwIfAborted();
       } catch (error) {
         if (control.signal.aborted) throw control.signal.reason;

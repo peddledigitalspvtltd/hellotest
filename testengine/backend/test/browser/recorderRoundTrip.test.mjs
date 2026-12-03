@@ -5,7 +5,7 @@ import { chromium } from 'playwright';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
-import { registerRecorderRoutes } from '../../dist/lib/recorder.js';
+import { recorderInitScript, registerRecorderRoutes } from '../../dist/lib/recorder.js';
 import { createPlaywrightCodeBindings } from '../../dist/lib/playwrightBindings.js';
 import { createWebRunSession } from '../../dist/lib/webEngine.js';
 
@@ -45,7 +45,7 @@ function replaySource(page, bindings, source, params = {}) {
 
 for (const mode of ['remote', 'local']) test(`${mode} recorder stops with the final input and its parameterized source replays in a fresh browser`, { timeout: 30000 }, async t => {
   const app = Fastify();
-  app.get('/form', async (_req, reply) => reply.type('text/html').send('<!doctype html><title>Recorder fixture</title><label>Name<input autofocus id="name"></label>'));
+  app.get('/form', async (_req, reply) => reply.type('text/html').send('<!doctype html><title>Recorder fixture</title><label>Name<input autofocus id="name" data-testid="fixture-name"></label>'));
   await registerRecorderRoutes(app);
   const origin = await app.listen({ host: '127.0.0.1', port: 0 });t.after(() => app.close());
   const started = await app.inject({ method: 'POST', url: '/api/v1/recorder/sessions', payload: { start_url: `${origin}/form`, purpose: 'automation-recording', recorder_mode: mode } });
@@ -63,12 +63,25 @@ for (const mode of ['remote', 'local']) test(`${mode} recorder stops with the fi
   assert.equal(loaded, true);
   const clicked = await app.inject({ method: 'POST', url: `/api/v1/recorder/sessions/${session.id}/input`, headers, payload: { type: 'click', x: 100, y: 15 } });
   assert.equal(clicked.statusCode, 200, clicked.body);
-  const typed = await app.inject({ method: 'POST', url: `/api/v1/recorder/sessions/${session.id}/input`, headers, payload: { type: 'type', text: '  Final recorded input  ' } });
+  const firstInput = await app.inject({ method: 'POST', url: `/api/v1/recorder/sessions/${session.id}/input`, headers, payload: { type: 'type', text: '  Final ' } });
+  assert.equal(firstInput.statusCode, 200, firstInput.body);
+  let firstNormalizedFill;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    const recording = (await app.inject({ method: 'GET', url: `/api/v1/recorder/sessions/${session.id}`, headers })).json();
+    firstNormalizedFill = recording.actions.find(action => ['fill', 'change'].includes(action.type) && action.locator_origin === 'playwright-codegen');
+    if (firstNormalizedFill) break;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.ok(firstNormalizedFill, 'The first typing burst must be normalized before recording the next one.');
+  const typed = await app.inject({ method: 'POST', url: `/api/v1/recorder/sessions/${session.id}/input`, headers, payload: { type: 'type', text: 'recorded input  ' } });
   assert.equal(typed.statusCode, 200, typed.body);
   const stopped = await app.inject({ method: 'POST', url: `/api/v1/recorder/sessions/${session.id}/stop`, headers });
   assert.equal(stopped.statusCode, 200, stopped.body);
   const capture = stopped.json(), fill = capture.actions.find(action => action.type === 'fill' || action.type === 'change');
   assert.equal(capture.status, 'stopped');assert.ok(fill, JSON.stringify(capture.actions));assert.equal(fill.value, '  Final recorded input  ');
+  assert.equal(fill.locator, 'getByTestId("fixture-name")');
+  assert.equal(fill.locator_origin, 'playwright-codegen');
+  assert.deepEqual(capture.actions.filter(action => ['fill', 'change'].includes(action.type)).map(action => action.index), [firstNormalizedFill.index]);
   const actions = host.normalizeCapturedActions(capture.actions), resolver = createBrowserParameterResolver({ caseValues: { 't.name': '  Changed playback input  ' } });
   const bound = bindRecorderParameterCandidates({ actions, candidates: host.buildRecorderStepCandidates(actions, repositoryModel), resolver,
     parameterBindings: [{ source_action_index: fill.index, parameter_reference: '@t.name' }], rebuildCandidate: (action, order) => host.buildRecorderStepCandidate(action, order, repositoryModel) });
@@ -81,6 +94,62 @@ for (const mode of ['remote', 'local']) test(`${mode} recorder stops with the fi
   assert.equal(await page.locator('#name').inputValue(), '  Changed playback input  ');
   const reread = (await app.inject({ method: 'GET', url: `/api/v1/recorder/sessions/${session.id}`, headers })).json();
   assert.equal(reread.actions.find(action => action.index === fill.index).value, '  Final recorded input  ', 'stopped capture remains available for a failed save retry');
+});
+
+for (const mode of ['local', 'remote']) test(`${mode} Codegen replay leaves application-driven scrolling with the original action`, { timeout: 30_000 }, async t => {
+  const app = Fastify();
+  const positions = [];
+  app.get('/motion', (_request, reply) => reply.type('text/html').send(`<!doctype html><title>Scroll fixture</title>
+    <style>body{margin:0;min-height:2000px}button{position:fixed;top:16px;left:16px;height:36px;width:160px}</style>
+    <button id="reveal" data-testid="reveal-content">Reveal details</button>
+    <script>
+      addEventListener('scroll', () => fetch('/position/' + scrollY, {method:'POST'}));
+      document.querySelector('button').onclick = () => {
+        scrollTo({top:850, behavior:'instant'});
+        setTimeout(() => scrollTo({top:0, behavior:'instant'}), 300);
+      };
+    </script>`));
+  app.post('/position/:y', request => { positions.push(Number(request.params.y)); return { ok: true }; });
+  await registerRecorderRoutes(app);
+  const origin = await app.listen({ host: '127.0.0.1', port: 0 });
+  let browser;
+  let stop;
+  t.after(async () => { try { await browser?.close(); await stop?.(); } finally { await app.close(); } });
+  const started = await app.inject({ method: 'POST', url: '/api/v1/recorder/sessions', payload: {
+    start_url: `${origin}/motion`, purpose: 'automation-recording', recorder_mode: mode
+  } });
+  assert.equal(started.statusCode, 202, started.body);
+  const session = started.json(), route = `/api/v1/recorder/sessions/${session.id}`;
+  const headers = { 'x-hellotest-recorder-token': new URL(session.live_view_path, origin).searchParams.get('token') };
+  stop = () => app.inject({ method: 'POST', url: route + '/stop', headers });
+  const waitFor = async check => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (await check()) return;
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    assert.fail('The controlled browser did not finish the expected fixture action.');
+  };
+  await waitFor(async () => (await app.inject({ method: 'GET', url: route + '/tabs', headers })).json().tabs
+    ?.some(tab => tab.title === 'Scroll fixture'));
+  const clicked = await app.inject({ method: 'POST', url: route + '/input', headers, payload: { type: 'click', x: 70, y: 35 } });
+  assert.equal(clicked.statusCode, 200, clicked.body);
+  await waitFor(() => positions.length >= 2);
+  const stopped = await stop();
+  stop = undefined;
+  assert.equal(stopped.statusCode, 200, stopped.body);
+  const actions = stopped.json().actions;
+  assert.ok(actions.some(action => action.type === 'click' && action.locator_origin === 'playwright-codegen'));
+  assert.equal(actions.some(action => action.type === 'scroll'), false, JSON.stringify(actions));
+  const candidates = host.buildRecorderStepCandidates(host.normalizeCapturedActions(actions), repositoryModel);
+  const source = host.createRecorderAutomationCode(candidates);
+  assert.doesNotMatch(source, /scrollTo|mouse\.wheel/);
+
+  browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage();
+  const bindings = createPlaywrightCodeBindings(page, { interpolate: value => value, resolveLocator: value => value, resolveUrl: value => value });
+  await replaySource(page, bindings, source);
+  await waitFor(() => positions.length >= 4);
+  assert.deepEqual(positions, [850, 0, 850, 0]);
 });
 
 for (const mode of ['local', 'remote']) test(`${mode} password recording uses a required private input and keeps Enter as a keypress`, { timeout: 30000 }, async t => {
@@ -124,6 +193,7 @@ for (const mode of ['local', 'remote']) test(`${mode} password recording uses a 
   const fill = actions.find(action => action.type === 'fill' || action.type === 'change');
   assert.equal(fill?.private_input, true);
   assert.equal(fill.locator, 'input#field-1');
+  assert.equal(stopped.json().actions.find(action => action.index === fill.index)?.locator_origin, undefined);
   const bound = bindRecorderParameterCandidates({
     actions,
     candidates: host.buildRecorderStepCandidates(actions, repositoryModel),
@@ -404,6 +474,63 @@ test('recorded repeated labels replay inside their named form after generated ID
   assert.equal(await page.locator('form[name=billing] input').inputValue(), 'billing@example.test');
   assert.equal(await page.locator('form[name=shipping] input').inputValue(), '');
   assert.equal(await page.locator('form[name=support] input').inputValue(), '');
+});
+
+test('verified structural captures replay singly and a detached positional target remains blocked for review', { timeout: 20_000 }, async t => {
+  const app = Fastify();
+  let signalReady;
+  const ready = new Promise(resolve => { signalReady = resolve; });
+  app.post('/ready', async () => { signalReady(); return { ready: true }; });
+  app.get('/', async (_request, reply) => reply.type('text/html').send(`<!doctype html><title>Structural targets</title>
+    <style>body{margin:0}button{display:block;height:36px;width:120px}</style>
+    <main id="actions"><button onclick="actionLog.push('first')"></button><button onclick="this.remove()"></button></main>
+    <script>window.actionLog = []; fetch('/ready', {method:'POST'});</script>`));
+  await registerRecorderRoutes(app);
+  const origin = await app.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => app.close());
+  const started = await app.inject({ method: 'POST', url: '/api/v1/recorder/sessions', payload: {
+    start_url: origin, purpose: 'automation-recording', recorder_mode: 'remote'
+  } });
+  assert.equal(started.statusCode, 202, started.body);
+  const session = started.json();
+  const route = `/api/v1/recorder/sessions/${session.id}`;
+  const headers = { 'x-hellotest-recorder-token': new URL(session.live_view_path, origin).searchParams.get('token') };
+  const post = async (path, payload) => {
+    const response = await app.inject({ method: 'POST', url: route + path, headers, payload });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json();
+  };
+  await ready;
+  await post('/input', { type: 'click', x: 60, y: 15 });
+  await post('/input', { type: 'click', x: 60, y: 51 });
+  const capture = await post('/stop');
+  const liveClicks = capture.actions.filter(action => action.type === 'click' && action.source === 'page-recorder');
+  assert.equal(liveClicks.length, 2, JSON.stringify(capture.actions));
+  assert.match(liveClicks[0].locator, /nth-child|^xpath=/);
+  assert.equal(liveClicks[0].locator_verification, 'playwright');
+  assert.equal(liveClicks[0].locator_alternatives, undefined);
+  assert.equal(liveClicks[1].locator, null);
+  assert.equal(liveClicks[1].locator_verification, undefined);
+  assert.equal(liveClicks[1].unverified_target, true);
+  assert.throws(() => host.buildRecorderStepCandidates(host.normalizeCapturedActions(capture.actions), repositoryModel), /A recorded element target could not be verified uniquely/);
+
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(origin);
+  await page.evaluate(recorderInitScript);
+  const selected = page.locator('#actions button').first();
+  const xpathVariants = await selected.evaluate(element => window.__hellotestRecorderLocatorCandidates(element)
+    .filter(candidate => candidate.strategy.includes('XPath')).map(candidate => candidate.locator));
+  assert.equal(xpathVariants.length, 2);
+  const bindings = createPlaywrightCodeBindings(page, { interpolate: value => value, resolveLocator: value => value, resolveUrl: value => value });
+  for (const locator of [liveClicks[0].locator, ...xpathVariants]) {
+    const [action] = host.normalizeCapturedActions([{ ...liveClicks[0], locator }]);
+    const candidate = host.buildRecorderStepCandidate(action, 1, repositoryModel);
+    assert.doesNotMatch(candidate.automation_code, /web\.resolveRecordedTarget/);
+    await replaySource(page, bindings, candidate.automation_code);
+  }
+  assert.deepEqual(await page.evaluate(() => window.actionLog), ['first', 'first', 'first']);
 });
 
 test('saved login instructions wait for a late form and enabled submit during background traffic', { timeout: 25000 }, async t => {

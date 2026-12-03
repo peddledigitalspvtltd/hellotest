@@ -77,9 +77,10 @@ test('merging reconnect pages deduplicates durable IDs and does not carry anothe
   assert.deepEqual(api.mergeAutomationActivity(first, { ...second, id: 'other', events: [] }).events, []);
   const finished = { ...second, status: 'completed', events_next_offset: 2 };
   assert.equal(api.mergeAutomationActivity(finished, first), finished, 'a delayed first-page GET does not replace later or terminal progress');
-  const earlierTransaction = { ...first, updated_at: '2026-10-15T10:00:00Z', events_next_offset: 3, events: [{ id: 'event-3' }] };
-  const live = api.mergeAutomationActivity({ ...finished, status: 'running', updated_at: '2026-10-15T10:00:01Z' }, earlierTransaction);
+  const earlierTransaction = { ...first, metadata: { phase_message: 'Earlier build step' }, updated_at: '2026-10-15T10:00:00Z', events_next_offset: 3, events: [{ id: 'event-3' }] };
+  const live = api.mergeAutomationActivity({ ...finished, status: 'running', metadata: { phase_message: 'Current build step' }, updated_at: '2026-10-15T10:00:01Z' }, earlierTransaction);
   assert.equal(live.events_next_offset, 3);assert.equal(live.events.at(-1).id, 'event-3');
+  assert.equal(live.metadata.phase_message, 'Current build step', 'catching up event pages cannot regress build metadata');
   const terminal = api.mergeAutomationActivity(finished, earlierTransaction);
   assert.equal(terminal.status, 'completed');assert.equal(terminal.events.at(-1).id, 'event-3');
 });

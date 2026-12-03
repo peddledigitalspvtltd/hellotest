@@ -11,7 +11,8 @@ const { chromium } = require('playwright');
 const { expect } = require('playwright/test');
 const root = new URL('../../../platform/frontend/', import.meta.url);
 
-test('Studio opens the shared Automation Engineer and builds a linked manual case in place', { timeout: 120_000 }, async () => {
+for (const source of ['linked manual case', 'rough intent']) test(`Studio opens the shared Automation Engineer and builds from ${source} in place`, { timeout: 120_000 }, async () => {
+  const useManual = source === 'linked manual case';
   const template = await readFile(new URL('../../../testing/test/browser/testCaseDataSets.test.mjs', import.meta.url), 'utf8');
   const fixture = runInNewContext(template.match(/const fixture\s*=\s*(`[\s\S]*?`);/)[1])
     .replace("import {TestCasesPage} from '/services/testing/frontend/pages/TestCasesPage';", "import {AgenticWorkflowsPage} from '/services/agentic/frontend/pages/AgenticWorkflowsPage';import '/src/product-experience.css';")
@@ -69,15 +70,20 @@ test('Studio opens the shared Automation Engineer and builds a linked manual cas
     }
     await expect(page.getByRole('heading', { name: 'Automation Build Agent', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Start review', exact: true })).toHaveCount(0);
-    await page.getByRole('button', { name: 'Build from a manual test', exact: true }).click();
+    await page.getByRole('button', { name: 'New automation build', exact: true }).click();
     const build = page.getByRole('dialog', { name: 'Set up an automation build' });
-    await build.getByText('Test cases', { exact: true }).click();
-    await build.getByRole('checkbox', { name: /Manual checkout/ }).check();
+    if (useManual) {
+      await build.getByText('Manual test cases', { exact: true }).click();
+      await build.getByRole('checkbox', { name: /Manual checkout/ }).check();
+    }
     await build.getByLabel('Automation case name', { exact: true }).fill('Checkout browser automation');
     await build.getByLabel('Automation case type', { exact: true }).selectOption('web');
     await build.getByLabel('Automation case start URL', { exact: true }).fill('https://store.example.test/checkout');
+    await build.getByLabel('Browser build mode', { exact: true }).selectOption('interactive');
+    await build.getByText('Build settings', { exact: true }).click();
     await build.getByLabel('Test environment', { exact: true }).selectOption('checkout-env');
-    await build.getByLabel('Build instructions (optional)', { exact: true }).fill('Use the checkout heading as the final assertion.');
+    const intent = useManual ? 'Use the checkout heading as the final assertion.' : 'Find a product on the storefront and confirm a matching result appears.';
+    await build.getByLabel('Build instructions (optional)', { exact: true }).fill(intent);
     await build.getByRole('button', { name: 'Create & build', exact: true }).click();
     try {
       await expect(page.getByRole('region', { name: 'Automation build tools', exact: true })).toBeVisible({ timeout: 15_000 });
@@ -88,8 +94,9 @@ test('Studio opens the shared Automation Engineer and builds a linked manual cas
 
     const receipt = await page.evaluate(() => ({ created: window.created, builds: window.builds, location: window.agentRouter.state.location }));
     assert.equal(receipt.created.length, 1);
-    assert.deepEqual(receipt.created[0].manual_test_case_ids, ['case1']);
-    assert.equal(receipt.created[0].steps[0].expected_result, 'The checkout heading is visible');
+    assert.deepEqual(receipt.created[0].manual_test_case_ids, useManual ? ['case1'] : []);
+    if (useManual) assert.equal(receipt.created[0].steps[0].expected_result, 'The checkout heading is visible');
+    else assert.deepEqual(receipt.created[0].steps, []);
     assert.equal(receipt.created[0].test_data_options.test_environment_id, 'checkout-env');
     assert.equal(receipt.builds.length, 1);
     assert.deepEqual(receipt.builds[0].test_case_ids, ['engineer-case']);
@@ -97,7 +104,7 @@ test('Studio opens the shared Automation Engineer and builds a linked manual cas
     assert.equal(receipt.builds[0].allow_browser_actions, true);
     assert.equal(receipt.builds[0].test_environment_id, 'checkout-env');
     assert.equal(receipt.builds[0].verification_mode, 'verify');
-    assert.match(receipt.builds[0].additional_context, /checkout heading as the final assertion/);
+    assert.ok(receipt.builds[0].additional_context.includes(intent));
     assert.equal(receipt.location.pathname, '/agentic-workflows');
     assert.equal(new URLSearchParams(receipt.location.search).get('tab'), 'build');
     assert.deepEqual(errors, []);

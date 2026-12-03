@@ -30,14 +30,15 @@ test('a generation checkpoint needing input never reports an empty publication a
     manual_cases_saved: 0, automation_cases_saved: 0, requires_review: true, approved: false });
 });
 
-test('automatic publication holds validated automation with missing or mismatched live proof', async t => {
-  const cases = ['failed', 'receipt_missing', 'receipt_mismatch'].map(verification => ({
+test('automatic publication holds partial automation and validated automation with missing or mismatched live proof', async t => {
+  const cases = ['failed', 'receipt_missing', 'receipt_mismatch', 'partial'].map(verification => ({
     client_id: verification, title: 'Read catalog item', description: 'Verify the selected item.',
     requirement_ids: ['story'], steps: [{ action: 'Open the catalog item', expected_result: 'The item is visible.', step_type: 'web' }]
   }));
   const caseAssurance = cases.map(draft => ({ case_fingerprint: tasks.fingerprint(draft), verification: { status: 'passed' } }));
   const automation = cases.map(draft => ({ case_fingerprint: tasks.fingerprint(draft), steps: draft.steps,
     validation: { status: 'passed' }, verification_status: 'unverified', execution_evidence: { verification: draft.client_id } }));
+  Object.assign(automation.at(-1),{completion_status:'partial',validation:{status:'partial'}});
   const run = { id: 'run', status: 'running', workflow_snapshot: {
     execution_mode: 'review', settings: { template_id: 'sprint-automator', library_publication_mode: 'automatic' },
     nodes: [{ id: 'build', data: { kind: 'artifactTask', artifactTask: 'automation-engineer' } }]

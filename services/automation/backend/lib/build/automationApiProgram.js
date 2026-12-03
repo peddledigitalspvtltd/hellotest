@@ -9,7 +9,7 @@ const invalid = (message, code = 'AUTOMATION_UPSTREAM_API_INVALID') =>
  * request to the application. The same native normalizer is used for an API
  * plan built entirely from its authored specification. */
 async function generateApiSection({ step, startUrl, brief, context, authoredFlow, configuredContract, privateScope, earlierCaptures = [],
-  complete, parse, normalize, validate, redact, guard }) {
+  complete, parse, normalize, validate, redact, guard, onRetry = async () => {} }) {
   const expected = apiParameterBindingContext(step, Object.fromEntries(earlierCaptures.map(name => [name, ''])));
   const referenced = new Set([
     ...expected.action, ...expected.expected_result, ...Object.values(expected.api_request).flat(),
@@ -22,7 +22,7 @@ async function generateApiSection({ step, startUrl, brief, context, authoredFlow
     let proposal;
     try {
       proposal = parse(await complete({ phase: 'upstream_api_source', step, prompt: JSON.stringify({
-        task: 'Generate only this authored API section using its documented request and response assertions. Return the native automation JSON contract: {summary:"...",steps:[{step_id:"exact current id",step_type:"api",api_request:{...}}]}. Preserve the authored method, endpoint, parameter references and expected results. API requests are run by Test Engine when the complete plan is executed.',
+        task: 'Generate only this authored API section using its documented request and response assertions. Return the native automation JSON contract: {summary:"...",steps:[{step_id:"exact current id",step_type:"api",api_request:{...}}]}. Preserve the authored method, endpoint, scoped test inputs and every expected result. Use only a supplied request contract or the exact method and endpoint in the authored action. Keep earlier response captures symbolic and do not replace them with current or guessed IDs. API requests are run by Test Engine when the complete plan is executed.',
         current_section: step, authored_api_intent: authoredApiIntent(step), start_url: startUrl, brief, context, parameters: privateScope.parameterValues,
         private_parameter_tokens: privateScope.references, private_parameter_availability: privateScope.availability,
         prior_api_captures: apiCaptureContext(step, captureBindings),
@@ -35,6 +35,7 @@ async function generateApiSection({ step, startUrl, brief, context, authoredFlow
       feedback = code === 'AI_OUTPUT_TRUNCATED'
         ? 'Return only the required API request and assertions in compact JSON. Omit commentary and optional metadata; keep the exact authored inputs and checks.'
         : 'Return valid JSON with exactly one authored API request.';
+      await onRetry({attempt:attempt+1,code});
       continue;
     }
     try {
@@ -51,8 +52,10 @@ async function generateApiSection({ step, startUrl, brief, context, authoredFlow
       if (redact(request) !== request) throw invalid('Use the exact scoped parameter reference for private request inputs.', 'AUTOMATION_PRIVATE_VALUE_IN_SOURCE');
       return { ...update, automation_code: null };
     } catch (error) {
+      if ([401,403].includes(error.statusCode) || error.name==='AbortError' || ['BATCH_LEASE_LOST','BATCH_JOB_LEASE_LOST'].includes(error.code)) throw error;
       if (attempt === 2) throw error;
       feedback = redact(error.message);
+      await onRetry({attempt:attempt+1,code:error.code || 'AUTOMATION_UPSTREAM_API_INVALID'});
     }
   }
 }

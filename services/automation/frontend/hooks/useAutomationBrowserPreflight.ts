@@ -47,9 +47,13 @@ export function useAutomationBrowserPreflight({ enabled, projectId, caseId, star
     };
   }
   const checking = !sameUrl || remote.isFetching;
+  const pendingInputs = remote.data?.pending_parameter_references || [];
+  const reachability = pendingInputs.length
+    ? "Start URL is reachable. Sections that need unresolved protected inputs can be drafted for review."
+    : "Start URL is reachable from the build browser.";
   return {
     checking,
-    message: checking ? "Checking the build browser and Start URL…" : remote.data ? "Start URL is reachable from the build browser." : "",
+    message: checking ? "Checking the build browser and Start URL…" : remote.data ? reachability : "",
     error: !checking && remote.error instanceof Error ? remote.error.message : "",
     environment: remote.data?.environment,
     recheck: () => { void remote.refetch(); }

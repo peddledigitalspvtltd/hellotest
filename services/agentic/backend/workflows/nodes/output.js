@@ -38,6 +38,7 @@ async function execute({run,node,sources}){
     const snapshots = results.flatMap(item=>item.iterations?.length ? item.iterations : [item]);
     const batchFailures = snapshots.flatMap(item=>item.output?.iteration_failures || []);
     const counts = {verified:0,unverified:0,failed:0,needs_input:0};
+    let partial = 0;
     let executionReviewCount = 0;
     let hasAutomation = false;
     for (const item of snapshots) {
@@ -48,7 +49,9 @@ async function execute({run,node,sources}){
       for (const row of rows) {
         const generated = Array.isArray(row.automation) ? row.automation : [row.automation];
         for (const draft of generated.filter(Boolean)) {
-          counts[verificationId(draft) ? 'verified' : 'unverified']++;
+          if (draft.completion_status === 'partial') partial++;
+          else if (draft.completion_status === 'blocked') counts.needs_input++;
+          else counts[verificationId(draft) ? 'verified' : 'unverified']++;
           if (needsExecutionReview(draft)) executionReviewCount++;
         }
         counts.failed += Array.isArray(row.automation_failures) ? row.automation_failures.filter(Boolean).length : Number(Boolean(row.automation_failure));
@@ -60,7 +63,7 @@ async function execute({run,node,sources}){
     const data = fields.length ? (Array.isArray(input) ? input.map(project) : project(input)) : input;
     return {reviews:collectReviews(results.filter(reviewSource)),data,...(title ? { title } : {}),
       sources:sources.map(source=>({node_id:source.node_id,node_name:source.node_name,output_key:source.output_key,status:source.status})),
-      ...(hasAutomation ? {automation_counts:counts} : {}),
+      ...(hasAutomation ? {automation_counts:{...counts,...(partial ? {partial} : {})}} : {}),
       ...(executionReviewCount ? {automation_execution_review_count:executionReviewCount} : {}),
       ...(batchFailures.length ? {iteration_failures:batchFailures} : {}),requires_human_review:true};
 }

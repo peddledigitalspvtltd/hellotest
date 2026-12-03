@@ -2,12 +2,14 @@ import { formatDuration, DEFAULT_DURATION_LABEL } from "../lib/executionTiming";
 import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { IconCheck, IconChevronDown, IconPhoto, IconX } from "@tabler/icons-react";
 import { AutomationCodeIcon, StepIconButton as InlineStepToolButton, StepTypeIcon } from "@hellotest/automation/frontend/components/StepAutomationEditor";
+import { buildReadableAutomationInstructions, readableApiInstructions } from "@hellotest/automation/frontend/lib/automationReadableInstructions";
 import { richTextToPlainText } from "@hellotest/platform/frontend/src/platform/components/RichTextEditor";
+import { ExecutionAutomationSource, ExecutionTechnicalChecks } from "./ExecutionTechnicalChecks";
 import { StepParameterizedText } from "./StepParameterizedText";
 import { gherkinDescriptionToPlainText, matchGherkinKeyword, normalizeGherkinParameterReferences } from "../lib/gherkin";
 import { StatusBadge } from "@hellotest/platform/frontend/src/shared/components/StatusBadge";
 import { EXECUTION_ATTACHMENT_ACCEPT } from "../lib/executionAttachments";
-import { type ExecutionStepApiDetail, type ExecutionStepEvidence, type ExecutionStepStatus, type ExecutionStepAutomationDetail, type ExecutionStepWebDetail } from "../lib/executionLogs";
+import { executionLineResults, type ExecutionStepApiDetail, type ExecutionStepEvidence, type ExecutionStepStatus, type ExecutionStepAutomationDetail, type ExecutionStepWebDetail } from "../lib/executionLogs";
 import { mapStepParameterSegments, parseStepParameterName, resolveStepParameterText } from "@hellotest/platform/frontend/src/shared/lib/stepParameters";
 import type { ExecutionResult, Issue, TestStep } from "@hellotest/platform/frontend/src/types";
 
@@ -118,6 +120,7 @@ export function ExecutionStepCard({
   canRecordResult,
   canViewEvidence,
   canViewAutomationCode,
+  showTechnicalChecks = false,
   apiDetail,
   webDetail,
   automationDetail,
@@ -161,6 +164,7 @@ export function ExecutionStepCard({
   canRecordResult: boolean;
   canViewEvidence: boolean;
   canViewAutomationCode: boolean;
+  showTechnicalChecks?: boolean;
   apiDetail: ExecutionStepApiDetail | null;
   webDetail: ExecutionStepWebDetail | null;
   automationDetail: ExecutionStepAutomationDetail | null;
@@ -350,6 +354,10 @@ export function ExecutionStepCard({
         </div>
       </div>
 
+      {automationDetail?.error_message && automationDetail.error_message !== trimmedNote ? (
+        <div className="inline-message error-message"><span>{automationDetail.error_message}</span></div>
+      ) : null}
+      {showTechnicalChecks ? <ExecutionTechnicalChecks automationDetail={automationDetail} code={automationDetail?.code || step.automation_code || ""} webDetail={webDetail} /> : null}
       {isExpanded ? (
         <div className="step-card-body execution-step-card-body">
           {captureEntries.length ? (
@@ -418,7 +426,7 @@ export function ExecutionStepCard({
             </div>
           ) : null}
 
-          {canViewAutomationCode && automationDetail?.code ? (
+          {showTechnicalChecks && canViewAutomationCode && automationDetail?.code ? (
             <div className="execution-step-card-block">
               <div className="execution-step-card-block-head">
                 <span>Automation code</span>
@@ -427,27 +435,9 @@ export function ExecutionStepCard({
                   {automationDetail.error_line ? ` · line ${automationDetail.error_line}` : automationDetail.active_line ? ` · line ${automationDetail.active_line}` : ""}
                 </span>
               </div>
-              <pre className="execution-automation-code-block">
-                {automationDetail.code.split(/\r?\n/).map((line, index) => {
-                  const lineNumber = index + 1;
-                  const lineResult = automationDetail.line_results?.filter((result) => result.line === lineNumber).at(-1);
-                  const isHotLine = lineNumber === automationDetail.error_line || lineNumber === automationDetail.active_line;
-                  return (
-                    <span className={isHotLine ? "is-hot-line" : ""} key={`${lineNumber}:${line}`}>
-                      <strong title={lineResult ? `${lineResult.status} · ${lineResult.duration_ms}ms · attempt ${lineResult.attempt}` : "No awaited operation recorded"}>{lineNumber}{lineResult ? lineResult.status === "passed" ? " ✓" : " ✕" : ""}</strong>
-                      <code>{line || " "}</code>
-                    </span>
-                  );
-                })}
-              </pre>
-              {automationDetail.error_message ? (
-                <div className="inline-message error-message">
-                  <span>{automationDetail.error_message}</span>
-                </div>
-              ) : null}
+              <ExecutionAutomationSource code={automationDetail.code} detail={automationDetail} />
             </div>
           ) : null}
-
           <div className="execution-step-card-block execution-step-card-block--notes">
             <div className="execution-step-card-block-head">
               <span className="execution-step-card-label">Comments</span>
@@ -599,6 +589,7 @@ export function ExecutionAutomationStepCard({
   step,
   status,
   code,
+  showTechnicalChecks = false,
   automationDetail,
   webDetail,
   apiDetail,
@@ -607,6 +598,7 @@ export function ExecutionAutomationStepCard({
   step: TestStep;
   status: ExecutionStepAutomationDetail["status"] | ExecutionStepStatus | "queued";
   code: string;
+  showTechnicalChecks?: boolean;
   automationDetail: ExecutionStepAutomationDetail | null;
   webDetail: ExecutionStepWebDetail | null;
   apiDetail: ExecutionStepApiDetail | null;
@@ -615,7 +607,13 @@ export function ExecutionAutomationStepCard({
   const consoleCount = webDetail?.console?.length || 0;
   const networkCount = webDetail?.network?.length || 0;
   const captureCount = Object.keys(webDetail?.captures || apiDetail?.captures || {}).length;
-  const activeLine = automationDetail?.error_line || automationDetail?.active_line || null;
+  const typedRequest = !automationDetail?.code && !step.automation_code ? step.api_request : null;
+  const instructions = useMemo(() => typedRequest ? readableApiInstructions(typedRequest) : buildReadableAutomationInstructions(code), [code, typedRequest]);
+  const businessResults = useMemo(() => new Map(executionLineResults(automationDetail, code).business.map(result => [result.line, result])), [automationDetail, code]);
+  const instructionLines = useMemo(() => instructions.map(instruction => instruction.sourceRange ? code.slice(0, instruction.sourceRange.start).split(/\r\n|[\r\n]/).length : null), [code, instructions]);
+  const lineCounts = new Map<number, number>();
+  for (const line of instructionLines) if (line != null) lineCounts.set(line, (lineCounts.get(line) || 0) + 1);
+  const expectedResult = executionStepText(step.expected_result);
   const latestConsole = webDetail?.console?.slice(-1)[0]?.text || "";
   const latestNetwork = webDetail?.network?.slice(-1)[0];
   const httpStatus = apiDetail?.response?.status;
@@ -667,19 +665,22 @@ export function ExecutionAutomationStepCard({
         ) : null}
       </div>
 
-      <pre className="execution-automation-code-block">
-        {code.split(/\r?\n/).map((line, index) => {
-          const lineNumber = index + 1;
-          const lineResult = automationDetail?.line_results?.filter((result) => result.line === lineNumber).at(-1);
-          const isHotLine = lineNumber === activeLine;
-          return (
-            <span className={isHotLine ? "is-hot-line" : ""} key={`${step.id}:${lineNumber}`}>
-              <strong title={lineResult ? `${lineResult.status} · ${lineResult.duration_ms}ms · attempt ${lineResult.attempt}` : "No awaited operation recorded"}>{lineNumber}{lineResult ? lineResult.status === "passed" ? " ✓" : " ✕" : ""}</strong>
-              <code>{line || " "}</code>
-            </span>
-          );
-        })}
-      </pre>
+      {expectedResult ? <div className="execution-verbose-log-block"><small>Expected result</small><span>{expectedResult}</span></div> : null}
+      {instructions.length ? (
+        <ol className="execution-business-instructions" aria-label="Automation instructions">
+          {instructions.map((instruction, index) => {
+            const line = instructionLines[index];
+            const result = line != null && lineCounts.get(line) === 1 && (instruction.kind === "action" || instruction.kind === "assertion") ? businessResults.get(line) : undefined;
+            return <li key={index}><span>{instruction.text}</span>{result ? <StatusBadge value={result.status} /> : null}</li>;
+          })}
+        </ol>
+      ) : null}
+      {showTechnicalChecks ? (
+        <>
+          <ExecutionTechnicalChecks automationDetail={automationDetail} code={code} webDetail={webDetail} />
+          <ExecutionAutomationSource code={code} detail={automationDetail} />
+        </>
+      ) : null}
 
       {automationDetail?.error_message ? (
         <div className="inline-message error-message">

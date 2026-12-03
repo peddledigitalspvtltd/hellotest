@@ -17,6 +17,8 @@ const normalizeCapturedActions = (actions = []) =>
       url: ports.normalizeText(action?.url),
       locator: ports.normalizeText(action?.locator),
       ...capturedLocatorAlternatives(action),
+      ...(action?.locator_origin === 'playwright-codegen' && action?.locator_verification === 'playwright' && ports.normalizeText(action?.locator)
+        ? { locator_origin: 'playwright-codegen' } : {}),
       text: ports.normalizeText(action?.text),
       value: typeof action?.value === 'string' ? action.value.replace(/\r\n/g, '\n') : null,
       ...(action?.private_input === true ? { private_input: true } : {}),

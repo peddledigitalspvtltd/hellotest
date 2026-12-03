@@ -1,4 +1,4 @@
-import { automationArtifactSections, automationExecutionIssue, automationNeedsReconciliation, automationVerificationId, type AutomationInputRequired, type SprintAutomation } from './sprintDraftResults';
+import { automationArtifactSections, automationExecutionIssue, automationNeedsReconciliation, automationVerificationId, incompleteAutomation, type AutomationInputRequired, type SprintAutomation } from './sprintDraftResults';
 
 const groundingLabels = {
   blocked: 'Application check blocked',
@@ -28,21 +28,23 @@ export function AutomationRequiredInputs({input}: {input: AutomationInputRequire
 export function AutomationVerificationStatus({draft, showStatus = true}:{draft:SprintAutomation; showStatus?: boolean}) {
   const receipt = automationVerificationId(draft);
   const issue = showStatus ? automationExecutionIssue(draft) : undefined;
+  const incomplete = incompleteAutomation(draft);
   const failure = receipt ? undefined : draft.verification?.failure;
   const sections = automationArtifactSections(draft);
   const failedSection = failure?.step_id ? sections.find(step => step.id === failure.step_id)?.step_order : undefined;
   const browserSections = sections.filter(step => (step.step_type || step.runtime) === 'web').length;
   const apiSections = sections.filter(step => (step.step_type || step.runtime) === 'api').length;
   const grounding = draft.execution_evidence?.grounding;
+  const liveEvidence = draft.live_validation?.evidence?.length || 0;
   const driver = draft.verification?.execution_driver === 'playwright_test_cli' ? 'Playwright Test CLI'
     : draft.verification?.execution_driver === 'native' ? 'HelloTest browser runner' : undefined;
   return <section aria-label="Automation execution evidence">
     {showStatus && <p role="status" title={receipt ? `Verification receipt ${receipt}` : undefined}>
       {receipt ? (draft.verification?.repair_count
         ? 'Verified after locator recovery'
-        : 'Verified in an isolated browser check') : `Generated, unverified${issue ? ` · ${issue}` : ''}`}
+        : 'Verified in an isolated browser check') : incomplete ? issue : `Generated, unverified${issue ? ` · ${issue}` : ''}`}
     </p>}
-    {sections.length > 0 && <p className="studio-caption">{sections.length} {sections.length === 1 ? 'section' : 'sections'}
+    {incomplete ? <p>{draft.completed_sections || 0} of {draft.total_sections ?? sections.length} sections generated and validated for review.</p> : sections.length > 0 && <p className="studio-caption">{sections.length} {sections.length === 1 ? 'section' : 'sections'}
       {browserSections > 0 && ` · ${browserSections} browser`}{apiSections > 0 && ` · ${apiSections} API`}
       {draft.validation?.status === 'passed' && ' · Source validation passed'}</p>}
     {grounding && <p>{groundingLabels[grounding]}</p>}
@@ -56,10 +58,13 @@ export function AutomationVerificationStatus({draft, showStatus = true}:{draft:S
     </dl></details>}
     {failedSection != null && <p>Verification stopped in section {failedSection}{failure?.operation_index ? ` at operation ${failure.operation_index}` : ''}.</p>}
     {draft.verification?.message && <p>{draft.verification.message}</p>}
+    {(draft.blocked_steps?.length || draft.required_inputs?.required_parameters?.length) ? <AutomationRequiredInputs input={{...draft.required_inputs,blocked_steps:draft.blocked_steps}} /> : null}
+    {incomplete && draft.side_effects?.browser_effect_dispatched && <p>Some browser actions were sent before generation stopped. Review the application state before starting another run.</p>}
     {draft.live_validation?.status === 'blocked' && <div role="status" className="studio-notice">
       <p>{draft.live_validation.reason || 'Application validation stopped before completing the case.'}</p>
       {draft.live_validation.stopped_at_step_order != null && <p>Live validation stopped at section {draft.live_validation.stopped_at_step_order}.</p>}
-      <p>The generated code remains an unverified draft. A Test Engine run is required to establish its result.</p>
+      {liveEvidence > 0 && <p>{liveEvidence} browser {liveEvidence === 1 ? 'observation supports' : 'observations support'} this blocker.</p>}
+      {!incomplete && <p>The generated code remains an unverified draft. A Test Engine run is required to establish its result.</p>}
     </div>}
     {automationNeedsReconciliation(draft) && <AutomationReconciliationNotice />}
   </section>;

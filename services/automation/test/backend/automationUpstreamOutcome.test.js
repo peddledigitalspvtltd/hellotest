@@ -83,6 +83,28 @@ test('rich-text paragraphs keep separate manual outcomes and preserve labeled CS
   assert.doesNotThrow(() => assertAuthoredOutcomes('await expect(page.locator(\'[aria-label="Save draft"]\')).toBeDisabled();\nawait expect(page.locator(\'input[name="Email address"]\')).toHaveValue(params["t.email;fixture"]);',requirements));
 });
 
+test('quoted and scoped business text requires the exact authored value on the corresponding named field', () => {
+  const requirements = authoredOutcomeRequirements({ expected_result: 'The current price is exactly "399"; The cart total equals @r.total; The error message is "Payment pending"' });
+  assert.deepEqual(requirements.map(({kind,target}) => ({kind,target})), [
+    {kind:'exact text',target:'price'}, {kind:'exact text',target:'cart total'}, {kind:'exact text',target:'error message'}
+  ]);
+  const source = [submit,
+    'await expect(page.getByTestId("price")).toHaveText("399");',
+    'await expect(page.locator("#cart-total")).toHaveText(params["r.total"]);',
+    'await expect(page.getByRole("alert")).toHaveText("Payment pending");'
+  ].join('\n');
+  assert.doesNotThrow(() => assertAuthoredOutcomes(source, requirements));
+  for (const wrong of [source.replace('"399"','"400"'),source.replace('"price"','"other-price"'),source.replace('toHaveText("399")','toContainText("399")'),source.replace('"r.total"','"t.total"')]) {
+    assert.throws(() => assertAuthoredOutcomes(wrong, requirements), { code:'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE' });
+  }
+});
+
+test('authored outcome overflow reports a context gap instead of dropping the later checks', () => {
+  assert.throws(() => authoredOutcomeRequirements({ expected_result: Array.from({length:21},(_,index)=>`The "Action ${index}" button is visible`).join('; ') }), {
+    code:'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_LIMIT'
+  });
+});
+
 test('bounded source correction returns safe requirement-specific failure diagnostics', async () => {
   let attempts = 0;
   await assert.rejects(generate({ complete: async ({ phase }) => {

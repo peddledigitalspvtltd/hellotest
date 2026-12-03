@@ -13,10 +13,13 @@ const renderHtml = (inspect = false) => vm.runInNewContext(template.match(/retur
   session: { id: "test-session", display_mode: "browser-live-view" }
 });
 
-function mountControls({ token = "test-token", fails = false, inspect = false, embedded = false, pageId = "", parentOrigin = "https://hellotest.example", frameId = "current-frame" } = {}) {
+function mountControls({ token = "test-token", fails = false, inspect = false, embedded = false, pageId = "", parentOrigin = "https://hellotest.example", frameId = "current-frame", autoDecode = true } = {}) {
   const requests = [];
   const requestUrls = [];
   const states = [];
+  const decodes = [];
+  const draws = [];
+  let cleared = 0;
   const parent = { postMessage: (state, origin) => states.push({ state: JSON.parse(JSON.stringify(state)), origin }) };
   const windowHandlers = {};
   const nodes = new Map();
@@ -42,7 +45,7 @@ function mountControls({ token = "test-token", fails = false, inspect = false, e
     focus() { focused = this; }
     contains() { return false; }
     querySelector() { return get("summary"); }
-    getContext() { return { clearRect() {}, drawImage() {} }; }
+    getContext() { return { clearRect() { cleared++; }, drawImage(image) { draws.push(image.data); } }; }
     replaceChildren(...options) { this.options = options; }
     getBoundingClientRect() { return { left: 0, top: 0, width: parseFloat(this.style.width), height: parseFloat(this.style.height) }; }
     async fire(name, fields = {}) { return this.handlers[name]?.({ preventDefault() {}, ...fields }); }
@@ -58,7 +61,11 @@ function mountControls({ token = "test-token", fails = false, inspect = false, e
     close() {}
   }
   class Image extends Element {
-    set src(value) { this.handlers.load?.(); }
+    set src(value) {
+      this.data = value;
+      if (autoDecode) this.handlers.load?.();
+      else decodes.push(this);
+    }
   }
   const context = {
     URL, URLSearchParams, AbortSignal, Image, EventSource,
@@ -79,12 +86,12 @@ function mountControls({ token = "test-token", fails = false, inspect = false, e
       EventSource, requestAnimationFrame: (fn) => fn(), setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {} }
   };
   vm.runInNewContext(renderHtml(inspect).match(/<script>([\s\S]*?)<\/script>/)[1], context);
-  return { get, requests, requestUrls, states, settle, streamUrl: () => stream.url,
+  return { get, requests, requestUrls, states, settle, decodes, draws, cleared: () => cleared, streamUrl: () => stream.url,
     command: (command, value, overrides = {}) => windowHandlers.message({ source: parent, origin: parentOrigin,
       data: { type: "hellotest:recorder:command", session_id: "test-session", frame_id: frameId, command, value }, ...overrides }),
-    focused: () => focused, resize: () => resize(), frame: async (width, height) => {
+    focused: () => focused, resize: () => resize(), interruptStream: () => stream.fire("error"), frame: async (width, height, data = "frame") => {
       await settle();
-      await stream.fire("frame", { data: JSON.stringify({ data: "frame", metadata: { deviceWidth: width, deviceHeight: height } }) });
+      await stream.fire("frame", { data: JSON.stringify({ data, metadata: { deviceWidth: width, deviceHeight: height } }) });
     } };
 }
 
@@ -107,6 +114,29 @@ test("fit uses both available dimensions and pointer positions map to the remote
   assert.equal(view.get("scaleToggle").textContent, "Fit");
   await view.get("scaleToggle").fire("click");
   assert.equal(view.get("screen").style.width, "400px");
+});
+
+test("slow frame decoding paints progress and coalesces a burst without erasing the last image", async () => {
+  const view = mountControls({ autoDecode: false });
+  for (const name of ["first", "older", "latest"]) await view.frame(1600, 1000, name);
+  assert.equal(view.decodes.length, 1);
+  await view.decodes[0].fire("load");
+  assert.deepEqual(view.draws, ["data:image/jpeg;base64,first"]);
+  assert.equal(view.decodes.length, 2);
+  await view.decodes[1].fire("load");
+  assert.deepEqual(view.draws, ["data:image/jpeg;base64,first", "data:image/jpeg;base64,latest"]);
+
+  await view.frame(1600, 1000, "interrupted");
+  await view.interruptStream();
+  await view.get("screen").fire("click", { detail: 1, clientX: 200, clientY: 150 });
+  assert.equal(view.requests.length, 0, "Clicking paused pixels must not target the live page");
+  await view.frame(1600, 1000, "reconnected");
+  await view.decodes[2].fire("load");
+  assert.equal(view.draws.length, 2, "An old decoder cannot overwrite the reconnecting view");
+  await view.decodes[3].fire("load");
+  assert.equal(view.draws.at(-1), "data:image/jpeg;base64,reconnected");
+  assert.equal(view.cleared(), 0);
+  assert.equal(view.get("screen").style.width, "800px");
 });
 
 test("successful typing clears its draft and returns focus to the browser", async () => {

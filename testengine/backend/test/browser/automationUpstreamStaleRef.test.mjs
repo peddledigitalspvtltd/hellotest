@@ -6,7 +6,8 @@ import { registerAutomationPlaywrightMcp, PLAYWRIGHT_MCP_ENDPOINT } from '../../
 
 const require = createRequire(import.meta.url);
 const upstream = createRequire(require.resolve('@playwright/mcp/package.json'))('playwright');
-const { preActionSelectorError } = require("../../../../services/automation/backend/lib/upstream/automationUpstreamEngineer.js");
+const { buildWithUpstreamPlaywright, preActionSelectorError } = require("../../../../services/automation/backend/lib/upstream/automationUpstreamEngineer.js");
+const { inspectExecutablePlan } = require('../../../../services/automation/backend/services/automationReadiness.service.js');
 const invoke = (app, method, params, session, id = 1) => app.inject({ method: 'POST', url: PLAYWRIGHT_MCP_ENDPOINT,
   headers: session ? { 'mcp-session-id': session } : {}, payload: { jsonrpc: '2.0', id, method, params } });
 const text = result => result.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
@@ -54,4 +55,148 @@ test('pinned native stale-ref resolution performs no product click; fresh observ
   const deadline = Date.now() + 5000;
   while (productRequests === 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(productRequests, 1, 'Only the fresh native click opens the product popup');
+});
+
+test('the shared Web build reviews an actual native tab before continuing to the exact authored action', { timeout: 45000 }, async t => {
+  const previousHosts = process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
+  process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = [previousHosts, '127.0.0.1'].filter(Boolean).join(',');
+  const app = Fastify();
+  let saves = 0;
+  app.get('/', (_request, reply) => reply.type('text/html').send(`<!doctype html><title>Account preferences</title>
+    <main><div role="tablist" aria-label="Preferences"><button role="tab" aria-selected="true">General</button><button role="tab" id="billing" aria-selected="false">Billing</button></div>
+    <section hidden id="panel"><button id="save">Save</button><div role="status"></div></section></main>
+    <script>billing.onclick=()=>{billing.setAttribute('aria-selected','true');panel.hidden=false;};
+    save.onclick=async()=>{await fetch('/saved',{method:'POST'});document.querySelector('[role=status]').textContent='Preferences saved';};</script>`));
+  app.post('/saved', async () => { saves++; return { ok: true }; });
+  await registerAutomationPlaywrightMcp(app, async () => {}, { validateTarget: async () => ({ address: '127.0.0.1', port: 80 }),
+    launchBrowser: options => upstream.chromium.launch({ ...options, executablePath: require('playwright').chromium.executablePath() }) });
+  const startUrl = (await app.listen({ host: '127.0.0.1', port: 0 })) + '/';
+  t.after(async () => {
+    await app.close();
+    if (previousHosts === undefined) delete process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
+    else process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = previousHosts;
+  });
+  const init = await invoke(app, 'initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'authoring-fixture', version: '1' }, capabilities: {}, _meta: { hellotest: { start_url: startUrl } } });
+  const session = init.headers['mcp-session-id'];
+  assert.ok(session);
+  await invoke(app, 'notifications/initialized', {}, session, null);
+  const { tools } = (await invoke(app, 'tools/list', {}, session)).json().result;
+  const calls = [];
+  let actorTurns = 0;
+  const result = await buildWithUpstreamPlaywright({
+    steps: [{ id: 'preferences', step_order: 1, action: 'Click the "Save" button', expected_result: 'Preferences saved is visible' }],
+    startUrl, interactive: true, validate: inspectExecutablePlan,
+    browser: { tools, close: async () => {}, call: async (name, args) => {
+      calls.push(name);
+      return (await invoke(app, 'tools/call', { name, arguments: args }, session)).json().result;
+    } },
+    complete: async request => {
+      if (request.phase === 'upstream_prerequisite_review') return { decision: 'allow', necessary_for_current_goal: true, changes_test_intent: false };
+      if (request.phase === 'upstream_browser_actor') {
+        const packet = JSON.parse(request.prompt);
+        actorTurns++;
+        if (actorTurns === 1) {
+          const target = packet.prerequisite_review.targets.find(item => item.name === 'Billing');
+          assert.ok(target);
+          return { prerequisite_request: { target_ref: target.ref, evidence_id: packet.prerequisite_review.evidence_id, reason: 'Reveal the Billing preferences save control.' } };
+        }
+        if (actorTurns === 2) {
+          const target = packet.next_action_candidates.ranked.find(item => item.name === 'Save');
+          assert.ok(target);
+          return { tool: { name: 'browser_click', arguments: { target: target.ref } } };
+        }
+        return { done: true };
+      }
+      if (request.phase === 'upstream_source') {
+        const { native_emitted_code } = JSON.parse(request.prompt);
+        return { automation_code: native_emitted_code + '\nawait expect(page.getByRole("status")).toHaveText("Preferences saved");' };
+      }
+      return {};
+    }
+  });
+  assert.deepEqual(calls, ['browser_navigate', 'browser_snapshot', 'browser_click', 'browser_snapshot', 'browser_click', 'browser_snapshot']);
+  assert.equal(saves, 1);
+  assert.equal(result.browser_evidence.sections[0].prerequisite_receipts.length, 1);
+  assert.match(result.updates[0].automation_code, /Billing[\s\S]*Save[\s\S]*toHaveText\("Preferences saved"\)/);
+});
+
+test('the shared Web build uses native find and locator generation in the same browser to retain the exact scoped click', { timeout: 45000 }, async t => {
+  const previousHosts = process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
+  process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = [previousHosts, '127.0.0.1'].filter(Boolean).join(',');
+  const app = Fastify();
+  const approvals = [];
+  app.get('/', (_request, reply) => reply.type('text/html').send(`<!doctype html><title>Review queue</title>
+    <table aria-label="Reviews"><tbody>
+      <tr aria-label="Archive"><td><button data-testid="approve-archive" onclick="approve('archive')">Approve</button></td></tr>
+      <tr aria-label="Pending"><td><button data-testid="approve-pending" onclick="approve('pending')">Approve</button></td></tr>
+    </tbody></table><div role="status"></div>
+    <script>async function approve(row) { await fetch('/approve/' + row, {method:'POST'}); document.querySelector('[role=status]').textContent = 'Pending approved'; }</script>`));
+  app.post('/approve/:row', async request => { approvals.push(request.params.row); return { ok: true }; });
+  await registerAutomationPlaywrightMcp(app, async () => {}, { validateTarget: async () => ({ address: '127.0.0.1', port: 80 }),
+    launchBrowser: options => upstream.chromium.launch({ ...options, executablePath: require('playwright').chromium.executablePath() }) });
+  const startUrl = (await app.listen({ host: '127.0.0.1', port: 0 })) + '/';
+  t.after(async () => {
+    await app.close();
+    if (previousHosts === undefined) delete process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
+    else process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = previousHosts;
+  });
+  const init = await invoke(app, 'initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'native-find-fixture', version: '1' }, capabilities: {}, _meta: { hellotest: { start_url: startUrl } } });
+  const session = init.headers['mcp-session-id'];
+  assert.ok(session);
+  await invoke(app, 'notifications/initialized', {}, session, null);
+  const { tools } = (await invoke(app, 'tools/list', {}, session)).json().result;
+  const calls = [];
+  let actorTurns = 0, pendingRef;
+  const result = await buildWithUpstreamPlaywright({
+    steps: [{ id: 'review', step_order: 1, action: 'Click the "Approve" button in the "Pending" row', expected_result: 'Pending approved is visible' }],
+    startUrl, interactive: true, validate: inspectExecutablePlan,
+    browser: { tools, close: async () => {}, call: async (name, args) => {
+      calls.push({ name, args });
+      return (await invoke(app, 'tools/call', { name, arguments: args }, session)).json().result;
+    } },
+    complete: async request => {
+      if (request.phase === 'upstream_browser_actor') {
+        const packet = JSON.parse(request.prompt);
+        const latestText = text(packet.latest_observation.result);
+        actorTurns++;
+        if (actorTurns === 1) return { tool: { name: 'browser_find', arguments: { text: 'Approve' } } };
+        if (actorTurns === 2) {
+          assert.equal(packet.target_observation?.scope, 'targeted_results', latestText);
+          assert.equal(packet.target_observation.evidence_id, packet.latest_observation.evidence_id);
+          assert.match(latestText, /### Result\r?\nFound 2 matches/);
+          pendingRef = packet.next_action_candidates.ranked.find(item => item.name === 'Approve')?.ref;
+          assert.ok(pendingRef, latestText);
+          const decoy = [...latestText.matchAll(/button "Approve" \[ref=([^\]]+)\]/g)].find(match => match[1] !== pendingRef)?.[1];
+          assert.ok(decoy, latestText);
+          return { tool: { name: 'browser_click', arguments: { target: decoy } } };
+        }
+        if (actorTurns === 3) {
+          assert.equal(packet.host_feedback.code, 'AUTOMATION_UPSTREAM_AUTHORED_ACTION_TARGET_MISMATCH');
+          return { tool: { name: 'browser_generate_locator', arguments: { target: pendingRef } } };
+        }
+        if (actorTurns === 4) {
+          assert.match(latestText, /approve-pending/);
+          assert.equal(packet.next_action_candidates.ranked[0].ref, pendingRef);
+          return { tool: { name: 'browser_click', arguments: { target: pendingRef } } };
+        }
+        if (actorTurns === 5) {
+          assert.deepEqual(packet.current_section_actions, { confirmed: 1, remaining: [] });
+          return { tool: { name: 'browser_verify_text_visible', arguments: { text: 'Pending approved' } } };
+        }
+        return { done: true };
+      }
+      if (request.phase === 'upstream_source') {
+        const packet = JSON.parse(request.prompt);
+        assert.equal(packet.confirmed_authored_actions, 1);
+        assert.match(packet.native_emitted_code, /approve-pending/);
+        return { automation_code: packet.native_emitted_code };
+      }
+      return {};
+    }
+  });
+  assert.deepEqual(calls.filter(call => call.name === 'browser_click').map(call => call.args.target), [pendingRef]);
+  assert.deepEqual(approvals, ['pending']);
+  assert.equal(result.side_effects.browser_actions, 1);
+  assert.equal(result.browser_evidence.sections[0].expected_result_evidence, 'native_check_observed');
+  assert.match(result.updates[0].automation_code, /approve-pending[\s\S]*Pending approved/);
 });

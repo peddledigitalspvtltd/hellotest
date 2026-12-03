@@ -32,7 +32,6 @@ import type { ApiRequestPreview, AutomationLearningCacheEntry, StepApiRequest, S
 import { DialogCloseButton } from "@hellotest/platform/frontend/src/shared/components/DialogCloseButton";
 import { StepParameterizedText } from "@hellotest/testing/frontend/components/StepParameterizedText";
 import { AutomationParameterInput, AutomationReferencedParameters, AutomationRepositoryFieldPicker } from "./AutomationAuthoringInputs";
-import { readAutomationInstructions } from "../lib/automationInstructions";
 import { automationNumericArgument, automationParameterArgument, automationStringArgument, getAutomationKeywordInputSpec, resolveAutomationRepositoryTarget } from "../lib/automationKeywordInputs";
 import { usesExpressionParameterBindings } from "../../shared/automationParameterMode.mjs";
 import { AUTOMATION_KEYWORDS_BY_TYPE, buildAutomationCodeFromDraft } from "../lib/automationStepDraft";
@@ -1924,6 +1923,7 @@ function StepAutomationDialogView({
   });
   const [stepType, setStepType] = useState<TestStepType>(normalizeStepType(step.step_type));
   const [automationCode, setAutomationCode] = useState(normalizeAutomationCode(step.automation_code));
+  const automationSourceDetails = useRef<HTMLDetailsElement>(null);
   const [apiRequest, setApiRequest] = useState<StepApiRequest>(ensureApiRequest(step.api_request));
   const [apiPreview, setApiPreview] = useState<ApiRequestPreview | null>(null);
   const [apiPreviewError, setApiPreviewError] = useState("");
@@ -1950,6 +1950,7 @@ function StepAutomationDialogView({
   useEffect(() => {
     setStepType(normalizeStepType(step.step_type));
     setAutomationCode(normalizeAutomationCode(step.automation_code));
+    if (automationSourceDetails.current) automationSourceDetails.current.open = false;
     setApiRequest(ensureApiRequest(step.api_request));
     setApiPreview(null);
     setAreApiResultsOpen(false);
@@ -1990,10 +1991,6 @@ function StepAutomationDialogView({
     [normalizedApiRequest, parameterValues]
   );
 
-  const instructionLineCount = useMemo(
-    () => readAutomationInstructions(automationCode, { unwrapEntry: true }).instructions.length,
-    [automationCode]
-  );
   const responseHeaderEntries = useMemo(
     () => Object.entries(apiPreview?.response.headers || {}).sort(([leftKey], [rightKey]) => leftKey.localeCompare(rightKey)),
     [apiPreview]
@@ -2266,6 +2263,7 @@ function StepAutomationDialogView({
       automation_code: "",
       api_request: null
     }));
+    if (automationSourceDetails.current) automationSourceDetails.current.open = true;
 
     if (type === "web") {
       setWebKeywordMessage("JavaScript is ready to edit.");
@@ -2958,11 +2956,11 @@ function StepAutomationDialogView({
                 ) : null}
                 {(
                   <section aria-label="Current instructions" className="step-composer-saved">
-                    <div className="step-composer-saved-heading"><span>Instructions</span><span>{instructionLineCount} instructions</span></div>
-                    <AutomationCodeLines mode="instructions" value={automationCode} onChange={setAutomationCode} />
+                    <div className="step-composer-saved-heading"><span>Instructions</span></div>
+                    <AutomationCodeLines mode="instructions" value={automationCode} context={{ repository:objectRepository, parameterValues, platform:stepType }} onChange={setAutomationCode} />
                   </section>
                 )}
-                <details className="automation-request-details automation-editor-section" open={webKeywordId === "codedJS" && stepType === "web" || androidKeywordId === "codedJS" && stepType !== "web"}>
+                <details className="automation-request-details automation-editor-section" ref={automationSourceDetails}>
                   <summary><span>Automation code</span><strong>{automationCode ? "Configured" : "Optional"}</strong></summary>
                   <div className="automation-request-details-body">
                   <FormField

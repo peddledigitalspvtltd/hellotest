@@ -238,6 +238,20 @@ export type HelloTestWebFailureReport = {
   };
 };
 
+export type HelloTestWebReadinessWait = {
+  state: "commit" | "navigation" | "domcontentloaded" | "application_busy" | "application_requests"
+    | "locator_resolved" | "element_attached" | "element_visible" | "element_enabled" | "element_editable" | "actionability";
+  status: "ready" | "timed_out" | "skipped" | "failed";
+  timeout_ms: number;
+  duration_ms: number;
+  timestamp: string;
+  scope?: "iframe";
+  message?: string;
+  line?: number;
+  attempt?: number;
+  checks?: Array<"attached" | "visible" | "stable" | "receives_events" | "enabled" | "editable">;
+};
+
 export type HelloTestExecutionStepWebDetail = {
   provider: EngineWebEngineProvider;
   started_at: string;
@@ -259,11 +273,13 @@ export type HelloTestExecutionStepWebDetail = {
     timestamp: string;
   }>;
   captures: Record<string, string>;
+  readiness_waits?: HelloTestWebReadinessWait[];
   first_failure?: HelloTestWebFailureReport;
 };
 
 export type HelloTestExecutionStepAutomationDetail = {
-  line_results?: Array<{ line: number; status: "passed" | "failed"; duration_ms: number; attempt: number; error?: string }>;
+  line_results?: Array<{ line: number; status: "passed" | "failed"; duration_ms: number; attempt: number;
+    kind?: "technical"; label?: string; error?: string }>;
   engine: EngineStepType | "ios" | string;
   provider?: string | null;
   status: HelloTestExecutionResultStatus | "queued" | "running" | "skipped";

@@ -25,6 +25,7 @@
     "./frontend/hooks/useAutomationBuildParameters": "./frontend/hooks/useAutomationBuildParameters.tsx",
     "./frontend/lib/automationAccess": "./frontend/lib/automationAccess.ts",
     "./frontend/lib/automationRuntime": "./frontend/lib/automationRuntime.ts",
+    "./frontend/lib/automationReadableInstructions": "./frontend/lib/automationReadableInstructions.ts",
     "./frontend/lib/automationStartUrl": "./frontend/lib/automationStartUrl.ts",
     "./frontend/lib/junitImport": "./frontend/lib/junitImport.ts",
     "./frontend/lib/postmanImport": "./frontend/lib/postmanImport.ts",

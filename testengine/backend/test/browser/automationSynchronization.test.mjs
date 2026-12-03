@@ -29,6 +29,9 @@ test('plain JS, function helpers and instructions share configured waits and tru
   assert.equal(helper.status,'passed',helper.note);
   assert.ok(helper.line_results.some(row=>row.status==='passed'));
   assert.ok(helper.web_detail.readiness_waits.length, 'startup readiness probes appear once in the first step trace');
+  const pointer = helper.web_detail.readiness_waits.find(wait => wait.state === 'actionability');
+  assert.deepEqual(pointer?.checks, ['attached', 'visible', 'stable', 'receives_events', 'enabled']);
+  assert.equal(pointer?.line, 2);
   const waitForState = await run({automation_code:'await page.evaluate(()=>setTimeout(()=>document.querySelector("#disabled").disabled=false,180));\nawait web.expectEnabled("#disabled");\nawait web.expectHidden("#never-present");'});
   assert.equal(waitForState.status,'passed',waitForState.note);
   assert.deepEqual(waitForState.web_detail.readiness_waits, [], 'a prior readiness probe is not duplicated into later step traces');
@@ -39,6 +42,7 @@ test('plain JS, function helpers and instructions share configured waits and tru
   const started=Date.now();
   const missing=await run({automation_code:'await page.locator("#does-not-exist").click();'});
   assert.equal(missing.status,'failed');assert.match(missing.note,/1500ms/);assert.ok(Date.now()-started<4500,'Native actions use the configured default timeout.');
+  assert.ok(missing.web_detail.readiness_waits.some(wait => wait.state === 'actionability' && wait.status === 'timed_out' && wait.line === 1));
   const unsupported=await run({action:'Click #submit',expected_result:'The system satisfies all enterprise security criteria'});
   assert.equal(unsupported.status,'failed');assert.match(unsupported.note,/explicit assertion/);
   for(const source of [
@@ -64,6 +68,7 @@ test('plain JS, function helpers and instructions share configured waits and tru
   assert.equal(slow.status,'failed');assert.match(slow.note,/1500ms/);
   const background=await run({automation_code:'await page.goto("/background"); await expect(page.locator("h1")).toHaveText("App shell");'});
   assert.equal(background.status,'passed',background.note);
+  assert.ok(background.web_detail.readiness_waits.some(wait=>wait.state==='commit'&&wait.status==='ready'));
   assert.ok(background.web_detail.readiness_waits.some(wait=>wait.state==='application_requests'&&wait.status==='timed_out'), 'a bounded application request probe timeout is diagnostic and does not fail a ready app assertion');
   const wrapped=await run({automation_code:'import {test,expect} from "@playwright/test";\ntest("one flow",async({page})=>{\n await page.goto("/");\n await test.step("verify",async()=>{await expect(page.locator("#ready")).toBeChecked();});\n});'});
   assert.equal(wrapped.status,'passed',wrapped.note);
@@ -113,6 +118,12 @@ test('legacy recorded textbox actions recover a verified decorative required mar
   assert.equal(repaired.status, 'passed', repaired.note);
   const fresh = await run('// Keyword: web.fill("input#email-input", "fresh@example.test")\n{\nconst target = page.locator("input#email-input");\nawait web.waitForRecordedTarget(target, "editable");\nawait target.fill("fresh@example.test");\n}');
   assert.equal(fresh.status, 'passed', fresh.note);
+  assert.deepEqual(fresh.line_results.map(({line, kind}) => [line, kind]), [[4, 'technical'], [5, undefined]]);
+  assert.deepEqual(fresh.web_detail.readiness_waits.filter(wait => wait.line === 4)
+    .map(({state, status, attempt}) => [state, status, attempt]),
+    [['element_attached', 'ready', 1], ['element_visible', 'ready', 1], ['element_editable', 'ready', 1]]);
+  assert.deepEqual(fresh.web_detail.readiness_waits.find(wait => wait.line === 5 && wait.state === 'actionability')?.checks,
+    ['attached', 'visible', 'enabled', 'editable']);
   assert.equal((await run('await expect(page.locator("#email-input")).toHaveValue("fresh@example.test");')).status, 'passed');
   assert.equal((await run(click.split('\n').slice(1).join('\n'))).status, 'failed', 'Authored exact selectors stay exact');
   await run('await page.evaluate(() => document.body.insertAdjacentHTML("beforeend", \'<label>Email<input id="second"></label>\'));');
@@ -150,6 +161,8 @@ test('recorded locator resolution recovers changed markup, narrows repeated cont
 
   const renamed = await run(click('#original-save'));
   assert.equal(renamed.status, 'passed', renamed.note);
+  assert.ok(renamed.web_detail.readiness_waits.some(wait => wait.state === 'locator_resolved' && wait.status === 'ready'));
+  assert.ok(renamed.web_detail.readiness_waits.some(wait => wait.state === 'element_enabled' && wait.status === 'ready'));
   await run(`await page.locator('#separate-action').evaluate(button => { button.textContent = 'Save'; });`);
   const repeated = await run(click('#current-save'));
   assert.equal(repeated.status, 'passed', repeated.note);
@@ -173,8 +186,22 @@ test('recorded locator resolution recovers changed markup, narrows repeated cont
   assert.match(crossed.note, /same document/);
   const frame = await run(click('#inner-save', `page.frameLocator('#pane')`));
   assert.equal(frame.status, 'passed', frame.note);
+  assert.ok(frame.web_detail.readiness_waits.some(wait => wait.state === 'actionability' && wait.scope === 'iframe'));
   const submittedInFrame = await run(`await expect(page.frameLocator('#pane').locator('#inner-save')).toHaveText('Saved in frame');`);
   assert.equal(submittedInFrame.status, 'passed', submittedInFrame.note);
+  const authoredNetwork = await run('await page.waitForLoadState("networkidle");');
+  assert.equal(authoredNetwork.status, 'passed', authoredNetwork.note);
+  assert.equal(authoredNetwork.line_results[0]?.kind, undefined);
+  const disabled = await run([
+    'const target = page.locator("#current-save");',
+    'await target.evaluate(element => { element.disabled = true; });',
+    'await web.waitForRecordedTarget(target, "visible-enabled");',
+    'await target.click();'
+  ].join('\n'));
+  assert.equal(disabled.status, 'failed');
+  assert.equal(disabled.line_results.find(row => row.line === 3)?.kind, 'technical');
+  assert.ok(disabled.web_detail.readiness_waits.some(wait => wait.line === 3 && wait.state === 'element_enabled' && wait.status === 'timed_out'));
+  assert.ok(!disabled.line_results.some(row => row.line === 4), 'a timed-out readiness condition prevents dispatch');
 });
 
 test('SPA action readiness tracks fresh requests and treats probe timeouts as advisory', { timeout: 20000 }, async t => {

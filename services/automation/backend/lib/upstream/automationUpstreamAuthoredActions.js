@@ -154,9 +154,10 @@ function conflictingAuthoredTarget(pending, tool, args, observedTargets, fullTar
     return intended.length > 1 ? { required, match: 'ambiguous' } : undefined;
   }
   if (pending.slice(1).some(later => later.action === action && targetMatches(later, chosen))) return mismatch;
-  // A restricted snapshot can describe the chosen target but cannot establish
-  // uniqueness across the whole page or frame.
-  return action === required.action && intended.length === 1 && !intended[0].disabled ? mismatch : undefined;
+  // Seeing an enabled intended target is sufficient to reject a different
+  // control. Only the full inventory establishes page-wide uniqueness.
+  return action === required.action && (intended.some(target=>!target.disabled)
+    || observedTargets.some(target=>!target.disabled&&targetMatches(required,target))) ? mismatch : undefined;
 }
 
 function countAuthoredActionsFromSource(source, requirements) {

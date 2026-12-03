@@ -69,7 +69,7 @@ const resolveLlmIntegration = async (integrationId, { allowFallback = true, user
 const requestChatCompletion = async ({ integration, prompt, content, featureKey, signal, timeoutMs = LLM_TIMEOUT_MS, maxAttempts, onCapacityWait, onJsonRetry, onTransportEvent, activeGoal, browserActor = false, browserReview = false, nativeTools, beforeDispatch, upstreamPhase }) => {
   // Only these host-selected phases return buffered proposals/source. They do
   // not execute MCP or accept a browser action until one response is validated.
-  const bufferedUpstream = maxAttempts !== 1 && ['upstream_browser_actor','upstream_source','upstream_instruction_mapping','upstream_api_source'].includes(upstreamPhase);
+  const bufferedUpstream = maxAttempts !== 1 && ['upstream_browser_actor','upstream_prerequisite_review','upstream_source','upstream_instruction_mapping','upstream_api_source'].includes(upstreamPhase);
   const bufferedAttempts = Math.min(3, Math.max(1, Number(maxAttempts || Number.parseInt(process.env.LLM_MAX_ATTEMPTS || '3', 10) || 3)));
   return retryActorJsonOutput(({timeoutMs: requestTimeoutMs}) => retryLlmCapacity(async ({timeoutMs: remainingMs}) => {
   const accessCheckStarted=Date.now();

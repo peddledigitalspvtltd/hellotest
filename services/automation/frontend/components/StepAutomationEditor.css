@@ -243,5 +243,6 @@
 .automation-instruction-editor { gap: 12px; }
 .automation-instruction-editor > .automation-plan-actions { flex-wrap: wrap; }
 .automation-instruction-draft-note { margin: 0; font-size: 12px; }
+.automation-instruction-editor-preview { padding: 7px 9px; min-width: 0; border: 1px solid var(--border, var(--ui-border)); border-radius: 6px; overflow-wrap: anywhere; line-height: 1.5; }
 @media(max-width:700px) { .automation-code-line { grid-template-columns:auto 20px minmax(0,1fr); } .automation-code-line-actions { grid-column: 3; justify-self: end; padding-top: 0; } }
 .automation-keyword-map-pane[hidden] { display: none !important; }

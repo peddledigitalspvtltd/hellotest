@@ -59,7 +59,7 @@ function fixedOutcomeTargetPositions(source, names) {
 /** Bind only authored data-bearing AST positions in native Playwright source.
  * Callers supply the values referenced by the current authored step. No data
  * values appear in the returned metadata or errors, and source is never run. */
-function bindUpstreamSourceParameters({source,parameterValues={},privateNames=[],secretBindings={},parameterExpressions=false,fixedAssertions={},fixedOutcomeNames=[]}={}) {
+function bindUpstreamSourceParameters({source,parameterValues={},privateNames=[],secretBindings={},parameterExpressions=false,fixedAssertions={},fixedOutcomeNames=[],fixedInputLiterals={}}={}) {
   if(typeof source!=='string'||!source.trim()||Buffer.byteLength(source,'utf8')>256*1024)throw error('AUTOMATION_UPSTREAM_SOURCE_INVALID','Upstream Playwright source must be bounded JavaScript.');
   const sourceComments=[];let tree;try{tree=parseSource(source,sourceComments);}catch{throw error('AUTOMATION_UPSTREAM_SOURCE_INVALID','Upstream Playwright source contains invalid JavaScript.');}
   const fixedTargets=fixedOutcomeTargetPositions(source,fixedOutcomeNames);
@@ -108,10 +108,10 @@ function bindUpstreamSourceParameters({source,parameterValues={},privateNames=[]
     if(typeof value==='string'&&tokenRanges(value).length)return true;
     return Object.values(node).some(value=>Array.isArray(value)?value.some(unresolvedComposition):value&&typeof value==='object'&&unresolvedComposition(value));
   };
-  const data=(node,depth=0)=>{
+  const data=(node,depth=0,fixed=[])=>{
     if(!node||fixedTargets.has(node.start))return;
     if(parameterExpressions&&depth>32)throw error('AUTOMATION_UPSTREAM_SOURCE_INVALID','Parameter data composition exceeds its supported depth.');
-    if(string(node)!==null){safe.add(node.start);return;}
+    if(string(node)!==null){if(!fixed.includes(string(node)))safe.add(node.start);return;}
     // Mixed templates retain every expression. Only their literal fragments
     // are data, and empty separators do not represent authored blank inputs.
     if(node.type==='TemplateLiteral'){for(const quasi of node.quasis)if(quasi.value.cooked)safe.add(quasi.start);if(parameterExpressions)for(const expression of node.expressions)data(expression,depth+1);return;}
@@ -121,9 +121,9 @@ function bindUpstreamSourceParameters({source,parameterValues={},privateNames=[]
     if(node.type==='ObjectExpression')for(const property of node.properties)if(property.type==='Property')data(property.value,depth+1);
     if(parameterExpressions&&!['ArrayExpression','ObjectExpression'].includes(node.type)&&unresolvedComposition(node))throw error('AUTOMATION_UPSTREAM_PARAMETER_COMPOSITION_UNSUPPORTED','Computed data must use params members directly. Scoped token strings inside arbitrary expressions are not executable parameter bindings.');
   };
-  const properties=(node,names)=>{
+  const properties=(node,names,fixed=[])=>{
     if(node?.type!=='ObjectExpression')return;
-    for(const property of node.properties)if(property.type==='Property'&&!property.computed&&names.includes(property.key.name??property.key.value))data(property.value);
+    for(const property of node.properties)if(property.type==='Property'&&!property.computed&&names.includes(property.key.name??property.key.value))data(property.value,0,fixed);
   };
   const matcherArgument=new Set(['toHaveValue','toHaveValues','toHaveText','toContainText','toHaveURL','toHaveTitle','toEqual','toStrictEqual','toBe','toContain','toContainEqual','toMatchObject']);
   const fixedAssertionLiteral=(method,node)=>{
@@ -150,16 +150,16 @@ function bindUpstreamSourceParameters({source,parameterValues={},privateNames=[]
       // page.fill(selector, value) and locator.fill(value, options) have
       // different positions. A locator's options are never a string value.
       const direct=['page','playwrightPage'].includes(owner?.name)||args.length>=2&&(string(args[1])!==null||args[1]?.type==='TemplateLiteral');
-      data(args[direct&&['fill','type','press'].includes(method)?1:0]);
+      data(args[direct&&['fill','type','press'].includes(method)?1:0],0,method==='press'?[]:fixedInputLiterals.text);
     }else if(method==='selectOption'){
       const direct=['page','playwrightPage'].includes(owner?.name);
       const option=args[direct?1:0];
-      if(option?.type==='ObjectExpression')properties(option,['label','value']);
+      if(option?.type==='ObjectExpression')properties(option,['label','value'],fixedInputLiterals.option);
       else if(option?.type==='ArrayExpression'){
-        for(const item of option.elements)if(item?.type==='ObjectExpression')properties(item,['label','value']);else data(item);
-      }else data(option);
+        for(const item of option.elements)if(item?.type==='ObjectExpression')properties(item,['label','value'],fixedInputLiterals.option);else data(item,0,fixedInputLiterals.option);
+      }else data(option,0,fixedInputLiterals.option);
     }else if(['goto','waitForURL','getByText'].includes(method))data(args[0]);
-    else if(method==='getByRole'&&!fieldRoles.has(string(args[0])))properties(args[1],['name']);
+    else if(method==='getByRole'&&!fieldRoles.has(string(args[0])))properties(args[1],['name'],string(args[0])==='option'?fixedInputLiterals.option:[]);
     else if(method==='filter')properties(args[0],['hasText','hasNotText']);
     else if(root(node.callee)==='expect'){
       if(matcherArgument.has(method)&&!fixedAssertionLiteral(method,args[0]))data(args[0]);

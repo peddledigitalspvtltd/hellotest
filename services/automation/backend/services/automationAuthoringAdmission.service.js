@@ -31,14 +31,20 @@ function createAuthoringAdmission(dependencies = {}) {
     // Queue admission already uses this same application lock. Reserve a
     // durable activity here, then release before browser/model/network work.
     await database().prepare("SELECT pg_advisory_xact_lock(hashtext('hellotest.automation-build'),hashtext(?))").get(input.testCase.app_type_id);
-    const current = await state(input), blocked = current.recording || kind === 'recording' && current.build;
-    if (blocked) throw fail(current.recording ? 'A recording is active for this case. Save or stop it before building or recording again.' : 'Automation is queued or building for this case. Finish or cancel that build before recording.', undefined, 409, { operation: current.recording ? 'recording' : 'build', ...blocked });
+    const current = await state(input), blocked = current.recording || kind !== 'build' && current.build;
+    if (blocked) {
+      const message = kind === 'plan_import' ? 'Finish the active build or recording before importing sections into this plan.'
+        : current.recording ? 'A recording is active for this case. Save or stop it before building or recording again.'
+          : 'Automation is queued or building for this case. Finish or cancel that build before recording.';
+      throw fail(message, undefined, 409, { operation: current.recording ? 'recording' : 'build', ...blocked });
+    }
     return reserve();
   })();
   return {
     state,
     withBuild: (input, reserve) => admit('build', input, reserve),
     withRecorder: (input, reserve) => admit('recording', input, reserve),
+    withPlanImport: (input, commit) => admit('plan_import', input, commit),
     assertNoRecorder: async input => {
       const current = await state(input);
       if (current.recording) throw fail('A recording is active for this case. Save or stop it before starting a build.', undefined, 409, { operation: 'recording', ...current.recording });

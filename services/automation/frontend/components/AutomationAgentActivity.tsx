@@ -10,14 +10,15 @@ import type { WorkspaceTransaction, WorkspaceTransactionEvent } from "@hellotest
 import { richTextToPlainText } from "@hellotest/platform/frontend/src/platform/components/RichTextEditor";
 import { AutomationEngineerWorkspace, type AutomationAgentInitialStep, type AutomationAgentInitialManualStep, type AutomationAgentWorkspaceStep } from "./AutomationEngineerWorkspace";
 import { AutomationSourceProposalReview } from "./AutomationSourceProposalReview";
+import { AutomationBuildDownloads, type AutomationBuildScript } from "./AutomationBuildDownloads";
 import type { AutomationSourceProposal } from "@hellotest/testing/frontend/api.client";
 import { useCapabilityAccess } from "@hellotest/platform/frontend/src/platform/hooks/useCapabilityAccess";
-import { automationActivityBrowserMetadata, automationActivityFailureReasons, automationActivityForSubmission, automationActivityLiveValidation, automationActivityPollingDelay, automationActivityStepErrors, mergeAutomationActivityHistory } from "../lib/automationActivityMonitoring";
+import { automationActivityBrowserMetadata, automationActivityFailureReasons, automationActivityForSubmission, automationActivityLiveValidation, automationActivityMilestones, automationActivityPollingDelay, automationActivityStepErrors, mergeAutomationActivityHistory } from "../lib/automationActivityMonitoring";
 export type { AutomationAgentInitialStep, AutomationAgentInitialManualStep } from "./AutomationEngineerWorkspace";
 
 export type AutomationAgentActivityRecord=WorkspaceTransaction & {events?:WorkspaceTransactionEvent[];events_has_more?:boolean;events_next_offset?:number;events_total?:number};
 type BuildDependency={step_id:string;step_order?:number;reason:string;required_context?:string[];required_parameters?:string[]};
-type CaseOutcome={test_case_id:string;source_test_case_id?:string;active_step_id?:string;title?:string;status?:string;code?:string;error_code?:string;failure_stage?:string;browser_http_status?:number;browser_content_type?:string;blocked_steps?:BuildDependency[];generated_step_count?:number;completion_attempts?:number;message?:string;completed_sections?:number;total_sections?:number;saved_sections?:number;pending_step_ids?:string[];retry_safe?:boolean;recovery_action?:string;effect_dispatched?:boolean;outcome_unknown?:boolean;verification?:unknown};
+type CaseOutcome={test_case_id:string;source_test_case_id?:string;active_step_id?:string;title?:string;status?:string;code?:string;error_code?:string;failure_stage?:string;browser_http_status?:number;browser_content_type?:string;blocked_steps?:BuildDependency[];generated_step_count?:number;completion_attempts?:number;message?:string;completed_sections?:number;total_sections?:number;saved_sections?:number;pending_step_ids?:string[];retry_safe?:boolean;recovery_action?:string;effect_dispatched?:boolean;outcome_unknown?:boolean;verification?:unknown;artifact_id?:string};
 type StepProgress=AutomationAgentWorkspaceStep;
 type ActivitySummary=Pick<WorkspaceTransaction,"id"|"project_id"|"app_type_id"|"status"|"description"|"created_at"> & {cancelled?:boolean};
 const strings=(value:unknown)=>Array.isArray(value)?value.filter((item):item is string=>typeof item==="string"):[];
@@ -34,6 +35,7 @@ export function AutomationAgentActivity({projectId,appTypeId,caseId,caseTitle,in
  const scope=`${projectId}:${appTypeId}:${caseId||""}`;
  const client=useQueryClient();
  const streamOwnsProgress=useRef(false);
+ const watchedActivity=useRef<{scope:string;id:string}|null>(null);
  const currentKey=automationQueryKeys.activity(projectId,appTypeId,caseId,transactionId);
  const observationStarted=useRef(Date.now());
  useEffect(()=>{observationStarted.current=Date.now();setSelectedId("");setOlder(null);},[scope]);
@@ -45,7 +47,9 @@ export function AutomationAgentActivity({projectId,appTypeId,caseId,caseTitle,in
  },enabled:Boolean(allowed&&projectId&&appTypeId),retry:false,refetchOnWindowFocus:"always",
  structuralSharing:(previous,next)=>next?mergeAutomationActivity(previous as AutomationActivity|null,next as AutomationActivity):next,
  refetchInterval:state=>streamOwnsProgress.current?false:automationActivityPollingDelay(state.state.data,Boolean(transactionId),observationStarted.current)});
- const activityStream=useAutomationActivityStream({activityId:transactionId||currentQuery.data?.id,enabled:Boolean(allowed&&projectId&&appTypeId),onActivity:activity=>{
+ const watchId=transactionId||currentQuery.data?.id;
+ if(watchId)watchedActivity.current={scope,id:watchId};
+ const activityStream=useAutomationActivityStream({activityId:watchId||(watchedActivity.current?.scope===scope?watchedActivity.current.id:undefined),enabled:Boolean(allowed&&projectId&&appTypeId),onActivity:activity=>{
   if(activity.project_id!==projectId||activity.app_type_id!==appTypeId)return;
   client.setQueryData(currentKey,activity);
  },onUnavailable:()=>{
@@ -56,6 +60,7 @@ export function AutomationAgentActivity({projectId,appTypeId,caseId,caseTitle,in
   client.setQueryData(historyKey,{items:[],next_cursor:null});
   if(selectedId){const selectedKey=automationQueryKeys.activityRecord(scope,selectedId);void client.cancelQueries({queryKey:selectedKey,exact:true},{revert:false});client.setQueryData(selectedKey,null);}
   setSelectedId("");
+  setOlder(null);
  }});
  streamOwnsProgress.current=activityStream.state!=="idle";
  useEffect(()=>{if(allowed&&currentQuery.data)update.current?.(currentQuery.data);},[allowed,currentQuery.data]);
@@ -65,7 +70,7 @@ export function AutomationAgentActivity({projectId,appTypeId,caseId,caseTitle,in
  const viewingHistory=Boolean(selectedId&&selectedId!==currentQuery.data?.id);
  const query=viewingHistory?previousQuery:currentQuery;
  if(!allowed)return <p className="automation-agent-access-message">Automation view, build, AI and source permissions are required to view this Build Agent workspace.</p>;
- if(!currentQuery.data&&!currentQuery.isError&&!selectedId&&!initialSteps.length&&!initialManualSteps.length&&!initialManualLoading&&!caseTitle)return null;
+ if(!currentQuery.data&&!currentQuery.isError&&!activityStream.error&&!selectedId&&!initialSteps.length&&!initialManualSteps.length&&!initialManualLoading&&!caseTitle)return null;
  const awaitingSubmission=submitting&&!viewingHistory;
  const activity=automationActivityForSubmission(query.data,submitting,viewingHistory);
  const metadata=automationActivityBrowserMetadata(activity?.metadata||{},activity?.events||[]);
@@ -81,6 +86,10 @@ export function AutomationAgentActivity({projectId,appTypeId,caseId,caseTitle,in
  const needsContext=outcomes.some(item=>item.code==="AUTOMATION_DEPENDENCY_MISSING");
  const steps=(Array.isArray(metadata.step_progress)?metadata.step_progress:[]) as StepProgress[];
  const manualSteps=(Array.isArray(metadata.manual_step_progress)?metadata.manual_step_progress:[]) as StepProgress[];
+ const milestones=automationActivityMilestones(metadata,activity?.events||[],caseId);
+ const scripts:AutomationBuildScript[]=outcomes.flatMap(item=>item.status==="generated"&&typeof item.artifact_id==="string"&&item.artifact_id
+  && (!caseId||item.test_case_id===caseId||item.source_test_case_id===caseId||manualSteps.some(row=>row.test_case_id===item.test_case_id&&row.manual_test_case_id===caseId))
+  ? [{test_case_id:item.test_case_id,title:item.title,artifact_id:item.artifact_id}] : []);
  const buildDataArtifacts=metadata.build_data_artifacts&&typeof metadata.build_data_artifacts==="object"&&!Array.isArray(metadata.build_data_artifacts)?metadata.build_data_artifacts as Record<string,string>:undefined;
  const historyItems=mergeAutomationActivityHistory<ActivitySummary>([currentQuery.data],Array.isArray(historyQuery.data?.items)?historyQuery.data.items:[],older?.scope===scope?older.items:[]);
  const historyCursor=older?.scope===scope?older.next:historyQuery.data?.next_cursor;
@@ -115,7 +124,7 @@ export function AutomationAgentActivity({projectId,appTypeId,caseId,caseTitle,in
       :"Review the relevant model response or correct the issue before retrying.";
  const stepFailurePhase=stepErrors.some(error=>!error.resolved_at&&error.phase===metadata.current_phase);
  const phaseMessage=stopped?"Build stopped. Saved sections and evidence retained.":awaitingSubmission?"Submitting the build request. Waiting for its queued activity receipt.":working&&!stepFailurePhase&&typeof metadata.phase_message==="string"?richTextToPlainText(metadata.phase_message).slice(0,600):"";
- const refreshActivity=()=>{observationStarted.current=Date.now();void currentQuery.refetch();void historyQuery.refetch();if(viewingHistory)void previousQuery.refetch();};
+ const refreshActivity=()=>{observationStarted.current=Date.now();if(activityStream.state==="unavailable")activityStream.reconnect();void currentQuery.refetch();void historyQuery.refetch();if(viewingHistory)void previousQuery.refetch();};
  const published=verifications.some(({value})=>value.status==="failed")?"Saved · Verification failed"
   :verifications.some(({value})=>["blocked","inconclusive"].includes(String(value.status)))?"Saved · Verification needs review"
    :metadata.verification_status==="unverified"?"Saved · Awaiting verification":"Instructions generated";
@@ -131,10 +140,12 @@ export function AutomationAgentActivity({projectId,appTypeId,caseId,caseTitle,in
   <header className="automation-agent-activity-header"><span className="automation-agent-activity-identity"><strong>Build activity</strong></span><div className="automation-agent-activity-actions"><button className="ghost-button compact" type="button" disabled={query.isFetching} onClick={refreshActivity}>Refresh activity</button>{canStop?<button className="ghost-button compact" type="button" disabled={Boolean(stoppingActivityId)} onClick={()=>activity&&onStop?.(activity.id)}>{stoppingActivityId===activity?.id?"Stopping…":"Stop build"}</button>:null}{!stopped&&!working&&retryIds.length&&onRetry?<button className="ghost-button compact" type="button" onClick={()=>onRetry(retryIds)}>Retry {retryIds.length} unfinished case{retryIds.length===1?"":"s"}</button>:null}<span className="automation-agent-activity-status" role="status">{working?<span className="automation-live-dot"/>:null}{label}</span></div></header>
   <div className="automation-agent-activity-body">
    <AgentActivityDisclosure projectId={projectId} appTypeId={appTypeId} system="automation" initialSourceRunId={activity?.id} renderDetail={item => <p>Automation build receipt <code>{item.source_run_id}</code>. Source proposals and execution evidence remain available in the case’s build activity.</p>} />
-   {activityStream.error?<p role="alert">Activity is unavailable under the current session. Refresh after access is restored.</p>:working?<p className="muted" role="status">{activityStream.connected?activityStream.resumed?"Live activity updates resumed":"Live activity updates":activityStream.state==="polling"?"Reconnecting to live updates; checking saved activity.":"Connecting to live activity…"}</p>:null}
+   {activityStream.error?<p role="alert">Activity is unavailable under the current session. Refresh after access is restored.</p>:working&&!viewingHistory?<p className="muted" role="status">{activityStream.connected?activityStream.resumed?"Live activity updates resumed":"Live activity updates":activityStream.state==="polling"?"Reconnecting to live updates; checking saved activity.":"Connecting to live activity…"}</p>:null}
    {activity&&caseId?<AutomationSourceProposalReview key={`${scope}:${activity.id}`} projectId={projectId} testCaseId={caseId} transactionId={activity.id} steps={initialSteps} history={historyItems} integrationId={sourceIntegrationId} working={working||viewingHistory} initialStepId={stepErrors.find(error=>!error.resolved_at)?.step_id||steps.find(step=>step.status==="needs_attention")?.step_id} onReview={onReviewSource}/>:null}
    {verifications.map(({id,value})=><section key={id} aria-label="Generated test verification" className="automation-agent-verification" data-status={stopped&&value.status==='running'?'cancelled':String(value.status)}><strong>{stopped&&value.status==='running'?'Verification stopped':value.status==='passed'?'Isolated run passed':value.status==='running'?'Verifying saved instructions':value.status==='inconclusive'?'Isolated run inconclusive':value.status==='blocked'?'Verification needs review':'Isolated run did not pass'}</strong><p>{stopped&&value.status==='running'?'Build stopped. Saved sections and evidence retained.':typeof value.message==='string'?richTextToPlainText(value.message):''}</p>{typeof value.source_fingerprint==='string'?<small>Saved source {value.source_fingerprint.slice(0,12)}{typeof value.verification_id==="string"?` · Run ${value.verification_id}`:""} · {Number(value.attempts)||0} run(s) · {Number(value.repair_count)||0} locator repair(s). Later Plan edits require a new run.</small>:null}</section>)}
    {phaseMessage?<p className="automation-agent-live-progress" role="status">{phaseMessage}</p>:null}
+   {milestones.length?<details className="automation-agent-milestones"><summary>Build milestones</summary><ol>{milestones.map(({id,label})=><li key={id}>{label}</li>)}</ol></details>:null}
+   {activity&&scripts.length&&can("transaction.artifact.download")?<AutomationBuildDownloads key={`${scope}:${activity.id}`} activityId={activity.id} scripts={scripts}/>:null}
    {draftNeedsReview ? liveBlockers.map(blocker => {
     const runtimeDependency=blocker.kind==="runtime_dependency";
     const needsInputs=blocker.requiredParameters.length>0&&!runtimeDependency;

@@ -1,12 +1,10 @@
 import { executionStepText, formatExecutionParameterToken, ExecutionEvidencePreviewIcon } from "../../components/ExecutionRunnerStep";
+import { ExecutionTechnicalChecks } from "../../components/ExecutionTechnicalChecks";
 import { Fragment } from "react";
-import { useAuth } from "@hellotest/platform/frontend/src/auth/AuthContext";
 import { SparkIcon } from "@hellotest/platform/frontend/src/platform/components/AppIcons";
 import { SharedGroupLevelIcon } from "@hellotest/automation/frontend/components/StepAutomationEditor";
 import { StatusBadge } from "@hellotest/platform/frontend/src/shared/components/StatusBadge";
-import { useFeatureFlags } from "@hellotest/platform/frontend/src/platform/hooks/useFeatureFlags";
-import { canViewAutomationCode as resolveCanViewAutomationCode } from "@hellotest/automation/frontend/lib/automationAccess";
-import { parseExecutionLogs, type ExecutionAiAnalysis, type ExecutionStepEvidence } from "../../lib/executionLogs";
+import { executionLineResults, parseExecutionLogs, type ExecutionAiAnalysis, type ExecutionStepEvidence } from "../../lib/executionLogs";
 import { type TestStep } from "@hellotest/platform/frontend/src/types";
 import { isStepGroupStart, evidenceMimeType, formatExecutionTimestamp, mergeExecutionStepCaptures } from "./executionWorkspaceModel";
 
@@ -63,15 +61,16 @@ export function ExecutionAiAnalysisPanel({
 export function ExecutionStructuredLogView({
   logsJson,
   steps,
+  canViewAutomationCode,
+  showTechnicalChecks = false,
   onOpenEvidence
 }: {
   logsJson: string | null;
   steps: TestStep[];
+  canViewAutomationCode: boolean;
+  showTechnicalChecks?: boolean;
   onOpenEvidence?: (step: TestStep, evidence: ExecutionStepEvidence) => void;
 }) {
-  const { session } = useAuth();
-  const featureFlagsQuery = useFeatureFlags(Boolean(session));
-  const canViewAutomationCode = resolveCanViewAutomationCode(session, featureFlagsQuery.data);
   const parsed = parseExecutionLogs(logsJson);
   const stepCaptures = mergeExecutionStepCaptures(parsed.stepCaptures || {}, parsed.stepApiDetails || {});
   const apiDetails = Object.values(parsed.stepApiDetails || {});
@@ -120,9 +119,13 @@ export function ExecutionStructuredLogView({
         : rawApiDetail;
       const webDetail = parsed.stepWebDetails?.[step.id];
       const rawAutomationDetail = parsed.stepAutomationDetails?.[step.id];
-      const automationDetail = rawAutomationDetail && !canViewAutomationCode
-        ? { ...rawAutomationDetail, code: undefined }
-        : rawAutomationDetail;
+      const automationDetail = rawAutomationDetail ? {
+        ...rawAutomationDetail,
+        code: showTechnicalChecks && canViewAutomationCode ? rawAutomationDetail.code : undefined,
+        line_results: showTechnicalChecks ? executionLineResults(rawAutomationDetail, rawAutomationDetail.code || step.automation_code || "").business : undefined,
+        active_line: showTechnicalChecks ? rawAutomationDetail.active_line : undefined,
+        error_line: showTechnicalChecks ? rawAutomationDetail.error_line : undefined
+      } : undefined;
       const captures = Object.entries(stepCaptures[step.id] || {}).sort(([left], [right]) => left.localeCompare(right));
       const apiStatus = apiDetail?.response?.status;
       const apiAssertions = apiDetail?.assertions || [];
@@ -210,7 +213,7 @@ export function ExecutionStructuredLogView({
                       ].filter(Boolean).join(" · ")}
                     </small>
                   </summary>
-                  <pre>{formatTraceJson(webDetail)}</pre>
+                  <pre>{formatTraceJson({ ...webDetail, readiness_waits: undefined })}</pre>
                 </details>
               ) : null}
               {automationDetail ? (
@@ -229,6 +232,7 @@ export function ExecutionStructuredLogView({
                   <pre>{formatTraceJson(automationDetail)}</pre>
                 </details>
               ) : null}
+              {showTechnicalChecks ? <ExecutionTechnicalChecks automationDetail={rawAutomationDetail} code={rawAutomationDetail?.code || step.automation_code || ""} webDetail={webDetail} /> : null}
               {evidence ? (
                 <button
                   className="execution-structured-evidence-button"

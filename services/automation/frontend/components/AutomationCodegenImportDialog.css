@@ -1,0 +1,26 @@
+.automation-codegen-import textarea {
+  font-family: var(--font-mono, monospace);
+  resize: vertical;
+}
+
+.automation-codegen-import input[type="file"] {
+  max-inline-size: 100%;
+}
+
+.automation-codegen-import > p,
+.automation-codegen-import > h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.automation-codegen-instructions {
+  display: grid;
+  gap: .75rem;
+  margin: 0;
+  padding-inline-start: 1.6rem;
+}
+
+.automation-codegen-instructions li {
+  overflow-wrap: anywhere;
+}
+

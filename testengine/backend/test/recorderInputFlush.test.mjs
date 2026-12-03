@@ -1,11 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { recorderInitScript as init } from '../dist/lib/recorder.js';
 
-const source = await readFile(new URL('../src/lib/recorder.ts', import.meta.url), 'utf8');
-const declaration = source.slice(source.indexOf('const recorderInitScript ='), source.indexOf('const recorderExtensionContentScript ='));
-const init = vm.runInNewContext(`${declaration}\nrecorderInitScript;`);
 function recorder() {
   const events = [], listeners = new Map(), timers = new Map();let sequence = 0;
   const window = { location: { href: 'https://fixture.test/form' }, addEventListener() {}, __hellotestRecorderEmit: async event => { events.push(event); } };
@@ -80,9 +77,10 @@ test('blurring a button or unedited field does not invent a fill action', async 
 test('stop and action boundaries flush final absolute viewport scroll including a return to zero', async () => {
   const state = recorder();
   state.window.scrollX = 20; state.window.scrollY = 500;
-  state.fire('scroll', { target: state.document });
+  state.fire('wheel', { isTrusted: true });
+  state.fire('scroll', { target: state.document, isTrusted: true });
   state.window.scrollX = 0; state.window.scrollY = 0;
-  state.fire('scroll', { target: state.document });
+  state.fire('scroll', { target: state.document, isTrusted: true });
   state.fire('keydown', { key: 'Tab' });
   await state.window.__hellotestRecorderFlush();
   assert.deepEqual(state.events.map(event => event.type), ['scroll', 'tab']);
@@ -93,8 +91,32 @@ test('stop and action boundaries flush final absolute viewport scroll including 
 test('nested-container scroll captures its locator and position rather than window coordinates', async () => {
   const state = recorder();
   const panel = { ...state.input, tagName: 'DIV', type: '', scrollLeft: 10, scrollTop: 80, getAttribute: name => name === 'id' ? 'panel' : '' };
-  state.fire('scroll', { target: panel });
+  state.fire('wheel', { target: panel, isTrusted: true });
+  state.fire('scroll', { target: panel, isTrusted: true });
   await state.window.__hellotestRecorderFlush();
   assert.equal(state.events[0].locator, 'div#panel');
   assert.deepEqual(JSON.parse(state.events[0].value), { x: 10, y: 80, target: 'element' });
+});
+
+test('automatic scrolls after a pointer or keyboard action never become extra playback steps', async () => {
+  const state = recorder();
+  state.window.scrollY = 350;
+  state.fire('scroll', { target: state.document, isTrusted: true });
+  state.fire('wheel', { isTrusted: true });
+  state.window.scrollY = 400;
+  state.fire('scroll', { target: state.document, isTrusted: true });
+  const unrelated = { ...state.input, scrollTop: 50 };
+  state.fire('scroll', { target: unrelated, isTrusted: true });
+  state.fire('pointerdown', { isTrusted: true, button: 0, pointerType: 'mouse' });
+  state.fire('click');
+  state.window.scrollY = 900;
+  state.fire('scroll', { target: state.document, isTrusted: true });
+  state.fire('keydown', { key: 'Home', ctrlKey: true, isTrusted: true });
+  state.window.scrollY = 0;
+  state.fire('scroll', { target: state.document, isTrusted: true });
+  await state.window.__hellotestRecorderFlush();
+
+  assert.deepEqual(state.events.map(event => event.type), ['scroll', 'click', 'press']);
+  assert.deepEqual(JSON.parse(state.events[0].value), { x: 0, y: 400, target: 'viewport' });
+  assert.equal(state.events.at(-1).value, 'Control+Home');
 });

@@ -1,6 +1,8 @@
 const MAX_COMPLETION_ATTEMPTS = 3;
 const {normalizeParameterKey}=require('@hellotest/platform/backend/src/utils/stepParameterResolution');
 const {sanitizeAiText}=require('@hellotest/platform/backend/src/security/aiTextPolicy');
+const validatedPrefixes = new WeakMap();
+const getValidatedBuildPrefix = error => validatedPrefixes.get(error) || [];
 const specification=value=>String(value||'').replace(/\s+/g,' ').trim();
 // Editor formatting is not a new requirement. Keep the full case-sensitive
 // text and parameter tokens; unknown tags/literals remain part of the match.
@@ -56,7 +58,7 @@ function requireGroundedManualCoverage(steps, manualCases, { beforeDispatch = tr
   return lineage;
 }
 /** Validate and finalize each mapping before an optional save commits it to Plan. */
-async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,displayManualSteps=manualSteps,sequential=false,progressionPolicy='generated_saved',availableParameters=[],generate,parse=value=>value,validate,validateOutcome,feedbackInstruction,onProgress=async()=>{},onBeforeSaveSection=async()=>{},onSaveSection,onValidatedSection=async()=>({}),maxAttempts=MAX_COMPLETION_ATTEMPTS,retryTruncatedOutput=true}) {
+async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,displayManualSteps=manualSteps,sequential=false,progressionPolicy='generated_saved',availableParameters=[],generate,parse=value=>value,validate,validateOutcome,getSectionBlocker,validateReportedBlocker,feedbackInstruction,onProgress=async()=>{},onBeforeSaveSection=async()=>{},onSaveSection,onValidatedSection=async()=>({}),maxAttempts=MAX_COMPLETION_ATTEMPTS,retryTruncatedOutput=true}) {
   const limit=Math.max(1,Math.min(MAX_COMPLETION_ATTEMPTS,Number(maxAttempts)||MAX_COMPLETION_ATTEMPTS));
   const byId=new Map(steps.map(step=>[step.id,step]));
   const byOrder=new Map(steps.map(step=>[Number(step.step_order),step]));
@@ -102,6 +104,15 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
   // retry allowance, or cause that section's browser actions to be replayed.
   const requestLimit=(sequential?limit*Math.max(1,steps.length+manualSteps.length):limit)+limit;
   const coverageRows=()=>[...coverage].map(([manual_step_id,section_step_id])=>({manual_step_id,manual_test_case_id:manualById.get(manual_step_id)?.test_case_id,section_step_id}));
+  const remember = error => { validatedPrefixes.set(error,[...acceptedUpdates.values()]);return error; };
+  const abortForBlockers = async blockers => {
+    const message=blockers.map(item=>`Section ${item.step_order}: ${item.reason} Required: ${[...item.required_context,...item.required_parameters].join('; ')}.`).join(' ');
+    const savedMessage=onSaveSection?`${saved.size} completed sections remain saved in Plan; the case is incomplete.`:'Existing instructions were retained; no partial changes were saved.';
+    const active_step_id=blockers[0].step_id;
+    const details={active_step_id,active_manual_step_ids:coverageRows().filter(row=>row.section_step_id===active_step_id).map(row=>row.manual_step_id),blocked_steps:blockers,completed_sections:accepted.size,saved_sections:saved.size,saved_step_ids:[...saved],total_sections:steps.length,pending_step_ids:steps.filter(step=>!accepted.has(step.id)).map(step=>step.id),verification_status:'unverified'};
+    await onProgress({phase:'automation.agent.dependencies',level:'warning',message:`Generation needs additional context. ${message} ${savedMessage}`,details});
+    throw remember(Object.assign(new Error(`Automation generation needs additional context. ${message} ${accepted.size} of ${steps.length} sections validated. ${savedMessage}`),{code:'AUTOMATION_DEPENDENCY_MISSING',statusCode:422,nonRetryable:true,...details}));
+  };
   await onProgress({phase:'automation.agent.plan',message:`Queued ${steps.length} saved sections and ${manualSteps.length} linked manual steps for instruction coverage.`,details:{generation_mode:sequential?'sequential':'case',progression_policy:progressionPolicy,steps:steps.map(step=>({step_id:step.id,step_order:step.step_order,step_type:step.step_type,action:step.action,expected_result:step.expected_result})),manual_steps:manualSteps.map(step=>({manual_step_id:step.id,manual_test_case_id:step.test_case_id,step_order:step.step_order,action:step.action,expected_result:step.expected_result})),manual_coverage:coverageRows(),verification_status:'unverified'}});
   let summary, outcomeFields={},outcomeHasCoverage=false,outcomeHasLearning=false;
   const consume = async (payload, attempt, partial = false) => {
@@ -127,6 +138,10 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
         failures.push({step_id:item.step_id,code:'AUTOMATION_SECTION_ALREADY_COMPLETED',message:'This section already has validated instructions. A later dependency report cannot revoke or replace its saved result; report dependencies for unfinished sections only.'});
         continue;
       }
+      if(validateReportedBlocker && !validateReportedBlocker(byId.get(item.step_id),item)){
+        failures.push({step_id:item.step_id,code:'AUTOMATION_DEPENDENCY_UNSUPPORTED',message:'The reported dependency is not supported by the authored section or selected test context. Use the supplied request, endpoint, and exact test bindings.'});
+        continue;
+      }
       blockers.push({step_id:item.step_id,step_order:byId.get(item.step_id).step_order,dependency_type:item.dependency_type,reason:item.reason.trim(),required_context:requiredContext,required_parameters:missingParameters});
     }
     const seen=new Set(),prepared=[];
@@ -139,16 +154,23 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
       seen.add(step.id);
       if(sequential&&step.id!==activeWork.stepId&&!accepted.has(step.id)){failures.push({step_id:step.id,code:'AUTOMATION_SECTION_OUT_OF_ORDER',message:'Generate only the current requested section. Later sections remain queued until its instructions and manual coverage validate.'});continue;}
       if(accepted.has(step.id)||blockers.some(item=>item.step_id===step.id))continue;
+      if(getSectionBlocker && sectionOrder.some(item=>Number(item.step_order)<Number(step.step_order)
+        && !accepted.has(item.id) && !prepared.some(update=>update.step.id===item.id))) continue;
       let normalized,retained;
       try {
+        const completedUpdates=[...acceptedUpdates.values(),...prepared.flatMap(item=>item.normalized.updates||[])];
+        const blocker=getSectionBlocker?.(step,{completedUpdates});
+        if(blocker){blockers.push(blocker);continue;}
         // Keep the validated source detached from streaming/model-owned objects.
         // Mutating an earlier partial response must never change the final save.
         retained=structuredClone(candidate);
-        normalized=validate({steps:[structuredClone(retained)]},[step],{
-          completedUpdates:[...acceptedUpdates.values(),...prepared.flatMap(item=>item.normalized.updates||[])]
-        });
+        normalized=validate({steps:[structuredClone(retained)]},[step],{completedUpdates});
       }
-      catch(error){failures.push({step_id:step.id,...(['AUTOMATION_GENERATED_ASSERTION_NOT_PRESERVED','AUTOMATION_API_INTENT_MISMATCH','AUTOMATION_API_CAPTURE_DEPENDENCY_INVALID','AUTOMATION_API_PARAMETER_BINDING_DROPPED'].includes(error.code)?{code:error.code}:{}),message:String(error.message||'Invalid section instructions').slice(0,500)});continue;}
+      catch(error){
+        if(error.code==='AUTOMATION_PRIVATE_VALUE_IN_SOURCE')throw remember(Object.assign(error,{active_step_id:step.id,saved_sections:saved.size,saved_step_ids:[...saved]}));
+        failures.push({step_id:step.id,...(['AUTOMATION_GENERATED_ASSERTION_NOT_PRESERVED','AUTOMATION_API_INTENT_MISMATCH','AUTOMATION_API_CAPTURE_DEPENDENCY_INVALID','AUTOMATION_API_PARAMETER_BINDING_DROPPED','AUTOMATION_API_PARAMETER_UNAVAILABLE','AUTOMATION_UNGROUNDED_API_TARGET','AUTOMATION_API_RESPONSE_UNGROUNDED'].includes(error.code)?{code:error.code}:{}),message:String(error.message||'Invalid section instructions').slice(0,500)});
+        continue;
+      }
       prepared.push({step,normalized,retained});
     }
     // Validate supplied coverage before any durable write. Invalid drafts and
@@ -183,7 +205,7 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
         catch(error){throw Object.assign(error,{code:error.code||'AUTOMATION_SECTION_SAVE_FAILED',nonRetryable:true,saved_step_ids:[...saved],saved_sections:saved.size});}
       }
       accepted.set(step.id,retained);
-      for(const update of normalized.updates||[])if(update.api_request&&update.step?.id)acceptedUpdates.set(update.step.id,update);
+      for(const update of normalized.updates||[])if(update.step?.id)acceptedUpdates.set(update.step.id,update);
       let preview={};
       try {preview=await onValidatedSection({step,normalized,attempt,manualCoverage:[...previewCoverage.values()]})||{};}
       catch(error){
@@ -194,12 +216,7 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
       // into a model retry (which could repeat browser side effects).
       await onProgress({phase:'automation.agent.section.ready',message:`Validated instructions for section ${step.step_order}: ${String(step.action||'Untitled section').slice(0,160)}.`,details:{attempt,step_id:step.id,step_order:step.step_order,active_manual_step_ids:sequential?activeWork.manualIds:undefined,completed_sections:accepted.size,total_sections:steps.length,verification_status:'unverified',...preview,...saveReceipt,...(saved.has(step.id)?{development_status:'completed'}:{})}});
     }
-    if(blockers.length){
-      const message=blockers.map(item=>`Section ${item.step_order}: ${item.reason} Required: ${[...item.required_context,...item.required_parameters].join('; ')}.`).join(' ');
-      const savedMessage=onSaveSection?`${saved.size} completed sections remain saved in Plan; the case is incomplete.`:'Existing instructions were retained; no partial changes were saved.';
-      await onProgress({phase:'automation.agent.dependencies',level:'warning',message:`Generation needs additional context. ${message} ${savedMessage}`,details:{blocked_steps:blockers,completed_sections:accepted.size,saved_sections:saved.size,saved_step_ids:[...saved],total_sections:steps.length,pending_step_ids:steps.filter(step=>!accepted.has(step.id)).map(step=>step.id),verification_status:'unverified'}});
-      throw Object.assign(new Error(`Automation generation needs additional context. ${message} ${accepted.size} of ${steps.length} sections validated. ${savedMessage}`),{code:'AUTOMATION_DEPENDENCY_MISSING',statusCode:422,nonRetryable:true,blocked_steps:blockers,completed_sections:accepted.size,saved_sections:saved.size,saved_step_ids:[...saved],total_sections:steps.length,pending_step_ids:steps.filter(step=>!accepted.has(step.id)).map(step=>step.id)});
-    }
+    if(blockers.length)await abortForBlockers(blockers);
     if(!coverageFailures.length)for(const [manualId,sectionId] of proposedCoverage)if(accepted.has(sectionId))coverage.set(manualId,sectionId);
     await onProgress({phase:'automation.agent.coverage',message:`Accounted for ${coverage.size} of ${manualSteps.length} linked manual steps; execution remains unverified.`,details:{manual_coverage:coverageRows(),total_manual_steps:manualSteps.length,verification_status:'unverified'}});
     if(typeof payload?.summary==='string')summary=payload.summary;
@@ -228,6 +245,10 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
     const missingManual=manualSteps.filter(step=>!coverage.has(step.id));
     const currentSections=completionOnly?[]:sequential?pending.filter(step=>step.id===activeWork.stepId):pending;
     const currentManual=completionOnly?[]:sequential?missingManual.filter(step=>activeWork.manualIds.includes(step.id)):missingManual;
+    if(getSectionBlocker && currentSections[0]){
+      const blocker=getSectionBlocker(currentSections[0],{completedUpdates:[...acceptedUpdates.values()]});
+      if(blocker)await abortForBlockers([blocker]);
+    }
     const activeDetails={...(sequential?{generation_mode:'sequential',active_step_id:completionOnly?null:activeWork.stepId,active_manual_step_ids:completionOnly?[]:[...activeWork.manualIds],section_attempt:sectionAttempt}:{}),...(completionOnly?{completion_only:true}:{})};
     await onProgress({phase:'automation.agent.attempt',message:completionOnly?`Completing final response metadata: attempt ${sectionAttempt} of ${limit}.`:sequential?`Generating the current section: attempt ${sectionAttempt} of ${limit}.`:`Generating instructions: attempt ${sectionAttempt} of ${limit}, ${pending.length} sections and ${missingManual.length} manual coverage mappings remaining.`,details:{attempt,max_attempts:requestLimit,completed_sections:accepted.size,total_sections:steps.length,pending_step_ids:pending.map(step=>step.id),pending_manual_step_ids:missingManual.map(step=>step.id),...activeDetails}});
     if(sequential&&!completionOnly)await onProgress({phase:'automation.agent.section.started',message:activeWork.stepId?`Developing section ${byId.get(activeWork.stepId).step_order}.`:'Mapping the current manual step to validated instructions.',details:{attempt,step_id:activeWork.stepId,...activeDetails,verification_status:'unverified'}});
@@ -279,6 +300,6 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
     message:sanitizeAiText(String(failure.message||'The generated instructions did not satisfy the native contract.')).text.slice(0,500)
   }));
   const publicMessage=`Automation generation is incomplete: ${accepted.size} of ${steps.length} sections validated.${validationFeedback.length?' '+validationFeedback.map(item=>item.message).join(' '):' Check the unfinished section mappings and linked manual coverage.'}`.slice(0,2000);
-  throw Object.assign(new Error(`Automation generation is incomplete: ${accepted.size} of ${steps.length} sections validated and ${coverage.size} of ${manualSteps.length} linked manual steps mapped after ${attemptsMade} requests. Existing instructions were retained.`),{code:'AUTOMATION_BUILD_INCOMPLETE',statusCode:422,publicMessage,validation_feedback:validationFeedback,completed_sections:accepted.size,saved_sections:saved.size,saved_step_ids:[...saved],total_sections:steps.length,pending_step_ids:steps.filter(step=>!accepted.has(step.id)).map(step=>step.id),missing_manual_step_ids:manualSteps.filter(step=>!coverage.has(step.id)).map(step=>step.id)});
+  throw remember(Object.assign(new Error(`Automation generation is incomplete: ${accepted.size} of ${steps.length} sections validated and ${coverage.size} of ${manualSteps.length} linked manual steps mapped after ${attemptsMade} requests. Existing instructions were retained.`),{code:'AUTOMATION_BUILD_INCOMPLETE',statusCode:422,publicMessage,validation_feedback:validationFeedback,completed_sections:accepted.size,saved_sections:saved.size,saved_step_ids:[...saved],total_sections:steps.length,pending_step_ids:steps.filter(step=>!accepted.has(step.id)).map(step=>step.id),missing_manual_step_ids:manualSteps.filter(step=>!coverage.has(step.id)).map(step=>step.id)}));
 }
-module.exports={completeAutomationBuild,MAX_COMPLETION_ATTEMPTS,matchManualCoverage,groundedManualCoverage,requireGroundedManualCoverage};
+module.exports={completeAutomationBuild,MAX_COMPLETION_ATTEMPTS,matchManualCoverage,groundedManualCoverage,requireGroundedManualCoverage,getValidatedBuildPrefix};

@@ -94,6 +94,61 @@ function matchesCase(row: ErrorRecord, caseId: string | undefined, metadata: Err
     || records(metadata.manual_step_progress).some(step => step.manual_test_case_id === caseId && step.test_case_id === row.test_case_id);
 }
 
+const buildMilestone = new Map([
+  ["automation.agent.flow.planning", "Planning from the test intent"],
+  ["automation.agent.flow.planned", "Test flow planned"],
+  ["automation.agent.data", "Test data prepared"],
+  ["automation.agent.browser.startup_retry", "Retrying the browser connection"],
+  ["automation.agent.model.transport.retry", "Retrying the model connection"],
+  ["automation.agent.model.proposal.retry", "Revising the model proposal"],
+  ["automation.agent.upstream.observation.retry", "Refreshing application evidence"],
+  ["automation.agent.prerequisite.approved", "Resolved an application prerequisite"],
+  ["automation.agent.source.correction", "Corrected the generated instructions"],
+  ["automation.agent.validation.blocked", "Application validation needs review"],
+]);
+const sectionMilestone = new Map([
+  ["automation.agent.section.started", "Building"],
+  ["automation.agent.section.ready", "Validated"],
+  ["automation.agent.section.saved", "Saved"],
+]);
+const verificationMilestone = new Map([
+  ["running", "Replay started"], ["passed", "Replay passed"], ["failed", "Replay failed"],
+  ["inconclusive", "Replay inconclusive"], ["blocked", "Replay needs review"],
+]);
+
+export function automationActivityMilestones(metadata: ErrorRecord, events: unknown[], caseId?: string) {
+  const milestones: Array<{ id: string; label: string }> = [];
+  const caseScope = caseId ? new Set([caseId,
+    ...records(metadata.case_outcomes).filter(row => row.source_test_case_id === caseId).map(row => text(row.test_case_id)),
+    ...records(metadata.manual_step_progress).filter(row => row.manual_test_case_id === caseId).map(row => text(row.test_case_id)),
+  ]) : null;
+  const sections = new Map(records(metadata.step_progress).map(row => [JSON.stringify([row.test_case_id, row.step_id]), row]));
+  let lastCase = "";
+  for (const event of records(events)) {
+    const id = text(event.id), phase = text(event.phase), details = record(event.details);
+    const target = text(details.test_case_id);
+    if (!id || target && caseScope && !caseScope.has(target)) continue;
+    let label = buildMilestone.get(phase);
+    const action = sectionMilestone.get(phase);
+    if (action) {
+      const row = sections.get(JSON.stringify([target, details.step_id || details.active_step_id]));
+      const order = positiveAttempt(details.step_order) ?? positiveAttempt(row?.step_order);
+      const runtime = details.runtime || row?.step_type;
+      label = `${action} ${runtime === "api" ? "API " : runtime === "web" ? "Web " : ""}section${order ? ` ${order}` : ""}`;
+    }
+    if (phase === "automation.agent.verification") {
+      const verification = record(details.verification);
+      label = verificationMilestone.get(text(verification.status));
+      if (label && verification.execution_driver === "playwright_test_cli") label += " · Playwright Test CLI";
+    }
+    if (label && (target !== lastCase || label !== milestones.at(-1)?.label)) {
+      milestones.push({ id, label });
+      lastCase = target;
+    }
+  }
+  return milestones.slice(-10);
+}
+
 export type AutomationLiveValidationBlocker = {
   caseId: string;
   stepId?: string;

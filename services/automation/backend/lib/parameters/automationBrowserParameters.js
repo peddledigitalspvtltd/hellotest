@@ -7,6 +7,7 @@ const {getOptionalEvidenceAccess}=require('@hellotest/platform/backend/services/
 const db=require('@hellotest/platform/backend/src/db');
 const {canonicalNavigationUrl,navigationParameterNames}=require("../browser/automationNavigationParameters");
 const {parameterTemplateParts,hasInvalidParameterTemplate}=require("./automationParameterTemplates");
+const {isUnresolvedBuildValue}=require("../build/automationBuildInputPreflight");
 const TEXT_PARAMETER=/(?<![A-Za-z0-9_])@(?:(t|s|r)\.)?(\[(?:\\.|[^\]\\\r\n])+\]|[A-Za-z][A-Za-z0-9_-]*)/gi;
 const CODE_PARAMETER=/\bparams\s*\[\s*(["'])(?:\\.|[^\\\r\n])*?\1\s*\]/g;
 const MASK_PLACEHOLDERS=new Set(['[private parameter reference]','[private parameter value]','[redacted]','[redacted_secret]','[redacted_token]']);
@@ -53,7 +54,8 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
  const caseTemplates=normalizeParameterLayer(caseValues,'t');
  const suiteTemplates=normalizeParameterLayer(suiteValues,'s');
  const reviewedTemplates=normalizeParameterLayer(buildParameterValues,'t');
- const reviewedCaseValues=materialize?materializeParameterValues(reviewedTemplates,now):reviewedTemplates;
+ const reviewedValues=materialize?materializeParameterValues(reviewedTemplates,now):reviewedTemplates;
+ const reviewedCaseValues=Object.fromEntries(Object.entries(reviewedValues).filter(([,value])=>!isUnresolvedBuildValue(value)));
  const canonical=value=>value instanceof Date?value.toISOString():Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().filter(key=>value[key]!==undefined).map(key=>[key,canonical(value[key])])):value;
  // Internal optimistic receipt only. Keep template/source values independent
  // of generator materialization, reviewed overrides and synthesized empties.
@@ -69,7 +71,9 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
  const composed=composeScopedTestData({hierarchical:true,caseData:dataSet?(materialize?materializeDataSetSnapshot(dataSet,now):dataSet):null,suiteData:suiteDataSet?(materialize?materializeDataSetSnapshot(suiteDataSet,now):suiteDataSet):null,caseOptions:options,suiteOptions});
  const environmentSnapshot=materialize?materializeVariableSnapshot(environment,now):environment,configurationSnapshot=materialize?materializeVariableSnapshot(configuration,now):configuration;
  const values=resolveParameterLayers({caseValues:caseSnapshot,suiteValues:suiteParameterSnapshot,environmentVariables:environmentSnapshot?.variables||[],configurationVariables:configurationSnapshot?.variables||[],dataSet:composed.snapshot,dataPolicy:composed.snapshot?.data_scope_policy||{version:2,case:options,suite:normalizeDataOptions(suiteOptions)}});
- Object.assign(values,reviewedCaseValues);
+ Object.assign(values,reviewedValues);
+ const unresolvedBindings=new Set(Object.entries(values).filter(([,value])=>isUnresolvedBuildValue(value)).map(([name])=>name));
+ for(const name of unresolvedBindings)delete values[name];
  const defaultedCaseValues={},unscopedBindings=new Map(),syntheticNames=new Set();
  const syntheticProtected=new Set([...privateParameterNames,...suitePrivateParameterNames,...(options.private_parameter_names||[]),
   ...(composed.snapshot?.sensitive_names||[]),...[...(environmentSnapshot?.variables||[]),...(configurationSnapshot?.variables||[])].filter(row=>row.is_secret).map(row=>row.key)]
@@ -80,7 +84,7 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
   const templates=referencedParameterGeneratorTemplates({parameter_values:reviewed},source.filter(step=>!step.step_type||step.step_type==='web').map(({action})=>({action})));
   const created={};
   for(const [key,template] of Object.entries(templates)){
-   if(!safeAutomationSampleTemplate(key)||syntheticProtected.has(key)||captured.has(key))continue;
+   if(!safeAutomationSampleTemplate(key)||syntheticProtected.has(key)||captured.has(key)||unresolvedBindings.has(key))continue;
    created[key]=materializeParameterValues({[key]:template},now)[key];
    values[key]=created[key];syntheticNames.add(key);delete defaultedCaseValues[key];
   }
@@ -99,11 +103,11 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
  const fillMissing=source=>{
   if(!defaultMissingInputs)return;
   const authored=source.map(step=>({action:step.action,expected_result:step.expected_result,api_request:step.api_request}));
-  for(const key of parameterNames(authored))if(!Object.hasOwn(values,key)){values[key]='';defaultedCaseValues[key]='';}
+  for(const key of parameterNames(authored))if(!Object.hasOwn(values,key)&&!unresolvedBindings.has(key)){values[key]='';defaultedCaseValues[key]='';}
  };
  addSyntheticSamples(steps);
  fillMissing(steps);
- const sensitiveNames=new Set(Object.keys(values).filter(key=>SENSITIVE_PARAMETER.test(key)));
+ const sensitiveNames=new Set([...Object.keys(values),...unresolvedBindings].filter(key=>SENSITIVE_PARAMETER.test(key)));
  for(const name of [...(options.private_parameter_names||[]),...privateParameterNames,...suitePrivateParameterNames]){const key=normalizeParameterKey(name,'t');if(key)sensitiveNames.add(key);}
  for(const row of [...(environmentSnapshot?.variables||[]),...(configurationSnapshot?.variables||[])])if(row.is_secret)sensitiveNames.add(normalizeParameterKey(row.key));
  for(const key of composed.snapshot?.sensitive_names||[])sensitiveNames.add(normalizeParameterKey(key));
@@ -174,8 +178,13 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
  const projectBuildContext=context=>{
   const projected={...context,linked_manual_cases:projectManualCases(context.linked_manual_cases||[])};
   if(context.case_metadata)projected.case_metadata=projectCase(context.case_metadata);
-  for(const [key,snapshot]of [['environment',environmentSnapshot],['configuration',configurationSnapshot]])if(context[key]&&snapshot)projected[key]={...context[key],variables:(snapshot.variables||[]).map(row=>({...row,value:sensitiveNames.has(normalizeParameterKey(row.key))?parameterReference(normalizeParameterKey(row.key)):String(row.value??'')}))};
-  if(composed.snapshot){const rows=composed.snapshot.rows||[];projected.data_set={...(context.data_set||{}),id:composed.snapshot.id,name:composed.snapshot.name,mode:'table',columns:composed.snapshot.columns||[],rows:rows.slice(0,5).map(row=>Object.fromEntries(Object.entries(row).map(([key,value])=>[key,sensitiveNames.has(normalizeParameterKey(key))?parameterReference(normalizeParameterKey(key)):deferredNames.has(normalizeParameterKey(key))?'[generated for each build]':value]))),row_count:rows.length,sample_only:rows.length>5};}
+  const projectBinding=(name,value)=>{
+   const key=normalizeParameterKey(name);
+   if(isUnresolvedBuildValue(value)||sensitiveNames.has(key))return key?parameterReference(key):null;
+   return deferredNames.has(key)?'[generated for each build]':value;
+  };
+  for(const [key,snapshot]of [['environment',environmentSnapshot],['configuration',configurationSnapshot]])if(context[key]&&snapshot)projected[key]={...context[key],variables:(snapshot.variables||[]).map(row=>({...row,value:projectBinding(row.key,String(row.value??''))}))};
+  if(composed.snapshot){const rows=composed.snapshot.rows||[];projected.data_set={...(context.data_set||{}),id:composed.snapshot.id,name:composed.snapshot.name,mode:'table',columns:composed.snapshot.columns||[],rows:rows.slice(0,5).map(row=>Object.fromEntries(Object.entries(row).map(([key,value])=>[key,projectBinding(key,value)]))),row_count:rows.length,sample_only:rows.length>5};}
   if(testSuiteId)projected.test_suite_id=testSuiteId;
   projected.parameter_data={generated_at:now.toISOString(),values:promptValues};
   return projected;

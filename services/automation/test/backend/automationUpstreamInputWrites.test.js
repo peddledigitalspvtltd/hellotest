@@ -77,6 +77,19 @@ test('one input verb retains every repeated value-target pair while excluding la
  assert.deepEqual(auditAuthoredInputWrites({step:unknown,source:username}).missing_parameter_references,['@r.password'],'An unpaired second reference remains required when its role is unknown.');
 });
 
+test('a prerequisite before a data write keeps the later exact input and does not treat aliases as fixed literals',()=>{
+ const action='Open Preferences and select @r.plan from the Plan dropdown, then type "Hello" into the Welcome field';
+ const prefix='await page.getByRole("tab",{name:"Preferences",exact:true}).click();';
+ const wrong=prefix+'\nawait page.getByLabel("Welcome").fill(params["r.greeting"]);';
+ const correct=prefix+'\nawait page.getByLabel("Plan").selectOption(params["r.plan"]);\nawait page.getByLabel("Welcome").fill("Hello");';
+ const failed=auditAuthoredInputWrites({step:{action},source:wrong});
+ assert.deepEqual(failed.missing_parameter_references,['@r.plan']);
+ assert.equal(failed.missing_fixed_literal_count,1);
+ const passed=auditAuthoredInputWrites({step:{action},source:correct});
+ assert.deepEqual(passed.missing_parameter_references,[]);
+ assert.equal(passed.missing_fixed_literal_count,0);
+});
+
 function fixture({actor, emitFill = fill, generated = [goto, fill, assertion].join('\n'), interactive = true} = {}) {
   const calls = [], requests = [], saved = []; let turns = 0, closed = 0;
   const tools = [

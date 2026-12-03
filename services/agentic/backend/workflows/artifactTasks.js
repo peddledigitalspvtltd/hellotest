@@ -7,7 +7,7 @@ const design = require('@hellotest/manual/backend/services/requirementDesign.ser
 const assurance = require('@hellotest/ai/services/artifactAssurance');
 const apps = require('@hellotest/platform/backend/public/applicationAccess');
 const { storyAiSnapshot } = require('@hellotest/platform/backend/src/utils/aiArtifactContext');
-const { normalizeParameterLayer } = require('@hellotest/platform/backend/src/utils/stepParameterResolution');
+const { normalizeParameterKey, normalizeParameterLayer } = require('@hellotest/platform/backend/src/utils/stepParameterResolution');
 const { normalizeApiRequest, apiCaptureNames } = require('@hellotest/platform/backend/src/utils/testStepAutomation');
 const { resolveAutomationDraftSteps } = require('@hellotest/platform/backend/src/utils/automationCaseType');
 const { referenceKey, parameterReference, createBrowserParameterResolver } = require('@hellotest/automation/parameters');
@@ -15,7 +15,7 @@ const { UPSTREAM_BUILD_ENGINE } = require('@hellotest/automation/build-options')
 const { fail } = require('./connections');
 const { safeMessage, failureInfo, unavailableModel, withArtifact } = require('./runtimeEvents');
 const automationInputs = require('./automationNodeInputs');
-const { executionEvidence, needsExecutionReview, preservesSections, mergeSyntheticInputs } = require('./automationResult');
+const { executionEvidence, needsExecutionReview, preservesSections, partialAutomation, incompleteAutomation, mergeSyntheticInputs } = require('./automationResult');
 const { createBuildProgress, createAutomationCheckpointReporter } = require('./automationBuildProgress');
 const testData = require('./testDataGenerator');
 const { generationOptions,pinnedGenerationOptions } = require('./generationNodeOptions');
@@ -300,7 +300,7 @@ function manualAutomationBuildIssue(error, draft, sourceId, recordedFailure) {
   if (code) return { automation_failure: { ...failureInfo(error), code } };
   return null;
 }
-async function generateCase({run,node,user,signal,interactive,identity,iterationPath,supplied,builderInput,requestedVerification,prepareBuildInputs,briefRuntime}) {
+async function generateCase({run,node,user,signal,interactive,identity,iterationPath,supplied,builderInput,requestedVerification,prepareBuildInputs,briefRuntime,inputGaps=[]}) {
   const generate = async () => {
     // Resolve explicitly requested samples inside the same journal dispatch as
     // the browser work. A reused receipt carries the actual samples used and
@@ -311,6 +311,16 @@ async function generateCase({run,node,user,signal,interactive,identity,iteration
       catch (error) { throw Object.assign(supplied.redactError(error), {effect_dispatched:false}); }
       if (prepared.inputGap) return {build_test_data:prepared.preparedData, build_input_gap:prepared.inputGap};
       supplied = prepared.supplied;
+      inputGaps = prepared.inputGaps || [];
+    }
+    const missingNames = new Set(inputGaps.flatMap(gap=>gap.required_parameters || []).map(referenceKey).filter(Boolean));
+    const unresolvedAliases = new Set(Object.entries(normalizeParameterLayer(supplied.draft.parameter_values,'t'))
+      .filter(([name,value])=>missingNames.has(name) && referenceKey(value)).map(([name])=>name));
+    if (unresolvedAliases.size) {
+      const kept = values => Object.fromEntries(Object.entries(values || {})
+        .filter(([key])=>!unresolvedAliases.has(normalizeParameterKey(key,'t'))));
+      supplied = { ...supplied, draft:{...supplied.draft,parameter_values:kept(supplied.draft.parameter_values)},
+        publicInputs:{...supplied.publicInputs,parameter_values:kept(supplied.publicInputs.parameter_values)} };
     }
     const testDataEvidence = prepared ? {build_test_data:prepared.preparedData} : {};
     const builder = require('@hellotest/automation/build');
@@ -341,8 +351,11 @@ async function generateCase({run,node,user,signal,interactive,identity,iteration
           code:'AUTOMATION_VERIFICATION_OUTCOME_UNKNOWN',verification_id:completed.verification.verification_id,effect_dispatched:true,outcome_unknown:true
         });
       const reviewedSections = briefRuntime ? plannedSections : authored;
-      if (completed?.validation?.status !== 'passed' || briefRuntime && completed.flow_source !== 'agent_brief'
-        || !reviewedSections || !preservesSections(supplied.project(reviewedSections), completed.steps)) {
+      const original = reviewedSections && supplied.project(reviewedSections);
+      const validSource = original && (!briefRuntime || completed?.flow_source === 'agent_brief');
+      const partial = validSource ? partialAutomation(completed, original) : null;
+      if (!partial && (!validSource || incompleteAutomation(completed) || completed?.validation?.status !== 'passed'
+        || !preservesSections(original, completed.steps))) {
         caseValidationFailure = Object.assign(fail('The native automation generator did not return a complete validated draft for every authored step.', 422), {
           code:'AUTOMATION_BUILD_INCOMPLETE',
           effect_dispatched:interactive && (completed?.side_effects?.browser_effect_dispatched === true
@@ -351,14 +364,18 @@ async function generateCase({run,node,user,signal,interactive,identity,iteration
         });
         throw caseValidationFailure;
       }
-      const sourceFingerprint = completed.verification?.status === 'passed' ? builder.draftVerificationFingerprint(completed.steps) : undefined;
-      const evidence = executionEvidence(completed, { ...builderInput, requestedVerification, sourceFingerprint });
-      const { parameterValues, provenance } = mergeSyntheticInputs(completed, supplied);
-      const { synthetic_test_data: _reportedSyntheticData, ...safeCompleted } = completed;
+      const proposed = partial || completed;
+      const sourceFingerprint = proposed.verification?.status === 'passed' ? builder.draftVerificationFingerprint(proposed.steps) : undefined;
+      const evidence = executionEvidence(proposed, { ...builderInput, requestedVerification, sourceFingerprint });
+      const { parameterValues, provenance } = mergeSyntheticInputs(proposed, supplied);
+      const requiredParameters = [...new Set(inputGaps.flatMap(gap=>gap.required_parameters || []))]
+        .filter(reference=>!Object.hasOwn(parameterValues,referenceKey(reference)));
+      const { synthetic_test_data: _reportedSyntheticData, ...safeCompleted } = proposed;
       return { ...safeCompleted, ...testDataEvidence, parameter_values: parameterValues,
         ...(provenance.length ? { synthetic_test_data: provenance } : {}),
-        ...(completed.draft ? { draft: { ...completed.draft, parameter_values: parameterValues } } : {}),
-        execution_evidence: evidence, verification_status: evidence.verification === 'passed' ? 'verified' : 'unverified' };
+        ...(requiredParameters.length ? {required_inputs:{required_parameters:requiredParameters}} : {}),
+        ...(proposed.draft ? { draft: { ...proposed.draft, parameter_values: parameterValues } } : {}),
+        execution_evidence: evidence, verification_status: !partial && evidence.verification === 'passed' ? 'verified' : 'unverified' };
     } catch (error) {
       error = supplied.redactError(error);
       if (interactive) {
@@ -527,8 +544,7 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
   const inputs = await automationInputs.resolveCaseNodeInputs({ run, node, user, access, story, steps });
   const { supplied, testDataResult, availableNames } = await automationDataInputs({ run, node, user, signal, draft, steps, inputs,
     prepared: packet.test_data_by_case?.[draft.client_id] });
-  const inputGap = dataPreparationGap(testDataResult, draft, story.id, caseIndex)
-    || draftParameterInputGap(supplied.inputDraft, supplied.draft.steps, story.id, caseIndex, availableNames)
+  const inputGap = hardAutomationInputGap(testDataResult,supplied,supplied.draft.steps,draft,story.id,caseIndex,availableNames)
     || (readinessPolicy === 'require-ready' ? assuranceAutomationInputGap(assessed, draft, story.id, caseIndex) : null);
   if (inputGap) {
     const gap = { ...inputGap, case_fingerprint: caseFingerprint };
@@ -565,6 +581,7 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
     };
     await publishProgress?.({ phase: 'automation.agent.case.started', percent: 0, message: `Starting automation for case ${caseIndex + 1} of ${packet.cases.length}.`, details: { step_order: nativeSteps[0]?.step_order } });
     automation = await generateCase({run,node,user,signal,supplied,interactive:runtime.interactive,requestedVerification:runtime.requestedVerification,
+      inputGaps:deferredInputGaps(testDataResult,supplied,supplied.draft.steps,draft,story.id,caseIndex,availableNames),
       identity:{ story_id: story.id, story_revision: storyRevision, case_fingerprint: caseFingerprint, browser_mode: inputs.browserMode,
         ...(testDataResult?.test_data_set_revision ? { test_data_set_revision:testDataResult.test_data_set_revision } : {}) },
       iterationPath:['automation',story.id,caseIndex],builderInput:{test_environment_id: inputs.testEnvironmentId || undefined,
@@ -598,13 +615,17 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
     parameter_bindings: { ...automation.parameter_bindings, ...supplied.publicInputs, parameter_values: automation.parameter_values,
       private_parameter_references: [...new Set([...(automation.parameter_bindings?.private_parameter_references || []), ...supplied.publicInputs.private_parameter_references])] } };
   const nextPacket = { ...packet, automation_by_case: { ...(packet.automation_by_case || {}), [draft.client_id]: completed } };
+  const incomplete = incompleteAutomation(completed);
   const row = caseScopedRow(packet, draft, caseIndex, { automation: [{ ...completed, case_index: caseIndex, title: draft.title }],
     automation_failures: [], automation_input_required: [], test_data: testDataResult || null,
-    automation_progress: { completed: 1, failed: 0, needs_input: 0, processed: 1, total: 1 } });
+    automation_progress: { completed: incomplete ? 0 : 1, failed: 0, needs_input: Number(completed.completion_status === 'blocked'), processed: 1, total: 1,
+      ...(incomplete ? {completed_sections:completed.completed_sections,total_sections:completed.total_sections} : {}),
+      ...(completed.completion_status === 'partial' ? {partial:1} : {}) } });
   const needsReview = needsExecutionReview(completed);
   const metadata = { processed: 1, artifact_task: task, generation_mode: 'native', publication_status: 'proposal', requires_human_review: true,
     readiness_policy: readinessPolicy,
-    verification: { status: needsReview ? 'needs_input' : 'passed', checks: ['selected_case_identity', 'story_revision', 'case_assurance', 'complete_automation_contract'],
+    ...(incomplete ? {outcome:completed.completion_status === 'partial' ? 'automation_partial' : 'automation_input_required'} : {}),
+    verification: { status: needsReview ? 'needs_input' : 'passed', checks: ['selected_case_identity', 'story_revision', 'case_assurance', incomplete ? 'partial_automation_contract' : 'complete_automation_contract'],
       limitations: completed.verification_status === 'verified' ? [] : ['A passing Test Engine run is required to verify this automation.'] } };
   await onProgress({ percent: 100, current_item: 1, total_items: 1, completed_items: [row] });
   return { __workflow_result: { output: { ...metadata, data: [row] }, context: { ...metadata, data: [nextPacket] } } };
@@ -639,7 +660,20 @@ function dataPreparationGap(prepared, draft, storyId, caseIndex) {
   }] }, draft, storyId, caseIndex);
 }
 
-function draftParameterInputGap(draft, steps, storyId, caseIndex, configuredNames = []) {
+function hardAutomationInputGap(prepared, supplied, steps, draft, storyId, caseIndex, availableNames) {
+  if (prepared?.failure || list(prepared?.missing_parameter_details).some(item=>item?.reason === 'dataset_ai_intent_conflict')) {
+    return dataPreparationGap(prepared,draft,storyId,caseIndex);
+  }
+  const cycle = draftParameterInputGap(supplied.inputDraft,steps,storyId,caseIndex,availableNames,{cyclesOnly:true});
+  return cycle ? {...cycle,case_fingerprint:fingerprint(draft)} : null;
+}
+
+function deferredInputGaps(prepared, supplied, steps, draft, storyId, caseIndex, availableNames) {
+  return [dataPreparationGap(prepared,draft,storyId,caseIndex),
+    draftParameterInputGap(supplied.inputDraft,steps,storyId,caseIndex,availableNames)].filter(Boolean);
+}
+
+function draftParameterInputGap(draft, steps, storyId, caseIndex, configuredNames = [], {cyclesOnly=false} = {}) {
   // Native case authoring explicitly marks unavailable inputs. Those markers
   // are evidence gaps, not configured values for the automation resolver.
   // Empty values and embedded/literal marker text remain authored test data.
@@ -659,22 +693,31 @@ function draftParameterInputGap(draft, steps, storyId, caseIndex, configuredName
   const unresolved = new Map();
   for (const start of Object.keys(values)) {
     const path = [], visited = new Set();
-    let current = start, missing = false;
+    let current = start, problem;
     while (current) {
-      if (unresolved.has(current)) { missing = unresolved.get(current); break; }
-      if (visited.has(current)) { missing = true; break; }
+      if (unresolved.has(current)) { problem = unresolved.get(current); break; }
+      if (visited.has(current)) { problem = 'cycle'; break; }
       if (!Object.hasOwn(values, current)) {
         // Run bindings may be captured by an earlier automation section.
-        missing = !available.has(current) && !current.startsWith('r.');
-        if (missing) required.add(current);
+        if (!available.has(current) && !current.startsWith('r.')) {
+          problem = 'missing';
+          if (!cyclesOnly) required.add(current);
+        }
         break;
       }
       visited.add(current); path.push(current);
-      if (placeholder(values[current])) { missing = true; break; }
+      if (placeholder(values[current])) { problem = 'missing'; break; }
       current = target(values[current]);
     }
-    for (const key of path) { unresolved.set(key, missing); if (missing) required.add(key); }
+    for (const key of path) {
+      unresolved.set(key, problem);
+      if (problem === 'cycle' || problem === 'missing' && !cyclesOnly) required.add(key);
+    }
   }
+  if (cyclesOnly) return required.size ? automationInputGap({code:'AUTOMATION_DEPENDENCY_MISSING',statusCode:422,blocked_steps:[{
+    reason:'Correct the self-referencing or circular Test Case parameters before generating automation.',
+    required_parameters:[...required].sort().map(parameterReference),required_context:[]
+  }]},draft,storyId,caseIndex) : null;
   const missing = new Set(resolver.buildData({ steps }).missing_parameter_references);
   const declaredCaptures = new Set(steps.flatMap(step => apiCaptureNames(normalizeApiRequest(step.api_request))));
   const captured = new Set();
@@ -714,7 +757,7 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
   assertActive(signal);
   const task = node.data.artifactTask;
   if (automationInputs.manualCaseSource(node.data)) return require('./manualAutomationTask').execute({run,node,user,signal,onProgress,access,agentPresentation,
-    automationSteps,fingerprint,taskGuidance,dataPreparationGap,draftParameterInputGap,generateCase,manualAutomationBuildIssue});
+    automationSteps,fingerprint,taskGuidance,hardAutomationInputGap,deferredInputGaps,generateCase,manualAutomationBuildIssue});
   checkInput(run,{generationNode:task==='test-case-generation'?node:undefined});
   if (!TASKS.has(task)) throw fail('Select a supported native artifact task.');
   if (task === 'automation-engineer') automationInputs.validateNodeOptions(node.data);
@@ -894,7 +937,7 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
         }
         const inputs = await automationInputs.resolveCaseNodeInputs({run,node,user,access,story,steps});
         const previouslyBuilt = previous?.automation?.[caseIndex];
-        if (previouslyBuilt?.case_fingerprint === currentFingerprint && previouslyBuilt.validation?.status === 'passed'
+        if (previouslyBuilt?.case_fingerprint === currentFingerprint && (previouslyBuilt.validation?.status === 'passed' || incompleteAutomation(previouslyBuilt))
           && ['unverified','verified'].includes(previouslyBuilt.verification_status) && list(previouslyBuilt.steps).length) {
           output.automation.push(previouslyBuilt);
           await checkpoint.completed(output,index,caseIndex,packet.cases.length);
@@ -904,8 +947,7 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
           prepared: packet.test_data_by_case?.[draft.client_id] });
         const automationDraft = supplied.draft;
         if (testDataResult) output.test_data_by_case = { ...(output.test_data_by_case || {}), [draft.client_id]:testDataResult };
-        const inputGap = dataPreparationGap(testDataResult, draft, story.id, caseIndex)
-          || draftParameterInputGap(supplied.inputDraft, automationDraft.steps, story.id, caseIndex, availableNames)
+        const inputGap = hardAutomationInputGap(testDataResult,supplied,automationDraft.steps,draft,story.id,caseIndex,availableNames)
           || (readinessPolicy === 'require-ready' ? assuranceAutomationInputGap(packet.case_assurance[caseIndex], draft, story.id, caseIndex) : null);
         if (inputGap) {
           output.automation.push(null);
@@ -930,6 +972,7 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
           await reportProgress?.({ phase: 'automation.agent.case.started', message: `Starting automation for case ${caseIndex + 1} of ${packet.cases.length}.`,
             details: { step_order: nativeSteps[0]?.step_order } });
           automation = await generateCase({run,node,user,signal,supplied,interactive,requestedVerification,iterationPath:['automation',story.id,caseIndex],
+            inputGaps:deferredInputGaps(testDataResult,supplied,automationDraft.steps,draft,story.id,caseIndex,availableNames),
             identity:{story_id:story.id,story_revision:output.story_revision,case_fingerprint:currentFingerprint,browser_mode:inputs.browserMode,
               ...(testDataResult?.test_data_set_revision ? {test_data_set_revision:testDataResult.test_data_set_revision} : {})},
             builderInput:{test_environment_id:inputs.testEnvironmentId || undefined,test_data_set_id:testDataResult?.test_data_set_id,
@@ -975,15 +1018,19 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
     ...list(packet.case_assurance_failures)
   ]);
   const unverifiedExecutions = results.flatMap(packet=>list(packet.automation)).filter(item=>item && needsExecutionReview(item));
+  const partialCases = unverifiedExecutions.filter(item=>item.completion_status === 'partial');
+  const blockedCases = unverifiedExecutions.filter(item=>item.completion_status === 'blocked');
   const needsInput = inputGaps.length || failedCases.length || stageFailures.length || unverifiedExecutions.length;
   const metadata = { processed: results.length, artifact_task: task, generation_mode: 'native', publication_status: 'proposal', requires_human_review: true,
     ...(task === 'automation-engineer' ? {readiness_policy:readinessPolicy} : {}),
-    ...(failedCases.length ? {outcome:'automation_partial',failed_case_count:failedCases.length,input_required_count:inputGaps.length,
+    ...(partialCases.length ? {partial_case_count:partialCases.length} : {}),
+    ...(failedCases.length ? {outcome:'automation_partial',failed_case_count:failedCases.length,input_required_count:inputGaps.length + blockedCases.length,
       message:`Automation could not complete ${failedCases.length} Test Case${failedCases.length===1?'':'s'}. Completed cases are retained; inspect each failed case before retrying.`}
-      : inputGaps.length ? { outcome: 'automation_input_required', input_required_count: inputGaps.length, message: `Automation needs additional input for ${inputGaps.length} Test Case${inputGaps.length === 1 ? '' : 's'}. Assessed manual drafts remain available for review and acceptance.` }
+      : partialCases.length ? {outcome:'automation_partial',input_required_count:inputGaps.length + blockedCases.length, message:'Completed automation sections are retained for review. Open each partial case to see its remaining steps.'}
+      : inputGaps.length || blockedCases.length ? { outcome: 'automation_input_required', input_required_count: inputGaps.length + blockedCases.length, message: 'Review the required inputs for the affected Test Cases. Assessed manual drafts remain available.' }
         : stageFailures.length ? { outcome: 'partial', incomplete_item_count: stageFailures.length, message: `${stageFailures.length} Story or Test Case stage${stageFailures.length === 1 ? '' : 's'} needs review. Other Stories and cases continue through the Sprint.` }
           : results.length ? {} : { outcome: 'no_stories', message: 'No Stories matched the selected Sprint. No AI task or artifact write was performed.' }),
     verification: { status: needsInput ? 'needs_input' : results.length ? 'passed' : 'not_required', checks: results.length ? ['native_contracts', 'project_and_sprint_scope', 'story_revision', 'stage_input_lineage'] : [], limitations: ['Native output validation does not prove product correctness or that generated automation has passed.'] } };
   return {__workflow_result:{output:{...metadata,data:results.map(packet=>taskResult(task,packet))},context:{...metadata,data:results}}};
 }
-module.exports = { TASKS, taskUsageKey, MAX_STORIES, checkInput, checkSprintInput, execute, access, loadStory, revision, fingerprint, authoredSteps, automationSteps, draftParameterInputGap, dataPreparationGap, _internals: { metrics, storyBaseline, caseBaseline, assertDrafts, taskGuidance, taskResult } };
+module.exports = { TASKS, taskUsageKey, MAX_STORIES, checkInput, checkSprintInput, execute, access, loadStory, revision, fingerprint, authoredSteps, automationSteps, draftParameterInputGap, dataPreparationGap, hardAutomationInputGap, deferredInputGaps, _internals: { metrics, storyBaseline, caseBaseline, assertDrafts, taskGuidance, taskResult } };

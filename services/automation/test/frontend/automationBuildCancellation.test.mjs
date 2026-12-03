@@ -63,6 +63,7 @@ function activityFixture({ current = activity(), previous, selectedId = "", deni
     "@hellotest/platform/frontend/src/platform/components/RichTextEditor": { richTextToPlainText: value => value },
     "./AutomationEngineerWorkspace": { AutomationEngineerWorkspace: Workspace },
     "./AutomationSourceProposalReview": { AutomationSourceProposalReview: () => null },
+    "./AutomationBuildDownloads": { AutomationBuildDownloads: () => null },
     "../lib/automationActivityMonitoring": monitoring,
     "./AutomationAgentActivity.css": {}
   };

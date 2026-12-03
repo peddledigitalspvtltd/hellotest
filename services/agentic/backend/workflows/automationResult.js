@@ -1,20 +1,22 @@
 function verificationId(draft) {
   const id = draft?.verification?.verification_id;
-  if (draft?.verification_status === 'verified' && draft.verification?.status === 'passed'
+  if (!incompleteAutomation(draft) && draft?.verification_status === 'verified' && draft.verification?.status === 'passed'
     && draft.live_validation?.status !== 'blocked'
     && draft.verification.outcome_unknown !== true
     && (!draft.execution_evidence || draft.execution_evidence.verification === 'passed')
     && typeof id === 'string' && id.trim()) return id;
 }
 
-function preservesSections(authored, generated) {
+function preservesSections(authored, generated, completedIds) {
   if (!authored.length || !Array.isArray(generated) || generated.length !== authored.length) return false;
   const text = value => String(value ?? '');
   return authored.every((step, index) => {
     const section = generated[index];
     if (!section || section.id !== step.id || section.step_order !== step.step_order || section.step_type !== step.step_type
       || text(section.action) !== text(step.action) || text(section.expected_result) !== text(step.expected_result)) return false;
-    if (step.step_type !== 'api' || !step.api_request) return true;
+    if (completedIds && !completedIds.has(step.id)) return !section.automation_code && !section.automation_instructions;
+    if (step.step_type !== 'api') return !completedIds || typeof section.automation_code === 'string' && Boolean(section.automation_code.trim());
+    if (!step.api_request && !completedIds) return true;
     const { validateGeneratedApiRequest } = require('@hellotest/platform/backend/src/utils/testStepAutomation');
     try {
       return Boolean(validateGeneratedApiRequest(section.api_request, {
@@ -22,6 +24,28 @@ function preservesSections(authored, generated) {
       }));
     } catch { return false; }
   });
+}
+
+const incompleteAutomation = draft => ['partial','blocked'].includes(draft?.completion_status);
+
+function partialAutomation(draft, authored) {
+  if (!incompleteAutomation(draft) || draft.validation?.status !== draft.completion_status || draft.total_sections !== authored.length
+    || !Array.isArray(draft.completed_step_ids) || draft.completed_step_ids.length !== draft.completed_sections) return null;
+  const completed = new Set(draft.completed_step_ids);
+  if (completed.size !== draft.completed_step_ids.length || completed.size >= authored.length
+    || (draft.completion_status === 'blocked') !== (completed.size === 0)
+    || authored.filter(step => completed.has(step.id)).length !== completed.size
+    || !preservesSections(authored, draft.steps, completed)) return null;
+  return {
+    ...draft,
+    draft: undefined,
+    executable: null,
+    verification: undefined,
+    verification_status: 'unverified',
+    completed_step_ids: authored.filter(step => completed.has(step.id)).map(step => step.id),
+    pending_step_ids: authored.filter(step => !completed.has(step.id)).map(step => step.id),
+    steps: draft.steps.map((step,index) => completed.has(step.id) ? step : ({ ...authored[index], automation_code: null, automation_instructions: null }))
+  };
 }
 
 function mergeSyntheticInputs(draft, supplied) {
@@ -72,6 +96,9 @@ function executionEvidence(draft, { inspect_browser, allow_browser_actions, veri
 }
 
 function needsExecutionReview(draft) {
+  if (draft?.review_required === true) return true;
+  if (incompleteAutomation(draft)) return true;
+  if (draft?.required_inputs?.required_parameters?.length) return true;
   if (draft.verification?.outcome_unknown === true) return true;
   if (draft.execution_evidence) return draft.execution_evidence.verification === 'passed' ? !verificationId(draft)
     : draft.execution_evidence.verification !== 'not_requested';
@@ -79,4 +106,4 @@ function needsExecutionReview(draft) {
     || ['failed', 'blocked', 'running'].includes(draft.verification?.status);
 }
 
-module.exports = { verificationId, preservesSections, mergeSyntheticInputs, executionEvidence, needsExecutionReview };
+module.exports = { verificationId, preservesSections, incompleteAutomation, partialAutomation, mergeSyntheticInputs, executionEvidence, needsExecutionReview };

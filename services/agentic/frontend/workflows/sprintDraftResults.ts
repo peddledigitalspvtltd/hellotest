@@ -3,15 +3,21 @@ import type { AgenticWorkflowFailureDetails, AgenticWorkflowFailureResolution, A
 export type SprintDraft = { client_id?: string; title: string; description?: string; authoring_mode?: string; gherkin_document?: string; parameter_values?: Record<string, string>; steps?: Array<Record<string, unknown>> };
 type CaseFailure = { case_index: number; client_id?: string; code?: string; message: string };
 type Assessment = { client_id?: string; case_index?: number; analysis: AiArtifactAssuranceAnalysis; assurance_review?: AiArtifactAssuranceReview; verification?: {status?: string; limitations?: string[]}; failure?: {code?: string; message?: string} };
-export type SprintLiveValidation = { status: "blocked" | "observed" | "not_run"; reason?: string; stopped_at_step_id?: string; stopped_at_step_order?: number };
+export type SprintLiveValidation = { status: "blocked" | "observed" | "not_run"; reason?: string; stopped_at_step_id?: string; stopped_at_step_order?: number;
+  evidence?: Array<{id:string;tool:string;status:'observed'|'error'}> };
 export type AutomationArtifactSection = {
   id?: string; step_order?: number; action?: string; expected_result?: string; step_type?: string; runtime?: string;
+  automation_code?: string | null;
   api_request?: StepApiRequest | null;
   automation_instructions?: {instructions?: Array<{operation_id: string; label: string; args: string[]; detail?: string}>};
 };
 export type AutomationInputRequired = { message?: string; required_context?: string[]; required_parameters?: string[];
-  blocked_steps?: Array<{ reason?: string; required_context?: string[]; required_parameters?: string[] }>; review_prior_actions?: boolean };
+  blocked_steps?: Array<{ step_id?: string; step_order?: number; reason?: string; required_context?: string[]; required_parameters?: string[] }>; review_prior_actions?: boolean };
 export type SprintAutomation = { client_id?: string; case_index?: number; title?: string; steps?: AutomationArtifactSection[]; instructions?: AutomationArtifactSection[];
+  completion_status?: 'complete' | 'partial' | 'blocked'; completed_step_ids?: string[]; pending_step_ids?: string[];
+  completed_sections?: number; total_sections?: number; blocked_steps?: AutomationInputRequired['blocked_steps']; required_inputs?: AutomationInputRequired;
+  review_required?: boolean;
+  side_effects?: {browser_actions?:number;browser_effect_dispatched?:boolean};
   parameter_values?: Record<string, string>; synthetic_test_data?: Array<{parameter:string;source:'safe_synthetic_alias'}>;
   executable?: {filename: string; language: string; framework: string; code: string} | null; validation?: {status: string}; verification_status?: string; verification?: {
   status?: string; verification_id?: string; message?: string; repair_count?: number;
@@ -21,9 +27,10 @@ export type SprintAutomation = { client_id?: string; case_index?: number; title?
   browser_checks?: Array<{step_id: string; expected_result_evidence: 'blocked' | 'preview_only' | 'no_authored_expected_result' | 'native_check_observed' | 'source_assertions_pending_execution'}>;
   execution_evidence?: {grounding: 'blocked' | 'observed' | 'entry_inspected' | 'not_established'; verification: 'passed' | 'not_requested' | 'live_validation_blocked' | 'failed' | 'blocked' | 'receipt_missing' | 'receipt_mismatch' | 'unsupported'; limitation?: string} };
 export const automationArtifactSections = (draft: SprintAutomation) => draft.steps?.length ? draft.steps : draft.instructions || [];
+export const incompleteAutomation = (draft?: SprintAutomation | null) => draft?.completion_status === 'partial' || draft?.completion_status === 'blocked';
 export function automationVerificationId(draft?: SprintAutomation | null) {
   const id = draft?.verification?.verification_id;
-  if (draft?.verification_status === 'verified' && draft.verification?.status === 'passed'
+  if (!incompleteAutomation(draft) && draft?.verification_status === 'verified' && draft.verification?.status === 'passed'
     && !automationNeedsReconciliation(draft)
     && (!draft.verification.execution_status || draft.verification.execution_status === 'passed')
     && (!draft.execution_evidence || draft.execution_evidence.verification === 'passed')
@@ -38,20 +45,23 @@ export function automationNeedsReconciliation(draft?: SprintAutomation | null) {
 
 export function automationExecutionIssue(draft?: SprintAutomation | null) {
   if (automationNeedsReconciliation(draft)) return 'Browser action outcome needs review';
+  if (draft?.completion_status === 'partial') return 'Partial automation';
+  if (draft?.completion_status === 'blocked') return 'Automation needs input';
   if (draft?.live_validation?.status === 'blocked') return 'Live validation blocked';
+  if (draft?.required_inputs?.required_parameters?.length) return 'Test data needs input';
   switch (draft?.execution_evidence?.verification || draft?.verification?.status) {
     case 'failed': return 'Isolated verification failed';
     case 'blocked': return 'Isolated verification blocked';
     case 'receipt_missing': return 'Verification receipt unavailable';
     case 'receipt_mismatch': return 'Verification receipt belongs to a different build';
     case 'unsupported': return 'Verification requires a Test Run';
-    default: return undefined;
+    default: return draft?.review_required ? 'Execution review needed' : undefined;
   }
 }
 
 const buildStages = {
   planning: 'Preparing build', building: 'Generating', retrying: 'Retrying generation',
-  verification: 'Checking execution', needs_attention: 'Needs attention'
+  recovering: 'Recovering with application evidence', verification: 'Checking execution', needs_attention: 'Needs attention'
 };
 type BuildStage = keyof typeof buildStages;
 type BuildActivity = { stage: BuildStage; message: string; step_order?: number };
@@ -87,7 +97,7 @@ export type SprintTestData = { status: string; source: "synthetic" | "dataset" |
 export const isPreparedCaseData = (value: unknown): value is SprintTestData => Boolean(value && typeof value === 'object' && 'status' in value
   && (value.status === 'ready' || value.status === 'needs_input') && 'source' in value
   && (value.source === 'dataset' || value.source === 'synthetic' || value.source === 'manual_case'));
-export type SprintPacket = { story_id: string; story_revision?: string; story?: {title: string}; story_assurance?: {analysis?: AiArtifactAssuranceAnalysis; failure?: {message?: string}}; test_case_generation?: {failure?: {message?: string}; verification?: {status?: string; limitations?: string[]}}; cases: SprintDraft[]; case_assurance?: Array<Assessment | null>; case_assurance_failures?: Array<CaseFailure | null>; test_data?: Array<SprintTestData | null>; automation?: Array<SprintAutomation | null>; automation_input_required?: Array<(AutomationInputRequired & { case_index: number; client_id?: string; message: string }) | null>; automation_failures?: Array<{case_index: number; client_id?: string; code?: string; message: string; validation_feedback?: unknown; completed_sections?: number; total_sections?: number; outcome_unknown?: boolean; reconciliation_required?: boolean; resolution?: AgenticWorkflowFailureResolution} | null>; automation_progress?: {completed: number; failed: number; needs_input: number; processed: number; total: number; active_case_index?: number; active_phase?: string; active_message?: string; active_step_order?: number; completed_sections?: number; total_sections?: number} };
+export type SprintPacket = { story_id: string; story_revision?: string; story?: {title: string}; story_assurance?: {analysis?: AiArtifactAssuranceAnalysis; failure?: {message?: string}}; test_case_generation?: {failure?: {message?: string}; verification?: {status?: string; limitations?: string[]}}; cases: SprintDraft[]; case_assurance?: Array<Assessment | null>; case_assurance_failures?: Array<CaseFailure | null>; test_data?: Array<SprintTestData | null>; automation?: Array<SprintAutomation | null>; automation_input_required?: Array<(AutomationInputRequired & { case_index: number; client_id?: string; message: string }) | null>; automation_failures?: Array<{case_index: number; client_id?: string; code?: string; message: string; validation_feedback?: unknown; completed_sections?: number; total_sections?: number; outcome_unknown?: boolean; reconciliation_required?: boolean; resolution?: AgenticWorkflowFailureResolution} | null>; automation_progress?: {completed: number; partial?: number; failed: number; needs_input: number; processed: number; total: number; active_case_index?: number; active_phase?: string; active_message?: string; active_step_order?: number; completed_sections?: number; total_sections?: number} };
 type StageRow = Omit<Partial<SprintPacket>, "case_assurance" | "test_data"> & {case_index?: number; client_id?: string; case_assurance?: Assessment | Array<Assessment | null>; test_data?: SprintTestData | Array<SprintTestData | null> | Record<string, SprintTestData>};
 export type SprintAutomationRow = Pick<StageRow, 'case_index' | 'client_id' | 'story' | 'story_id' | 'test_data' | 'automation' | 'automation_input_required' | 'automation_failures'> & { title?: string };
 type PublicationReceipt = { id: string; story_id?: string; case_index?: number; client_id?: string; title?: string; kind: 'manual' | 'automation'; saved: true };
@@ -230,7 +240,7 @@ export function collectSprintDrafts(run: AgenticWorkflowRun): SprintDraftResult[
         packet.automation_progress = row.automation_progress;
         if (result.status === "completed") row.automation.forEach((automation, index) => {
           const targetIndex = automation?.case_index ?? (scoped && row.automation!.length === 1 ? caseIndex! : index);
-          entry.automationTargets[targetIndex] = automation ? target : undefined;
+          entry.automationTargets[targetIndex] = automation && !incompleteAutomation(automation) ? target : undefined;
           // A nested case checkpoint owns only this case's assessment and build.
           if (packet.case_assurance?.[targetIndex]) entry.manualTargets[targetIndex] = target;
         });
@@ -251,10 +261,13 @@ export function collectSprintDrafts(run: AgenticWorkflowRun): SprintDraftResult[
           ...(typeof diagnostic?.reconciliation_required === "boolean" ? { reconciliation_required: diagnostic.reconciliation_required } : {}) }]);
       }
       if (scoped && (row.automation_progress || Array.isArray(row.automation))) {
-        const completed = packet.automation?.filter(Boolean).length || 0, failed = packet.automation_failures?.filter(Boolean).length || 0,
-          needsInput = packet.automation_input_required?.filter(Boolean).length || 0;
-        packet.automation_progress = { ...row.automation_progress, completed, failed, needs_input: needsInput,
-          processed: completed + failed + needsInput, total: packet.cases.length };
+        const completed = packet.automation?.filter(item=>item && !incompleteAutomation(item)).length || 0;
+        const partial = packet.automation?.filter(item=>item?.completion_status === 'partial').length || 0;
+        const failed = packet.automation_failures?.filter(Boolean).length || 0;
+        const needsInput = (packet.automation_input_required?.filter(Boolean).length || 0) + (packet.automation?.filter(item=>item?.completion_status === 'blocked').length || 0);
+        const {partial:_previousPartial,...previousProgress} = row.automation_progress || {};
+        packet.automation_progress = { ...previousProgress, completed, ...(partial ? {partial} : {}), failed, needs_input: needsInput,
+          processed: completed + partial + failed + needsInput, total: packet.cases.length };
       }
     });
     // A terminal transport or validation failure can precede the artifact

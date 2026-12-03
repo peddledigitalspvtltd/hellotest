@@ -7,6 +7,7 @@ export function useAutomationActivityStream({ activityId, enabled = true, onActi
   const [state, setState] = useState<'idle' | 'connecting' | 'streaming' | 'polling' | 'unavailable'>('idle');
   const [error, setError] = useState<Error | null>(null);
   const [resumed, setResumed] = useState(false);
+  const [connectionAttempt, setConnectionAttempt] = useState(0);
   useEffect(() => {
     if (!enabled || !activityId) { setState('idle'); setError(null); setResumed(false); return; }
     setError(null);
@@ -58,6 +59,6 @@ export function useAutomationActivityStream({ activityId, enabled = true, onActi
       }
     })();
     return () => controller.abort();
-  }, [activityId, enabled]);
-  return { state, connected: state === 'streaming', error, resumed };
+  }, [activityId, enabled, connectionAttempt]);
+  return { state, connected: state === 'streaming', error, resumed, reconnect: () => setConnectionAttempt(attempt => attempt + 1) };
 }
