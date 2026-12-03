@@ -63,6 +63,8 @@ test('targeted positive native assertions admit a real loading document while ne
    await success(browser,'browser_assert',{assertion:'url',value:base+'/stream-document'});
    await success(browser,'browser_assert',{assertion:'title',value:'Streaming outcome'});
    await success(browser,'browser_assert',{assertion:'visible',locator:'#stream-ready'});
+   const waited=await success(browser,'browser_wait_for',{locator:'#stream-ready'});
+   assert.equal(waited.unique,true);assert.equal(waited.match_count,1);
    assert.equal(await page.evaluate(()=>document.readyState),'loading','The parser-blocking stream is still active after the actual predicates');
    const foreign=await browser.call('browser_assert',{assertion:'url',value:'https://foreign.example.invalid/result'});
    assert.equal(foreign.isError,true);assert.equal(receipt(foreign).code,'BROWSER_TOOL_INVALID_ARGUMENTS');
@@ -90,9 +92,13 @@ test('targeted positive native assertions admit a real loading document while ne
    await success(browser,'browser_click',{frame,locator:'#busy'});assert.equal(await child.locator('body').getAttribute('aria-busy'),'true');
    const began=Date.now(),visible=await success(browser,'browser_assert',{frame,assertion:'visible',locator:'#ready'});
    assert.equal(visible.assertion_outcome,'satisfied');assert.ok(Date.now()-began<1000,'A positive child predicate does not wait for child readiness');assert.equal(await child.locator('body').getAttribute('aria-busy'),'true');
+   const waited=await success(browser,'browser_wait_for',{frame,locator:'#ready'});
+   assert.equal(waited.unique,true);assert.equal(await child.locator('body').getAttribute('aria-busy'),'true');
    await success(browser,'browser_click',{frame,locator:'#next'});await child.waitForURL(base+'/child-next');
    const stale=await browser.call('browser_assert',{frame,assertion:'visible',locator:'#new-ready'});
    assert.equal(stale.isError,true);assert.equal(receipt(stale).code,'BROWSER_FRAME_STALE');assert.equal(receipt(stale).action_outcome,'not_attempted');
+   const staleWait=await browser.call('browser_wait_for',{frame,locator:'#new-ready'});
+   assert.equal(staleWait.isError,true);assert.equal(receipt(staleWait).code,'BROWSER_FRAME_STALE');
   }finally{await browser.close();}
  });
 

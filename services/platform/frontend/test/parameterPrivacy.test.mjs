@@ -82,3 +82,11 @@ test('explicit automation secret selections persist inherited names without copy
   assert.deepEqual(result.private_parameter_names,['r.shared']);
   assert.deepEqual(result.parameter_overrides,[]);
 });
+
+test('saving recorder settings preserves private Run Param names that have no saved value', () => {
+  const saved = { 't.email': 'test@example.test' };
+  const options = { private_parameter_names: ['r.recorded_secret_2'] };
+  const result = caseParameterSaveOptions(options, saved, saved);
+  assert.deepEqual(result.private_parameter_names, ['r.recorded_secret_2']);
+  assert.deepEqual(result.parameter_overrides, []);
+});

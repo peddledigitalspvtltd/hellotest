@@ -17,7 +17,7 @@ const compiled = ts.transpileModule(declarations.map((node) => node.getText(ast)
 
 async function setup() {
   const calls = [];
-  const page = (id) => ({ id, closed: false, isClosed() { return this.closed; }, url: () => `https://${id}.example`,
+  const page = (id) => ({ id, closed: false, isClosed() { return this.closed; }, url: () => `https://${id}.example`, frames: () => [{ pageId: id }],
     title: async () => id, bringToFront: async () => { calls.push(["activate", id]); },
     keyboard: { type: async (text) => { calls.push(["type", id, text]); } },
     screenshot: async () => { calls.push(["screenshot", id]); return Buffer.from(id); }
@@ -37,6 +37,7 @@ async function setup() {
   const routes = new Map();
   const exported = {};
   const context = { exports: exported, process: { env: {} }, resolveTestEngineSharedSecret: () => ({ secret: null }), sessions: new Map([[session.id, session]]), recorderPageIds: ids, randomUUID,
+    installRecorderDocument: async () => {},
     RECORDER_CLEANUP_INTERVAL_MS: 1000, REMOTE_TEXT_LIMIT: 4000, SCREENCAST_QUALITY: 80, SCREENCAST_EVERY_NTH_FRAME: 1,
     setInterval: () => 1, clearInterval() {}, Buffer, console
   };

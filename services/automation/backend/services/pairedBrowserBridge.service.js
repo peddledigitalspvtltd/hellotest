@@ -98,7 +98,8 @@ async function exchange({ scope, method, params, sessionId, signal, timeoutMs = 
   if (Buffer.byteLength(JSON.stringify(request)) > 512 * 1024) throw error('The browser command exceeds the request budget.',413);
   await db.prepare('INSERT INTO automation_paired_browser_commands(id,bridge_id,request_ciphertext) VALUES(?,?,?)')
     .run(id,scope.bridgeId,security.seal(request,`browser-request:${scope.bridgeId}:${id}`));
-  const cap=method==='tools/call'&&params?.name==='browser_navigate'?610_000:method==='tools/call'&&params?.name==='browser_assert'?130_000:75_000;
+  const tool=method==='tools/call'?params?.name:undefined;
+  const cap=tool==='browser_navigate'?610_000:['browser_assert','browser_wait_for'].includes(tool)?130_000:75_000;
   const deadline = Date.now() + Math.min(cap,Math.max(1,timeoutMs));
   try {
     while (Date.now() < deadline) {

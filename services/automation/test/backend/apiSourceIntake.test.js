@@ -1,7 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-let parse, limits;
-test.before(async () => { ({parseApiSourceIntake:parse,API_SOURCE_LIMITS:limits}=await import('../../shared/apiSourceIntake.mjs')); });
+const { makeHarZip } = require('../helpers/harArchiveFixture.cjs');
+let parse, limits, readFile;
+test.before(async () => { ({parseApiSourceIntake:parse,API_SOURCE_LIMITS:limits,readApiSourceFile:readFile}=await import('../../shared/apiSourceIntake.mjs')); });
+
+const zipSource = files => new File([makeHarZip(files)],'recording.zip');
 
 test('a Postman collection becomes one ordered API case, preserving variables and documented response statuses', () => {
   const result=parse(JSON.stringify({info:{name:'Order lifecycle'},variable:[{key:'baseUrl',value:'https://api.example.test'}],auth:{type:'bearer',bearer:[{key:'token',value:'private-credential'}]},item:[
@@ -55,6 +58,37 @@ test('direct Postman response checks and captures retain login-to-request bindin
   assert.doesNotMatch(JSON.stringify(result),/private-saved-token/);
 });
 
+test('structured Postman query settings and static assertions retain their exact intent', () => {
+  const result=parse(JSON.stringify({item:[{name:'Check item',request:{url:{raw:'https://api.example.test/items/:id?stale=ignored',
+    variable:[{key:'id',value:'42'}],query:[{key:'region',value:'east'},{key:'region',value:'west'},{key:'disabled',value:'ignored',disabled:true}]}},
+   event:[{listen:'test',script:{exec:[
+     'pm.test("Documented response", () => { const body = pm.response.json(); pm.expect(body.state).to.not.eql("pending"); pm.expect(body.ready).to.be.true; pm.response.to.have.header("x-result"); pm.expect(pm.response.headers.get("x-release")).to.equal("r1"); pm.expect(pm.response.text()).to.include("ready"); });'
+   ]}}]}]}));
+  const request=result.steps[0].api_request;
+  assert.equal(request.url,'https://api.example.test/items/@t.id');
+  assert.equal(result.parameter_values.id,'42');
+  assert.deepEqual(request.query_params,[{key:'region',value:'east'},{key:'region',value:'west'}]);
+  assert.deepEqual(request.validations,[{kind:'json_path',target:'$.state',operator:'ne',expected:'pending'},
+    {kind:'json_path',target:'$.ready',operator:'eq',expected:'true'},{kind:'header_present',target:'x-result'},
+    {kind:'header',operator:'eq',target:'x-release',expected:'r1'},{kind:'body_contains',expected:'ready'}]);
+});
+
+test('untranslatable or conflicting Postman scripts cannot be replaced by a saved example status', () => {
+  for(const exec of [[
+    'pm.response.to.have.status(200); pm.response.to.have.status(201);'
+  ],[
+    'pm.environment.set("removed",pm.response.json().privateToken); pm.sendRequest("https://example.test/");'
+  ],[
+    'pm.expect(pm.response.code).to.not.eql(200);'
+  ]]) {
+    const result=parse(JSON.stringify({item:[{request:{url:'https://api.example.test'},response:[{code:200}],event:[{listen:'test',script:{exec}}]}]}));
+    assert.deepEqual(result.steps[0].api_request.validations,[]);
+    assert.deepEqual(result.steps[0].api_request.captures,[]);
+    assert.deepEqual(result.parameter_values,{});
+    assert.ok(result.warnings.length);
+  }
+});
+
 test('conditional or mutated Postman scripts are not promoted into unconditional response contracts',()=>{
   const result=parse(JSON.stringify({item:[{request:{url:'https://api.example.test'},event:[{listen:'test',script:{exec:[
     'const data = pm.response.json(); data.token="different"; pm.environment.set("token",data.token);',
@@ -76,7 +110,44 @@ curl --get 'https://api.example.test/orders' --data-urlencode 'search=one two'`)
   assert.ok(result.steps.every(step=>!step.api_request.validations.length));
   assert.ok(result.steps.every(step=>step.expected_result===''),'Absent assertions remain absent instead of inventing successful outcomes.');
   assert.doesNotMatch(JSON.stringify(result),/private-token/);
-  assert.equal(result.steps[0].api_request.follow_redirects,false);
+  assert.equal(result.steps[0].api_request.follow_redirects,true);
+  assert.ok(result.warnings.some(warning=>warning.includes('redirect following')));
+});
+
+test('cURL preserves structured variable queries, time budgets and browser clipboard JSON', () => {
+  const result=parse([
+    "curl --get 'https://api.example.test/search?fixed=yes#fragment' -m2.5 --data-urlencode 'name={{display_name}}' --data-urlencode 'name=second'",
+    "curl https://api.example.test/items --json '{\"ready\":' --json 'true}'",
+    "curl -X POST https://api.example.test/items -H 'Content-Type: application/json' --data-raw $'{  \"name\": \"example\"  }'",
+    "curl https://api.example.test/items --oauth2-bearer 'private-bearer' --no-location"
+  ].join('\n'));
+  const [query,json,clipboard,authenticated]=result.steps.map(step=>step.api_request);
+  assert.equal(query.url,'https://api.example.test/search?fixed=yes#fragment');
+  assert.deepEqual(query.query_params,[{key:'name',value:'@t.display_name'},{key:'name',value:'second'}]);
+  assert.equal(query.timeout_ms,2500);
+  assert.equal(json.body,'{"ready":true}');assert.deepEqual(json.headers,[{key:'Content-Type',value:'application/json'},{key:'Accept',value:'application/json'}]);
+  assert.equal(clipboard.body,'{  "name": "example"  }');
+  assert.equal(authenticated.auth.type,'bearer');assert.equal(authenticated.follow_redirects,false);
+  assert.doesNotMatch(JSON.stringify(result),/private-bearer/);
+  assert.throws(()=>parse('curl https://api.example.test --cookie cookie.txt'),/cookie files/);
+  assert.throws(()=>parse('curl https://api.example.test --max-time 0.1'),/1 to 120 seconds/);
+});
+
+test('recorded literal dollar fields are distinguished from cURL variable expansion', () => {
+  const curl=parse([
+    "curl 'https://api.example.test/items?$filter=ready&cost=$USD'",
+    'curl "https://api.example.test/items?name=$REQUEST_NAME&cost=\\$USD"',
+    "curl -X POST https://api.example.test/items --json '{\"value\":\"$USD\"}'"
+  ].join('\n'));
+  assert.equal(curl.steps[0].api_request.url,'https://api.example.test/items?$filter=ready&cost=$USD');
+  assert.equal(curl.steps[1].api_request.url,'https://api.example.test/items?name=@t.request_name&cost=$USD');
+  assert.equal(curl.steps[2].api_request.body,'{"value":"$USD"}');
+  assert.deepEqual(curl.parameter_values,{request_name:''});
+  const har=parse(JSON.stringify({log:{entries:[{request:{method:'POST',url:'https://api.example.test/items?$filter=ready',
+    postData:{mimeType:'application/json',text:'{"value":"$USD"}'}}}]}}));
+  assert.equal(har.steps[0].api_request.body,'{"value":"$USD"}');
+  assert.equal(har.steps[0].api_request.url,'https://api.example.test/items?$filter=ready');
+  assert.deepEqual(har.parameter_values,{});
 });
 
 test('cURL source rejects shell execution, file reads and unsupported request semantics atomically', () => {
@@ -90,6 +161,26 @@ test('HAR preserves observed statuses, bodies and order while removing recorded 
   assert.equal(result.steps.length,2);assert.equal(result.steps[0].api_request.validations[0].expected,'401');
   assert.doesNotMatch(JSON.stringify(result),/private-cookie|private-secret/);
   assert.equal(result.steps[1].api_request.body_mode,'none');
+});
+
+test('HAR ZIP reads embedded request attachments and keeps structured query and cookie rows', async () => {
+  const recorded={log:{entries:[{request:{method:'POST',url:'https://api.example.test/orders',
+    queryString:[{name:'scope',value:'east'},{name:'scope',value:'west'}],cookies:[{name:'visit',value:'private-cookie'}],
+    postData:{mimeType:'application/json',_file:'order.json'}},response:{status:201,content:{_file:'unused.txt'}}},
+  {request:{method:'GET',url:'https://api.example.test/orders?previous=seen',queryString:[{name:'previous',value:'seen'}]},response:{status:200}}]}};
+  const file=zipSource({'capture/request.har':JSON.stringify(recorded),'capture/order.json':'{ "kind": "sample" }','capture/unused.txt':'response-attachment'});
+  const source=await readFile(file);
+  const result=parse(source,{format:'har'});
+  const [create,read]=result.steps.map(step=>step.api_request);
+  assert.equal(create.body,'{ "kind": "sample" }');
+  assert.deepEqual(create.headers,[{key:'Content-Type',value:'application/json'}]);
+  assert.deepEqual(create.query_params,[{key:'scope',value:'east'},{key:'scope',value:'west'}]);
+  assert.match(create.cookies[0].value,/@t\.imported_cookie_/);
+  assert.equal(read.url,'https://api.example.test/orders?previous=seen');assert.equal(read.query_params,undefined);
+  assert.doesNotMatch(JSON.stringify(result),/private-cookie|response-attachment/);
+  await assert.rejects(readFile(zipSource({'capture.har':JSON.stringify(recorded)})),/missing from the archive/);
+  await assert.rejects(readFile(zipSource({'../capture.har':JSON.stringify(recorded)})),/invalid or unsupported archive structure/);
+  await assert.rejects(readFile(zipSource({'capture.har':'x'.repeat(limits.maxBytes+1)})),/expanded HAR/);
 });
 
 test('OpenAPI JSON expands all declared operations with explicit request examples and security locations', () => {

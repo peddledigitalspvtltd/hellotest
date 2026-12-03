@@ -28,10 +28,11 @@ export async function fulfillAutomationFixtureRequest(page, route) {
       throw error;
     }
     if (!record || Array.isArray(record)) throw new Error('Missing activity fixture for ' + activity[1]);
-    const snapshot = {...record, events: record.events || [], events_next_offset: record.events?.length || 0};
+    const offset = Number(url.searchParams.get(activity[2] ? 'after' : 'events_offset') || 0);
+    const snapshot = {...record, events: (record.events || []).slice(offset), events_next_offset: Math.max(offset, record.events?.length || 0)};
     if (activity[2]) {
-      const cursor = Math.max(Number(url.searchParams.get('after') || 0), snapshot.events_next_offset);
-      await route.fulfill({contentType: 'text/event-stream', body: 'event: activity\nid: ' + cursor + '\ndata: ' + JSON.stringify(snapshot) + '\n\nevent: complete\ndata: {}\n\n'});
+      const close = ['queued', 'running', 'pending'].includes(snapshot.status) ? 'reconnect' : 'complete';
+      await route.fulfill({contentType: 'text/event-stream', body: 'event: activity\nid: ' + snapshot.events_next_offset + '\ndata: ' + JSON.stringify(snapshot) + '\n\nevent: ' + close + '\ndata: {}\n\n'});
     } else await route.fulfill({contentType: 'application/json', body: JSON.stringify(snapshot)});
     return true;
   }

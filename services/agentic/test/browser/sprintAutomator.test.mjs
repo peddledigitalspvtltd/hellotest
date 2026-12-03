@@ -148,6 +148,9 @@ test('Sprint template exposes its real native chain and lets assessed manual/API
     assert.match(await code.evaluate(element=>getComputedStyle(element).fontFamily),/monospace/);
     await drafts.getByRole('button',{name:'Copy Playwright code',exact:true}).click();
     assert.equal(await page.evaluate(()=>window.copiedCode),playwrightCode,'copy returns executable source without JSON quoting or escaping');
+    const apiSection=selectedStory.getByRole('region',{name:'Automation section 1',exact:true});
+    await apiSection.getByRole('list',{name:'Response checks',exact:true}).getByText('Response status equals 200',{exact:true}).waitFor();
+    await apiSection.getByText('Native API request',{exact:true}).click();
     const nativeRequest=drafts.getByRole('textbox',{name:'Native API request and assertions',exact:true});
     assert.deepEqual(JSON.parse(await nativeRequest.inputValue()),{method:'GET',url:'https://invoice.example/invoices/one',validations:[{kind:'status',expected:'200'}]});
     await page.screenshot({path:'/tmp/hellotest-sprint-automator-desktop.png',fullPage:true});

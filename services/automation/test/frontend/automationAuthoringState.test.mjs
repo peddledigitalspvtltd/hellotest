@@ -53,15 +53,31 @@ test('selection toggles observe synchronous current state and scope/case changes
 });
 
 test('initial recorder parameter drafts are retained before POST and survive unknown-start reconciliation', () => {
-  const store = createAutomationAuthoringStore(scope), draft = { caseValues: { 't.created': 'private-created-value' }, suiteValues: { 's.shared': 'shared-value' }, privateNames: ['t.created'], overrideNames: ['t.created'] };
+  const store = createAutomationAuthoringStore(scope), draft = { caseValues: { 't.created': 'private-created-value' }, suiteValues: { 's.shared': 'shared-value' }, privateNames: ['t.created'], overrideNames: ['t.created'], caseDataSettings: { dataSetId: 'data', overrideSharedSections: false } };
   store.dispatch({ type: 'record.requested', recording: recording() });
   store.dispatch({ type: 'record.parameter_draft_changed', caseId: 'case', operationId: 'record-op', draft });
   draft.caseValues['t.created'] = 'later-edit';
+  draft.caseDataSettings.dataSetId = 'another-data-set';
   assert.equal(activeAuthoringRecording(store.snapshot()).recording.parameterDraft.caseValues['t.created'], 'private-created-value');
+  assert.equal(activeAuthoringRecording(store.snapshot()).recording.parameterDraft.caseDataSettings.dataSetId, 'data');
   store.dispatch({ type: 'record.start_rejected', operationId: 'record-op', definite: false, message: 'Start outcome unknown.' });
   store.dispatch({ type: 'server.synced', caseId: 'case', server: { ...idleServer('case'), state: 'recording', can_build: false, can_record: false, recording: { activity_id: 'reserved', status: 'running' } } });
   const current = activeAuthoringRecording(store.snapshot()); assert.equal(current.recording.privateValues.length, 1); assert.equal(current.recording.parameterDraft.caseValues['t.created'], 'private-created-value');
   assert.throws(() => store.dispatch({ type: 'build.requested', build: build() }), { code: 'AUTOMATION_AUTHORING_BUSY' });
+});
+
+test('an interrupted recording save retains its exact case data request until its receipt arrives', () => {
+  const store = createAutomationAuthoringStore(scope);
+  store.dispatch({ type: 'record.requested', recording: recording() });
+  store.dispatch({ type: 'record.started', operationId: 'record-op', session: { id: 'session', status: 'running' } });
+  const request = { discarded: false, input: { case_data: { expected_revision: 4, parameter_values: { 't.customer': 'edited' } } } };
+  store.dispatch({ type: 'record.save_requested', caseId: 'case', sessionId: 'session', request });
+  store.dispatch({ type: 'record.save_rejected', caseId: 'case', sessionId: 'session', retainRequest: true });
+  store.dispatch({ type: 'server.synced', caseId: 'case', server: idleServer('case') });
+  assert.deepEqual(activeAuthoringRecording(store.snapshot()).recording.pendingSave, request);
+  store.dispatch({ type: 'record.save_requested', caseId: 'case', sessionId: 'session', request });
+  store.dispatch({ type: 'record.saved', caseId: 'case', sessionId: 'session' });
+  assert.equal(activeAuthoringRecording(store.snapshot()), null);
 });
 
 test('Automation catalog filters survive case navigation and reset when the scope changes', () => {

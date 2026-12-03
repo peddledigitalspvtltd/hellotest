@@ -31,9 +31,13 @@ test('real pinned Playwright Test CLI retains native closed-program, data, proxy
   const server = http.createServer((req, res) => {
     if (req.url === '/private') { forbiddenRequests++; res.end('private'); return; }
     if (req.url === '/submit') { submitted++; res.end('ok'); return; }
+    if (req.url === '/slow-resource') {
+      const timeout = setTimeout(() => res.end('done'), 30_000);
+      res.on('close', () => clearTimeout(timeout)); return;
+    }
     if (req.url === '/form') forms++;
     res.setHeader('content-type', 'text/html');
-    res.end(`<label for="name">Name</label><input id="name" required><button id="save" onclick="fetch('/submit',{method:'POST'}).then(()=>document.querySelector('#result').textContent='Saved')">Save</button><p id="result">Ready</p><img src="http://127.0.0.2:${server.address().port}/private">`);
+    res.end(`<label for="name">Name</label><input id="name" required><button id="save" onclick="fetch('/submit',{method:'POST'}).then(()=>document.querySelector('#result').textContent='Saved')">Save</button><p id="result">Ready</p><img src="/slow-resource"><img src="http://127.0.0.2:${server.address().port}/private">`);
   });
   await new Promise(resolve => server.listen(0, '0.0.0.0', resolve)); t.after(() => new Promise(resolve => server.close(resolve)));
   const origin = `http://cli.fixture.test:${server.address().port}`;

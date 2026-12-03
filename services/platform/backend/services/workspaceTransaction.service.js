@@ -96,6 +96,15 @@ const insertTransactionEvent = obsDb.prepare(`
   VALUES (?, ?, ?, ?, ?, ?)
 `);
 
+const lockTransactionActivity = obsDb.prepare(`SELECT id FROM workspace_transactions WHERE id = ? FOR UPDATE`);
+const insertOrderedAutomationEvent = obsDb.prepare(`
+  INSERT INTO workspace_transaction_events (id, transaction_id, level, phase, message, details, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, GREATEST(clock_timestamp(), (
+    SELECT MAX(created_at) + INTERVAL '1 microsecond'
+    FROM workspace_transaction_events WHERE transaction_id = ?
+  )))
+`);
+
 const selectTransactionEvents = obsDb.prepare(`
   SELECT *
   FROM workspace_transaction_events
@@ -342,18 +351,18 @@ exports.updateTransaction = async (id, updates = {}) => {
   return exports.getTransaction(id);
 };
 
-exports.appendTransactionEvent = async (transactionId, input = {}) => {
-  const transaction = await exports.getTransaction(transactionId);
+async function appendEvent(transaction, input, ordered) {
   const message = normalizeText(input.message) || "Transaction event";
-
-  await insertTransactionEvent.run(
+  const values = [
     uuid(),
     transaction.id,
     normalizeEventLevel(input.level),
     normalizeText(input.phase),
     message,
     normalizeMetadata(input.details)
-  );
+  ];
+  if (ordered) await insertOrderedAutomationEvent.run(...values, transaction.id);
+  else await insertTransactionEvent.run(...values);
 
   const family = transaction.related_kind === 'quality_agent_run' ? 'quality' : transaction.category === 'automation_build' ? 'automation' : transaction.related_kind === 'agentic_assistant_session' ? 'workflow' : null;
   if (family) require('../src/utils/agentMetrics').event(require('../src/utils/llmTraceContext').current().agent_system || family, input);
@@ -367,6 +376,19 @@ exports.appendTransactionEvent = async (transactionId, input = {}) => {
   }
 
   return exports.getTransaction(transaction.id);
+}
+
+exports.appendTransactionEvent = async (transactionId, input = {}) => {
+  const transaction = await exports.getTransaction(transactionId);
+  if (transaction.category !== 'automation_build') return appendEvent(transaction, input, false);
+
+  // Allocate the timestamp after taking the same lock as the progress reducer.
+  // A transaction can start earlier and acquire the lock later. Its event must
+  // still follow rows that have already been delivered to a reconnect cursor.
+  return obsDb.transaction(async () => {
+    if (!await lockTransactionActivity.get(transaction.id)) throw new Error('Workspace transaction not found');
+    return appendEvent(transaction, input, true);
+  })();
 };
 
 exports.listTransactionEvents = async (transactionId) => {

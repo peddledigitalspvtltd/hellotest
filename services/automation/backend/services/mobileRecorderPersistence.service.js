@@ -3,7 +3,7 @@ const { recorderPlanFingerprint } = require("../lib/recording/automationRecorder
 
 /** The caller supplies its transaction and storage ports; this service owns the
  * atomic save boundary, and never starts a browser or contacts an LLM. */
-async function persistMobileRecorderPlan(input, { transaction, lockCase, readSteps, updateStep, createStep, updateCaseReadiness }) {
+async function persistMobileRecorderPlan(input, { transaction, lockCase, readSteps, updateStep, createStep, saveCaseData, updateCaseReadiness }) {
   return transaction(async () => {
     if (!await lockCase(input.caseId)) throw Object.assign(new Error("The recorder case no longer exists."), { code: "AUTOMATION_RECORDER_CASE_MISSING", statusCode: 404 });
     const existingSteps = await readSteps(input.caseId);
@@ -11,6 +11,7 @@ async function persistMobileRecorderPlan(input, { transaction, lockCase, readSte
       throw Object.assign(new Error('The case changed while preparing this mobile recording. Refresh the plan before saving. Existing instructions were retained.'), { code: 'AUTOMATION_RECORDER_CASE_CHANGED', statusCode: 409 });
     }
     const changes = buildMobileRecorderPlan({ ...input, existingSteps });
+    if (changes.length) await saveCaseData?.(input.caseId);
     const results = [];
     for (const change of changes) {
       let stepId = change.stepId;

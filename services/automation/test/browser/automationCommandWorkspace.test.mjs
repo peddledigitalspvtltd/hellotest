@@ -247,6 +247,17 @@ const client=new QueryClient`);
     assert.ok(await create.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
     await create.screenshot({ path: '/tmp/qaira-automation-v2/03-create-mobile-dark.png' });
     await page.keyboard.press('Escape');
+    await page.evaluate(() => window.navigate('/automation?case=case3&tab=steps'));
+    await expect(page.getByRole('heading', { name: 'Unfinished flow', exact: true })).toBeVisible();
+    const incompletePlanMessage = 'Complete the automation plan and review its executable instructions before starting a run.';
+    await expect(page.getByText(incompletePlanMessage, { exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Run remote', exact: true }).click();
+    const runBlocker = page.getByRole('alert').filter({ hasText: incompletePlanMessage });
+    await expect(runBlocker).toHaveClass(/toast-message is-error/);
+    await expect(page.getByRole('dialog', { name: 'Ready to execute?' })).toHaveCount(0);
+    assert.equal(await page.evaluate(() => window.executionCreates.length), 1, 'Incomplete plans cannot start another run');
+    await expect(runBlocker).toHaveCount(0, { timeout: 8000 });
+    await expect(page.getByText(incompletePlanMessage, { exact: true })).toHaveCount(0);
     assert.deepEqual(errors, []);
   } catch (error) { throw new Error(`${error.message}\n${await page?.locator('body').innerText().catch(() => '')}`, { cause: error }); }
   finally { await browser?.close(); await rm(html, { force: true }); await rm(tsx, { force: true }); }

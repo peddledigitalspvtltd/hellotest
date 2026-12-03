@@ -11,7 +11,8 @@ const load = (file, extra = {}) => {
     {module,exports:module.exports,require:name => {assert.equal(name.split('/').pop(),'csvGrid');return csvGrid;},...extra});
   return module.exports;
 };
-const {parseRequirementCsv,createStoryImportTemplate,validateStoryImportMetadata,resolveImportedRequirementPlanning} = load('requirementImport');
+const {parseRequirementCsv,createStoryImportTemplate,validateStoryImportMetadata,resolveImportedRequirementPlanning,
+  readRequirementImportPreview,validateRequirementImportPreview} = load('requirementImport');
 const plain = value => JSON.parse(JSON.stringify(value));
 const metadata = {workflow_statuses:{default_status:'dev_ready',statuses:[{value:'dev_ready',label:'Dev Ready'},{value:'qa_done',label:'QA Done'}]},fields:[{id:'component',allowed_values:[{value:'Payments, Core'}]}]};
 const sprints = [{id:'sprint-native',display_id:'SPR_7',name:'Sprint One',state:'active'}];
@@ -52,4 +53,31 @@ test('explicit updates retain revisions and lists while blanks preserve omitted 
   assert.equal(row.expected_revision,3);assert.equal(row.status,'qa_done');assert.equal(row.description,undefined);
   assert.deepEqual(plain(row.acceptance_criteria),[]);assert.deepEqual(plain(row.linked_test_cases),['TC_3']);
   assert.throws(()=>validateStoryImportMetadata([{title:'Story',status:'invented'}],metadata),/not available/);
+});
+
+test('Story validation consumes only edited preview rows and columns and reports original row numbers', () => {
+  const source = readRequirementImportPreview('Title,Priority,Status,Unexpected\nDropped Story,99,open,ignore\nRetained Story,77,Unknown,preserve raw');
+  const initial = validateRequirementImportPreview(source);
+  assert.match(initial.errors.join('\n'), /Unsupported column "Unexpected"/);
+  assert.match(initial.errors.join('\n'), /Row 3, Priority/);
+  assert.deepEqual(plain(source.rows[1].cells), ['Retained Story', '77', 'Unknown', 'preserve raw']);
+
+  const edited = {headers: source.headers.slice(0, 3), rows: [{sourceRow: 3, cells: ['Updated title', 'P2', 'Unknown']}]};
+  const result = validateRequirementImportPreview(edited);
+  assert.deepEqual(plain(result.errors), []);
+  assert.deepEqual(plain(result.rows), [{title: 'Updated title', priority: 2, status: 'Unknown'}]);
+  assert.throws(() => validateStoryImportMetadata(result.rows, metadata, result.rowNumbers), /Row 3: Status/);
+  edited.rows[0].cells[2] = 'QA Done';
+  const corrected = validateRequirementImportPreview(edited);
+  assert.equal(validateStoryImportMetadata(corrected.rows, metadata, corrected.rowNumbers)[0].status, 'qa_done');
+});
+
+test('removing Story fields retains the expected create and update defaults', () => {
+  const {headers, rows} = readRequirementImportPreview('Story ID,Expected Revision,Title,Description\nSTORY_7,3,Retained title,Discarded description');
+  const withoutDescription = validateRequirementImportPreview({headers: headers.slice(0, 3), rows: [{sourceRow: 2, cells: rows[0].cells.slice(0, 3)}]});
+  assert.deepEqual(plain(withoutDescription.rows), [{story_id: 'STORY_7', expected_revision: 3, title: 'Retained title'}]);
+  const withoutRevision = validateRequirementImportPreview({headers: [headers[0], headers[2]], rows: [{sourceRow: 2, cells: [rows[0].cells[0], rows[0].cells[2]]}]});
+  assert.match(withoutRevision.errors[0], /Expected Revision is required/);
+  const withoutTitle = validateRequirementImportPreview({headers: [headers[0], headers[1]], rows: [{sourceRow: 2, cells: rows[0].cells.slice(0, 2)}]});
+  assert.match(withoutTitle.errors[0], /title column is required/i);
 });

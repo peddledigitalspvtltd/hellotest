@@ -64,6 +64,39 @@ test('agent stops before LLM generation when initial application inspection fail
   assert.equal(completions, 0);
 });
 
+test('a transient readiness read is retried once without repeating the Start URL navigation', async () => {
+  const loading = { source: 'playwright', code: 'BROWSER_PAGE_NOT_READY', tool_phase: 'page_readiness',
+    action_outcome: 'not_attempted', retry_safe: true };
+  for (const scenario of ['recover', 'persistent', 'quarantined', 'budget']) {
+    const calls = [], observed = [], events = [];
+    let models = 0;
+    const browser = {
+      tools: [{ name: 'browser_navigate' }, { name: 'browser_snapshot' }],
+      async call(name) {
+        calls.push(name);
+        if (name === 'browser_navigate') return { content: [{ type: 'text', text: 'Application reached' }] };
+        if (scenario === 'recover' && calls.length === 3) return { content: [{ type: 'text', text: 'Ready email field' }] };
+        const failure = scenario === 'quarantined' ? { ...loading, session_disposition: 'quarantined' } : loading;
+        return { isError: true, content: [{ type: 'text', text: JSON.stringify(failure) }] };
+      }
+    };
+    const result = runAutomationBrowserAgent({ browser, startUrl: 'https://app.test', prompt: 'Fill the email field using the test data',
+      maxCalls: scenario === 'budget' ? 0 : 2, parse: JSON.parse, onObservation: value => observed.push(value),
+      onProgress: async value => events.push(value), complete: async prompt => {
+        models++;
+        assert.match(prompt, /Ready email field/);
+        return '{"steps":[]}';
+      } });
+    if (scenario === 'recover') assert.deepEqual(await result, { steps: [] });
+    else await assert.rejects(result);
+    assert.deepEqual(calls, ['browser_navigate', 'browser_snapshot', ...(['recover', 'persistent'].includes(scenario) ? ['browser_snapshot'] : [])]);
+    assert.equal(observed.filter(item => item.tool === 'browser_snapshot' && item.result.isError).length, scenario === 'persistent' ? 2 : 1);
+    assert.equal(events.filter(event => event.phase === 'automation.agent.observation.retry').length,
+      ['recover', 'persistent'].includes(scenario) ? 1 : 0);
+    assert.equal(models, scenario === 'recover' ? 1 : 0);
+  }
+});
+
 test('bounded model calls retain an existing browser session and its initial observations',async()=>{
  const observed={tool:'browser_snapshot',result:{content:[{type:'text',text:'Pinned browser state'}]}};let calls=0;
  const result=await runAutomationBrowserAgent({prompt:'Repair feature contract',browser:{tools:[]},initialObservations:[observed],maxTurns:1,deadlineMs:Date.now()+5000,parse:value=>value,

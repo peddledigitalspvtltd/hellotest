@@ -196,7 +196,9 @@ test('provider request-size and response-contract errors stay isolated to the cu
   ])for(const dispatched of [false,true])await t.test(`${code} after browser dispatch ${dispatched}`,async t=>{
     const fixture=progressFixture(t,[step('Click Search','web')]);
     fixture.node.data.automationBrowserMode='perform_steps';
-    const build=t.mock.method(builder,'previewAutomationDraft',async()=>{throw Object.assign(createError(),{effect_dispatched:dispatched,outcome_unknown:false});});
+    const error=Object.assign(createError(),{effect_dispatched:dispatched,outcome_unknown:false});
+    const build=t.mock.method(builder,'previewAutomationDraft',async()=>{throw error;});
+    t.mock.method(builder,'isPreviewFailureBeforeBrowserEffect',failure=>failure===error&&!dispatched);
     t.mock.method(journal,'invoke',async(_input,dispatch)=>{
       const terminal=await dispatch();
       assert.equal(terminal.systemic_failure,undefined);
@@ -337,6 +339,57 @@ test('a saved manual Test Case drives the native workflow builder directly, with
   t.mock.method(builder,'previewAutomationDraft',async({draft})=>({steps:draft.steps,validation:{status:'passed'},verification:{outcome_unknown:true,verification_id:'verify-uncertain'}}));
   await assert.rejects(tasks.execute(options), error=>error.code==='AUTOMATION_VERIFICATION_OUTCOME_UNKNOWN'
     && failureInfo(error).reconciliation_required===true && failureInfo(error).verification_id==='verify-uncertain');
+});
+
+test('a saved intent-only case uses the requested or unambiguous runtime and accepts only its host-planned sections',async t=>{
+  t.mock.method(permissions,'hasPermission',async()=>true);
+  t.mock.method(flags,'areEnabled',async()=>true);
+  const saved={id:'brief',title:'Confirm catalog entry',description:'Open the catalog at https://catalog.example/ and confirm the selected title appears.',revision:4,
+    automated:'no',app_type_id:'app',app_type_kind:'web',authoring_mode:'structured',parameter_values:{}};
+  t.mock.method(require('@hellotest/testing/backend/services/testCase.service'),'getTestCase',async()=>saved);
+  t.mock.method(require('@hellotest/testing/backend/services/testCaseScope.service'),'resolveTestCaseProjectIds',async()=>['project']);
+  t.mock.method(require('@hellotest/testing/backend/services/testStep.service'),'getTestSteps',async()=>[]);
+  let changed=false;
+  const built=t.mock.method(builder,'previewAutomationDraft',async input=>{
+    const type=input.draft.automation_case_type;
+    const planned={id:'planned-1',step_order:1,step_type:type,action:'Inspect the selected catalog entry',expected_result:'The selected title appears'};
+    await input.onProgress({phase:'automation.agent.flow.planned',details:{flow_source:'agent_brief',
+      steps:[{...planned,step_id:planned.id}]}});
+    await input.onProgress({phase:'automation.agent.section.started',details:{step_id:planned.id}});
+    const section=changed?{...planned,expected_result:'A different title appears'}:planned;
+    return {flow_source:'agent_brief',steps:[section],validation:{status:'passed'},verification_status:'unverified'};
+  });
+  const progress=[];
+  const args={run:{id:'run',project_id:'project',app_type_id:'app',input_payload:{manual_test_case_id:'brief'}},
+    node:{id:'build',data:{kind:'artifactTask',artifactTask:'automation-engineer',automationRuntime:'auto',automationSource:'manual_case'}},
+    user:{id:'actor'},signal:new AbortController().signal,onProgress:async event=>progress.push(event),context:{input:{}}};
+  const first=(await tasks.execute(args)).__workflow_result.output;
+  assert.equal(first.data.manual_case.revision,4);
+  assert.equal(first.data.automation.steps[0].step_type,'web');
+  assert.equal(first.data.automation.verification_status,'unverified');
+  assert.equal(progress.find(event=>event.automation_progress.active_phase==='automation.agent.section.started').automation_progress.total_sections,1);
+  const input=built.mock.calls[0].arguments[0];
+  assert.equal(input.inspect_browser,true);assert.equal(input.allow_browser_actions,false);
+  assert.equal(input.draft.automation_start_url,'https://catalog.example/');
+  assert.equal(input.draft.description,saved.description);assert.deepEqual(input.draft.steps,[]);
+  assert.equal(input.additional_context,undefined,'Use the saved intent as the planning brief, not the node defaults');
+  changed=true;
+  const altered=(await tasks.execute(args)).__workflow_result.output;
+  assert.equal(altered.data.automation,undefined);
+  assert.equal(altered.data.automation_failure.code,'AUTOMATION_BUILD_INCOMPLETE');
+  changed=false;
+  saved.app_type_kind='unified';
+  await assert.rejects(tasks.execute(args),{code:'AUTOMATION_CASE_STEPS_INVALID'});
+  args.node.data.automationRuntime='api';
+  const api=(await tasks.execute(args)).__workflow_result.output;
+  assert.equal(api.data.automation.steps[0].step_type,'api');
+  assert.equal(api.data.manual_case.source_fingerprint,first.data.manual_case.source_fingerprint);
+  assert.equal(built.mock.calls.at(-1).arguments[0].inspect_browser,false);
+  saved.authoring_mode='gherkin';
+  await assert.rejects(tasks.execute(args),{code:'AUTOMATION_CASE_STEPS_INVALID'});
+  saved.authoring_mode='structured';saved.description='';
+  await assert.rejects(tasks.execute(args),{code:'AUTOMATION_CASE_STEPS_INVALID'});
+  assert.equal(built.mock.callCount(),3);
 });
 
 test('offline API and mixed builds of saved manual cases retain requested inputs and keep provider outages systemic',async t=>{
@@ -620,6 +673,56 @@ test('24-section case progress uses native section counts and retains its normal
   assert.ok(progress.slice(0, -1).every(event => event.automation_progress.processed === 0));
   assert.equal(progress.at(-1).percent, 100);
   assert.equal(progress.at(-1).completed_items[0].automation_progress.processed, 1);
+});
+
+test('workflow progress distinguishes API generation, section retries and verification without publishing unconfirmed success', () => {
+  const {createBuildProgress} = require('../../backend/workflows/automationBuildProgress');
+  const project = createBuildProgress([{id:'request',step_order:1,step_type:'api'},{id:'browser',step_order:2,step_type:'web'}],
+    message => message.replaceAll('PRIVATE_FIXTURE', '[protected]'));
+  const emit = (phase, details, message) => project({phase:`automation.agent.${phase}`,details,message}).automation_progress;
+  emit('section.started',{step_id:'browser'},'Generate browser actions');
+  const api = emit('section.started',{step_id:'request'},'Generate the reviewed API request');
+  assert.equal(api.active_step_order,1);
+  assert.equal(api.active_runtime,'api');
+  const retry = emit('model.transport.retry',{request_body:'DO_NOT_PROJECT'},'Retry PRIVATE_FIXTURE');
+  assert.equal(retry.stage,'retrying');
+  assert.equal(retry.active_step_order,1);
+  assert.equal(retry.active_message,'Retry [protected]');
+  for(let i=0;i<10;i++) emit('model.transport.retry',{},`Attempt ${i}`);
+  const verification = emit('verification',{verification:{status:'passed',private_payload:'DO_NOT_PROJECT'}},'Verified');
+  assert.equal(verification.stage,'verification');
+  assert.equal(verification.active_step_order,undefined);
+  assert.equal(verification.active_runtime,undefined);
+  assert.match(verification.active_message,/Checking the execution receipt/);
+  assert.equal(verification.recent_activity.length,6);
+  assert.doesNotMatch(JSON.stringify([retry,verification]),/PRIVATE_FIXTURE|DO_NOT_PROJECT/);
+});
+
+test('the Sprint Build Agent retains only eligible synthetic aliases across its Library draft handoff', async t => {
+  const fixture = progressFixture(t,[step('Enter a sample label and save it', 'web')]);
+  fixture.draft.parameter_values = {'r.synthetic_name':'Reviewed fixture name'};
+  fixture.draft.test_data_options = {private_parameter_names:['r.synthetic_note']};
+  fixture.packet.case_assurance[0].case_fingerprint=tasks.fingerprint(fixture.draft);
+  const accepted = 'QA Record A1B2C3D4E5';
+  const mock = t.mock.method(builder,'previewAutomationDraft',async input => ({
+    steps: input.draft.steps, validation: {status:'passed'}, verification_status:'unverified',
+    draft: input.draft, parameter_values: {'r.synthetic_label':accepted,'r.synthetic_name':'QA Sample',
+      'r.synthetic_note':'Sample note for functional testing','r.synthetic_email':'fake@live.example','r.untrusted':'model-written'},
+    synthetic_test_data: ['r.synthetic_label','r.synthetic_name','r.synthetic_note','r.synthetic_email','r.untrusted']
+      .map(parameter=>({parameter,source:'safe_synthetic_alias'}))
+  }));
+  const result = await tasks.execute({run:fixture.run,node:fixture.node,user:{id:'actor'},signal:new AbortController().signal,
+    onProgress:async()=>{},context:{input:[fixture.packet],item:fixture.draft}});
+  const { output, context } = result.__workflow_result;
+  const automation = output.data[0].automation[0];
+  const savedCandidate = context.data[0].automation_by_case[fixture.draft.client_id];
+  const expected = {'r.synthetic_name':'Reviewed fixture name','r.synthetic_label':accepted};
+  assert.deepEqual(automation.parameter_values,expected);
+  assert.deepEqual(automation.draft.parameter_values,expected);
+  assert.deepEqual(automation.parameter_bindings.parameter_values,expected);
+  assert.deepEqual(savedCandidate.parameter_values,expected);
+  assert.deepEqual(automation.synthetic_test_data,[{parameter:'r.synthetic_label',source:'safe_synthetic_alias'}]);
+  assert.equal(mock.mock.callCount(),1);
 });
 
 for (const path of ['case-loop', 'legacy-story-packet']) {

@@ -14,6 +14,7 @@ function recordingImportIdentity(input) {
     bindings: [...(input.parameterBindings || [])].sort((a, b) => a.source_action_index - b.source_action_index),
     actions: Array.isArray(input.includedActionIndices) ? [...input.includedActionIndices].sort((a, b) => a - b) : null,
     ...(input.excludedActionIndices?.length ? { excludedActions: [...new Set(input.excludedActionIndices)].sort((a, b) => a - b) } : {}),
+    ...(input.caseData ? { caseData: input.caseData } : {}),
     context: input.additionalContext || null, capture: input.capture || null }) };
 }
 

@@ -973,7 +973,7 @@ export function PeoplePage({
                 </div>
                 {accessActions ? <div className="catalog-toolbar-actions">{accessActions}</div> : null}
               </div>
-              {isUserCatalogLoading ? <TileCardSkeletonGrid /> : null}
+              {isUserCatalogLoading ? <TileCardSkeletonGrid label="Loading users" /> : null}
               {!isUserCatalogLoading && filteredUserItems.length && userCatalogViewMode === "tile" ? (
                 <div className="tile-browser-grid">
                   {filteredUserItems.map((user) => (
@@ -1177,7 +1177,7 @@ export function PeoplePage({
                   </button>) : null}
                 </div>
               </div>
-              {isRoleCatalogLoading ? <TileCardSkeletonGrid /> : null}
+              {isRoleCatalogLoading ? <TileCardSkeletonGrid label="Loading roles" /> : null}
               {!isRoleCatalogLoading && filteredRoleItems.length && roleCatalogViewMode === "tile" ? (
                 <div className="tile-browser-grid">
                   {filteredRoleItems.map((role) => (
@@ -1319,7 +1319,7 @@ export function PeoplePage({
                             <strong id="role-permissions-title">Permissions</strong>
                             <span>Bind feature access and CRUD actions to this role. Changes apply anywhere this role is assigned.</span>
                           </div>
-                          {permissions.isLoading || selectedRolePermissions.isLoading ? <TileCardSkeletonGrid /> : renderPermissionMatrix(rolePermissionDraft, "edit")}
+                          {permissions.isLoading || selectedRolePermissions.isLoading ? <TileCardSkeletonGrid label="Loading role permissions" /> : renderPermissionMatrix(rolePermissionDraft, "edit")}
                           <div className="action-row people-role-drawer-save-row">
                             <button
                               className="primary-button"
@@ -1477,7 +1477,7 @@ export function PeoplePage({
               <div className="people-modal-body people-role-modal-body people-role-create-body">
                 <section className="people-role-permissions-panel people-role-create-permissions">
                   <div className="role-permission-editor role-permission-editor--create">
-                    {permissions.isLoading ? <TileCardSkeletonGrid /> : renderPermissionMatrix(createRolePermissionDraft, "create")}
+                    {permissions.isLoading ? <TileCardSkeletonGrid label="Loading role permissions" /> : renderPermissionMatrix(createRolePermissionDraft, "create")}
                   </div>
                 </section>
               </div>

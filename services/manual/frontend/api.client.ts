@@ -137,7 +137,7 @@ requirements: {
         method: "POST",
         body: JSON.stringify(input)
       }),
-    bulkImport: (input: { project_id: string; rows: Array<Record<string, unknown>> }) =>
+    bulkImport: (input: { project_id: string; rows: Array<Record<string, unknown>>; row_numbers?: number[] }) =>
       request<BatchQueueResponse>("/requirements/import", {
         method: "POST",
         body: JSON.stringify(input)

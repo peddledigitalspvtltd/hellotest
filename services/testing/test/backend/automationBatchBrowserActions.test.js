@@ -22,6 +22,9 @@ test('agent configuration and uncertain browser outcomes never enter the transie
  const retryable=new Function(`${body};return isRetryableBatchError;`)();
  for(const code of ['AI_INSTRUCTION_MISSING','AI_FEATURE_UNMAPPED','AI_CONFIGURATION_INVALID'])assert.equal(retryable({code,statusCode:503}),false);
  assert.equal(retryable({code:'AUTOMATION_BROWSER_OUTCOME_UNKNOWN',nonRetryable:true,statusCode:504}),false);
+ for (const evidence of [{ effect_dispatched: true }, { outcome_unknown: true }, { saved_sections: 1 }, { saved_step_ids: ['section'] }]) {
+  assert.equal(retryable({ statusCode:503, ...evidence }, 'automation_build'), false);
+ }
  assert.equal(retryable({code:'HTTP_503',statusCode:503}),true);
 });
 

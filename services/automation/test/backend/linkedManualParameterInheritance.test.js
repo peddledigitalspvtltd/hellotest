@@ -44,9 +44,32 @@ test('chosen linked private-name flags survive own overrides and bind source fre
 });
 test('default loader pins manual and automation identity, same application and project; no source reads for manual cases',async()=>{
  const queries=[],module={exports:{}};
- new Function('require','module',fs.readFileSync(require.resolve('../../../testing/backend/services/linkedManualParameters.service'),'utf8'))(id=>id.endsWith('/db')?{prepare:sql=>({all:async(...args)=>{queries.push({sql,args});return sources.map(row=>({...row,automation_test_case_id:'automation'}));}})}:pure,module);
+ new Function('require','module',fs.readFileSync(require.resolve('../../../testing/backend/services/linkedManualParameters.service'),'utf8'))(id=>id.endsWith('/db')?{prepare:sql=>({all:async(...args)=>{queries.push({sql,args});return sources.map(row=>({...row,automation_test_case_id:'automation'}));}})}:require(id),module);
  const result=await module.exports.resolveForCases([target],{projectId:'project',lock:true});assert.equal(result.get('automation').effective_parameter_values['t.password'],'primary-secret');assert.deepEqual(queries[0].args,[['automation'],'project','project']);assert.match(queries[0].sql,/source\.test_data_options/);assert.match(queries[0].sql,/source\.app_type_id=target\.app_type_id/);assert.match(queries[0].sql,/source\.automated,'no'\)='no'/);assert.match(queries[0].sql,/target\.automated='yes'/);assert.match(queries[0].sql,/app\.project_id=\?/);assert.match(queries[0].sql,/FOR SHARE OF target,source,link,app/);
  await module.exports.resolveForCases([{id:'manual',automated:'no'}]);assert.equal(queries.length,1);
+});
+test('recorded plans retain linked references used by saved steps and Build Agent can read all authorized manual defaults',async()=>{
+ const marked={...target,authoring_mode:'gherkin',title:'Copied @t.id',gherkin_document:'Given @t.blank',
+  test_data_options:{linked_manual_parameter_policy:'recorded_plan'}};
+ const queries=[],module={exports:{}};
+ const rows=[
+  {test_case_id:target.id,action:'Recorded sign-in',automation_code:'await page.locator("#password").fill("@t.password");'},
+  {test_case_id:target.id,action:'Prepare tenant',api_request:{headers:[{key:'Tenant',value:'@s.region'}]}}
+ ];
+ new Function('require','module',fs.readFileSync(require.resolve('../../../testing/backend/services/linkedManualParameters.service'),'utf8'))(id=>id.endsWith('/db')?{
+  prepare:sql=>({all:async(ids)=>{queries.push(ids);return sql.includes('FROM test_steps')?rows:sources.map(row=>({...row,automation_test_case_id:target.id}));}})
+ }:require(id),module);
+ const resolved=await module.exports.resolveForCase(marked,{projectId:'project'});
+ assert.deepEqual(resolved.inherited_parameter_values,{'t.password':'primary-secret','s.region':'suite-region'});
+ assert.deepEqual(resolved.effective_parameter_values,{'t.password':'primary-secret','s.region':'suite-region','t.email':'automation@example.test','t.optional':''});
+ assert.deepEqual(queries,[[target.id],[target.id]]);
+ const {collectCaseParameterNames}=require('../../../platform/backend/src/utils/parameterNames');
+ assert.deepEqual(collectCaseParameterNames({...marked,parameter_values:resolved.effective_parameter_values},rows).sort(),
+  ['s.region','t.email','t.optional','t.password']);
+ const forBuild=await module.exports.resolveForCase(marked,{projectId:'project',includeAllManualParameters:true});
+ assert.equal(forBuild.inherited_parameter_values['t.blank'],'filled');
+ assert.equal(forBuild.inherited_parameter_values['t.id'],'{{randomString:10}}');
+ assert.equal(queries.length,3,'Build Agent reuses its manual sources without a saved recording-step lookup');
 });
 test('AI context uses inherited defaults but masks secrets and never queries them without data/case access',async()=>{
  let allowed=true,caseAccess=true,reads=0;const module={exports:{}};

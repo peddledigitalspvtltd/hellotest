@@ -148,6 +148,44 @@ the owned browser and receives bounded, redacted entry evidence; later screens
 remain unknown until generation visits them. Planning does not submit forms.
 Saved manual sections preserve their authored actions and expected results.
 
+| Product concern | Reference behavior and HelloTest contract |
+| --- | --- |
+| Manual instructions to browser script | Playwright plans retain steps, expected outcomes, and data. mabl uses the linked manual case and acceptance criteria as a specification and exposes progress for review. HelloTest grounds recognized authored targets and action order in native receipts, preserves uncovered intent in the draft, and validates the source mapping. [Playwright Test Agents](https://playwright.dev/docs/test-agents) · [mabl web authoring](https://help.mabl.com/hc/en-us/articles/38361400751380-Agentic-test-authoring-for-web-apps) |
+| API flow from a manual case | Postman records each request’s result and passes data between ordered requests. HelloTest checks authored endpoint and response expectations against structured requests. A parameter captured by an earlier request becomes available after that request’s assertions and captures succeed. [Postman collection runs](https://learning.postman.com/docs/tests-and-scripts/running-collections/intro-to-collection-runs/intro-to-collection-runs-overview) |
+| Agent progress and reconnect | The Build Agent streams committed section, evidence, and verification updates. Reconnect and polling continue at the same event cursor. Large pages split into bounded frames. The terminal signal follows the last page, and a permission change clears the retained view. |
+| Workflow progress and retry | The workflow exposes the current authored section, runtime, and recent build milestones. The node returns a distinct verification state and keeps the operation journal’s whole-case replay policy. [n8n execution records](https://docs.n8n.io/workflows/executions/all-executions/) · [Temporal Activity idempotency](https://docs.temporal.io/activity-definition#idempotency) |
+
+#### Source intake and generated data
+
+An intent-only Web preview uses the same read-only planner as Case Build. It
+reuses the inspected browser session during authorized development and keeps
+authored actions, outcomes, and scope. A small set of test-data aliases can
+provide a frozen fictional record label, name, note, or non-deliverable email.
+Reviewed inputs, intentional blanks, protected values, and prior API captures
+retain precedence. This follows the distinction between scenario intent and
+environment fixtures in Playwright's planner. [Playwright Test Agents](https://playwright.dev/docs/test-agents)
+
+The API agent can plan ordered requests from an authored brief. API case intake
+also accepts Postman collections, cURL, OpenAPI, HAR and HAR ZIP. Postman tests
+are translated where the supported static checks and captures express their
+intent. HAR archives may include referenced text request bodies. Observed HAR
+statuses remain visible for review. A unique opaque identifier observed in an
+earlier JSON response can become a capture for a later request to the same API.
+OpenAPI contributes supported response schema assertions and explicit links
+into documented request parameters. An ambiguous link or unsupported schema
+generates a review message. [Postman collection imports](https://learning.postman.com/docs/postman-cli/postman-cli-collections/#postman-collection-import) · [OpenAPI Link Object](https://spec.openapis.org/oas/v3.1.0.html#link-object)
+
+Captures can read a JSON body path or a non-credential response header. The
+next request receives each value only after the preceding assertions and
+captures succeed. An explicit path reference is encoded as one URL segment.
+The native and standalone runners share this behavior. [Datadog multistep API variables](https://docs.datadoghq.com/synthetics/multistep/#extract-variables-from-the-response)
+
+Sprint Automator and SpecToScript use authorized, revision-pinned Story
+attachments as bounded structural API evidence. They carry typed requests and
+reviewed outputs through case design, automation, and Library acceptance.
+Configured environments supersede an authored browser entry URL. Execution
+verification for drafts containing API sections uses a configured Test Run.
+
 The HelloTest MCP domain tool prepares the existing build job. It has no browser
 orchestration of its own. HelloTest context MCP remains responsible for authorized
 project/Knowledge retrieval, separately from upstream browser MCP.
@@ -222,6 +260,23 @@ tool schemas are unchanged. The agent can list owned tabs and switch to an
 observed popup through its saved tab binding. Tab creation, tab closing and
 native dialog responses need additional saved-source contracts.
 
+The actor ranks targets from the current accessibility snapshot using the
+authored step, role, accessible name, component context and confirmed actions.
+Native tool results remain the authority for dispatch and completion. A known
+pre-dispatch error can trigger a bounded re-observation. A failed outcome check
+can trigger read-only recovery, with the original expected result preserved
+in an unverified draft if the failure remains unresolved.
+
+The actor and source stages receive recognized authored outcomes as explicit
+criteria, including exact URLs, retained values and named control states.
+Source validation checks that those criteria are asserted after the final
+action. Other expected results remain in the authored text for generation and
+review. A linked manual step with conflicting coverage or order stops the
+build before provider and browser work. During interactive authoring, missing
+named inputs stay missing until they are configured. Reviewed empty values can
+still be used for negative tests. API outputs become available when the full
+test runs in order.
+
 Malformed source JSON receives bounded corrections in the source stage using
 the retained native evidence. These corrections cannot call the browser or
 repeat actions. This keeps provider formatting failures separate from uncertain
@@ -269,6 +324,13 @@ Saves recheck case/manual/data versions under the existing domain transaction.
 A late provider failure retains previously saved sections. The case is complete
 only when every required section is structurally executable; generated or
 inspected source remains unverified until execution passes.
+
+Activity shows when a completed build saved a draft for review and identifies
+the section and inputs that interrupted live validation. A failure after a
+confirmed save or possible browser action preserves the saved and pending
+sections and directs recovery to the retained evidence. An unknown browser
+outcome calls for inspecting the application state first. Full-build retry is
+available for failures that can restart safely.
 
 An interactive workflow Web case uses the existing durable operation journal
 before entering the shared preview host. Its stable identity includes the real
@@ -322,9 +384,11 @@ workflow node.
 | Case and workflow entry points | [aiAutomationBuilder.service](../../services/automation/backend/services/aiAutomationBuilder.service.js), [artifactTasks](../../services/agentic/backend/workflows/artifactTasks.js) |
 | HelloTest MCP domain wrapper | [domainTools](../../services/mcp/backend/domainTools.js) |
 | Browser/model host | [automationUpstreamEngineer](../../services/automation/backend/lib/upstream/automationUpstreamEngineer.js) |
+| Authored intent and API data flow | [browser actions](../../services/automation/backend/lib/upstream/automationUpstreamAuthoredActions.js), [API intent](../../services/automation/backend/lib/build/automationApiIntent.js), [API parameter contract](../../services/automation/backend/lib/build/automationApiParameterContract.js) |
 | Native MCP transport/runtime | [automationUpstreamMcpClient](../../services/automation/backend/lib/upstream/automationUpstreamMcpClient.js), [automationPlaywrightMcp](../../testengine/backend/src/lib/automationPlaywrightMcp.ts) |
 | Input and private bindings | [automationBuildContext](../../services/automation/backend/lib/build/automationBuildContext.js), [automationBrowserParameters](../../services/automation/backend/lib/parameters/automationBrowserParameters.js), [private binding scope](../../services/automation/backend/lib/upstream/automationUpstreamPrivateBindings.js) |
 | Source and LLM display mapping | [section source](../../services/automation/backend/lib/upstream/automationUpstreamSectionSource.js), [instruction mapping](../../services/automation/backend/lib/build/automationInstructionMapping.js) |
+| Activity delivery | [Build Agent stream](../../services/automation/backend/lib/build/automationActivityStream.js), [workflow progress](../../services/agentic/backend/workflows/automationBuildProgress.js) |
 | Readiness and portable output | [automationReadiness](../../services/automation/backend/services/automationReadiness.service.js), [playwrightArtifact](../../services/automation/shared/playwrightArtifact.mjs) |
 | Actual execution | [webEngine](../../testengine/backend/src/lib/webEngine.ts), [queue dispatch](../../services/automation/backend/services/testEngineDispatch.service.js) |
 
@@ -336,7 +400,15 @@ Run creation freezes hook sources and their parameters. Before/after hooks run a
 
 The Playwright provider uses native Playwright page/locator behavior and retrying assertions. Execution instruments awaited operations and reports their original source line, status, duration and attempt; loops can emit multiple events on the same line. It does not invent pass results for comments, declarations or unexecuted branches. Trace/video retention follows policy for engine-owned Playwright contexts; attached CDP contexts do not get equivalent recording. Actual artifact references are attached after collection. Inline traces are capped at 8 MiB; larger traces need accessible artifact storage. [Playwright tracing](https://playwright.dev/docs/api/class-tracing) records browser operations; step outcomes and assertion results are also kept in the application run contract.
 
+Paired local and queued remote Playwright runs use the same execution policy. Default navigation waits for commit and then probes DOM readiness within its allowance. Fresh document, fetch, and XHR traffic and an application `aria-busy` marker receive bounded advisory checks. Authored `load` and `networkidle` conditions keep their requested behavior. Native locator actions apply Playwright's action-specific checks, and native URL waits inherit the navigation timeout. Standalone exports preserve these defaults. [Playwright actionability](https://playwright.dev/docs/actionability) and [navigation](https://playwright.dev/docs/navigations)
+
 Recordings keep actions in chronological order. Typing can coalesce only within an uninterrupted edit; a later click or navigation is a boundary. The UI displays all retained actions in playback order, with a count when a backend retention limit is reached.
+
+The recorder verifies exact role and label locators against the captured element. Repeated names can be resolved within an identified component, and playback rechecks compatible alternatives within the original document. When present candidates identify conflicting elements, playback requires their evidence to converge before interacting. Saved recorder sections include the readiness condition for the captured action. [Playwright locators](https://playwright.dev/docs/locators) and [test generation](https://playwright.dev/docs/codegen)
+
+The recording viewer binds its live stream and input to the selected browser page. A tab and a popup window use the same Playwright page contract. Recorded switches retain the reviewed page identity and opener, and replay waits for app-driven popup closure. Explicit viewer closes remain recorded actions. [Playwright pages and popups](https://playwright.dev/docs/pages)
+
+Object Repository fields retain their verified iframe path and, when captured in an owned popup, its verified route. The runner checks the selected popup before using those fields. Keyword actions require conflicting recorded alternatives to converge on one control. Playwright can resolve open shadow roots within the same page or verified frame. Playback rechecks unique frame owners and rejects an opaque, cross-origin, or replaced frame. [Playwright frame strictness](https://playwright.dev/docs/api/class-framelocator#strictness) and [shadow DOM locators](https://playwright.dev/docs/locators#locate-in-shadow-dom)
 
 ## Current boundaries
 

@@ -1,4 +1,5 @@
 import { parseExpressionAt } from "acorn";
+import { parseScopedRepositoryLocator } from "./repositoryLocator.js";
 import { normalizeScopedParameterKey, STEP_PARAMETER_PATTERN } from "./stepParameterReferences.js";
 import { readNativeConstraintValidity, readFieldValidationState, readEffectiveInputType } from "./automationMcp.js";
 
@@ -43,6 +44,8 @@ export function recordedLocatorSource(input: string, frame?: string[]) {
   const root = 'page' + (frame || []).map(selector => `.frameLocator(${quoted(selector)})`).join('');
   const roleName = recordedRoleNameParameter(source);
   if (roleName) return `${root}.getByRole(${quoted(roleName.role)}, { name: params[${quoted(roleName.key)}], exact: true })`;
+  const scoped = parseScopedRepositoryLocator(source);
+  if (scoped) return `${root}.locator(${quoted(scoped.scope)}).${scoped.method}(${quoted(scoped.value)}, ${quoted(scoped.options)})`;
   if (/^(?:page\.)?(?:getByRole|getByLabel|getByPlaceholder|getByText|getByTestId|getByTitle|getByAltText|locator)\s*\(/i.test(source) && source.endsWith(';')) {
     let parsed;try { parsed = parseExpressionAt(source, 0, { ecmaVersion: 'latest' }); } catch { return null; }
     if (source.slice(parsed.end).trim() !== ';') return null;

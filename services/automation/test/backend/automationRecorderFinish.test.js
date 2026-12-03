@@ -6,7 +6,8 @@ const source = fs.readFileSync(require.resolve('../../backend/services/builder/r
 const body = source.slice(source.indexOf('exports.finishRecorderSession ='), source.indexOf('return { selectStaleRecorderTransactions'));
 
 function fixture({ stopped = false, stoppedStatus = 'stopped', returnedSessionId = 'session', changed = false, savedImport = null, owner = 'user', capturedActions } = {}) {
-  const testCase = { id: 'automation', project_id: 'project', app_type_id: 'app', automated: 'yes' };
+  const testCase = { id: 'automation', project_id: 'project', app_type_id: 'app', automated: 'yes', revision: 2,
+    test_data_options: { private_parameter_names: ['r.recorded_secret_1'], linked_manual_parameter_policy: 'recorded_plan' } };
   const steps = [{ id: 'manual-copy', step_order: 1, step_type: 'web', action: 'Prior manual action' }];
   const calls = [], finalizations = [];
   const metadata = { test_case_id: testCase.id, recorder_session_id: 'session', recorder_target: 'web', recorder_mode: 'remote',
@@ -19,6 +20,8 @@ function fixture({ stopped = false, stoppedStatus = 'stopped', returnedSessionId
     require: id => {
       if (id.endsWith('/recordingImport.service')) return { load: async () => savedImport };
       if (id.endsWith('/automationRecorderReplayPlan')) return require("../../backend/lib/recording/automationRecorderReplayPlan");
+      if (id.endsWith('/automationRecorderParameters')) return require("../../backend/lib/recording/automationRecorderParameters");
+      if (id.endsWith('/automationRecorderCaseData')) return require("../../backend/lib/recording/automationRecorderCaseData");
       assert.ok(id.endsWith('/automationRecorderPlan'));return { recorderPlanFingerprint };
     },
     resolveAutomationCaseSteps: () => ({ automation_case_type: 'web', allowed_step_types: ['web'], steps }),
@@ -44,6 +47,32 @@ test('finishing compiles the frozen stop response including the last input and o
   assert.equal(f.finalizations[0].parameterSelection.test_environment_id, 'original-environment');
   assert.equal(f.finalizations[0].recordingImport.sourceCaseId, 'automation');
   assert.equal(f.finalizations[0].recordingImport.sessionId, 'session');
+});
+
+test('recorder compilation sees case data drafts while the receipt keys off the authored inputs', async () => {
+  const f = fixture({ stopped: true });
+  const case_data = { expected_revision: 2, parameter_values: { 't.email': '{{aiData:customer email}}' },
+    test_data_set_ids: ['replacement'], test_data_options: { override_shared_sections: false, private_parameter_names: [] } };
+  await f.finish({ test_case_id: 'automation', recorder_session_id: 'session', transaction_id: 'transaction', created_by: 'user', case_data,
+    resolve_case_data_parameters: async () => ({ 't.email': 'customer@example.test' }) });
+  const input = f.finalizations[0];
+  assert.deepEqual(input.recordingImport.caseData, case_data);
+  assert.deepEqual(input.testCase.parameter_values, { 't.email': 'customer@example.test' });
+  assert.equal(input.testCase.test_data_options.override_shared_sections, false);
+  assert.equal(input.testCase.test_data_options.linked_manual_parameter_policy, 'recorded_plan');
+  assert.deepEqual(input.testCase.test_data_options.private_parameter_names, ['r.recorded_secret_1']);
+  assert.equal(input.parameterSelection.caseDataSetId, 'replacement');
+  assert.equal(typeof input.saveCaseData, 'function');
+});
+
+test('a stale or invalid case data draft is rejected before contacting the recorder or resolving inputs', async () => {
+  const f = fixture();
+  const finish = case_data => f.finish({ test_case_id: 'automation', recorder_session_id: 'session', transaction_id: 'transaction', created_by: 'user', case_data,
+    resolve_case_data_parameters: async () => assert.fail('Rejected drafts cannot resolve parameters') });
+  await assert.rejects(finish({ expected_revision: 1, parameter_values: {} }), { code: 'REVISION_CONFLICT' });
+  await assert.rejects(finish({ expected_revision: 2, test_data_options: { linked_manual_parameter_policy: 'recorded_plan' } }), { code: 'AUTOMATION_RECORDER_CASE_DATA_INVALID' });
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.finalizations, []);
 });
 
 test('finish keeps the saved plan when the recorder stop does not yield a complete capture from that session', async () => {

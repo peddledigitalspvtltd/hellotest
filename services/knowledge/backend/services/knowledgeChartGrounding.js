@@ -112,7 +112,8 @@ function computedPresentation(packet, claims, current) {
       if (bars) return { recommended_type: "BAR_CHART", structured_payload: bars };
     }
   }
-  const groupLabel = { severity: "Severity", status: "Status", day: "Date" }[fact.group_by] || "Group";
+  const groupLabel = { day: "Date", severity: "Severity", status: "Status", priority: "Priority" }[fact.group_by]
+    || (typeof fact.group_by === "string" ? fact.group_by.charAt(0).toUpperCase() + fact.group_by.slice(1) : "Group");
   return asTable(groupLabel, valueLabel, fact.series);
 }
 

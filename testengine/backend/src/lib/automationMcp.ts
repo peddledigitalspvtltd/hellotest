@@ -392,10 +392,10 @@ export async function waitForAutomationPageReadiness(page: Page | Frame, options
       await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(1, options.deadline - Date.now()))));
       continue;
     }
-    // Briefly allow an initial application fetch to hydrate the page. A stable,
-    // enabled interface may keep polling/streaming; that traffic is not a
-    // permanent loading condition and must not turn into networkidle.
-    const applicationLoading = Boolean(options.state?.pendingRequests.size) && (!observation.actionable && !observation.frameDiscovery || Date.now() - started < PAGE_REQUEST_GRACE_MS);
+    // Briefly allow initial requests to hydrate the document. A usable page
+    // can keep streaming even when it contains read-only content or custom
+    // controls. Persistent traffic alone does not make that DOM unavailable.
+    const applicationLoading = Boolean(options.state?.pendingRequests.size) && Date.now() - started < PAGE_REQUEST_GRACE_MS;
     if(signature!==undefined&&observation.signature!==signature)signatureChanges++;
     if (observation.signature !== signature || !observation.loaded || !observation.usable || observation.busy || applicationLoading) {
       signature = observation.signature;
@@ -903,8 +903,9 @@ export async function registerAutomationMcp(app: FastifyInstance, guard: preHand
     let navigationCompleted = false;
     let readinessStateForTool:PageReadiness|undefined;
     let startupStage: "proxy" | "browser" | "context" | "page" | undefined;
+    const visibilityWait = name === 'browser_wait_for';
     const toolTimeout = name === 'browser_navigate' ? nativeAutomationNavigationToolTimeoutMs(session.navigationTimeoutMs)
-      : name === 'browser_assert' ? nativeAutomationAssertionToolTimeoutMs(args.assertion, session.assertionTimeoutMs) : TOOL_TIMEOUT_MS;
+      : name === 'browser_assert' || visibilityWait ? nativeAutomationAssertionToolTimeoutMs(visibilityWait ? 'visible' : args.assertion, session.assertionTimeoutMs) : TOOL_TIMEOUT_MS;
     const deadline = Date.now() + Math.min(toolTimeout,Math.max(50,dependencies.toolTimeoutMs||toolTimeout));
     const pendingStages=new Set<Promise<unknown>>();
     let toolPhase='admission',deadlineExpired=false;
@@ -1111,18 +1112,21 @@ export async function registerAutomationMcp(app: FastifyInstance, guard: preHand
         output = {...await stage('snapshot',()=>captureAutomationBrowserSnapshot(page, args.locator, deadline, session.subjects, root)),frames:session.frames.rows(),...frameMetadata()};
         boundSnapshot(output);
         await validateScope();
-      } else if (name === "browser_assert") {
+      } else if (name === "browser_assert" || visibilityWait) {
         if (!session.navigationReady) throw Object.assign(new Error("Navigate to the supplied Start URL before checking expected browser conditions."), { code: "BROWSER_PAGE_NOT_READY" });
-        const targeted=targetedAssertionWait(args);
+        const condition = visibilityWait ? { assertion: 'visible', locator: args.locator } : args;
+        const targeted = targetedAssertionWait(condition);
         // Preserve explicit navigation/HTTP-error admission. A positive goal
         // wait may precede broad discovery, but cannot admit an error document.
         const failedNavigation=(state?:PageReadiness)=>Boolean(state?.navigationFailure||(state?.navigationStatus||0)>=400);
         if(!targeted||failedNavigation(session.readiness))await waitForPage();
         const root = await rootForOperation();
         if(!targeted||root!==page&&failedNavigation(session.frameReadiness?.get(root as Frame)))await waitForRoot(root);
-        const asserted=await stage('assertion',()=>assertAutomationBrowserCondition(page, args, { deadline, origin: session.origin, assertionTimeoutMs: session.assertionTimeoutMs, cancelled: () => !sessions.has(id), root, validateScope }));
+        const asserted = await stage(visibilityWait ? 'target_readiness' : 'assertion', () => assertAutomationBrowserCondition(page, condition,
+          { deadline, origin: session.origin, assertionTimeoutMs: session.assertionTimeoutMs, cancelled: () => !sessions.has(id), root, validateScope }));
         await validateScope();
-        output = { ...asserted, ...browserLocationNow(page),...frameMetadata() };
+        const evidence = visibilityWait ? { ...provenance(), locator: args.locator, match_count: asserted.match_count, unique: true } : asserted;
+        output = { ...evidence, ...browserLocationNow(page), ...frameMetadata() };
       } else {
         if (!session.navigationReady) throw Object.assign(new Error("Navigate to the supplied Start URL and wait for the application before locating or interacting with elements."), { code: "BROWSER_PAGE_NOT_READY" });
         await waitForPage();
@@ -1131,7 +1135,6 @@ export async function registerAutomationMcp(app: FastifyInstance, guard: preHand
         await validateScope();
         const locator = resolveRepositoryLocator(root, args.locator);
         const {subject,count}=await stage('target_readiness',async()=>{
-          if (name === "browser_wait_for") await locator.waitFor({state:"visible",timeout:remaining()});
           const subject = INTERACTION_TOOLS.includes(name) ? await session.subjects?.resolve(root, args.locator, deadline) : null;
           let count = subject ? 1 : await locator.count();
         // A usable SPA can still render the requested field after its shell.

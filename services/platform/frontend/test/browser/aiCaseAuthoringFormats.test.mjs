@@ -17,7 +17,7 @@ item.requirement_id=null;item.requirement_ids=[];
 api.requirements.list=async()=>[{id:'story',project_id:'p',title:'Checkout Story',status:'open',priority:3,acceptance_criteria:['A purchase completes.']}];
 api.integrations.list=async()=>[{id:'llm',name:'Author LLM',type:'llm',is_active:true}];
 window.authoringRequests=[];
-api.testCases.previewCaseAuthoring=async input=>{window.authoringRequests.push(structuredClone(input));return {case:{title:'Improved checkout',description:'A purchase completes',authoring_mode:input.authoring_mode,parameter_values:{},parameter_count:0,gherkin_document:input.authoring_mode==='gherkin'?'Feature: Checkout\\nScenario: Purchase\\nWhen the customer buys\\nThen a receipt appears':null,steps:input.authoring_mode==='gherkin'?[]:[{step_order:1,action:'Buy',expected_result:'Receipt appears'}],step_count:input.authoring_mode==='gherkin'?2:1}}};
+api.testCases.previewCaseAuthoring=async input=>{window.authoringRequests.push(structuredClone(input));return {case:{title:'Improved checkout',description:'- A purchase completes\\n- A receipt appears',authoring_mode:input.authoring_mode,parameter_values:{},parameter_count:0,gherkin_document:input.authoring_mode==='gherkin'?'Feature: Checkout\\nScenario: Purchase\\nWhen the customer buys\\nThen a receipt appears':null,steps:input.authoring_mode==='gherkin'?[]:[{step_order:1,action:'Buy',expected_result:'Receipt appears'}],step_count:input.authoring_mode==='gherkin'?2:1}}};
 const client=new QueryClient`);
   fixture += "\nimport '/src/product-experience.css';";
   const name = 'authoring-formats-' + randomUUID();
@@ -38,6 +38,7 @@ const client=new QueryClient`);
     await dialog.getByRole('radio', { name: 'Structured', exact: true }).click();
     await dialog.getByRole('button', { name: 'Generate drafts', exact: true }).click();
     await dialog.getByRole('heading', {name: 'Improved checkout', exact: true}).waitFor();
+    assert.deepEqual(await dialog.locator('.ai-test-generator-draft-description li').allTextContents(), ['A purchase completes', 'A receipt appears']);
     await dialog.getByRole('button',{name:'Compare',exact:true}).click();
     const comparison=dialog.getByRole('region',{name:'Current and proposed content',exact:true});
     await comparison.waitFor();assert.match(await comparison.innerText(), /Scenario Outline: A purchase/);assert.match(await comparison.innerText(), /Buy/);
@@ -179,8 +180,8 @@ const client=new QueryClient`);
         assert.equal(accepted.cases[0].title,'Reviewed invoice amount validation');
       } else {
         await dialog.getByRole('button',{name:'Apply Reviewed Improvement (1)',exact:true}).click();
-        const confirmation=page.getByRole('dialog',{name:'Replace saved steps?',exact:true});
-        await confirmation.getByRole('button',{name:'Replace steps',exact:true}).click();
+        const confirmation=page.getByRole('dialog',{name:'Apply reviewed Case changes?',exact:true});
+        await confirmation.getByRole('button',{name:'Apply changes',exact:true}).click();
         await page.waitForFunction(()=>window.fileCopies.length===2);
         const result=await page.evaluate(()=>({copies:window.fileCopies,updates:window.updates}));
         assert.deepEqual(result.copies.map(item=>item.id),['reference-1','reference-2']);
@@ -283,8 +284,8 @@ const client=new QueryClient`);
       await dialog.screenshot({path:`/tmp/qaira-image-only-authoring/test-case-${flow}.png`});
       if (flow==='improve') {
         await dialog.getByRole('button',{name:'Apply Reviewed Improvement (1)',exact:true}).click();
-        const confirmation=page.getByRole('dialog',{name:'Replace saved steps?',exact:true});
-        await confirmation.getByRole('button',{name:'Replace steps',exact:true}).click();
+        const confirmation=page.getByRole('dialog',{name:'Apply reviewed Case changes?',exact:true});
+        await confirmation.getByRole('button',{name:'Apply changes',exact:true}).click();
         await page.waitForFunction(()=>window.fileCopies.length===1);
         assert.deepEqual(await page.evaluate(()=>window.fileCopies),[{id:'image-source',scope:{project_id:'p',entity_type:'test_case',entity_id:'case1'}}]);
       } else {

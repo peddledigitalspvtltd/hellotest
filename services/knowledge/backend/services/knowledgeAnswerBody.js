@@ -5,6 +5,7 @@ const { CHART_TYPES } = require("./knowledgeChartGrounding");
 const citations = ids => ids.map(id => `[${id}]`).join(" ");
 const paragraphPrefix = paragraph => paragraph.classification === "INTERPRETATION" ? "Interpretation: " : "";
 const renderParagraph = paragraph => `${paragraphPrefix(paragraph)}${paragraph.text} ${citations(paragraph.evidence_ids)}`;
+const isBlock = value => /\n|^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s)/.test(value);
 
 // Compose the explanatory text from the accepted claims in model-selected order.
 // Copies, exports and the UI all refer to the same presentation and evidence.
@@ -12,7 +13,8 @@ function groupParagraphs(claims) {
   const paragraphs = [];
   for (const claim of claims) {
     const trailing = paragraphs.at(-1);
-    if (trailing?.classification === claim.classification && trailing.text.length + claim.statement.length < 800) {
+    if (trailing?.classification === claim.classification && trailing.text.length + claim.statement.length < 800
+      && !isBlock(trailing.text) && !isBlock(claim.statement)) {
       trailing.text += `${/[.!?]$/.test(trailing.text) ? " " : ". "}${claim.statement}`;
       trailing.evidence_ids = [...new Set([...trailing.evidence_ids, ...claim.evidence_ids])];
       trailing.claim_ids.push(claim.claim_id);

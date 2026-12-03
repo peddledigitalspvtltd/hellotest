@@ -26,7 +26,7 @@ function loadBuilder({response,providerMessage,dbWrites=[],requests=[],denied=fa
   if(id.endsWith('/stepParameterResolution'))return original(id);
   if(id.endsWith('/automationActorModelPolicy'))return original(id);
   if(id.endsWith('/llmTraceContext'))return original(id);
-  if(id.endsWith('/automationCaseType')||id.endsWith('/automationRuntimeSpecialist')||id.endsWith('/automationApiParameterContract')||id.endsWith('/automationExpectedResultTemplate')||id.endsWith('/automationJsonOutputRetry'))return original(id);
+  if(id.endsWith('/automationCaseType')||id.endsWith('/automationRuntimeSpecialist')||id.endsWith('/automationApiParameterContract')||id.endsWith('/automationApiIntent')||id.endsWith('/automationExpectedResultTemplate')||id.endsWith('/automationJsonOutputRetry'))return original(id);
   if(id.endsWith('/optionalEvidenceAccess.service'))return {getOptionalEvidenceAccess:async(_,__,keys)=>{
     const allowed = !(typeof denied === 'function' ? denied() : denied);
     return Object.fromEntries(keys.map(key => [key, allowed]));
@@ -54,7 +54,7 @@ function loadBuilder({response,providerMessage,dbWrites=[],requests=[],denied=fa
   if(id.endsWith('/automationUpstreamEngineer')||id.endsWith('/automationUpstreamSectionSource')||id.endsWith('/automationBuildPipelineOptions')||id.endsWith('/automationBuildInputPreflight')||id.endsWith('/automationBuildEnvironment')||id.endsWith('/automationReadiness.service'))return original(id);
   if(id.endsWith('/automationDraftVerification')||id.endsWith('/automationSavedBuildVerificationHooks')||id.endsWith('/automationVerificationContract'))return original(id);
   if(id.endsWith('/integration.service'))return {getActiveIntegrationByTypeForProject:async()=>integrationFixture===undefined?{base_url:'http://engine.fixture',config:{}}:integrationFixture};
-  if(id.endsWith('/automationAssertionTimeout'))return original(id);
+  if(id.endsWith('/automationAssertionTimeout')||id.endsWith('/automationFlowPlanning'))return original(id);
   if(id.endsWith('/automationGeneratedProgram')||id.endsWith('/automationGenerationGrounding')||id.endsWith('/automationBuildCompletion')||id.endsWith('/automationStartUrl')||id.endsWith('/automationKnowledgeContext')||id.endsWith('/automationPortableArtifact'))return original(id);
   if(id==='crypto')return require('node:crypto');
   return {};
@@ -170,6 +170,45 @@ test('API Build preserves the authored endpoint and execution options while comp
  assert.match(JSON.stringify(requests[1]), /Preserve the authored request field url/);
  assert.deepEqual(result.steps[0].api_request, utils.normalizeApiRequest(complete));
  assert.equal(result.side_effects.target_requests, 0);
+});
+
+test('API authoring corrects same-origin endpoint drift and missing authored checks before streaming ready', async () => {
+ const requests = [], events = [];
+ const complete = {method:'GET',url:'https://api.fixture/orders?region=west',
+  validations:[{kind:'status',expected:'201'},{kind:'json_path',target:'$.state',expected:'ready'}],
+  captures:[{path:'$.id',parameter:'@r.order_id'}]};
+ const builder = loadBuilder({requests,response:attempt=>({summary:'Review the documented order',steps:[{
+  step_id:'api',step_type:'api',api_request:attempt===1?{...complete,url:'https://api.fixture/archive?region=west'}:
+    attempt===2?{...complete,validations:[{kind:'status',expected:'200'}]}:complete
+ }]})});
+ const result = await builder.previewAutomationDraft({draft:{title:'Review order',steps:[{
+  id:'api',step_type:'api',action:'GET /orders?region=west',expected_result:'HTTP 201 and JSON $.state is "ready"; capture $.id as @r.order_id'
+ }]},project_id:'project',app_type_id:'app',user_id:'actor',additional_context:'The approved test API is https://api.fixture',onProgress:async event=>events.push(event)});
+ assert.equal(requests.length,3);
+ assert.match(JSON.stringify(requests[1]),/exact documented endpoint/);
+ assert.match(JSON.stringify(requests[2]),/authored HTTP 201/);
+ assert.deepEqual(result.steps[0].api_request,utils.normalizeApiRequest(complete));
+ assert.equal(events.filter(event=>event.phase==='automation.agent.section.ready').length,1);
+ assert.equal(result.verification_status,'unverified');
+ assert.equal(result.side_effects.target_requests,0);
+});
+
+test('API authoring checks JSONPath and response captures and rejects dependency cycles', () => {
+ const {testNormalize}=loadBuilder();
+ const producer={id:'create',step_order:1}, consumer={id:'inspect',step_order:2};
+ const expected='HTTP 201; JSON $.state equals "ready"; extract $.id into @r.order_id';
+ const producerStep={...producer,step_type:'api',action:'POST https://api.fixture/orders',expected_result:expected};
+ const consumerStep={...consumer,step_type:'api',action:'GET https://api.fixture/orders/@r.order_id',expected_result:'HTTP 200'};
+ const create={method:'POST',url:'https://api.fixture/orders',validations:[{kind:'status',expected:'201'},{kind:'json_path',target:'$.state',expected:'ready'}],captures:[{path:'$.id',parameter:'@r.order_id'}]};
+ const inspect={method:'GET',url:'https://api.fixture/orders/@r.order_id',validations:[{kind:'status',expected:'200'}]};
+ const candidate=(step,api_request)=>({step_id:step.id,step_type:'api',api_request});
+ assert.deepEqual(testNormalize({steps:[candidate(consumer,inspect),candidate(producer,create)]},[producerStep,consumerStep],[],null).updates.map(item=>item.step.id),['create','inspect']);
+ assert.throws(()=>testNormalize({steps:[candidate(producer,{...create,validations:[...create.validations.slice(0,1),{kind:'json_path',target:'$.state',expected:'archived'}]})]},[producerStep],[],null),/authored JSONPath eq check/);
+ assert.throws(()=>testNormalize({steps:[candidate(producer,{...create,validations:[...create.validations,{kind:'json_path',target:'$.state',expected:'archived'}]})]},[producerStep],[],null),/contradictory JSONPath/);
+ assert.throws(()=>testNormalize({steps:[candidate(producer,{...create,url:'https://api.fixture/orders?mode=preview',query_params:[{key:'force',value:'true'}]})]},[{...producerStep,action:'POST /orders?mode=preview'}],[],null),/exact documented endpoint/);
+ assert.throws(()=>testNormalize({steps:[candidate(producer,{...create,captures:[{path:'$.other_id',parameter:'@r.order_id'}]})]},[producerStep],[],null),/authored response capture/);
+ assert.throws(()=>testNormalize({steps:[candidate(producer,{...create,body_mode:'json',body:'{"id":"@r.order_id"}'})]},[producerStep],[],null),{code:'AUTOMATION_API_CAPTURE_DEPENDENCY_INVALID'});
+ assert.throws(()=>testNormalize({steps:[candidate(consumer,inspect),candidate(producer,create)]},[{...consumerStep,step_order:1},{...producerStep,step_order:2}],[],null),{code:'AUTOMATION_API_CAPTURE_DEPENDENCY_INVALID'});
 });
 
 test('an explicitly API-only case in a Unified application dispatches only the API Engineer without opening a browser',async()=>{
@@ -400,6 +439,83 @@ test('an explicit workflow browser build performs native steps and returns one c
  const mappingCalls=requests.filter(request=>request.messages.at(-1).content.includes('Map the authoritative'));
  assert.equal(mappingCalls.length,0,'Complete native statements receive source-linked deterministic display mappings.');assert.equal(requests.filter(request=>request.tools).length,4);
  assert.equal(result.verification_status,'unverified','Developing the flow does not impersonate a saved-plan Run.');
+});
+
+test('an intent-only Web draft plans before browser interaction and freezes its public synthetic sample',async()=>{
+ const startUrl='https://ui.fixture/projects/new';
+ const nativeTools=require('../../../platform/backend/test/fixtures/upstreamPlaywrightMcpTools.v0.0.84.json');
+ const snapshot='- textbox "Project name" [ref=e1]\n- button "Save" [ref=e2]\n- status "Saved"';
+ const goto='await page.goto("'+startUrl+'");';
+ const fill='await page.getByLabel("Project name").fill(params["r.synthetic_label"]);';
+ const save='await page.getByRole("button",{name:"Save",exact:true}).click();';
+ const native=code=>({content:[{type:'text',text:'### Ran Playwright code\n```js\n'+code+'\n```\n### Snapshot\n'+snapshot}]});
+ const calls=[],writes=[],sections=new Map(),progress=[];
+ let entered;
+ const builder=loadBuilder({dbWrites:writes,upstreamFixture:{connectUpstreamPlaywright:async()=>({tools:nativeTools,
+  close:async()=>calls.push('close'),call:async(name,args)=>{
+   calls.push(name);
+   if(name==='browser_navigate')return native(goto);
+   if(name==='browser_snapshot')return native('');
+   if(name==='browser_type'){entered=args.text;return native(`await page.getByLabel("Project name").fill(${JSON.stringify(args.text)});`);}
+   assert.equal(name,'browser_click');return native(save);
+  }})},response:(_,request)=>{
+  const content=request.messages.at(-1).content;
+  if(content.includes('"generation_stage":"manual_flow_planning"')){
+   assert.match(content,/unsaved draft/);
+   assert.deepEqual(calls,['browser_navigate','browser_snapshot']);
+   return {flow_steps:[{step_type:'web',action:'Fill Project name with @r.synthetic_label',expected_result:'Project name retains @r.synthetic_label'},
+    {step_type:'web',action:'Click "Save" button',expected_result:'Saved confirmation is visible'}]};
+  }
+  const packet=JSON.parse(content);
+  if(request.tools){
+   const id=packet.current_section.id,count=(sections.get(id)||0)+1;
+   sections.set(id,count);
+   if(count===2)return {done:true};
+   return {tool:id==='draft-step-1'?{name:'browser_type',arguments:{target:'e1',text:'@r.synthetic_label'}}:{name:'browser_click',arguments:{target:'e2'}}};
+  }
+  return {automation_code:packet.step.id==='draft-step-1'?[goto,fill,'await expect(page.getByLabel("Project name",{exact:true})).toHaveValue(params["r.synthetic_label"]);'].join('\n')
+   :[save,'await expect(page.getByRole("status")).toHaveText("Saved");'].join('\n')};
+ },providerMessage:(request,output)=>request.tools&&output.tool?{tool_calls:[{id:'native-tool-call',type:'function',function:{name:output.tool.name,arguments:JSON.stringify(output.tool.arguments)}}]}:undefined});
+ const result=await builder.previewAutomationDraft({draft:{title:'Create project',description:'Create a new project and click "Save" button',automation_case_type:'web',automation_start_url:startUrl},
+  project_id:'project',app_type_id:'app',user_id:'actor',inspect_browser:true,allow_browser_actions:true,presentation:'artifact',onProgress:async event=>progress.push(event.phase)});
+ assert.deepEqual(calls,['browser_navigate','browser_snapshot','browser_type','browser_click','close']);
+ assert.equal(result.flow_source,'agent_brief');
+ assert.equal(result.parameter_values['r.synthetic_label'],entered);
+ assert.match(entered,/^QA Record [A-Za-z0-9]{10}$/);
+ assert.deepEqual(result.synthetic_test_data,[{parameter:'r.synthetic_label',source:'safe_synthetic_alias'}]);
+ assert.deepEqual(result.steps.map(step=>step.id),['draft-step-1','draft-step-2']);
+ assert.deepEqual(progress.slice(0,2),['automation.agent.flow.planning','automation.agent.flow.planned']);
+ assert.equal(result.side_effects.cases_saved,0);assert.deepEqual(writes,[]);
+});
+
+test('an API intent-only workflow draft plans business actions and executable response dataflow without dispatching', async () => {
+ const writes=[], stages=[];
+ const root='https://api.fixture';
+ const builder=loadBuilder({dbWrites:writes,response:(_,request)=>{
+  const content=request.messages.at(-1).content;
+  if(content.includes('"generation_stage":"manual_flow_planning"')){
+   assert.match(content,/explicitly name the earlier response JSONPath/);
+   return {flow_steps:[
+    {step_type:'api',action:'POST `/orders` to create an order',expected_result:'The response status is 201. Capture response field `id` as `@r.order_id`.'},
+    {step_type:'api',action:'GET `/orders/{@r.order_id}` to read the created order',expected_result:'The response status is 200.'}
+   ]};
+  }
+  return {summary:'Create an order and read it back',steps:[
+   {step_id:'draft-step-1',step_type:'api',api_request:{method:'POST',url:'/orders',validations:[{kind:'status',expected:'201'}],captures:[{path:'$.id',parameter:'@r.order_id'}]}},
+   {step_id:'draft-step-2',step_type:'api',api_request:{method:'GET',url:'/orders/{@r.order_id}',validations:[{kind:'status',expected:'200'}]}}
+  ]};
+ }});
+ const result=await builder.previewAutomationDraft({draft:{title:'Read a created order',description:`Use the ${root} order API to create an order and fetch it by its identifier.`,automation_case_type:'api',automation_start_url:root},
+  project_id:'project',app_type_id:'app',user_id:'actor',presentation:'artifact',onProgress:async event=>stages.push(event.phase)});
+ assert.equal(result.flow_source,'agent_brief');
+ assert.equal(result.verification_status,'unverified');
+ assert.deepEqual(result.steps.map(step=>step.step_type),['api','api']);
+ assert.equal(result.steps[0].api_request.captures[0].parameter,'@r.order_id');
+ assert.equal(result.steps[1].api_request.url,'/orders/{@r.order_id}');
+ assert.match(result.executable.code,/\{request,browserName\}/);
+ assert.deepEqual(result.side_effects,{cases_saved:0,target_requests:0,browser_actions:0});
+ assert.deepEqual(writes,[]);
+ assert.deepEqual(stages.slice(0,2),['automation.agent.flow.planning','automation.agent.flow.planned']);
 });
 
 test('workflow draft, instructions and export use the exact locator correction that passed verification', async t => {

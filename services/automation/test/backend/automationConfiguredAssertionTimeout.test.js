@@ -9,6 +9,8 @@ test('configured assertion policy matches Run parsing without changing default, 
  for(const assertion of ['valid','invalid','field_valid','input_type'])assert.equal(browserTransportTimeoutMs('tools/call',{name:'browser_assert',arguments:{assertion}},45000),30000);
  for(const name of ['browser_click','browser_fill','browser_navigate','browser_snapshot'])assert.equal(browserTransportTimeoutMs('tools/call',{name},45000),30000);
  assert.equal(browserTransportTimeoutMs('tools/call',{name:'browser_assert'},undefined),30000);assert.equal(browserTransportTimeoutMs('tools/call',{name:'browser_assert'},120000),130000);
+ assert.equal(browserTransportTimeoutMs('tools/call',{name:'browser_wait_for'},undefined),30000);
+ assert.equal(browserTransportTimeoutMs('tools/call',{name:'browser_wait_for'},120000),130000);
 });
 
 function transport(t,{echo='accepted',onCall}={}){

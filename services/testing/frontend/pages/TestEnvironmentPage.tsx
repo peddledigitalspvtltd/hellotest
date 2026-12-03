@@ -1251,7 +1251,7 @@ export function TestEnvironmentPage({ view }: { view: TestEnvironmentPageView })
                 </div>
               </div>
               <TileBrowserPane className="test-environment-list">
-                {environmentsQuery.isLoading ? <TileCardSkeletonGrid /> : null}
+                {environmentsQuery.isLoading ? <TileCardSkeletonGrid label="Loading environments" /> : null}
                 {!environmentsQuery.isLoading && filteredEnvironments.length && environmentViewMode === "tile" ? (
                   <div className="tile-browser-grid">
                     {filteredEnvironments.map((environment) => (
@@ -1377,7 +1377,7 @@ export function TestEnvironmentPage({ view }: { view: TestEnvironmentPageView })
                 </div>
               </div>
               <TileBrowserPane className="test-environment-list">
-                {configurationsQuery.isLoading ? <TileCardSkeletonGrid /> : null}
+                {configurationsQuery.isLoading ? <TileCardSkeletonGrid label="Loading configurations" /> : null}
                 {!configurationsQuery.isLoading && filteredConfigurations.length && configurationViewMode === "tile" ? (
                   <div className="tile-browser-grid">
                     {filteredConfigurations.map((configuration) => {
@@ -1522,7 +1522,7 @@ export function TestEnvironmentPage({ view }: { view: TestEnvironmentPageView })
                 </div>
               </div>
               <TileBrowserPane className="test-environment-list">
-                {dataSetsQuery.isLoading ? <TileCardSkeletonGrid /> : null}
+                {dataSetsQuery.isLoading ? <TileCardSkeletonGrid label="Loading test data" /> : null}
                 {!dataSetsQuery.isLoading && filteredDataSets.length && dataSetViewMode === "tile" ? (
                   <div className="tile-browser-grid">
                     {filteredDataSets.map((dataSet) => (

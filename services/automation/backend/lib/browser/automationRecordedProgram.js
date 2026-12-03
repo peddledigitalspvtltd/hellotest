@@ -31,6 +31,41 @@ const normalizeText = value => value.replace(/\s+/g, ' ').trim();
 const validRecordedFramePath = frame => Array.isArray(frame) && frame.length >= 1 && frame.length <= 3
   && frame.every(selector => bounded(selector) && selector.trim() && !/^(?:page\.)?(?:frameLocator|locator|getBy\w+)\s*\(/.test(selector.trim()));
 
+const capturedScopePattern = /^(?:#(?:[\w-]|\\(?:[0-9a-f]{1,6} ?|[^\r\n]))+|(?:[a-z][\w-]*)?\[(?:data-testid|data-test|data-qa|data-cy|data-test-id|data-pw|name|aria-label|aria-labelledby)="(?:[^"\\\u0000-\u001f\u007f]|\\[^\r\n])+"\])$/i;
+
+// Keep this closed grammar aligned with TestEngine's repository resolver.
+function parseScopedRepositoryLocator(input) {
+  if (typeof input !== 'string') return null;
+  const source = input.trim();
+  if (source.length > 1_000 || !/^(?:page\.)?locator\s*\(/.test(source)) return null;
+  let node;
+  try { node = parseExpressionAt(source, 0, { ecmaVersion: 'latest' }); } catch { return null; }
+  const member = node.callee;
+  if (node.type !== 'CallExpression' || node.optional || !['', ';'].includes(source.slice(node.end).trim())
+    || member?.type !== 'MemberExpression' || member.computed || member.optional || node.arguments.length !== 2) return null;
+  const method = member.property.name;
+  if (method !== 'getByRole' && method !== 'getByLabel') return null;
+  const owner = member.object;
+  if (owner.type !== 'CallExpression' || owner.optional || owner.arguments.length !== 1
+    || !/^(?:page\.)?locator$/.test(source.slice(owner.callee.start, owner.callee.end))) return null;
+  const [anchor] = owner.arguments, [identity, settings] = node.arguments;
+  if (anchor.type !== 'Literal' || typeof anchor.value !== 'string' || anchor.value.length > 500
+    || !capturedScopePattern.test(anchor.value) || /^#(?:body|html)$/i.test(anchor.value)) return null;
+  const value = identity.type === 'Literal' ? literal(identity) : null;
+  if (!value?.trim() || value.length > 160 || settings.type !== 'ObjectExpression'
+    || settings.properties.length !== (method === 'getByRole' ? 2 : 1)) return null;
+  let exact = false, name;
+  for (const property of settings.properties) {
+    const key = property.key?.name ?? property.key?.value;
+    if (property.type !== 'Property' || property.kind !== 'init' || property.computed || property.method || property.shorthand) return null;
+    if (key === 'exact' && !exact && property.value.type === 'Literal' && property.value.value === true) exact = true;
+    else if (key === 'name' && method === 'getByRole' && name === undefined) name = literal(property.value);
+    else return null;
+  }
+  if (!exact || (method === 'getByRole' && (!/^[a-z][a-z0-9-]{0,63}$/.test(value) || !name?.trim() || name.length > 160))) return null;
+  return { scope: anchor.value, method, value, options: { exact: true, ...(name ? { name } : {}) } };
+}
+
 /** A single reviewed data value may name an exact accessible role locator. */
 function recordedRoleNameParameter(input) {
   if (!bounded(input) || !/^(?:page\.)?getByRole\s*\(/.test(input.trim()) || !input.includes('params')) return null;
@@ -70,6 +105,11 @@ function recordedLocatorSource(input, frame) {
   if (boundRole) {
     const root = 'page' + (frame || []).map(selector => `.frameLocator(${quoted(selector)})`).join('');
     return `${root}.getByRole(${quoted(boundRole.role)}, { name: params[${quoted(boundRole.key)}], exact: true })`;
+  }
+  const scoped = parseScopedRepositoryLocator(source);
+  if (scoped) {
+    const root = 'page' + (frame || []).map(selector => `.frameLocator(${quoted(selector)})`).join('');
+    return `${root}.locator(${quoted(scoped.scope)}).${scoped.method}(${quoted(scoped.value)}, ${quoted(scoped.options)})`;
   }
   const scopedSelection = recordedScopedSelectionLocatorSource(source);
   if (scopedSelection) return scopedSelection.replace(/^page\b/, 'page' + (frame || []).map(selector => `.frameLocator(${quoted(selector)})`).join(''));
@@ -253,4 +293,4 @@ function compileRecordedProgram(requests, { layout = 'compact' } = {}) {
   return { source, operation_count: requests.length, assertion_count: assertionCount };
 }
 
-module.exports = { compileRecordedProgram, recordedLocatorSource, recordedRoleNameParameter, validRecordedFramePath };
+module.exports = { compileRecordedProgram, parseScopedRepositoryLocator, recordedLocatorSource, recordedRoleNameParameter, validRecordedFramePath };

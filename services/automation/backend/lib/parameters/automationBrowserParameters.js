@@ -1,7 +1,8 @@
 const {parse}=require('acorn');
 const {normalizeParameterKey,normalizeParameterLayer,resolveParameterLayers}=require('@hellotest/platform/backend/src/utils/stepParameterResolution');
-const {materializeParameterValues,materializeDataSetSnapshot,materializeVariableSnapshot,freezeReferencedParameterGenerators,referencedParameterGeneratorTemplates,hasGeneratorTemplate}=require('@hellotest/platform/backend/src/utils/testDataGenerators');
+const {materializeParameterValues,materializeDataSetSnapshot,materializeVariableSnapshot,freezeReferencedParameterGenerators,referencedParameterGeneratorTemplates,safeAutomationSampleTemplate,isSafeSyntheticAlias,hasGeneratorTemplate}=require('@hellotest/platform/backend/src/utils/testDataGenerators');
 const {composeScopedTestData,normalizeDataOptions}=require('@hellotest/platform/backend/src/utils/scopedTestData');
+const {normalizeApiRequest,apiCaptureNames}=require('@hellotest/platform/backend/src/utils/testStepAutomation');
 const {getOptionalEvidenceAccess}=require('@hellotest/platform/backend/services/optionalEvidenceAccess.service');
 const db=require('@hellotest/platform/backend/src/db');
 const {canonicalNavigationUrl,navigationParameterNames}=require("../browser/automationNavigationParameters");
@@ -59,7 +60,9 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
  const hasSuiteContext=Boolean(testSuiteId||suiteSourceSnapshot||suiteDataSet||Object.keys(suiteTemplates).length||Object.keys(suiteOptions).length);
  const inputSourceKey=JSON.stringify(canonical({caseValues:caseTemplates,caseOptions,environment,configuration,dataSet,...(hasSuiteContext?{suite:{id:testSuiteId,values:suiteTemplates,dataSet:suiteDataSet,options:suiteOptions,source:suiteSourceSnapshot}}:{})}));
  const generatorSource={parameter_values:caseTemplates,test_case_title:testCase.title};
- const frozen=materialize?freezeReferencedParameterGenerators(generatorSource,steps,now):{parameter_values:{...caseTemplates,...referencedParameterGeneratorTemplates(generatorSource,steps)}};
+ const implicitTemplates=referencedParameterGeneratorTemplates(generatorSource,steps);
+ const ordinaryTemplates=Object.fromEntries(Object.entries(implicitTemplates).filter(([key])=>!safeAutomationSampleTemplate(key)));
+ const frozen={parameter_template_values:ordinaryTemplates,parameter_values:{...caseTemplates,...ordinaryTemplates}};
  const caseSnapshot=materialize?materializeParameterValues(frozen.parameter_values,now):frozen.parameter_values;
  const options=normalizeDataOptions(caseOptions,'sections');
  const suiteParameterSnapshot=materialize?materializeParameterValues(suiteTemplates,now):suiteTemplates;
@@ -67,7 +70,22 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
  const environmentSnapshot=materialize?materializeVariableSnapshot(environment,now):environment,configurationSnapshot=materialize?materializeVariableSnapshot(configuration,now):configuration;
  const values=resolveParameterLayers({caseValues:caseSnapshot,suiteValues:suiteParameterSnapshot,environmentVariables:environmentSnapshot?.variables||[],configurationVariables:configurationSnapshot?.variables||[],dataSet:composed.snapshot,dataPolicy:composed.snapshot?.data_scope_policy||{version:2,case:options,suite:normalizeDataOptions(suiteOptions)}});
  Object.assign(values,reviewedCaseValues);
- const defaultedCaseValues={},unscopedBindings=new Map();
+ const defaultedCaseValues={},unscopedBindings=new Map(),syntheticNames=new Set();
+ const syntheticProtected=new Set([...privateParameterNames,...suitePrivateParameterNames,...(options.private_parameter_names||[]),
+  ...(composed.snapshot?.sensitive_names||[]),...[...(environmentSnapshot?.variables||[]),...(configurationSnapshot?.variables||[])].filter(row=>row.is_secret).map(row=>row.key)]
+  .map(key=>normalizeParameterKey(key,'t')).filter(Boolean));
+ const addSyntheticSamples=source=>{
+  const reviewed=Object.fromEntries(Object.entries(values).filter(([key])=>!Object.hasOwn(defaultedCaseValues,key)));
+  const captured=new Set(source.filter(step=>step.step_type==='api').flatMap(step=>apiCaptureNames(normalizeApiRequest(step.api_request))));
+  const templates=referencedParameterGeneratorTemplates({parameter_values:reviewed},source.filter(step=>!step.step_type||step.step_type==='web').map(({action})=>({action})));
+  const created={};
+  for(const [key,template] of Object.entries(templates)){
+   if(!safeAutomationSampleTemplate(key)||syntheticProtected.has(key)||captured.has(key))continue;
+   created[key]=materializeParameterValues({[key]:template},now)[key];
+   values[key]=created[key];syntheticNames.add(key);delete defaultedCaseValues[key];
+  }
+  return created;
+ };
  const bindingKey=input=>{
   const key=referenceKey(input);
   if(!key||!String(input).startsWith('@')||/^@[tsr]\./i.test(input))return key;
@@ -83,6 +101,7 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
   const authored=source.map(step=>({action:step.action,expected_result:step.expected_result,api_request:step.api_request}));
   for(const key of parameterNames(authored))if(!Object.hasOwn(values,key)){values[key]='';defaultedCaseValues[key]='';}
  };
+ addSyntheticSamples(steps);
  fillMissing(steps);
  const sensitiveNames=new Set(Object.keys(values).filter(key=>SENSITIVE_PARAMETER.test(key)));
  for(const name of [...(options.private_parameter_names||[]),...privateParameterNames,...suitePrivateParameterNames]){const key=normalizeParameterKey(name,'t');if(key)sensitiveNames.add(key);}
@@ -137,10 +156,12 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
  const publicValues=Object.fromEntries(Object.entries(values).filter(([key])=>!sensitiveNames.has(key)&&!deferredNames.has(key)));
  const generatedCaseValues=materialize?Object.fromEntries(Object.entries(caseSnapshot).filter(([key,value])=>!sensitiveNames.has(key)&&values[key]===value&&(hasGeneratorTemplate(caseTemplates[key])||Object.hasOwn(frozen.parameter_template_values||{},key)))):{};
  const registerStepReferences=sourceSteps=>{
+  const synthetic=addSyntheticSamples(sourceSteps);
+  for(const [name,value] of Object.entries(synthetic)){promptValues[name]=value;publicValues[name]=value;}
   if(!materialize)return;
   const discovered=freezeReferencedParameterGenerators({parameter_values:values},sourceSteps,now);
   for(const [key,value]of Object.entries(discovered.parameter_values||{})){
-   if(Object.hasOwn(values,key)||!Object.hasOwn(discovered.parameter_template_values||{},key))continue;
+   if(Object.hasOwn(values,key)||safeAutomationSampleTemplate(key)||!Object.hasOwn(discovered.parameter_template_values||{},key))continue;
    values[key]=value;caseSnapshot[key]=value;promptValues[key]=value;publicValues[key]=value;generatedCaseValues[key]=value;
   }
   fillMissing(sourceSteps);
@@ -192,6 +213,7 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
   // Availability is derived after the same authorized precedence/generator
   // handling as browser input. It can be shared with the model without values.
   get availableParameterNames(){return Object.keys(values).sort();},
+ get syntheticTestData(){return [...syntheticNames].filter(name=>!sensitiveNames.has(name)).sort().map(parameter=>({parameter,source:'safe_synthetic_alias'}));},
   get emptyParameterNames(){return Object.keys(values).filter(key=>values[key]==='').sort();},
   // An empty secret is safe to embed and must replay as the reviewed blank,
   // rather than become a missing external parameter in a standalone script.
@@ -256,8 +278,8 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
   redactError(error){const seen=new Set();let current=error;while(current&&typeof current==='object'&&!seen.has(current)){seen.add(current);current.message=redactString(String(current.message||'Browser tool failed'));if(typeof current.stack==='string')current.stack=redactString(current.stack);current=current.cause;}return error;}
  };
 }
-async function loadBrowserParameterResolver({testCase,projectId,userId,caseValues,steps=[],test_environment_id,test_configuration_id,test_data_set_id,test_suite_id,allowUnselectedSuite=false,materialize=true,buildParameterValues={},defaultMissingInputs=false,privateParameterNames=[],parameterOverrides=[],protectSelectedDataSet=false,expectedSelectedDataSetRevision,lock=false}){
- const selected=[['test_environments',test_environment_id,'environment.view'],['test_configurations',test_configuration_id,'configuration.view'],['test_data_sets',test_data_set_id,'data.view']];
+async function loadBrowserParameterResolver({testCase,projectId,userId,caseValues,steps=[],test_environment_id,test_configuration_id,test_data_set_id,test_suite_id,caseDataSetId,allowUnselectedSuite=false,materialize=true,buildParameterValues={},defaultMissingInputs=false,privateParameterNames=[],parameterOverrides=[],protectSelectedDataSet=false,expectedSelectedDataSetRevision,lock=false}){
+ const selected=[['test_environments',test_environment_id,'environment.view'],['test_configurations',test_configuration_id,'configuration.view'],['test_data_sets',test_data_set_id || caseDataSetId,'data.view']];
  const permissions=['data.view','testcase.view','suite.view',...selected.filter(([,id])=>id).map(([, ,permission])=>permission)];
  const access=await getOptionalEvidenceAccess({id:userId},projectId,permissions);
  const requiredPermissions=[...new Set(selected.filter(([,id])=>id).map(([, ,permission])=>permission))];
@@ -277,7 +299,7 @@ async function loadBrowserParameterResolver({testCase,projectId,userId,caseValue
  if(suite.test_suite_id&&!requiredPermissions.includes('suite.view'))requiredPermissions.push('suite.view');
  if(!selected[2][1]&&testCase.automated==='yes'){
   const [linked]=await require('@hellotest/testing/backend/services/effectiveCaseDataSets.service').loadEffectiveCaseDataSets({
-   testCaseIds:[testCase.id],projectId,appTypeId:testCase.app_type_id,includeLinkedManual:access['testcase.view']===true,lock,database:db
+   testCaseIds:[testCase.id],projectId,appTypeId:testCase.app_type_id,includeLinkedManual:access['testcase.view']===true,includeOwnMapping:caseDataSetId!==null,lock,database:db
   });
   if(linked?.mapping_source==='linked_manual'&&!requiredPermissions.includes('testcase.view'))requiredPermissions.push('testcase.view');
   if(linked){selected[2][1]=linked.test_data_set_id;if(!requiredPermissions.includes('data.view'))requiredPermissions.push('data.view');}
@@ -315,4 +337,4 @@ async function loadBrowserParameterResolver({testCase,projectId,userId,caseValue
  }
  return Object.assign(createBrowserParameterResolver({caseValues,suiteValues:suite.parameters,suiteDataSet:suite.dataSet,suiteOptions:suite.dataOptions,suitePrivateParameterNames:suite.private_parameter_names,suiteSourceSnapshot:suite.source_snapshot,testSuiteId:suite.test_suite_id,environment:resources[0],configuration:resources[1],dataSet:resources[2],caseOptions,testCase,steps,materialize,buildParameterValues,defaultMissingInputs,privateParameterNames}),{required_permissions:requiredPermissions,suite_selection_required:suite.suite_selection_required});
 }
-module.exports={referenceKey,parameterReference,referencedParameterNames,maskParameterReferences,createBrowserParameterResolver,loadBrowserParameterResolver};
+module.exports={referenceKey,parameterReference,referencedParameterNames,maskParameterReferences,createBrowserParameterResolver,loadBrowserParameterResolver,isSafeSyntheticAlias};

@@ -28,7 +28,7 @@ test('deliberately empty private-named inputs remain runnable frozen defaults wi
 
 test('API sections emit executable requests with validations and captures instead of request comments',async()=>{
  const source=await createPortableAutomationArtifact({testCase,updates:[update(null,{step:{id:'api',step_order:2,action:'Verify profile',step_type:'api'},api_request:{method:'GET',url:'/profile',validations:[{kind:'status',expected:'200'},{kind:'json_path',target:'$.name',expected:'@t.name'}],captures:[{path:'$.id',parameter:'@r.profile_id'}]}})]});
- assert.match(source,/const response = await api.request/);assert.match(source,/expect\(response.status\).toBe\(200\)/);assert.match(source,/readJsonPath\(response.body,"\$\.name"\)/);assert.match(source,/capture\("@r.profile_id"/);
+ assert.match(source,/const response = await api.request/);assert.match(source,/expect\(response.status\).toBe\(200\)/);assert.match(source,/readJsonPath\(response.body,"\$\.name"\)/);assert.match(source,/api\.captureResponse\(response.body, \[\{"path":"\$\.id","parameter":"@r\.profile_id"/);
  assert.doesNotMatch(source,/API request is stored structurally/);
 });
 
@@ -61,7 +61,7 @@ test('export dependency discovery retains helpers for wrappers and dynamic or im
 test('standalone exports cannot silently pass while omitting linked Before/After cases',async()=>{
  const source=await createPortableAutomationArtifact({testCase:{...testCase,execution_hooks:[{phase:'pre',source_test_case_id:'login'}]},baseURL:'https://example.test',updates:[update('await expect(page.locator("#email")).toBeVisible();')]});
  assert.match(source,/throw new Error\("This case has linked Before\/After cases/);
- assert.ok(source.indexOf('throw new Error("This case has linked Before/After cases')<source.indexOf('if (baseURL) await page.goto'));
+ assert.ok(source.indexOf('throw new Error("This case has linked Before/After cases')<source.indexOf('await start();'));
  const {hasConfiguredCaseExecutionHooks}=await import('../../shared/automationCaseExecutionHooks.mjs');
  for(const empty of [undefined,null,'','  ',[],'[]'])assert.equal(hasConfiguredCaseExecutionHooks(empty),false);
  for(const configured of [[{phase:'pre'}],'[{"phase":"post"}]','broken',{}])assert.equal(hasConfiguredCaseExecutionHooks(configured),true);

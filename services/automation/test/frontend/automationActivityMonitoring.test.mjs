@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { automationActivityBrowserMetadata, automationActivityFailureReasons, automationActivityForSubmission, automationActivityPollingDelay, automationActivityStepErrors, automationSemanticIssueMessage, mergeAutomationActivityHistory } from '../../frontend/lib/automationActivityMonitoring.ts';
+import { automationActivityBrowserMetadata, automationActivityFailureReasons, automationActivityForSubmission, automationActivityLiveValidation, automationActivityPollingDelay, automationActivityStepErrors, automationSemanticIssueMessage, mergeAutomationActivityHistory } from '../../frontend/lib/automationActivityMonitoring.ts';
 const require = createRequire(import.meta.url);
 const { reduceActivityProgress } = require("../../backend/lib/build/automationActivityProgress");
 const { buildFailureProgress } = require("../../backend/lib/build/automationBuildFailureProgress");
@@ -15,6 +15,28 @@ test('submitting a new build keeps the prior failure in history without presenti
  const queued={id:'new-receipt',status:'queued',metadata:{}};
  assert.equal(automationActivityForSubmission(queued,false,false),queued,'the actual queued receipt resumes normal progress');
  assert.deepEqual(failed,before,'previous failure, retry metadata and audit history remain unchanged');
+});
+
+test('draft review follows the generated case receipt and supports scoped historical activity', () => {
+ const earlier={status:'blocked',reason:'Try configuring a value.',required_parameters:['t.email','@t.email','r.full name','unexpected literal']};
+ const events=[{phase:'automation.agent.validation.blocked',details:{test_case_id:'output',active_step_id:'select',live_validation:earlier}},
+  {phase:'automation.agent.validation.blocked',details:{test_case_id:'unrelated',live_validation:earlier}}];
+ const metadata={manual_step_progress:[{test_case_id:'output',manual_test_case_id:'source'}],step_progress:[{test_case_id:'output',step_id:'select',step_order:2}]};
+ assert.deepEqual(automationActivityLiveValidation(metadata,events,'source'), [{caseId:'output',stepId:'select',stepOrder:2,
+  reason:earlier.reason,requiredParameters:['@t.email','@r.[full name]']}]);
+ const receipt={test_case_id:'output',source_test_case_id:'source',live_validation:{...earlier,kind:'runtime_dependency',reason:'Capture the token in an earlier step.',stopped_at_step_id:'select',stopped_at_step_order:2,required_parameters:['@r.[Session token]']}};
+ assert.deepEqual(automationActivityLiveValidation({...metadata,case_outcomes:[receipt]},events,'source'), [{caseId:'output',stepId:'select',stepOrder:2,
+  kind:'runtime_dependency',reason:receipt.live_validation.reason,requiredParameters:['@r.[session token]']}]);
+ assert.deepEqual(automationActivityLiveValidation(metadata,events,'another-case'),[]);
+});
+
+test('the final source receipt keeps the missing outcome visible when its events are outside the current page', () => {
+ const metadata={step_progress:[{test_case_id:'auto',step_id:'submitted'}],case_outcomes:[{
+  test_case_id:'auto',active_step_id:'submitted',code:'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE',message:'The generated section is missing a check.',
+  validation_errors:[{path:'/expected_result/outcome-1',keyword:'authored_outcome',message:'Include a matching awaited exact URL assertion after the final action.'}]
+ }]};
+ const errors=automationActivityStepErrors(metadata,[]);
+ assert.ok(errors.some(error=>error.step_id==='submitted'&&error.message.includes('exact URL')));
 });
 
 test('failed scope reads remain actionable in Build Errors after event pagination without changing application evidence',()=>{

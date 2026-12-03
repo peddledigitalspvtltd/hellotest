@@ -57,11 +57,31 @@ test('an older paired execution agent fails before creating or starting a Run un
 });
 test('the actual browser transport sends only the scoped grant to localhost and rejects foreign claim addresses',async()=>{
  const requests=[],store=storage();store.setItem('hellotest.repository-inspection.agent-token.v1','a'.repeat(64));
- const paired=load('../../../automation/frontend/lib/localAgentPairing.ts',{}, {crypto:webcrypto,localStorage:store,window:{location:{origin:'https://app.hellotest.ai'}},fetch:async(url,options)=>{requests.push({url,options});return new Response(JSON.stringify(url.endsWith('/status')?{ready:true,service:'hellotest-inspection-agent',protocol_version:1,agent_id:'device',capabilities:{local_execution:true},execution_protocol_version:1}:{accepted:true,execution_id:'run'}));}});
- const agent=await paired.probePairedLocalAgent();assert.equal(agent.localExecution,true);assert.equal(agent.parameterExpressions,false);
+ let recordedWaits,recordedLocators,recordedBrowserContexts;
+ const paired=load('../../../automation/frontend/lib/localAgentPairing.ts',{}, {crypto:webcrypto,localStorage:store,window:{location:{origin:'https://app.hellotest.ai'}},fetch:async(url,options)=>{requests.push({url,options});return new Response(JSON.stringify(url.endsWith('/status')?{ready:true,service:'hellotest-inspection-agent',protocol_version:1,agent_id:'device',capabilities:{local_execution:true,recorded_waits_v1:recordedWaits,recorded_locators_v1:recordedLocators,recorded_browser_contexts_v1:recordedBrowserContexts},execution_protocol_version:1}:{accepted:true,execution_id:'run'}));}});
+ const agent=await paired.probePairedLocalAgent();assert.equal(agent.localExecution,true);assert.equal(agent.parameterExpressions,false);assert.equal(agent.recordedWaits,false);
  const dispatch={protocol_version:1,execution_id:'run',claim_url:'https://app.hellotest.ai/api/executions/run/local-dispatch/claim',grant_token:'scoped',expires_at:'later'};
  await paired.submitPairedLocalRun(agent,dispatch);assert.equal(requests[1].url,'http://127.0.0.1:4311/api/v1/local-executions');assert.equal(requests[1].options.headers['X-HelloTest-Agent-Token'],'a'.repeat(64));assert.deepEqual(JSON.parse(requests[1].options.body),{claim_url:dispatch.claim_url,grant_token:'scoped',execution_id:'run'});
  await assert.rejects(paired.submitPairedLocalRun(agent,{...dispatch,claim_url:'https://attacker.test/api/executions/run/local-dispatch/claim'}),/does not belong/);assert.equal(requests.length,2);
+ const recordedDispatch={...dispatch,required_agent_capabilities:['recorded_waits_v1']};
+ await assert.rejects(paired.submitPairedLocalRun(agent,recordedDispatch),{code:'PAIRED_LOCAL_AGENT_UPGRADE_REQUIRED'});
+ assert.equal(requests.length,2,'The stale agent is never asked to claim new recorded instructions.');
+ recordedWaits=true;
+ const waitsOnly=await paired.probePairedLocalAgent();
+ assert.equal(waitsOnly.recordedWaits,true);
+ await paired.submitPairedLocalRun(waitsOnly,recordedDispatch);
+ const currentRecording={...dispatch,required_agent_capabilities:['recorded_waits_v1','recorded_locators_v1']};
+ await assert.rejects(paired.submitPairedLocalRun(waitsOnly,currentRecording),{code:'PAIRED_LOCAL_AGENT_UPGRADE_REQUIRED'});
+ recordedLocators=true;
+ const updated=await paired.probePairedLocalAgent();
+ await paired.submitPairedLocalRun(updated,currentRecording);
+ const scopedRecording={...dispatch,required_agent_capabilities:[...currentRecording.required_agent_capabilities,'recorded_browser_contexts_v1']};
+ await assert.rejects(paired.submitPairedLocalRun(updated,scopedRecording),{code:'PAIRED_LOCAL_AGENT_UPGRADE_REQUIRED'});
+ await assert.rejects(paired.probePairedRecordingAgent(),{code:'PAIRED_LOCAL_AGENT_UPGRADE_REQUIRED'});
+ recordedBrowserContexts=true;
+ const scopedAgent=await paired.probePairedRecordingAgent();
+ await paired.submitPairedLocalRun(scopedAgent,scopedRecording);
+ assert.deepEqual(JSON.parse(requests.at(-1).options.body),JSON.parse(requests[1].options.body),'The same saved grant is used after upgrading.');
 });
 test('the pairing health reader requires the exact advertised expression capability without changing its stored pairing',async()=>{
  const store=storage();store.setItem('hellotest.repository-inspection.agent-token.v1','a'.repeat(64));let advertised;
@@ -80,7 +100,7 @@ test('local Engineer preflight binds scoped bridge while remote and scheduled ch
 });
 test('paired recording stops and caches complete capture before import; a failed save retains it for retry',async()=>{
  const calls=[];const session={id:'session',status:'running',purpose:'automation-recording',live_view_path:'/live'};
- const mod=load('../../frontend/lib/pairedRecorder.ts',{'@hellotest/automation/frontend/lib/localAgentPairing':{probePairedLocalAgent:async()=>({publicBaseUrl:'http://127.0.0.1:4311',token:'pair'})}},{fetch:async(url,options)=>{calls.push({url,options});return new Response(JSON.stringify(url.endsWith('/stop')?{...session,status:'stopped',actions:[{index:1,type:'click',locator:'#button'}]}:session));}});
+ const mod=load('../../frontend/lib/pairedRecorder.ts',{'@hellotest/automation/frontend/lib/localAgentPairing':{probePairedRecordingAgent:async()=>({publicBaseUrl:'http://127.0.0.1:4311',token:'pair'})}},{fetch:async(url,options)=>{calls.push({url,options});return new Response(JSON.stringify(url.endsWith('/stop')?{...session,status:'stopped',actions:[{index:1,type:'click',locator:'#button'}]}:session));}});
  const result=await mod.startPairedRecording(async()=>({id:'prepare',transaction_id:'transaction',paired_recording_id:'prepare',paired_session_payload:{start_url:'https://private.test',purpose:'automation-recording'}}));assert.equal(result.inspector_agent_token,'pair');assert.equal(result.transaction_id,'transaction');
  let first=true;const save=async capture=>{assert.equal(capture.paired_recording_id,'prepare');assert.equal(capture.captured_session.status,'stopped');if(first){first=false;throw new Error('save unavailable');}return {saved:true};};
  await assert.rejects(mod.finishPairedRecording('session',save),/save unavailable/);assert.deepEqual(await mod.finishPairedRecording('session',save),{saved:true});assert.equal(calls.filter(call=>call.url.endsWith('/stop')).length,1);assert.equal(mod.isPairedRecording('session'),false);
@@ -91,7 +111,7 @@ test('paired recorder retries a nonterminal stop reply and only releases a confi
  const prepared = { transaction_id: 'transaction', paired_recording_id: 'reservation', paired_session_payload: { purpose: 'automation-recording' } };
  let state = 'rejected', releases = 0, saves = 0;
  const mod = load('../../frontend/lib/pairedRecorder.ts', { '@hellotest/automation/frontend/lib/localAgentPairing': {
-  probePairedLocalAgent: async () => ({ publicBaseUrl: 'http://127.0.0.1:4311', token: 'pair' })
+  probePairedRecordingAgent: async () => ({ publicBaseUrl: 'http://127.0.0.1:4311', token: 'pair' })
  } }, { fetch: async (url) => {
   if (state === 'rejected') return Response.json({ code: 'RECORDER_BROWSER_UNAVAILABLE' }, { status: 503 });
   if (state === 'network') throw new TypeError('Lost response');

@@ -97,10 +97,11 @@ const persistRepositoryField = (field: RepositoryExtractedField, evidence?: {
     const effectiveScreenScreenshot = evidence?.screenScreenshotUrl ?? screenScreenshotDraft;
     const effectiveScreenFingerprint = evidence?.screenFingerprint ?? screenInfoDraft.screen_fingerprint;
     const effectiveAccessibilityTree = evidence?.accessibilityTree ?? screenInfoDraft.accessibility_tree;
-    const effectivePageUrl = evidence?.pageUrl ?? field.pageUrl ?? screenUrlDraft;
+    const effectivePageUrl = field.repositoryPageUrl ?? field.pageUrl ?? evidence?.pageUrl ?? screenUrlDraft;
     const existingField = learningCache.find((entry) => !isScreenRepositoryRecord(entry)
         && getScreenName(entry) === screenName
         && entry.locator === field.locator
+        && (entry.metadata?.repository_page_scope || null) === (field.repositoryPageScope || null)
         && (entry.app_type_id || "") === repositoryAppTypeId
         && (!repositoryProjectId || !entry.project_id || entry.project_id === repositoryProjectId));
     const primaryLocator = field.locatorCandidates?.[0];
@@ -134,9 +135,10 @@ const persistRepositoryField = (field: RepositoryExtractedField, evidence?: {
         metadata: {
             ...(existingField?.metadata || {}),
             ...(savedScreen ? { screen_entry_id: savedScreen.id } : {}),
+            ...(field.repositoryPageScope ? { repository_page_scope: field.repositoryPageScope, observed_route_sha256: field.observedRouteHash || null } : {}),
             record_kind: "field",
             url_pattern_type: screenInfoDraft.url_pattern_type || "contains",
-            url_pattern_value: screenInfoDraft.url_pattern_value || effectivePageUrl || screenName,
+            url_pattern_value: field.repositoryPageUrl || screenInfoDraft.url_pattern_value || effectivePageUrl || screenName,
             screen_fingerprint: effectiveScreenFingerprint || null,
             screen_dom_compressed: effectiveScreenDom ? effectiveScreenDom.slice(0, 50000) : null,
             screen_screenshot_url: effectiveScreenScreenshot || null,
@@ -305,12 +307,15 @@ const persistRepositoryScreenEvidence = (evidence?: {
     screenFingerprint?: string | null;
     accessibilityTree?: string | null;
     pageUrl?: string | null;
+    repositoryPageScope?: "popup";
+    observedRouteHash?: string;
 }) => {
     const screenName = screenInfoDraft.screen_name.trim() || activeScreenName || inferScreenName(null, screenUrlDraft) || "Screen";
     const repositoryAppTypeId = activeRepositoryAppTypeId || appTypeId || "";
     const repositoryProjectId = activeRepositoryProjectId || projectId || "";
     const existingScreenRecord = learningCache.find((entry) => isScreenRepositoryRecord(entry)
         && getScreenName(entry) === screenName
+        && (!evidence?.repositoryPageScope || entry.metadata?.repository_page_scope === evidence.repositoryPageScope && (entry.metadata?.observed_route_sha256 || null) === (evidence.observedRouteHash || null))
         && (entry.app_type_id || "") === repositoryAppTypeId
         && (!repositoryProjectId || !entry.project_id || entry.project_id === repositoryProjectId));
     const effectiveScreenDom = evidence?.screenDom ?? screenDomDraft;
@@ -320,10 +325,11 @@ const persistRepositoryScreenEvidence = (evidence?: {
     const effectivePageUrl = evidence?.pageUrl ?? screenUrlDraft;
     const metadata = {
         ...(existingScreenRecord?.metadata || {}),
+        ...(evidence?.repositoryPageScope ? { repository_page_scope: evidence.repositoryPageScope, observed_route_sha256: evidence.observedRouteHash || null } : {}),
         record_kind: "screen",
         screen_name: screenName,
         url_pattern_type: screenInfoDraft.url_pattern_type || "contains",
-        url_pattern_value: screenInfoDraft.url_pattern_value || effectivePageUrl || screenName,
+        url_pattern_value: evidence?.repositoryPageScope ? effectivePageUrl : screenInfoDraft.url_pattern_value || effectivePageUrl || screenName,
         screen_fingerprint: effectiveScreenFingerprint || null,
         accessibility_tree: effectiveAccessibilityTree || null,
         screen_dom_compressed: effectiveScreenDom ? effectiveScreenDom.slice(0, 50000) : null,
@@ -381,6 +387,11 @@ const validateInspectFieldsForSave = async (fields: RepositoryExtractedField[], 
     if (!targetSession?.id || targetSession.status !== "running" || !baseUrl || !pageId) {
         throw new Error("Connect the inspection browser and select its current tab before validating fields.");
     }
+    const capturedFields = fields.filter(field => field.inspectionPageId);
+    const expectedPageUrl = capturedFields[0]?.pageUrl;
+    if (capturedFields.some(field => field.inspectionPageId !== pageId || field.pageUrl !== expectedPageUrl)) {
+        throw new Error("Select the browser tab and screen where these fields were captured before validating.");
+    }
     setInspectMessage(`Verifying ${fields.length} selected locator${fields.length === 1 ? "" : "s"} and capturing current evidence...`);
     let response: RecorderLocatorValidationResponse | null;
     try {
@@ -388,6 +399,7 @@ const validateInspectFieldsForSave = async (fields: RepositoryExtractedField[], 
             method: "POST",
             body: JSON.stringify({
                 page_id: pageId,
+                expected_page_url: expectedPageUrl,
                 fields: fields.map((field) => ({ locator: field.locator, name: field.name }))
             })
         });
@@ -435,7 +447,7 @@ const validateInspectFieldsForSave = async (fields: RepositoryExtractedField[], 
         };
     });
     setSelectedInspectTabId(response.page_id || pageId);
-    setScreenUrlDraft(response.page_url || screenUrlDraft);
+    setScreenUrlDraft(capturedFields[0]?.repositoryPageUrl || response.page_url || screenUrlDraft);
     setScreenDomDraft(response.screen_dom || screenDomDraft);
     setScreenScreenshotDraft(response.screen_screenshot_url || screenScreenshotDraft);
     setScreenInfoDraft((current) => ({
@@ -473,18 +485,25 @@ const saveInspectedScreenFields = useMutation({
     mutationFn: async () => {
         const pendingCapture = isInspectingLiveField ? await stopLiveInspect() : null;
         const fields = [...stagedInspectFieldsRef.current];
+        const captured = fields.find(field => field.inspectionPageId);
+        if (captured && fields.some(field => field.inspectionPageId && (field.inspectionPageId !== captured.inspectionPageId || field.pageUrl !== captured.pageUrl))) {
+            throw new Error("Save captured fields from each browser tab and screen separately.");
+        }
         for (let index = 0; index < fields.length; index++) {
             const duplicate = fields.slice(0, index).find(field => sameRepositoryLocator(field.locator, fields[index].locator));
             if (duplicate)
                 throw new Error(`${fields[index].name} and ${duplicate.name} use equivalent selectors. Choose a distinct locator for each field before saving.`);
         }
-        const evidence = pendingCapture ? {
-            screenDom: pendingCapture.screen_dom,
-            screenScreenshotUrl: pendingCapture.screen_screenshot_url,
-            screenFingerprint: pendingCapture.screen_fingerprint,
-            accessibilityTree: pendingCapture.accessibility_tree,
-            pageUrl: pendingCapture.page_url
-        } : undefined;
+        const matchingCapture = pendingCapture && (!captured || captured.inspectionPageId === pendingCapture.page_id && captured.pageUrl === pendingCapture.page_url) ? pendingCapture : null;
+        const evidence = {
+            screenDom: matchingCapture?.screen_dom,
+            screenScreenshotUrl: matchingCapture?.screen_screenshot_url,
+            screenFingerprint: matchingCapture?.screen_fingerprint,
+            accessibilityTree: matchingCapture?.accessibility_tree,
+            pageUrl: captured?.repositoryPageUrl || matchingCapture?.repository_page_url || captured?.pageUrl || matchingCapture?.page_url,
+            repositoryPageScope: captured?.repositoryPageScope || matchingCapture?.repository_page_scope,
+            observedRouteHash: captured?.observedRouteHash || matchingCapture?.observed_route_sha256
+        };
         // Save captured evidence even if the browser has moved or disconnected.
         // Explicit Validate updates quality signals; it does not gate persistence.
         const bundle = await persistRepositoryScreenBundle({

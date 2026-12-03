@@ -1,8 +1,11 @@
 import { automationStepOptions } from "./automationStepOptions.js";
 import { liveViewSessions, type LiveViewEntry } from "./liveViewSessions.js";
 import { instrumentAutomationLines, createAutomationLineTracer, type AutomationLineResult } from "./automationLineTrace.js";
-import { resolveRepositoryLocator } from "./repositoryLocator.js";
-import { createPlaywrightCodeBindings, runPlaywrightClick, usesExpressionParameterBindings, type PlaywrightNavigationWait } from "./playwrightBindings.js";
+import { resolveRepositoryLocator, splitRepositoryFrameLocator } from "./repositoryLocator.js";
+import { createPlaywrightCodeBindings, runPlaywrightClick, usesExpressionParameterBindings, type PlaywrightLocatorBinding, type PlaywrightNavigationWait } from "./playwrightBindings.js";
+import { createPlaywrightReadiness, type PlaywrightReadinessWait } from "./playwrightReadiness.js";
+import { recoverLegacyRecordedRequiredField } from "./legacyRecordedRequiredField.js";
+import { resolveRecordedTarget } from "./recordedLocatorResolution.js";
 import { normalizeAutomationAssertionTimeoutMs } from "./automationAssertionPolicy.js";
 import { automationTabIdentityUrl, canonicalAutomationTabUrl, type AutomationTabIdentity } from "./automationTabIdentity.js";
 import { parse } from "acorn";
@@ -18,10 +21,12 @@ import path from "node:path";
 import { Builder, By, Key, until, type WebDriver, type WebElement } from "selenium-webdriver";
 import {
   chromium,
+  errors,
   firefox,
   webkit,
   type Browser,
   type BrowserContext,
+  type Frame,
   type Locator,
   type Page,
   type Video
@@ -66,14 +71,7 @@ type WebDiagnosticsMarker = {
   readiness_wait_index?: number;
 };
 
-type WebReadinessWait = PlaywrightNavigationWait | {
-  state: "domcontentloaded" | "networkidle";
-  status: "ready" | "timed_out" | "skipped";
-  timeout_ms: number;
-  duration_ms: number;
-  timestamp: string;
-  message?: string;
-};
+type WebReadinessWait = PlaywrightNavigationWait | PlaywrightReadinessWait;
 
 type WebStepDetail = {
   provider: EngineWebEngineProvider;
@@ -125,13 +123,14 @@ type PageLocatorFacade = {
   isVisible: () => Promise<boolean>;
   getAttribute: (name: string) => Promise<string | null>;
   waitFor: (options?: { state?: "attached" | "detached" | "visible" | "hidden"; timeout?: number }) => Promise<void>;
+  waitForActionability?: (timeoutMs: number, editable: boolean) => Promise<void>;
   first: () => PageLocatorFacade;
   nth: (index: number) => PageLocatorFacade;
   count: () => Promise<number>;
 };
 
 type PageFacade = {
-  goto: (url: string) => Promise<void>;
+  goto: (url: string, options?: WebGotoOptions) => Promise<void>;
   reload: () => Promise<void>;
   goBack: () => Promise<void>;
   goForward: () => Promise<void>;
@@ -152,6 +151,8 @@ type PageFacade = {
   getByLabel: (target: string, options?: { exact?: boolean }) => PageLocatorFacade;
   getByPlaceholder: (target: string, options?: { exact?: boolean }) => PageLocatorFacade;
   getByTestId: (target: string) => PageLocatorFacade;
+  getByTitle: (target: string, options?: { exact?: boolean }) => PageLocatorFacade;
+  getByAltText: (target: string, options?: { exact?: boolean }) => PageLocatorFacade;
   getByRole: (role: string, options?: { name?: string | RegExp; exact?: boolean }) => PageLocatorFacade;
   keyboard: {
     press: (key: string) => Promise<void>;
@@ -204,6 +205,7 @@ type WebGotoOptions = {
 };
 
 type WebLoadState = "load" | "domcontentloaded" | "networkidle" | "commit";
+type RecordedTargetCondition = "attached" | "visible" | "visible-enabled" | "editable";
 
 type WebTabTarget =
   | string
@@ -213,6 +215,7 @@ type WebTabTarget =
       title?: string;
       url?: string;
       identity?: AutomationTabIdentity;
+      opener?: "current";
       latest?: boolean;
       current?: boolean;
     };
@@ -231,14 +234,21 @@ type WebScrollOptions = {
   deltaY?: number;
 };
 
+type RepositoryPageContext = { url: string; ownedPopup: boolean };
+type RepositoryLocatorResolution = { candidates: string[]; verifiedCandidates?: string[]; popup?: boolean };
+type RepositoryLocatorResolver = (target: string, context?: RepositoryPageContext) => RepositoryLocatorResolution;
+
 type WebSession = {
   readonly provider: EngineWebEngineProvider;
-  repositoryLocators: (target: string) => string[];
+  repositoryLocators: (target: string, page?: Page) => string[];
+  repositoryNativeLocator?: (target: string, page: Page) => string | PlaywrightLocatorBinding;
   start: () => Promise<void>;
   stop: (finalStatus?: EngineStepOutcomeStatus) => Promise<WebSessionArtifacts>;
   setStepTimeout?: (timeoutMs?: number) => Promise<() => Promise<void> | void> | (() => Promise<void> | void);
   getTimeoutPolicy?: () => ReturnType<typeof resolveTimeoutPolicy>;
-  waitForDefaultReadiness?: () => Promise<void>;
+  waitForDefaultReadiness?: (page?: Page) => Promise<void>;
+  waitForActionReadiness?: (timeoutMs?: number, page?: Page) => Promise<void>;
+  waitForFrameActionReadiness?: (frame: Frame, timeoutMs: number, page?: Page) => Promise<void>;
   recordNavigationWait?: (wait: PlaywrightNavigationWait) => void;
   startRetryTrace?: () => Promise<void>;
   goto: (target: string, options?: WebGotoOptions) => Promise<void>;
@@ -248,6 +258,7 @@ type WebSession = {
   waitForLoadState: (state?: WebLoadState, options?: { timeoutMs?: number }) => Promise<void>;
   openTab: (target?: string | null, options?: WebGotoOptions) => Promise<void>;
   closeTab: (target?: WebTabTarget | null) => Promise<void>;
+  waitForCurrentTabClosed?: () => Promise<void>;
   switchTab: (target?: WebTabTarget | null) => Promise<void>;
   tabs: () => Promise<WebTabInfo[]>;
   click: (target: string, options?: WebElementOptions) => Promise<void>;
@@ -877,11 +888,11 @@ const repositoryMatchKeysForEntry = (entry: ObjectRepositoryEntry) => {
   ]).map(normalizeRepositoryKey).filter(Boolean);
 };
 
-const resolveObjectRepositoryLocatorCandidates = (envelope: EngineRunEnvelope, target: string, caseId: string | null) => {
+const resolveObjectRepositoryLocatorCandidates = (envelope: EngineRunEnvelope, target: string, caseId: string | null, context?: RepositoryPageContext) => {
   const targetKey = normalizeRepositoryKey(stripWrappingQuotes(target));
 
   if (!targetKey || !Array.isArray(envelope.object_repository)) {
-    return [target];
+    return { candidates: [target] };
   }
 
   const entries = envelope.object_repository.filter(entry => !normalizeRecord(entry.metadata).merged_into_entry_id);
@@ -889,7 +900,13 @@ const resolveObjectRepositoryLocatorCandidates = (envelope: EngineRunEnvelope, t
     const owned = caseId ? candidates.filter(entry => entry.test_case_id === caseId || entry.source_case_ids?.includes(caseId)) : [];
     const shared = candidates.filter(entry => !entry.test_case_id && !entry.source_case_ids?.length);
     const preferred = owned.length ? owned : shared.length ? shared : candidates;
-    if (new Set(preferred.map(entry => entry.locator)).size > 1) {
+    const references = preferred.map(entry => {
+      const metadata = normalizeRecord(entry.metadata);
+      return metadata.repository_page_scope === "popup"
+        ? JSON.stringify([entry.locator, entry.page_url, metadata.observed_route_sha256 || null, "popup"])
+        : entry.locator;
+    });
+    if (new Set(references).size > 1) {
       throw new Error(`This ${label} repository reference matches multiple fields. Choose a unique saved Screen.Field reference.`);
     }
     return preferred[0];
@@ -910,101 +927,66 @@ const resolveObjectRepositoryLocatorCandidates = (envelope: EngineRunEnvelope, t
     });
     match = select(aliases, 'historical');
   }
-  match ||= select(entries.filter(entry => repositoryMatchKeysForEntry(entry).includes(targetKey)), 'unqualified');
+  match ||= select(entries.filter(entry => {
+    const metadata = normalizeRecord(entry.metadata);
+    if (metadata.repository_page_scope === "popup") return [entry.object_name, metadata.object_name, entry.locator_intent].some(value => typeof value === "string" && normalizeRepositoryKey(value) === targetKey);
+    return repositoryMatchKeysForEntry(entry).includes(targetKey);
+  }), 'unqualified');
 
   if (!match) {
-    return [target];
+    return { candidates: [target] };
   }
 
-  return uniqueTextValues([...repositoryLocatorCandidatesForEntry(match), target]);
+  const metadata = normalizeRecord(match.metadata);
+  if (metadata.repository_page_scope === "popup") {
+    let matches = false;
+    if (context?.ownedPopup && match.page_url) {
+      try {
+        const current = new URL(context.url);
+        const saved = new URL(match.page_url);
+        const digest = metadata.observed_route_sha256;
+        matches = ["http:", "https:"].includes(current.protocol) && current.origin === saved.origin && current.pathname === saved.pathname
+          && (!digest || typeof digest === "string" && createHash("sha256").update(current.href).digest("hex") === digest);
+      } catch { /* The stored or selected URL is unavailable. */ }
+    }
+    if (!matches) throw new Error("This Object Repository field belongs to a captured popup. Select the matching popup before using this field.");
+  }
+
+  const candidates = uniqueTextValues([...repositoryLocatorCandidatesForEntry(match), target]);
+  const recordedFallbacks = [...(match.fallback_locators || []), ...(Array.isArray(metadata.fallback_locators) ? metadata.fallback_locators : [])]
+    .filter(candidate => normalizeRecord(candidate).recorded === true).map(locatorValueFromUnknown);
+  const verifiedCandidates = recordedFallbacks.length && candidates[0] !== target
+    ? uniqueTextValues([match.locator, ...recordedFallbacks]) : undefined;
+  return { candidates, verifiedCandidates, popup: metadata.repository_page_scope === "popup" };
 };
 
 const unescapeLocatorLiteral = (value: string) => value.replace(/\\(["'`\\])/g, "$1");
-
 const extractPlaywrightQuotedArgument = (source: string) => {
   const match = source.match(/\(\s*(["'`])((?:\\.|(?!\1)[\s\S])*?)\1/);
   return match ? unescapeLocatorLiteral(match[2]) : null;
 };
-
 const extractPlaywrightOptionName = (source: string) => {
   const match = source.match(/\bname\s*:\s*(["'`])((?:\\.|(?!\1)[\s\S])*?)\1/i);
   return match ? unescapeLocatorLiteral(match[2]) : null;
 };
 
-const extractPlaywrightOptionExact = (source: string) => /\bexact\s*:\s*true\b/i.test(source);
-
 const buildPlaywrightLocatorCandidates = (page: Page, raw: string, text: string) => {
-  // Explicit selectors keep Playwright strictness. Natural-language keywords may try semantic alternatives.
-  if (/^(?:(?:page\.)?(?:getBy\w+|locator)\s*\(|[.#\[]|\/\/|(?:css|xpath|role|text|label|placeholder|testid|data-testid)=)|[ >+~\[]/.test(raw.trim())) {
-    return [() => resolveRepositoryLocator(page, raw)];
+  const attribute = /^(id|name)=(.*)$/s.exec(raw);
+  if (attribute) return [page.locator(`[${attribute[1]}=${JSON.stringify(attribute[2])}]`)];
+  // Keep authored selector structure and Playwright strictness. A plain
+  // instruction can also be a multi-word accessible name.
+  if (/^(?:(?:page\.)?(?:getBy\w+|locator)\s*\(|[.#\[]|\/\/|[\w-]+=)|[\[>+~]|[\w-][.#:][\w-]/i.test(raw)) {
+    return [resolveRepositoryLocator(page, raw)];
   }
-  const candidates: Array<() => Locator> = [];
-  const push = (candidate: (() => Locator) | null | undefined) => {
-    if (candidate) {
-      candidates.push(candidate);
-    }
-  };
-  const trimmed = raw.trim();
-  const getByMatch = trimmed.match(/^(?:page\.)?(getByRole|getByLabel|getByPlaceholder|getByText|getByTestId)\s*\(/i);
-  const locatorMatch = trimmed.match(/^(?:page\.)?locator\s*\(/i);
-  const roleMatch = trimmed.match(/^role=([A-Za-z0-9_-]+)(?:\[name=(["']?)(.+?)\2\])?$/i);
-
-  if (getByMatch) {
-    const method = getByMatch[1].toLowerCase();
-    const firstArg = extractPlaywrightQuotedArgument(trimmed);
-    const name = extractPlaywrightOptionName(trimmed);
-    const exact = extractPlaywrightOptionExact(trimmed);
-
-    if (method === "getbyrole" && firstArg) {
-      push(() => page.getByRole(firstArg as never, name ? { name, exact } as never : undefined));
-    } else if (method === "getbylabel" && firstArg) {
-      push(() => page.getByLabel(firstArg, { exact }));
-    } else if (method === "getbyplaceholder" && firstArg) {
-      push(() => page.getByPlaceholder(firstArg, { exact }));
-    } else if (method === "getbytext" && firstArg) {
-      push(() => page.getByText(firstArg, { exact }));
-    } else if (method === "getbytestid" && firstArg) {
-      push(() => page.getByTestId(firstArg));
-    }
-  } else if (locatorMatch) {
-    const selector = extractPlaywrightQuotedArgument(trimmed);
-    if (selector) {
-      push(() => page.locator(selector));
-    }
-  }
-
-  if (roleMatch) {
-    const role = roleMatch[1];
-    const name = roleMatch[3] ? unescapeLocatorLiteral(roleMatch[3]) : undefined;
-    push(() => page.getByRole(role as never, name ? { name, exact: false } as never : undefined));
-  }
-
-  if (trimmed.startsWith("css=")) {
-    push(() => page.locator(trimmed.slice(4)));
-  } else if (trimmed.startsWith("xpath=") || trimmed.startsWith("//")) {
-    push(() => page.locator(trimmed.startsWith("xpath=") ? trimmed : `xpath=${trimmed}`));
-  } else if (trimmed.startsWith("text=")) {
-    push(() => page.getByText(trimmed.slice(5), { exact: false }));
-  } else if (trimmed.startsWith("label=")) {
-    push(() => page.getByLabel(trimmed.slice(6), { exact: false }));
-  } else if (trimmed.startsWith("placeholder=")) {
-    push(() => page.getByPlaceholder(trimmed.slice(12), { exact: false }));
-  } else if (/^(?:testid|data-testid)=/i.test(trimmed)) {
-    push(() => page.getByTestId(trimmed.replace(/^(?:testid|data-testid)=/i, "")));
-  } else if (trimmed.startsWith("id=")) {
-    push(() => page.locator(`#${trimmed.slice(3)}`));
-  } else if (trimmed.startsWith("name=")) {
-    push(() => page.locator(`[name="${trimmed.slice(5).replace(/"/g, '\\"')}"]`));
-  }
-
-  push(() => page.getByLabel(text, { exact: false }));
-  push(() => page.getByPlaceholder(text, { exact: false }));
-  push(() => page.getByRole("button", { name: text, exact: false }));
-  push(() => page.getByRole("link", { name: text, exact: false }));
-  push(() => page.getByText(text, { exact: false }));
-  push(() => page.locator(trimmed));
-
-  return candidates;
+  const semantic = [true, false].flatMap(exact => [
+    page.getByLabel(text, { exact }),
+    page.getByPlaceholder(text, { exact }),
+    page.getByRole("button", { name: text, exact }),
+    page.getByRole("link", { name: text, exact }),
+    page.getByText(text, { exact })
+  ]);
+  if (/^[-a-z][\w-]*(?: +[-a-z][\w-]*)*$/i.test(raw)) semantic.push(page.locator(raw));
+  return semantic;
 };
 
 const normalizeUploadFiles = (files: string | string[]) => {
@@ -1203,11 +1185,14 @@ class PlaywrightWebSession implements WebSession {
   private browserContext: BrowserContext | null = null;
   private browserPage: Page | null = null;
   private observedPages = new WeakSet<Page>();
+  private readonly selectedOwnedPopups = new WeakSet<Page>();
   private ownsBrowser = true;
   private ownsContext = true;
   private consoleEntries: WebConsoleEntry[] = [];
   private networkEntries: WebNetworkEntry[] = [];
   private readinessWaits: WebReadinessWait[] = [];
+  private readonly readiness = new Map<Page, ReturnType<typeof createPlaywrightReadiness>>();
+  private readinessDeadline = Number.POSITIVE_INFINITY;
   private readinessReportedIndex = 0;
   private liveSessionId: string | null = null;
   private readonly videos = new Set<Video>();
@@ -1215,10 +1200,34 @@ class PlaywrightWebSession implements WebSession {
   private readonly pageListener = (page: Page) => this.registerPageTelemetry(page);
   private readonly baseTimeouts: ReturnType<typeof resolveTimeoutPolicy>;
   private timeouts: ReturnType<typeof resolveTimeoutPolicy>;
+  private readonly repositoryBindingsByPage = new WeakMap<Page, ReturnType<typeof createPlaywrightCodeBindings>>();
 
-  constructor(private readonly envelope: EngineRunEnvelope, readonly repositoryLocators: WebSession['repositoryLocators']) {
+  constructor(private readonly envelope: EngineRunEnvelope, private readonly lookupRepositoryLocators: RepositoryLocatorResolver) {
     this.baseTimeouts = resolveTimeoutPolicy(envelope);
     this.timeouts = this.baseTimeouts;
+  }
+
+  private repositoryLocatorResolution(target: string, page = this.pageOrThrow) {
+    return this.lookupRepositoryLocators(target, { url: page.url(), ownedPopup: page === this.browserPage && this.selectedOwnedPopups.has(page) });
+  }
+
+  repositoryLocators(target: string, page = this.pageOrThrow) {
+    return this.repositoryLocatorResolution(target, page).candidates;
+  }
+
+  repositoryNativeLocator(target: string, page: Page): string | PlaywrightLocatorBinding {
+    const resolution = this.repositoryLocatorResolution(target, page);
+    const selector = resolution.candidates[0] || target;
+    if (!resolution.popup) return selector;
+    return {
+      selector,
+      verify: () => {
+        const current = this.repositoryLocatorResolution(target, page);
+        if (!current.popup || current.candidates[0] !== selector) {
+          throw new Error("The Object Repository reference changed. Resolve the locator again before using it.");
+        }
+      }
+    };
   }
 
   private get pageOrThrow() {
@@ -1244,8 +1253,10 @@ class PlaywrightWebSession implements WebSession {
     this.timeouts = { ...this.baseTimeouts, action: timeout, assertion: timeout, navigation: timeout };
     this.browserContext?.setDefaultTimeout(timeout);
     this.browserContext?.setDefaultNavigationTimeout(timeout);
-    this.pageOrThrow.setDefaultTimeout(timeout);
-    this.pageOrThrow.setDefaultNavigationTimeout(timeout);
+    if (!this.pageOrThrow.isClosed()) {
+      this.pageOrThrow.setDefaultTimeout(timeout);
+      this.pageOrThrow.setDefaultNavigationTimeout(timeout);
+    }
     return () => {
       this.timeouts = previous;
       this.browserContext?.setDefaultTimeout(previous.action);
@@ -1257,23 +1268,19 @@ class PlaywrightWebSession implements WebSession {
     };
   }
 
-  async waitForDefaultReadiness() {
-    for (const [state, timeoutMs] of [["domcontentloaded", this.baseTimeouts.domcontentloadedWait], ["networkidle", this.baseTimeouts.networkIdleWait]] as const) {
-      const started = Date.now();
-      if (timeoutMs <= 0) {
-        this.readinessWaits.push({ state, status: "skipped", timeout_ms: timeoutMs, duration_ms: 0, timestamp: new Date().toISOString() });
-        continue;
-      }
-      try {
-        await this.pageOrThrow.waitForLoadState(state, { timeout: timeoutMs });
-        this.readinessWaits.push({ state, status: "ready", timeout_ms: timeoutMs, duration_ms: Date.now() - started, timestamp: new Date().toISOString() });
-      } catch (error) {
-        // These default readiness probes are diagnostic only. The authored
-        // locator/assertion decides whether the application is ready to test.
-        this.readinessWaits.push({ state, status: "timed_out", timeout_ms: timeoutMs, duration_ms: Date.now() - started,
-          timestamp: new Date().toISOString(), message: String(error instanceof Error ? error.message : error).slice(0, 500) });
-      }
-    }
+  async waitForDefaultReadiness(page = this.pageOrThrow) {
+    await this.readiness.get(page)?.afterNavigation(Math.floor((this.readinessDeadline - Date.now()) / 2));
+  }
+
+  async waitForActionReadiness(timeoutMs = this.timeouts.action, page = this.pageOrThrow) {
+    const remaining = this.readinessDeadline - Date.now();
+    if (remaining <= 0) return;
+    await this.readiness.get(page)?.beforeAction(Math.min(timeoutMs > 0 ? timeoutMs : this.timeouts.action, remaining));
+  }
+
+  async waitForFrameActionReadiness(frame: Frame, timeoutMs: number, page = this.pageOrThrow) {
+    const remaining = this.readinessDeadline - Date.now();
+    if (remaining > 0) await this.readiness.get(page)?.beforeFrameAction(frame, Math.min(remaining, timeoutMs));
   }
 
   recordNavigationWait(wait: PlaywrightNavigationWait) { this.readinessWaits.push(wait); }
@@ -1286,6 +1293,20 @@ class PlaywrightWebSession implements WebSession {
   }
 
   private registerPageTelemetry(page: Page) {
+    if (!this.readiness.has(page)) {
+      const readiness = createPlaywrightReadiness(page, {
+        domTimeoutMs: this.baseTimeouts.domcontentloadedWait,
+        networkTimeoutMs: this.baseTimeouts.networkIdleWait,
+        onWait: wait => this.readinessWaits.push(wait)
+      });
+      const dispose = () => {
+        page.off("close", dispose);
+        readiness.dispose();
+        this.readiness.delete(page);
+      };
+      this.readiness.set(page, { ...readiness, dispose });
+      page.once("close", dispose);
+    }
     if (this.observedPages.has(page)) {
       return;
     }
@@ -1333,6 +1354,7 @@ class PlaywrightWebSession implements WebSession {
     if (this.browserPage) {
       return;
     }
+    this.readinessDeadline = Date.now() + Math.max(1_000, this.envelope.run_timeout_seconds * 1_000);
 
     const cdpEndpoint = normalizeText(this.envelope.session_policy?.web?.connect_over_cdp_endpoint || null);
     const shouldAttach = normalizeText(this.envelope.session_policy?.web?.mode || null) === "attach" && Boolean(cdpEndpoint);
@@ -1434,6 +1456,8 @@ class PlaywrightWebSession implements WebSession {
 
     unregisterLiveViewSession(this.liveSessionId);
     this.browserContext?.off("page", this.pageListener);
+    for (const readiness of this.readiness.values()) readiness.dispose();
+    this.readiness.clear();
 
     if (this.ownsContext) {
       await this.browserContext?.close().catch(() => undefined);
@@ -1486,47 +1510,78 @@ class PlaywrightWebSession implements WebSession {
     return artifacts;
   }
 
-  private async resolveLocator(target: string, resolutionState: LocatorResolutionState = "visible", deferWait = false) {
+  private repositoryBindings() {
     const page = this.pageOrThrow;
-    const candidateTargets = this.repositoryLocators(target);
-    if (deferWait) {
-      const locators = candidateTargets.map((candidate) => resolveRepositoryLocator(page, candidate));
-      for (const locator of locators) if (await locator.count().catch(() => 0)) return locator;
-      return locators[0] || page.locator(target);
+    let bindings = this.repositoryBindingsByPage.get(page);
+    if (!bindings) {
+      bindings = createPlaywrightCodeBindings(page, { resolveLocator: value => value, resolveUrl: value => value, interpolate: value => value,
+        actionTimeout: this.baseTimeouts.action, assertionTimeout: this.baseTimeouts.assertion,
+        beforeFrameAction: (frame, timeoutMs) => this.waitForFrameActionReadiness(frame, timeoutMs, page) });
+      this.repositoryBindingsByPage.set(page, bindings);
     }
-    let lastError: unknown = null;
+    return bindings;
+  }
 
-    for (const candidateTarget of candidateTargets) {
-      const tokens = candidateTokens(candidateTarget);
-      const locatorCandidates = buildPlaywrightLocatorCandidates(page, tokens.raw, tokens.text);
+  private locatorExpect(locator: Locator) {
+    const bindings = this.repositoryBindingsByPage.get(this.pageOrThrow);
+    return bindings?.owns(locator) ? bindings.expect(locator) : playwrightExpect(locator);
+  }
 
-      for (const candidate of locatorCandidates) {
-        try {
-          const locator = candidate();
-          if (!deferWait) await locator.waitFor({ state: resolutionState, timeout: this.timeouts.action });
-          return locator;
-        } catch (error) {
-          lastError = error;
-        }
-      }
+  private async resolveLocator(target: string, timeoutMs?: number) {
+    const page = this.pageOrThrow;
+    const { candidates: candidateTargets, verifiedCandidates } = this.repositoryLocatorResolution(target, page);
+    const repositoryReference = candidateTargets[0] !== target;
+    const candidates = repositoryReference && candidateTargets.at(-1) === target ? candidateTargets.slice(0, -1) : candidateTargets;
+    const framed = splitRepositoryFrameLocator(candidates[0] || target);
+    if (framed) {
+      const bindings = this.repositoryBindings();
+      const sameScope = (verifiedCandidates || candidates).filter(candidate => JSON.stringify(splitRepositoryFrameLocator(candidate)?.path) === JSON.stringify(framed.path));
+      const locators = sameScope.map(candidate => bindings.resolveScopedRepository(candidate));
+      return timeoutMs !== undefined && locators.length > 1
+        ? resolveRecordedTarget(locators, timeoutMs, bindings.countRecordedLocator) : locators[0];
     }
+    if (timeoutMs !== undefined && verifiedCandidates && verifiedCandidates.length > 1) {
+      const locators = verifiedCandidates.filter(candidate => !splitRepositoryFrameLocator(candidate))
+        .map(candidate => resolveRepositoryLocator(page, candidate));
+      return resolveRecordedTarget(locators, timeoutMs, locator => locator.count());
+    }
+    const locators = candidates.flatMap(candidate => {
+      if (splitRepositoryFrameLocator(candidate)) return [];
+      if (timeoutMs === undefined || repositoryReference) return [resolveRepositoryLocator(page, candidate)];
+      const { raw, text } = candidateTokens(candidate);
+      return buildPlaywrightLocatorCandidates(page, raw, text);
+    });
+    if (locators.length <= 1) return locators[0] || page.locator(target);
 
-    throw lastError instanceof Error ? lastError : new Error(`Unable to locate "${target}" in the browser page`);
+    // Wait for candidate attachment once under the caller's allowance. The
+    // eventual action still uses the full locator and enforces strictness.
+    if (timeoutMs !== undefined) {
+      const any = locators.reduce((combined, locator) => combined.or(locator));
+      await any.first().waitFor({ state: "attached", timeout: timeoutMs });
+    }
+    const counts = await Promise.all(locators.map(locator => locator.count()));
+    return locators[counts.findIndex(count => count > 0)] || locators[0];
   }
 
   private async prepareLocator(target: string, options?: WebElementOptions | null, fallbackTimeout = this.timeouts.action) {
     const normalized = normalizeElementOptions(options, fallbackTimeout);
-    const locator = await this.resolveLocator(target, normalized.waitFor === "visible" ? "visible" : "attached");
-
-    if (normalized.waitFor !== "hidden" && normalized.waitFor !== "detached") {
-      await locator.waitFor({ state: normalized.waitFor, timeout: normalized.timeoutMs });
+    const deadline = performance.now() + normalized.timeoutMs;
+    const timeoutMessage = `Locator preparation: Timeout ${normalized.timeoutMs}ms exceeded.`;
+    const remaining = () => {
+      const ms = Math.ceil(deadline - performance.now());
+      if (ms <= 0) throw new errors.TimeoutError(timeoutMessage);
+      return ms;
+    };
+    try {
+      await this.waitForActionReadiness(normalized.timeoutMs);
+      const locator = await this.resolveLocator(target, remaining());
+      if (options?.waitFor) await locator.waitFor({ state: options.waitFor, timeout: remaining() });
+      if (options?.scroll && options.scroll !== "none") await locator.scrollIntoViewIfNeeded({ timeout: remaining() });
+      return { locator, options: normalized, remaining };
+    } catch (error) {
+      if (!(error instanceof errors.TimeoutError) || error.message === timeoutMessage) throw error;
+      throw new errors.TimeoutError(`${timeoutMessage}\n${error.message}`);
     }
-
-    if (normalized.scroll && normalized.scroll !== "none") {
-      await locator.scrollIntoViewIfNeeded({ timeout: normalized.timeoutMs }).catch(() => undefined);
-    }
-
-    return { locator, options: normalized };
   }
 
   async goto(target: string, options?: WebGotoOptions) {
@@ -1571,21 +1626,42 @@ class PlaywrightWebSession implements WebSession {
     await this.pageOrThrow.waitForLoadState(loadState, { timeout: clampTimeout(options?.timeoutMs, this.timeouts.assertion) });
   }
 
+  private async matchingTabIdentity(expected: string, opener?: Page) {
+    const pages = this.contextOrThrow.pages().filter(page => !page.isClosed() && canonicalAutomationTabUrl(page.url()) === expected);
+    if (!opener) return pages;
+    const owners = await Promise.all(pages.map(page => page.opener().catch(() => null)));
+    return pages.filter((page, index) => owners[index] === opener && !page.isClosed() && canonicalAutomationTabUrl(page.url()) === expected);
+  }
+
   private async resolvePageTarget(target?: WebTabTarget | null) {
     if (target && typeof target === "object" && target.identity !== undefined) {
       const expected = automationTabIdentityUrl(target.identity);
-      const matching = () => this.contextOrThrow.pages().filter(page => !page.isClosed() && canonicalAutomationTabUrl(page.url()) === expected);
+      if (target.opener !== undefined && target.opener !== "current") throw new Error("Unsupported browser tab opener. No tab selection was performed.");
+      const opener = target.opener === "current" ? this.pageOrThrow : undefined;
+      const openerUrl = opener && canonicalAutomationTabUrl(opener.url());
+      if (opener && (!openerUrl || new URL(openerUrl).origin !== new URL(expected).origin)) {
+        throw new Error("The recorded popup URL does not share the opener's origin. No tab selection was performed.");
+      }
+      if (target.url && canonicalAutomationTabUrl(target.url) !== expected) throw new Error("Conflicting browser tab URLs. No tab selection was performed.");
       // Popup creation, commit and tab order can differ on replay. Wait for the
-      // native owned Page identity; an observed index is only a build receipt.
-      try { await playwrightExpect.poll(() => matching().length, { timeout: this.timeouts.navigation }).toBeGreaterThan(0); }
+      // native owned Page identity and any reviewed title; an index is only a receipt.
+      let reviewedPage: Page | undefined;
+      try { await playwrightExpect.poll(async () => {
+        const matches = await this.matchingTabIdentity(expected, opener);
+        if (matches.length > 1) return "ambiguous";
+        const candidate = matches[0];
+        if (!candidate || target.title && !(await candidate.title().catch(() => "")).includes(target.title)) return "pending";
+        reviewedPage = candidate;
+        return "ready";
+      }, { timeout: this.timeouts.navigation }).not.toBe("pending"); }
       catch { throw new Error("No browser tab reached its reviewed semantic identity. No tab selection was performed."); }
-      const matches = matching();
-      if (matches.length !== 1 || target.url && canonicalAutomationTabUrl(target.url) !== expected
-        || target.title && !(await matches[0].title()).includes(target.title)) {
+      const matches = await this.matchingTabIdentity(expected, opener);
+      if (!reviewedPage || matches.length !== 1 || matches[0] !== reviewedPage || opener && opener !== this.browserPage) {
         throw new Error("No unique browser tab matches its reviewed semantic identity. No tab selection was performed.");
       }
-      return matches[0];
+      return reviewedPage;
     }
+    if (target && typeof target === "object" && target.opener !== undefined) throw new Error("Browser tab opener requires a reviewed tab identity.");
     const matchesUrl = (actual: string, expected: string) => {
       if (!/^https?:\/\//i.test(expected)) return actual.includes(expected);
       try {
@@ -1604,6 +1680,10 @@ class PlaywrightWebSession implements WebSession {
     if (!pages.length) {
       throw new Error("No browser tabs are available");
     }
+    const unique = (matches: Page[]) => {
+      if (matches.length > 1) throw new Error("More than one browser tab matches. Use its reviewed URL and title, or an explicit tab index.");
+      return matches[0];
+    };
 
     if (target === undefined || target === null) {
       return this.pageOrThrow;
@@ -1637,19 +1717,14 @@ class PlaywrightWebSession implements WebSession {
         }
         return page;
       }
-      if (target.url) {
-        const page = pages.find((candidate) => candidate.url().includes(target.url || ""));
-        if (page) {
-          return page;
-        }
-      }
-      if (target.title) {
+      if (target.url || target.title) {
+        const matches: Page[] = [];
         for (const page of pages) {
-          const title = await page.title().catch(() => "");
-          if (title.includes(target.title || "")) {
-            return page;
-          }
+          if ((!target.url || matchesUrl(page.url(), target.url)) && (!target.title || (await page.title().catch(() => "")).includes(target.title))) matches.push(page);
         }
+        const page = unique(matches);
+        if (page) return page;
+        throw new Error("No browser tab matches the supplied URL and title.");
       }
     }
 
@@ -1672,12 +1747,11 @@ class PlaywrightWebSession implements WebSession {
       }
     }
 
-    for (const page of pages) {
-      const title = await page.title().catch(() => "");
-      if (page.url().includes(raw) || title.includes(raw)) {
-        return page;
-      }
-    }
+    const matches: Page[] = [];
+    const isUrl = /^https?:\/\//i.test(raw);
+    for (const page of pages) if (matchesUrl(page.url(), raw) || !isUrl && (await page.title().catch(() => "")).includes(raw)) matches.push(page);
+    const page = unique(matches);
+    if (page) return page;
 
     throw new Error(`Unable to find browser tab "${raw}"`);
   }
@@ -1696,21 +1770,48 @@ class PlaywrightWebSession implements WebSession {
   async closeTab(target?: WebTabTarget | null) {
     const context = this.contextOrThrow;
     const page = await this.resolvePageTarget(target);
-    const wasActive = page === this.browserPage;
-    await page.close({ runBeforeUnload: true }).catch(() => undefined);
+    const opener = page === this.browserPage ? await page.opener().catch(() => null) : null;
+    if (!page.isClosed()) await Promise.all([
+      page.waitForEvent("close", { timeout: this.timeouts.navigation }),
+      page.close({ runBeforeUnload: true })
+    ]);
 
-    if (wasActive) {
+    if (page === this.browserPage) {
       const remainingPages = context.pages().filter((candidate) => !candidate.isClosed());
-      const nextPage = remainingPages[remainingPages.length - 1] || await context.newPage();
+      const nextPage = opener && remainingPages.includes(opener) ? opener : remainingPages.at(-1) || await context.newPage();
       this.usePage(nextPage);
       await nextPage.bringToFront().catch(() => undefined);
+      await this.waitForDefaultReadiness(nextPage);
     }
   }
 
   async switchTab(target?: WebTabTarget | null) {
+    const previous = this.browserPage;
     const page = await this.resolvePageTarget(target ?? "latest");
-    this.usePage(page);
+    const opener = await page.opener().catch(() => null);
+    this.registerPageTelemetry(page);
+    await this.waitForDefaultReadiness(page);
+    if (page.isClosed()) throw new Error("The browser tab closed before it could be selected.");
+    if (target && typeof target === "object" && target.identity) {
+      const matches = await this.matchingTabIdentity(automationTabIdentityUrl(target.identity), target.opener === "current" ? previous ?? undefined : undefined);
+      if (matches.length !== 1 || matches[0] !== page || previous !== this.browserPage
+        || target.title && !(await page.title().catch(() => "")).includes(target.title)) {
+        throw new Error("The browser tab changed its reviewed identity before it could be selected.");
+      }
+    }
     await page.bringToFront().catch(() => undefined);
+    if (page.isClosed()) throw new Error("The browser tab closed before it could be selected.");
+    this.usePage(page);
+    if (opener && this.contextOrThrow.pages().includes(opener)) this.selectedOwnedPopups.add(page);
+  }
+
+  async waitForCurrentTabClosed() {
+    const page = this.pageOrThrow;
+    if (!this.selectedOwnedPopups.has(page)) throw new Error("Waiting for a recorded close requires the current owned popup.");
+    if (page.isClosed()) return;
+    const timeout = Math.max(1, Math.min(this.timeouts.navigation, this.readinessDeadline - Date.now()));
+    try { await page.waitForEvent("close", { timeout }); }
+    catch (error) { if (!page.isClosed()) throw error; }
   }
 
   async tabs() {
@@ -1737,7 +1838,7 @@ class PlaywrightWebSession implements WebSession {
       button: prepared.options.button,
       force: prepared.options.force,
       trial: prepared.options.trial,
-      timeout: prepared.options.timeoutMs
+      timeout: prepared.remaining()
     }, options);
   }
 
@@ -1755,7 +1856,7 @@ class PlaywrightWebSession implements WebSession {
     await prepared.locator.hover({
       force: prepared.options.force,
       trial: prepared.options.trial,
-      timeout: prepared.options.timeoutMs
+      timeout: prepared.remaining()
     });
   }
 
@@ -1764,7 +1865,7 @@ class PlaywrightWebSession implements WebSession {
     await prepared.locator.dblclick({
       force: prepared.options.force,
       trial: prepared.options.trial,
-      timeout: prepared.options.timeoutMs
+      timeout: prepared.remaining()
     });
   }
 
@@ -1774,41 +1875,40 @@ class PlaywrightWebSession implements WebSession {
       button: "right",
       force: prepared.options.force,
       trial: prepared.options.trial,
-      timeout: prepared.options.timeoutMs
+      timeout: prepared.remaining()
     }, options);
   }
 
   async drag(source: string, destination: string, options?: WebElementOptions) {
-    const preparedSource = await this.prepareLocator(source, options);
-    const preparedDestination = await this.prepareLocator(destination, options);
+    const [preparedSource, preparedDestination] = await Promise.all([
+      this.prepareLocator(source, options), this.prepareLocator(destination, options)
+    ]);
     await preparedSource.locator.dragTo(preparedDestination.locator, {
       force: preparedSource.options.force,
-      timeout: preparedSource.options.timeoutMs
+      timeout: Math.min(preparedSource.remaining(), preparedDestination.remaining())
     });
   }
 
   async fill(target: string, value: string, options?: WebFillOptions) {
     const prepared = await this.prepareLocator(target, options);
     const locator = prepared.locator;
-    const fillOptions = {
-      ...prepared.options,
-      clear: options?.clear !== false,
-      type: options?.type || "fill",
-      delayMs: Math.max(0, Number(options?.delayMs || 0))
-    };
-    const editableDescendant = locator.locator("input, textarea, select, [contenteditable=true], [role=textbox]").first();
-    const editableDescendantCount = await editableDescendant.count().catch(() => 0);
-    const targetLocator = editableDescendantCount > 0 ? editableDescendant : locator;
+    await locator.waitFor({ state: "attached", timeout: prepared.remaining() });
+    const editableDescendant = locator.locator("input, textarea, select, [contenteditable=true], [role=textbox]");
+    const targetLocator = await editableDescendant.count() ? editableDescendant : locator;
 
-    if (fillOptions.type === "char-by-char") {
-      if (fillOptions.clear) {
-        await targetLocator.fill("", { timeout: fillOptions.timeoutMs });
+    if (options?.type === "char-by-char") {
+      if (options.clear !== false) {
+        await targetLocator.fill("", { timeout: prepared.remaining() });
+      } else {
+        // pressSequentially itself only resolves the element. Preserve fill
+        // semantics for the append mode even when no initial fill is needed.
+        await targetLocator.waitFor({ state: "visible", timeout: prepared.remaining() });
+        await this.locatorExpect(targetLocator).toBeEditable({ timeout: prepared.remaining() });
       }
-      await targetLocator.pressSequentially(value, { delay: fillOptions.delayMs, timeout: fillOptions.timeoutMs });
+      await targetLocator.pressSequentially(value, { delay: Math.max(0, Number(options.delayMs || 0)), timeout: prepared.remaining() });
       return;
     }
-
-    await targetLocator.fill(value, { timeout: fillOptions.timeoutMs });
+    await targetLocator.fill(value, { timeout: prepared.remaining() });
   }
 
   async select(target: string, value: string, options?: WebElementOptions) {
@@ -1821,31 +1921,30 @@ class PlaywrightWebSession implements WebSession {
         return value;
       }
     })();
-    await prepared.locator.selectOption(optionValue, { timeout: prepared.options.timeoutMs });
+    await prepared.locator.selectOption(optionValue, { timeout: prepared.remaining() });
   }
 
   async check(target: string, options?: WebElementOptions) {
     const prepared = await this.prepareLocator(target, options);
-    await prepared.locator.check({ force: prepared.options.force, trial: prepared.options.trial, timeout: prepared.options.timeoutMs });
+    await prepared.locator.check({ force: prepared.options.force, trial: prepared.options.trial, timeout: prepared.remaining() });
   }
 
   async uncheck(target: string, options?: WebElementOptions) {
     const prepared = await this.prepareLocator(target, options);
-    await prepared.locator.uncheck({ force: prepared.options.force, trial: prepared.options.trial, timeout: prepared.options.timeoutMs });
+    await prepared.locator.uncheck({ force: prepared.options.force, trial: prepared.options.trial, timeout: prepared.remaining() });
   }
 
   async uploadFile(target: string, files: string | string[], options?: WebElementOptions) {
-    const prepared = await this.prepareLocator(target, { ...(options || {}), waitFor: options?.waitFor || "attached", scroll: options?.scroll ?? "none" });
-    const fileInput = prepared.locator.locator("input[type=file]").first();
-    const fileInputCount = await fileInput.count().catch(() => 0);
-    const targetLocator = fileInputCount > 0 ? fileInput : prepared.locator;
     const normalizedFiles = normalizeUploadFiles(files);
 
     if (!normalizedFiles.length) {
       throw new Error(`No file path was provided for ${target}`);
     }
 
-    await targetLocator.setInputFiles(normalizedFiles, { timeout: prepared.options.timeoutMs });
+    const prepared = await this.prepareLocator(target, { ...options, waitFor: options?.waitFor || "attached" });
+    const fileInput = prepared.locator.locator("input[type=file]");
+    const targetLocator = await fileInput.count() ? fileInput : prepared.locator;
+    await targetLocator.setInputFiles(normalizedFiles, { timeout: prepared.remaining() });
   }
 
   async uploadRemoteFile(target: string, url: string, options?: WebElementOptions) {
@@ -1860,16 +1959,18 @@ class PlaywrightWebSession implements WebSession {
 
   async press(target: string | null, key: string, options?: WebElementOptions) {
     if (!target) {
+      await this.waitForActionReadiness(options?.timeoutMs);
       await this.pageOrThrow.keyboard.press(key);
       return;
     }
 
-    const prepared = await this.prepareLocator(target, options);
-    await prepared.locator.press(key, { timeout: prepared.options.timeoutMs });
+    const prepared = await this.prepareLocator(target, { ...options, waitFor: options?.waitFor || "visible" });
+    await prepared.locator.press(key, { timeout: prepared.remaining() });
   }
 
   async scroll(deltaX = 0, deltaY = 600, options?: WebScrollOptions) {
     const delta = resolveScrollDelta(deltaX, deltaY, options);
+    await this.waitForActionReadiness();
     await this.pageOrThrow.mouse.wheel(delta.x, delta.y);
   }
 
@@ -1879,30 +1980,31 @@ class PlaywrightWebSession implements WebSession {
 
   async waitForSelector(target: string, state: "attached" | "detached" | "visible" | "hidden" = "visible", timeoutMs?: number) {
     if (!['attached', 'detached', 'visible', 'hidden'].includes(state)) throw new Error('Wait state must be "attached", "detached", "visible" or "hidden".');
-    const locator = await this.resolveLocator(target, state === "visible" ? "visible" : "attached", true);
+    const locator = await this.resolveLocator(target);
     await locator.waitFor({ state, timeout: clampTimeout(timeoutMs, this.timeouts.assertion) });
   }
 
-  async waitForUrl(expected: string, options?: { timeoutMs?: number }) {
+  async waitForUrl(expected: string, options?: { timeoutMs?: number; match?: "contains" | "equals" }) {
     const resolved = stripWrappingQuotes(expected);
-    await this.pageOrThrow.waitForURL((url) => url.toString().includes(resolved), {
+    await this.pageOrThrow.waitForURL((url) => options?.match === "equals" ? url.href === resolved : url.href.includes(resolved), {
+      waitUntil: "commit",
       timeout: clampTimeout(options?.timeoutMs, this.timeouts.assertion)
     });
   }
 
   async expectVisible(target: string, options?: WebElementOptions) {
-    const locator = await this.resolveLocator(target, "visible", true);
-    await playwrightExpect(locator).toBeVisible({ timeout: clampTimeout(options?.timeoutMs, this.timeouts.assertion) });
+    const locator = await this.resolveLocator(target);
+    await this.locatorExpect(locator).toBeVisible({ timeout: clampTimeout(options?.timeoutMs, this.timeouts.assertion) });
   }
 
   async expectHidden(target: string, options?: WebElementOptions) {
-    const locator = await this.resolveLocator(target, "visible", true);
-    await playwrightExpect(locator).toBeHidden({ timeout: clampTimeout(options?.timeoutMs, this.timeouts.assertion) });
+    const locator = await this.resolveLocator(target);
+    await this.locatorExpect(locator).toBeHidden({ timeout: clampTimeout(options?.timeoutMs, this.timeouts.assertion) });
   }
 
   async expectEnabled(target: string, options?: WebElementOptions) {
-    const locator = await this.resolveLocator(target, "visible", true);
-    await playwrightExpect(locator).toBeEnabled({ timeout: clampTimeout(options?.timeoutMs, this.timeouts.assertion) });
+    const locator = await this.resolveLocator(target);
+    await this.locatorExpect(locator).toBeEnabled({ timeout: clampTimeout(options?.timeoutMs, this.timeouts.assertion) });
   }
 
   async expectText(target: string | null, expected: string, options?: WebElementOptions & { match?: "contains" | "equals" }) {
@@ -1912,28 +2014,28 @@ class PlaywrightWebSession implements WebSession {
       return;
     }
 
-    const locator = await this.resolveLocator(target, "visible", true);
-    const assertion = playwrightExpect(locator);
+    const locator = await this.resolveLocator(target);
+    const assertion = this.locatorExpect(locator);
     if (options?.match === "equals") await assertion.toHaveText(expected, { timeout: normalized.timeoutMs });
     else await assertion.toContainText(expected, { timeout: normalized.timeoutMs });
   }
 
   async expectValue(target: string, expected: string, options?: WebElementOptions & { match?: "contains" | "equals" }) {
-    const locator = await this.resolveLocator(target, "attached", true);
+    const locator = await this.resolveLocator(target);
     const expectedValue = options?.match === "equals" ? expected : new RegExp(expected.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    try { await playwrightExpect(locator).toHaveValue(expectedValue, { timeout: clampTimeout(options?.timeoutMs, this.timeouts.assertion) }); }
+    try { await this.locatorExpect(locator).toHaveValue(expectedValue, { timeout: clampTimeout(options?.timeoutMs, this.timeouts.assertion) }); }
     catch { throw new Error(`Expected ${target} value to ${options?.match === "equals" ? "equal" : "contain"} the expected value before the assertion timeout.`); }
   }
 
   async text(target: string, options?: WebElementOptions & { trim?: boolean }) {
     const prepared = await this.prepareLocator(target, options, this.timeouts.assertion);
-    const value = (await prepared.locator.textContent({ timeout: prepared.options.timeoutMs })) || "";
+    const value = (await prepared.locator.textContent({ timeout: prepared.remaining() })) || "";
     return options?.trim === false ? value : value.trim();
   }
 
   async value(target: string, options?: WebElementOptions) {
     const prepared = await this.prepareLocator(target, options, this.timeouts.assertion);
-    return await prepared.locator.inputValue({ timeout: prepared.options.timeoutMs });
+    return await prepared.locator.inputValue({ timeout: prepared.remaining() });
   }
 
   async screenshot(label: string) {
@@ -2005,17 +2107,19 @@ class PlaywrightWebSession implements WebSession {
         wheel: (deltaX: number, deltaY: number) => this.scroll(deltaX, deltaY)
       },
       waitForSelector: async (target: string, options) => {
-        const locator = createPlaywrightLocatorFacade((value) => this.resolveLocator(value, "visible", true), target, this.timeouts.assertion);
+        const locator = createPlaywrightLocatorFacade((value) => this.resolveLocator(value), target, this.timeouts.assertion);
         await locator.waitFor(options);
         return locator;
       },
       url: async () => this.pageOrThrow.url(),
       textContent: (target: string) => this.text(target),
-      locator: (target: string) => createPlaywrightLocatorFacade((value) => this.resolveLocator(value, "visible", true), target, this.timeouts.assertion),
+      locator: (target: string) => createPlaywrightLocatorFacade((value) => this.resolveLocator(value), target, this.timeouts.assertion),
       getByText: (target: string, options) => createPlaywrightLocatorFacade((value) => Promise.resolve(this.pageOrThrow.getByText(value, options)), target, this.timeouts.assertion),
       getByLabel: (target: string, options) => createPlaywrightLocatorFacade((value) => Promise.resolve(this.pageOrThrow.getByLabel(value, options)), target, this.timeouts.assertion),
       getByPlaceholder: (target: string, options) => createPlaywrightLocatorFacade((value) => Promise.resolve(this.pageOrThrow.getByPlaceholder(value, options)), target, this.timeouts.assertion),
       getByTestId: (target: string) => createPlaywrightLocatorFacade((value) => Promise.resolve(this.pageOrThrow.getByTestId(value)), target, this.timeouts.assertion),
+      getByTitle: (target: string, options) => createPlaywrightLocatorFacade((value) => Promise.resolve(this.pageOrThrow.getByTitle(value, options)), target, this.timeouts.assertion),
+      getByAltText: (target: string, options) => createPlaywrightLocatorFacade((value) => Promise.resolve(this.pageOrThrow.getByAltText(value, options)), target, this.timeouts.assertion),
       getByRole: (role: string, options?: { name?: string | RegExp; exact?: boolean }) => {
         const target = options?.name === undefined ? role : String(options.name);
         return createPlaywrightLocatorFacade(
@@ -2038,22 +2142,20 @@ class PlaywrightWebSession implements WebSession {
 
 const createSeleniumLocatorFacade = (
   resolveElement: (target: string) => Promise<WebElement>,
+  resolveActionElement: (target: string, options?: WebElementOptions, requiresEnabled?: boolean) => Promise<WebElement>,
   target: string,
-  waitForTarget: (target: string, options?: { state?: "attached" | "detached" | "visible" | "hidden"; timeoutMs?: number }) => Promise<void> = async value => { await resolveElement(value); }
+  waitForTarget: (target: string, options?: { state?: "attached" | "detached" | "visible" | "hidden"; timeoutMs?: number }) => Promise<void>
 ): PageLocatorFacade => {
-  const prepare = async (options?: WebElementOptions) => {
-    await waitForTarget(target, { state: options?.waitFor || "visible", timeoutMs: options?.timeoutMs });
-    return resolveElement(target);
-  };
+  const prepare = (options?: WebElementOptions, requiresEnabled?: boolean) => resolveActionElement(target, options, requiresEnabled);
   return {
     click: async (options?: WebElementOptions) => { await (await prepare(options)).click(); },
     fill: async (value: string, options?: WebFillOptions) => { const element = await prepare(options); await element.clear(); await element.sendKeys(value); },
     press: async (key: string, options?: WebElementOptions) => { await (await prepare(options)).sendKeys(key); },
-    hover: async (options?: WebElementOptions) => { await (await prepare(options)).getRect(); },
+    hover: async (options?: WebElementOptions) => { await (await prepare(options, false)).getRect(); },
     dblclick: async (options?: WebElementOptions) => { const element = await prepare(options); await element.click(); await element.click(); },
     selectOption: async (value: string | string[], options?: WebElementOptions) => { await (await prepare(options)).sendKeys(Array.isArray(value) ? value[0] || "" : value); },
     setInputFiles: async (files: string | string[], options?: WebElementOptions) => {
-      const element = await prepare({ ...options, waitFor: options?.waitFor || "attached" });
+      const element = await prepare({ ...options, waitFor: options?.waitFor || "attached" }, false);
       const descendants = await element.findElements(By.css("input[type='file']")).catch(() => []);
       await (descendants[0] || element).sendKeys(normalizeUploadFiles(files).join("\n"));
     },
@@ -2065,8 +2167,14 @@ const createSeleniumLocatorFacade = (
     isVisible: async () => (await resolveElement(target)).isDisplayed(),
     getAttribute: async (name: string) => (await resolveElement(target)).getAttribute(name),
     waitFor: async (options) => waitForTarget(target, { state: options?.state || "visible", timeoutMs: options?.timeout }),
-    first: () => createSeleniumLocatorFacade(resolveElement, target, waitForTarget),
-    nth: () => createSeleniumLocatorFacade(resolveElement, target, waitForTarget),
+    waitForActionability: async (timeoutMs, editable) => {
+      const deadline = performance.now() + timeoutMs;
+      const element = await prepare({ timeoutMs });
+      if (editable) await element.getDriver().wait(async () => !await element.getAttribute("readonly"),
+        Math.max(1, Math.ceil(deadline - performance.now())), "The recorded field did not become editable.", 100);
+    },
+    first: () => createSeleniumLocatorFacade(resolveElement, resolveActionElement, target, waitForTarget),
+    nth: () => createSeleniumLocatorFacade(resolveElement, resolveActionElement, target, waitForTarget),
     count: async () => { try { await resolveElement(target); return 1; } catch { return 0; } }
   };
 };
@@ -2076,13 +2184,17 @@ class SeleniumWebSession implements WebSession {
   private driverInstance: WebDriver | null = null;
   private liveSessionId: string | null = null;
   private networkEntries: WebNetworkEntry[] = [];
+  private readinessWaits: WebReadinessWait[] = [];
+  private readinessDeadline = 0;
   private readonly baseTimeouts: ReturnType<typeof resolveTimeoutPolicy>;
   private timeouts: ReturnType<typeof resolveTimeoutPolicy>;
 
-  constructor(private readonly envelope: EngineRunEnvelope, readonly repositoryLocators: WebSession['repositoryLocators']) {
+  constructor(private readonly envelope: EngineRunEnvelope, private readonly lookupRepositoryLocators: RepositoryLocatorResolver) {
     this.baseTimeouts = resolveTimeoutPolicy(envelope);
     this.timeouts = this.baseTimeouts;
   }
+
+  repositoryLocators(target: string) { return this.lookupRepositoryLocators(target).candidates; }
 
   async setStepTimeout(timeoutMs?: number) {
     if (!Number.isFinite(timeoutMs) || !timeoutMs || timeoutMs < 250) return () => undefined;
@@ -2111,9 +2223,11 @@ class SeleniumWebSession implements WebSession {
       return;
     }
 
+    this.readinessDeadline = Date.now() + Math.max(1_000, this.envelope.run_timeout_seconds * 1_000);
     const seleniumBrowser = SELENIUM_BROWSER_MAP[normalizeBrowser(this.envelope.browser)] || "chrome";
     this.driverInstance = await new Builder()
       .usingServer(DEFAULT_SELENIUM_GRID_URL)
+      .withCapabilities({ pageLoadStrategy: "eager" })
       .forBrowser(seleniumBrowser)
       .build();
     await this.driverInstance.manage().setTimeouts({
@@ -2241,6 +2355,7 @@ class SeleniumWebSession implements WebSession {
   private async resolveElement(target: string) {
     const driver = this.driverOrThrow;
     const resolvedTargets = this.repositoryLocators(target);
+    if (splitRepositoryFrameLocator(resolvedTargets[0] || target)) throw new Error("This Object Repository locator needs a verified iframe. Run it with Playwright.");
     let lastError: unknown = null;
 
     for (const resolvedTarget of resolvedTargets) {
@@ -2261,8 +2376,48 @@ class SeleniumWebSession implements WebSession {
     throw lastError instanceof Error ? lastError : new Error(`Unable to locate "${target}" in Selenium`);
   }
 
-  async goto(target: string, _options?: WebGotoOptions) {
-    await this.driverOrThrow.get(target);
+  private async resolveActionElement(target: string, options?: WebElementOptions, requiresEnabled = true) {
+    const driver = this.driverOrThrow;
+    const state = options?.waitFor ?? "visible";
+    if (state === "hidden" || state === "detached") await this.waitForSelector(target, state, options?.timeoutMs ?? this.timeouts.action);
+    const timeout = clampTimeout(options?.timeoutMs, this.timeouts.action);
+    await driver.manage().setTimeouts({ implicit: 0 });
+    try {
+      return await driver.wait(async () => {
+        try {
+          const element = await this.resolveElement(target);
+          if (!options?.force && ((state !== "attached" && !await element.isDisplayed()) || (requiresEnabled && !await element.isEnabled()))) return null;
+          return element;
+        } catch (error) {
+          if (error instanceof Error && /Unable to locate|no such element|stale element/i.test(error.message)) return null;
+          throw error;
+        }
+      }, timeout, `Element ${target} did not become ready for the Selenium action.`, 100) as WebElement;
+    } finally { await driver.manage().setTimeouts({ implicit: this.timeouts.action }).catch(() => undefined); }
+  }
+
+  private async navigate(operation: () => Promise<void>, options?: WebGotoOptions) {
+    if (options?.waitUntil === "networkidle") throw new Error("The Selenium provider supports DOM and element waits. Choose the Playwright provider for an explicit networkidle wait.");
+    await operation();
+    if (options?.waitUntil === "load") return this.waitForLoadState("load", options);
+    if (!options?.waitUntil) await this.waitForDefaultReadiness();
+  }
+
+  getTimeoutPolicy() { return this.timeouts; }
+
+  async waitForDefaultReadiness() {
+    const timeout = Math.min(this.baseTimeouts.domcontentloadedWait, Math.floor((this.readinessDeadline - Date.now()) / 2));
+    const started = Date.now();
+    let status: "skipped" | "ready" | "timed_out" = "skipped";
+    if (timeout >= 250) {
+      try { await this.waitForLoadState("domcontentloaded", { timeoutMs: timeout }); status = "ready"; }
+      catch { status = "timed_out"; }
+    }
+    this.readinessWaits.push({ state: "domcontentloaded", status, timeout_ms: status === "skipped" ? 0 : timeout, duration_ms: Date.now() - started, timestamp: new Date().toISOString() });
+  }
+
+  async goto(target: string, options?: WebGotoOptions) {
+    await this.navigate(() => this.driverOrThrow.get(target), options);
     this.networkEntries.push({
       method: "GET",
       url: target,
@@ -2272,29 +2427,30 @@ class SeleniumWebSession implements WebSession {
     });
   }
 
-  async reload(_options?: WebGotoOptions) {
-    await this.driverOrThrow.navigate().refresh();
-    await this.waitForLoadState();
+  async reload(options?: WebGotoOptions) {
+    await this.navigate(() => this.driverOrThrow.navigate().refresh(), options);
   }
 
-  async goBack(_options?: WebGotoOptions) {
-    await this.driverOrThrow.navigate().back();
-    await this.waitForLoadState();
+  async goBack(options?: WebGotoOptions) {
+    await this.navigate(() => this.driverOrThrow.navigate().back(), options);
   }
 
-  async goForward(_options?: WebGotoOptions) {
-    await this.driverOrThrow.navigate().forward();
-    await this.waitForLoadState();
+  async goForward(options?: WebGotoOptions) {
+    await this.navigate(() => this.driverOrThrow.navigate().forward(), options);
   }
 
-  async waitForLoadState(_state?: WebLoadState, options?: { timeoutMs?: number }) {
+  async waitForLoadState(state?: WebLoadState, options?: { timeoutMs?: number }) {
+    if (state === "networkidle") throw new Error("The Selenium provider supports DOM and element waits. Choose the Playwright provider for an explicit networkidle wait.");
     await this.driverOrThrow.wait(async () => {
       const readyState = await this.driverOrThrow.executeScript("return document.readyState;");
-      return readyState === "interactive" || readyState === "complete";
+      return readyState === "complete" || state !== "load" && (readyState === "interactive" || state === "commit" && readyState === "loading");
     }, clampTimeout(options?.timeoutMs, this.timeouts.assertion));
   }
 
   private async resolveWindowTarget(target?: WebTabTarget | null) {
+    if (target && typeof target === "object" && (target.identity !== undefined || target.opener !== undefined)) {
+      throw new Error("Reviewed browser tab selection requires the Playwright provider.");
+    }
     const driver = this.driverOrThrow;
     const handles = await driver.getAllWindowHandles();
 
@@ -2417,34 +2573,34 @@ class SeleniumWebSession implements WebSession {
     return tabInfos;
   }
 
-  async click(target: string, _options?: WebElementOptions) {
-    const element = await this.resolveElement(target);
+  async click(target: string, options?: WebElementOptions) {
+    const element = await this.resolveActionElement(target, options);
     await element.click();
   }
 
-  async hover(target: string, _options?: WebElementOptions) {
-    const element = await this.resolveElement(target);
+  async hover(target: string, options?: WebElementOptions) {
+    const element = await this.resolveActionElement(target, options, false);
     await this.driverOrThrow.actions().move({ origin: element }).perform();
   }
 
-  async dblclick(target: string, _options?: WebElementOptions) {
-    const element = await this.resolveElement(target);
+  async dblclick(target: string, options?: WebElementOptions) {
+    const element = await this.resolveActionElement(target, options);
     await this.driverOrThrow.actions().doubleClick(element).perform();
   }
 
-  async rightClick(target: string, _options?: WebElementOptions) {
-    const element = await this.resolveElement(target);
+  async rightClick(target: string, options?: WebElementOptions) {
+    const element = await this.resolveActionElement(target, options);
     await this.driverOrThrow.actions().contextClick(element).perform();
   }
 
-  async drag(source: string, destination: string, _options?: WebElementOptions) {
-    const sourceElement = await this.resolveElement(source);
-    const destinationElement = await this.resolveElement(destination);
+  async drag(source: string, destination: string, options?: WebElementOptions) {
+    const sourceElement = await this.resolveActionElement(source, options);
+    const destinationElement = await this.resolveActionElement(destination, options, false);
     await this.driverOrThrow.actions().dragAndDrop(sourceElement, destinationElement).perform();
   }
 
   async fill(target: string, value: string, options?: WebFillOptions) {
-    const element = await this.resolveElement(target);
+    const element = await this.resolveActionElement(target, options);
     const descendants = await element.findElements(By.css("input, textarea, select, [contenteditable='true'], [role='textbox']")).catch(() => []);
     const targetElement = descendants[0] || element;
 
@@ -2466,8 +2622,8 @@ class SeleniumWebSession implements WebSession {
     await targetElement.sendKeys(value);
   }
 
-  async select(target: string, value: string, _options?: WebElementOptions) {
-    const element = await this.resolveElement(target);
+  async select(target: string, value: string, options?: WebElementOptions) {
+    const element = await this.resolveActionElement(target, options);
     await this.driverOrThrow.executeScript(
       "const element = arguments[0]; const raw = arguments[1]; const values = (() => { try { const parsed = JSON.parse(String(raw)); return Array.isArray(parsed) ? parsed.map(String) : [String(raw)]; } catch { return [String(raw)]; } })(); Array.from(element.options || []).forEach((option) => { option.selected = values.includes(String(option.value)); }); if (!element.multiple) element.value = values[0] || ''; element.dispatchEvent(new Event('input', { bubbles: true })); element.dispatchEvent(new Event('change', { bubbles: true }));",
       element,
@@ -2475,24 +2631,24 @@ class SeleniumWebSession implements WebSession {
     );
   }
 
-  async check(target: string, _options?: WebElementOptions) {
-    const element = await this.resolveElement(target);
+  async check(target: string, options?: WebElementOptions) {
+    const element = await this.resolveActionElement(target, options);
     const checked = await element.isSelected().catch(() => false);
     if (!checked) {
       await element.click();
     }
   }
 
-  async uncheck(target: string, _options?: WebElementOptions) {
-    const element = await this.resolveElement(target);
+  async uncheck(target: string, options?: WebElementOptions) {
+    const element = await this.resolveActionElement(target, options);
     const checked = await element.isSelected().catch(() => false);
     if (checked) {
       await element.click();
     }
   }
 
-  async uploadFile(target: string, files: string | string[], _options?: WebElementOptions) {
-    const element = await this.resolveElement(target);
+  async uploadFile(target: string, files: string | string[], options?: WebElementOptions) {
+    const element = await this.resolveActionElement(target, { ...options, waitFor: options?.waitFor || "attached" }, false);
     const descendants = await element.findElements(By.css("input[type='file']")).catch(() => []);
     const targetElement = descendants[0] || element;
     const normalizedFiles = normalizeUploadFiles(files);
@@ -2514,7 +2670,7 @@ class SeleniumWebSession implements WebSession {
     }
   }
 
-  async press(target: string | null, key: string, _options?: WebElementOptions) {
+  async press(target: string | null, key: string, options?: WebElementOptions) {
     const seleniumKey = (Key as unknown as Record<string, string>)[key.toUpperCase()] || key;
 
     if (!target) {
@@ -2522,7 +2678,7 @@ class SeleniumWebSession implements WebSession {
       return;
     }
 
-    const element = await this.resolveElement(target);
+    const element = await this.resolveActionElement(target, options);
     await element.sendKeys(seleniumKey);
   }
 
@@ -2539,13 +2695,23 @@ class SeleniumWebSession implements WebSession {
     if (!['attached', 'detached', 'visible', 'hidden'].includes(state)) throw new Error('Wait state must be "attached", "detached", "visible" or "hidden".');
     const driver = this.driverOrThrow;
     const targets = this.repositoryLocators(target);
+    if (splitRepositoryFrameLocator(targets[0] || target)) throw new Error("This Object Repository locator needs a verified iframe. Run it with Playwright.");
     const findMatches = async () => {
+      let invalidSelector: Error | undefined;
+      let queried = false;
       for (const candidate of targets) {
         for (const strategy of this.byStrategies(candidate)) {
-          const matches = await driver.findElements(strategy).catch(() => []);
-          if (matches.length) return matches;
+          try {
+            const matches = await driver.findElements(strategy);
+            queried = true;
+            if (matches.length) return matches;
+          } catch (error) {
+            if (!(error instanceof Error) || error.name !== "InvalidSelectorError") throw error;
+            invalidSelector = error;
+          }
         }
       }
+      if (!queried && invalidSelector) throw invalidSelector;
       return [];
     };
     await driver.manage().setTimeouts({ implicit: 0 });
@@ -2638,7 +2804,8 @@ class SeleniumWebSession implements WebSession {
     return {
       started_at: new Date().toISOString(),
       console_index: 0,
-      network_index: this.networkEntries.length
+      network_index: this.networkEntries.length,
+      readiness_wait_index: this.readinessWaits.length
     };
   }
 
@@ -2669,6 +2836,7 @@ class SeleniumWebSession implements WebSession {
       url: await this.driverOrThrow.getCurrentUrl(),
       console: consoleEntries,
       network: this.networkEntries.slice(marker.network_index).slice(-120),
+      readiness_waits: this.readinessWaits.slice(marker.readiness_wait_index ?? 0),
       captures
     };
   }
@@ -2676,8 +2844,15 @@ class SeleniumWebSession implements WebSession {
   bindings() {
     const waitForTarget = (target: string, options?: { state?: "attached" | "detached" | "visible" | "hidden"; timeoutMs?: number }) =>
       this.waitForSelector(target, options?.state || "visible", options?.timeoutMs);
+    const locatorFor = (target: string) => createSeleniumLocatorFacade(
+      value => this.resolveElement(value), (value, options, requiresEnabled) => this.resolveActionElement(value, options, requiresEnabled), target, waitForTarget
+    );
+    const locateAttribute = (name: string, value: string, exact?: boolean) => {
+      const literal = escapeXPathLiteral(value);
+      return locatorFor(`xpath=//*[@${name}=${literal}${exact === false ? ` or contains(@${name}, ${literal})` : ""}]`);
+    };
     const pageFacade: PageFacade = {
-      goto: (url: string) => this.goto(url),
+      goto: (url: string, options?: WebGotoOptions) => this.goto(url, options),
       reload: () => this.reload(),
       goBack: () => this.goBack(),
       goForward: () => this.goForward(),
@@ -2691,20 +2866,22 @@ class SeleniumWebSession implements WebSession {
         wheel: (deltaX: number, deltaY: number) => this.scroll(deltaX, deltaY)
       },
       waitForSelector: async (target: string, options) => {
-        const locator = createSeleniumLocatorFacade((value) => this.resolveElement(value), target, waitForTarget);
+        const locator = locatorFor(target);
         await locator.waitFor({ state: options?.state, timeout: options?.timeout });
         return locator;
       },
       url: () => this.driverOrThrow.getCurrentUrl(),
       textContent: (target: string) => this.text(target),
-      locator: (target: string) => createSeleniumLocatorFacade((value) => this.resolveElement(value), target, waitForTarget),
-      getByText: (target: string) => createSeleniumLocatorFacade((value) => this.resolveElement(`text=${value}`), target, waitForTarget),
-      getByLabel: (target: string) => createSeleniumLocatorFacade((value) => this.resolveElement(value), target, waitForTarget),
-      getByPlaceholder: (target: string) => createSeleniumLocatorFacade((value) => this.resolveElement(value), target, waitForTarget),
-      getByTestId: (target: string) => createSeleniumLocatorFacade((value) => this.resolveElement(`testid=${value}`), target, waitForTarget),
+      locator: locatorFor,
+      getByText: (target: string) => locatorFor(`text=${target}`),
+      getByLabel: (target: string) => locatorFor(`label=${target}`),
+      getByPlaceholder: (target: string) => locatorFor(`placeholder=${target}`),
+      getByTestId: (target: string) => locatorFor(`testid=${target}`),
+      getByTitle: (target: string, options) => locateAttribute("title", target, options?.exact),
+      getByAltText: (target: string, options) => locateAttribute("alt", target, options?.exact),
       getByRole: (_role: string, options?: { name?: string | RegExp; exact?: boolean }) => {
         const target = options?.name instanceof RegExp ? options.name.source : options?.name ? String(options.name) : _role;
-        return createSeleniumLocatorFacade((value) => this.resolveElement(value), target, waitForTarget);
+        return locatorFor(target);
       },
       keyboard: {
         press: (key: string) => this.press(null, key)
@@ -2718,7 +2895,7 @@ class SeleniumWebSession implements WebSession {
   }
 }
 
-const createWebSession = (envelope: EngineRunEnvelope, repositoryLocators: WebSession['repositoryLocators']): WebSession =>
+const createWebSession = (envelope: EngineRunEnvelope, repositoryLocators: RepositoryLocatorResolver): WebSession =>
   normalizeProvider(envelope.web_engine?.active) === "selenium"
     ? new SeleniumWebSession(envelope, repositoryLocators)
     : new PlaywrightWebSession(envelope, repositoryLocators);
@@ -2799,7 +2976,8 @@ const buildBindings = (
   context: RuntimeExecutionContext,
   captures: Record<string, string>,
   envelope: EngineRunEnvelope,
-  parameterExpressions = false
+  parameterExpressions = false,
+  directRecordedLocators = false
 ): WebExecutionBindings => {
   const capture = (parameter: string, value: unknown) => {
     const normalizedKey = normalizeKey(parameter);
@@ -2838,7 +3016,7 @@ const buildBindings = (
     };
   };
   const page: PageFacade = {
-    goto: async (target: string) => providerBindings.page.goto(resolveNavigationTarget(interpolateText(target, context), envelope)),
+    goto: async (target: string, options?: WebGotoOptions) => providerBindings.page.goto(resolveNavigationTarget(interpolateText(target, context), envelope), options),
     reload: () => providerBindings.page.reload(),
     goBack: () => providerBindings.page.goBack(),
     goForward: () => providerBindings.page.goForward(),
@@ -2862,6 +3040,8 @@ const buildBindings = (
     getByLabel: (target: string, options) => providerBindings.page.getByLabel(interpolateText(target, context), options),
     getByPlaceholder: (target: string, options) => providerBindings.page.getByPlaceholder(interpolateText(target, context), options),
     getByTestId: (target: string) => providerBindings.page.getByTestId(interpolateText(target, context)),
+    getByTitle: (target: string, options) => providerBindings.page.getByTitle(interpolateText(target, context), options),
+    getByAltText: (target: string, options) => providerBindings.page.getByAltText(interpolateText(target, context), options),
     getByRole: (role: string, options?: { name?: string | RegExp; exact?: boolean }) =>
       providerBindings.page.getByRole(role, {
         ...options,
@@ -2882,9 +3062,56 @@ const buildBindings = (
     goBack: async (options?: WebGotoOptions) => session.goBack(options),
     goForward: async (options?: WebGotoOptions) => session.goForward(options),
     waitForLoadState: async (state?: WebLoadState, options?: { timeoutMs?: number }) => session.waitForLoadState(state, options),
+    waitForRecordedReadiness: async () => {
+      await session.waitForDefaultReadiness?.();
+      await session.waitForActionReadiness?.();
+    },
+    resolveRecordedTarget: async (candidates: Locator[]) => {
+      if (!Array.isArray(candidates) || candidates.length < 2 || candidates.length > 4
+        || candidates.some(candidate => typeof candidate?.count !== "function")) {
+        throw new Error("Recorded locator resolution requires two to four captured locators.");
+      }
+      if (!providerBindings.playwrightPage) return candidates[0];
+      const owner = nativeForCurrentPage();
+      const scope = owner.recordedLocatorScope(candidates[0]);
+      if (!scope || candidates.some(candidate => owner.recordedLocatorScope(candidate) !== scope)) {
+        throw new Error("Recorded locator candidates must belong to the same document in the current browser page.");
+      }
+      const timeout = session.getTimeoutPolicy?.().action ?? resolveTimeoutPolicy(envelope).action;
+      return resolveRecordedTarget(candidates, timeout, owner.countRecordedLocator);
+    },
+    waitForRecordedTarget: async (target: PageLocatorFacade, condition: RecordedTargetCondition) => {
+      if (typeof target?.waitFor !== "function" || !["attached", "visible", "visible-enabled", "editable"].includes(condition)) {
+        throw new Error("Recorded target readiness requires a locator and a known action condition.");
+      }
+      const timeout = session.getTimeoutPolicy?.().action ?? resolveTimeoutPolicy(envelope).action;
+      const deadline = performance.now() + timeout;
+      const remaining = () => {
+        const ms = Math.ceil(deadline - performance.now());
+        if (ms <= 0) throw new Error(`The recorded target did not become ${condition} within ${timeout} ms.`);
+        return ms;
+      };
+      await target.waitFor({ state: "attached", timeout: remaining() });
+      if (condition === "attached") return;
+      await target.waitFor({ state: "visible", timeout: remaining() });
+      if (condition === "visible") return;
+      const owner = nativeOwners.find(candidate => candidate.owns(target));
+      if (owner) {
+        const assertion = owner.expect(target as unknown as Locator);
+        if (condition === "editable") await assertion.toBeEditable({ timeout: remaining() });
+        else await assertion.toBeEnabled({ timeout: remaining() });
+        return;
+      }
+      if (!target.waitForActionability) throw new Error("The selected provider cannot verify readiness for this recorded locator.");
+      await target.waitForActionability(remaining(), condition === "editable");
+    },
     openTab: async (target?: string | null, options?: WebGotoOptions) => session.openTab(resolveTabTarget(target, true) as string | undefined, options),
     switchTab: async (target?: WebTabTarget | null) => session.switchTab(resolveTabTarget(target)),
     closeTab: async (target?: WebTabTarget | null) => session.closeTab(resolveTabTarget(target)),
+    waitForCurrentTabClosed: async () => {
+      if (!session.waitForCurrentTabClosed) throw new Error("Recorded popup closure requires the Playwright provider.");
+      await session.waitForCurrentTabClosed();
+    },
     tabs: async () => session.tabs(),
     click: async (target: string, options?: WebElementOptions) => session.click(resolveTarget(target), options),
     hover: async (target: string, options?: WebElementOptions) => session.hover(resolveTarget(target), options),
@@ -2953,26 +3180,38 @@ const buildBindings = (
 
   const nativePages = new WeakMap<Page, ReturnType<typeof createPlaywrightCodeBindings>>();
   const nativeOwners: ReturnType<typeof createPlaywrightCodeBindings>[] = [];
-  const nativeForCurrentPage = () => {
-    const current = session.bindings().playwrightPage;
-    if (!current || current.isClosed()) throw new Error("The selected browser page is unavailable.");
+  const nativeForPage = (current: Page): ReturnType<typeof createPlaywrightCodeBindings> => {
     let bindings = nativePages.get(current);
     if (bindings) return bindings;
     bindings = createPlaywrightCodeBindings(current, {
     parameterExpressions,
     interpolate: (value) => interpolateText(value, context),
-    resolveLocator: (value) => session.repositoryLocators(value)[0] || value,
+    // New recorder source already contains selectors verified on the actual captured target.
+    // An old repository row may list the same selector among its historical candidates.
+    resolveLocator: (value) => directRecordedLocators ? value
+      : session.repositoryNativeLocator?.(value, current) ?? (session.repositoryLocators(value, current)[0] || value),
     resolveUrl: (value) => resolveNavigationTarget(value, envelope),
     assertionTimeout: session.getTimeoutPolicy?.().assertion ?? resolveTimeoutPolicy(envelope).assertion,
+    actionTimeout: session.getTimeoutPolicy?.().action ?? resolveTimeoutPolicy(envelope).action,
     navigationTimeout: session.getTimeoutPolicy?.().navigation ?? resolveTimeoutPolicy(envelope).navigation,
-    afterNavigation: () => session.waitForDefaultReadiness?.() || Promise.resolve(),
+    bindPage: page => nativeForPage(page).page,
+    beforeAction: timeoutMs => session.waitForActionReadiness?.(timeoutMs, current) || Promise.resolve(),
+    beforeFrameAction: (frame, timeoutMs) => session.waitForFrameActionReadiness?.(frame, timeoutMs, current) || Promise.resolve(),
+    afterNavigation: () => session.waitForDefaultReadiness?.(current) || Promise.resolve(),
     onNavigationWait: wait => session.recordNavigationWait?.(wait)
     });
     nativePages.set(current, bindings);
     nativeOwners.push(bindings);
     return bindings;
   };
-  const initialNativeBindings = providerBindings.playwrightPage ? nativeForCurrentPage() : null;
+  const nativeForCurrentPage = () => {
+    const current = session.bindings().playwrightPage;
+    if (!current || current.isClosed()) throw new Error("The selected browser page is unavailable.");
+    return nativeForPage(current);
+  };
+  // An observed popup can close between sections. Keep the dynamic binding
+  // so the next section may await its close and select the recorded live tab.
+  const initialNativeBindings = providerBindings.playwrightPage ? nativeForPage(providerBindings.playwrightPage) : null;
   // Existing locators keep their native document ownership. Fresh page queries
   // follow an explicit web.switchTab/openTab/closeTab in this same section.
   const selectedNativePage = initialNativeBindings ? new Proxy(initialNativeBindings.page, { get(_target, key) {
@@ -3206,10 +3445,16 @@ const executeStepAttempt = async (
   captures: Record<string, string>
 ) => {
   const source = normalizeText(options.step.automation_code || null);
-  const bindings = buildBindings(session, options.context, captures, options.envelope, usesExpressionParameterBindings(options.step.automation_code));
+  const directRecordedLocators = Boolean(source && /^\/\/ Keyword: /m.test(source) && /\bawait\s+web\.waitForRecordedTarget\s*\(/.test(source));
+  const bindings = buildBindings(session, options.context, captures, options.envelope, usesExpressionParameterBindings(options.step.automation_code), directRecordedLocators);
 
   if (source && looksLikeExecutableAutomationSource(source)) {
-    await executeAutomationCode(source, bindings, options.lineResults, options.attempt);
+    const page = session.bindings().playwrightPage;
+    const executable = page ? await recoverLegacyRecordedRequiredField(page, source, {
+      resolveRepository: target => session.repositoryLocators(target)[0] || target,
+      actionTimeoutMs: session.getTimeoutPolicy?.().action
+    }) : source;
+    await executeAutomationCode(executable, bindings, options.lineResults, options.attempt);
   } else {
     const generatedStep = source ? { ...options.step, action: source } : options.step;
     await applyGeneratedAction(session, generatedStep, options.context, options.envelope);
@@ -3281,7 +3526,7 @@ export type EngineWebRunSession = {
 export const createWebRunSession = (envelope: EngineRunEnvelope, capturedValues: Record<string, string> = {}): EngineWebRunSession => {
   const ownerCaseId = envelope.hellotest_test_case_id || null;
   let repositoryCaseId = ownerCaseId;
-  const session = createWebSession(envelope, target => resolveObjectRepositoryLocatorCandidates(envelope, target, repositoryCaseId));
+  const session = createWebSession(envelope, (target, context) => resolveObjectRepositoryLocatorCandidates(envelope, target, repositoryCaseId, context));
   const context = buildInitialContext(envelope, capturedValues);
   let stopped = false;
   let recoveryDeadline = 0;

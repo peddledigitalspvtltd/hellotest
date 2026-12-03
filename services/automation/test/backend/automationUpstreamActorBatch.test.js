@@ -17,7 +17,7 @@ const tools=[
  {name:'browser_verify_text_visible',inputSchema:{type:'object',properties:{text:{type:'string'}},required:['text'],additionalProperties:false}},
  {name:'browser_snapshot',inputSchema:{type:'object',properties:{},additionalProperties:false}}
 ];
-function fixture({actor,call,source,assertAccess,deadlineMs,navigation=native(goto),onObservation,maxCallsPerSection,catalog=tools,parameterBindings,steps=[{id:'current',step_order:1,step_type:'web',action:'Fill the known fields and verify their values',expected_result:'Saved is visible'}]}={}){
+function fixture({actor,call,source,assertAccess,deadlineMs,navigation=native(goto),onObservation,onProgress,maxCallsPerSection,catalog=tools,parameterBindings,steps=[{id:'current',step_order:1,step_type:'web',action:'Fill the known fields and verify their values',expected_result:'Saved is visible'}]}={}){
  const calls=[],requests=[],saved=[];let actors=0,closed=0;
  const run=()=>buildWithUpstreamPlaywright({steps,startUrl,interactive:true,parameterBindings,
   browser:{tools:catalog,call:async(name,args)=>{calls.push({name,args});return name==='browser_navigate'?navigation:call(name,args,calls);},close:async()=>{closed++;}},
@@ -27,7 +27,7 @@ function fixture({actor,call,source,assertAccess,deadlineMs,navigation=native(go
    if(request.phase==='upstream_source')return typeof source==='function'?source(request):{automation_code:source};
    const payload=JSON.parse(request.prompt.slice(request.prompt.indexOf('{"task":')));
    return {schema:'hellotest.playwrightInstructionMapping.v1',steps:payload.steps.map(step=>({step_id:step.step_id,source_sha256:step.source_sha256,instructions:step.operations.map(op=>({operation_id:op.operation_id,kind:op.kind,depth:op.depth,label:'Native operation',args:[]}))}))};
-  },validate:inspectExecutablePlan,onSection:async update=>saved.push(update),assertAccess,deadlineMs,onObservation,maxCallsPerSection});
+  },validate:inspectExecutablePlan,onSection:async update=>saved.push(update),assertAccess,deadlineMs,onObservation,onProgress,maxCallsPerSection});
  return {run,calls,requests,saved,get actors(){return actors;},get closed(){return closed;}};
 }
 
@@ -80,6 +80,168 @@ test('a corrected decision cannot dispatch the same confirmed action again',asyn
  assert.deepEqual(f.calls.map(item=>item.name),['browser_navigate','browser_click','browser_verify_text_visible']);
  assert.deepEqual(result.browser_evidence.sections,[{step_id:'current',native_check_attempt_count:1,native_check_error_count:0,
   native_check_success_after_last_action_count:1,expected_result_evidence:'native_check_observed'}]);
+});
+
+test('a changed ref, description and explicit click defaults preserve one confirmed submission',async()=>{
+ const step={id:'current',step_order:1,step_type:'web',action:'Click the "Save twice" button',expected_result:'Saved is visible'};
+ const save='await page.getByRole("button",{name:"Save twice",exact:true}).click();';
+ const observed=(code,ref)=>({content:[{type:'text',text:native(code).content[0].text+`\n### Snapshot\n- button "Save twice" [ref=${ref}]`}]});
+ const click=(target,element,more={})=>({tool:{name:'browser_click',arguments:{target,element,...more}}});
+ const catalog=tools.map(tool=>tool.name==='browser_click'?{...tool,inputSchema:{type:'object',properties:{target:{type:'string'},element:{type:'string'},button:{type:'string'},doubleClick:{type:'boolean'}},required:['target']}}:tool);
+ const f=fixture({catalog,steps:[step],navigation:observed(goto,'e16'),actor:(request,count)=>{
+  if(count===1)return click('e16','Save');
+  if(count===2)return click('e116','Save again',{button:'left',doubleClick:false});
+  if(count===3){assert.equal(JSON.parse(request.prompt).host_feedback.code,'AUTOMATION_UPSTREAM_ACTION_ALREADY_CONFIRMED');return {tool:{name:'browser_verify_text_visible',arguments:{text:'Saved'}}};}
+  return {done:true};
+ },call:async name=>name==='browser_click'?observed(save,'e116'):native(verify),source:[goto,save,verify].join('\n')});
+ await f.run();
+ assert.deepEqual(f.calls.filter(call=>call.name==='browser_click').map(call=>call.args.target),['e16']);
+ assert.equal((f.saved[0].automation_code.match(/\.click\(/g)||[]).length,1);
+});
+
+test('a recycled ref can select a distinct row with the same visible button name',async()=>{
+ const clickFor=name=>`await page.getByRole("row",{name:"${name}",exact:true}).getByRole("button",{name:"Save",exact:true}).click();`;
+ const observed=(code,name)=>({content:[{type:'text',text:native(code).content[0].text+`\n### Snapshot\n- row "${name}":\n  - button "Save" [ref=e16]`}]});
+ const f=fixture({steps:[{id:'current',step_order:1,step_type:'web',action:'Click Save in Order 100 and click Save in Order 200',expected_result:'Saved is visible'}],
+  navigation:observed(goto,'Order 100'),actor:(_request,count)=>count<=2?{tool:{name:'browser_click',arguments:{ref:'e16'}}}:{done:true},
+  call:async(_name,_args,calls)=>calls.length===2?observed(clickFor('Order 100'),'Order 200'):observed(clickFor('Order 200'),'Order 200'),
+  source:[goto,clickFor('Order 100'),clickFor('Order 200'),verify].join('\n')});
+ await f.run();
+ assert.equal(f.calls.filter(call=>call.name==='browser_click').length,2);
+ assert.match(f.saved[0].automation_code,/Order 100/);
+ assert.match(f.saved[0].automation_code,/Order 200/);
+});
+
+test('a failed final check gets a read-only recovery turn or becomes a blocked draft without replay',async()=>{
+ const save='await page.getByRole("button",{name:"Save",exact:true}).click();';
+ const click={tool:{name:'browser_click',arguments:{ref:'e16'}}};
+ const check={tool:{name:'browser_verify_text_visible',arguments:{text:'Saved'}}};
+ for(const outcome of ['recovered','blocked','unrelated']){
+  let checks=0;
+  const f=fixture({steps:[{id:'current',step_order:1,step_type:'web',action:'Click Save',expected_result:'Saved is visible'}],actor:(request,count)=>{
+   if(count===1)return click;
+   if(count===2)return check;
+   if(count===4){
+    const feedback=JSON.parse(request.prompt).host_feedback;
+    assert.equal(feedback.code,'AUTOMATION_UPSTREAM_OUTCOME_CHECK_REQUIRED');
+    assert.match(feedback.message,/same predicate/);
+    assert.ok(!request.nativeTools.some(tool=>tool.name==='browser_click'));
+    if(outcome==='recovered')return check;
+    if(outcome==='unrelated')return {tool:{name:'browser_verify_text_visible',arguments:{text:'Menu'}}};
+    return {tool:{name:'browser_click',arguments:{ref:'e17'}}};
+   }
+   if(count===5&&outcome==='blocked')assert.equal(JSON.parse(request.prompt).host_feedback.code,'AUTOMATION_UPSTREAM_OUTCOME_RECOVERY_READ_ONLY');
+   return {done:true};
+  },call:async(name,args)=>name==='browser_click'?native(save):++checks===1?
+   {isError:true,content:[{type:'text',text:'### Error\nExpected Saved to be visible'}]}:
+   native(args.text==='Menu'?'await expect(page.getByText("Menu")).toBeVisible();':verify),source:[goto,save,verify].join('\n')});
+  const built=await f.run();
+  assert.equal(built.browser_evidence.sections[0].expected_result_evidence,outcome==='recovered'?'native_check_observed':'blocked');
+  assert.equal(built.browser_evidence.live_validation.status,outcome==='recovered'?'observed':'blocked');
+  assert.equal(f.calls.filter(call=>call.name==='browser_click').length,1);
+  assert.equal(checks,outcome==='blocked'?1:2);
+  assert.match(f.saved[0].automation_code,/toHaveText\("Saved"\)/);
+ }
+});
+
+test('the live Engineer ranks current observed targets and shifts to verification after the confirmed action', async () => {
+ const open = 'await page.getByRole("button",{name:"Edit",exact:true}).click();';
+ const click = 'await page.getByRole("button",{name:"Save: profile",exact:true}).click();';
+ const withSnapshot = (code, body) => ({content:[{type:'text',text:`### Ran Playwright code\n\x60\x60\x60js\n${code}\n\x60\x60\x60\n### Snapshot\n\x60\x60\x60yaml\n${body}\n\x60\x60\x60`}]});
+ const f = fixture({
+  steps:[{id:'current',step_order:1,step_type:'web',action:'Click Save profile',expected_result:'Profile saved is visible'}],
+  navigation:withSnapshot(goto, '- button "Edit" [ref=e1]'),
+  actor:(request,count)=>{
+   const candidates=JSON.parse(request.prompt).next_action_candidates?.ranked;
+   if(count===1){
+    assert.equal(candidates,undefined);
+    return {tool:{name:'browser_click',arguments:{ref:'e1'}}};
+   }
+   if(count===2){
+    assert.deepEqual(candidates,[{ref:'e3',role:'button',name:'Save: profile',tool_hint:'browser_click'}]);
+    return {tool:{name:'browser_click',arguments:{ref:'e3'}}};
+   }
+   if(count===3){
+    assert.deepEqual(candidates,[{ref:'e4',role:'status',name:'Profile saved',tool_hint:'browser_verify_text_visible'}]);
+    return {tool:{name:'browser_verify_text_visible',arguments:{text:'Profile saved'}}};
+   }
+   return {done:true};
+  },
+  call:async (name,args)=>name==='browser_click'
+   ?args.ref==='e1'?withSnapshot(open,[`- 'main "Work: profile" [ref=e8]':`, '  - button "Save profile" [disabled] [ref=e1]', '  - button "Save draft" [ref=e2]', `  - 'button "Save: profile" [ref=e3]'`].join('\n'))
+    :withSnapshot(click,'- status "Profile saved" [ref=e4]')
+   :native(verify),
+  source:[goto,open,click,verify].join('\n')
+ });
+ await f.run();
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_click','browser_click','browser_verify_text_visible']);
+ assert.equal(f.saved.length,1);
+});
+
+test('the Engineer dispatches exact manual targets in order and rejects premature completion', async () => {
+ const click = ref => ({tool:{name:'browser_click',arguments:{ref}}});
+ const open = 'await page.getByRole("button",{name:"Review and submit",exact:true}).click();';
+ const save = 'await page.getByRole("dialog",{name:"Shipping",exact:true}).getByRole("button",{name:"Confirm",exact:true}).click();';
+ const observed = (code, nodes) => ({content:[{type:'text',text:`${native(code).content[0].text}\n### Snapshot\n${nodes}`}]});
+ const page = '- button "Review and submit" [ref=e1]\n- dialog "Shipping":\n  - button "Confirm" [ref=e2]';
+ const f=fixture({steps:[{id:'current',step_order:1,step_type:'web',action:'Click “Review and submit” button and then click “Confirm” button in “Shipping” dialog',expected_result:'Saved is visible'}],
+  navigation:observed(goto,page),actor:(request,count)=>{
+   const packet=JSON.parse(request.prompt);
+   const state=packet.current_section_actions;
+   if(count===1){assert.deepEqual(state.remaining.map(action=>action.target),['Review and submit','Confirm']);return click('e2');}
+   if(count===2){assert.equal(packet.host_feedback.code,'AUTOMATION_UPSTREAM_AUTHORED_ACTION_TARGET_MISMATCH');return click('e1');}
+   if(count===3){assert.equal(state.confirmed,1);return {done:true};}
+   if(count===4){assert.equal(packet.host_feedback.authored_action.context.name,'Shipping');return click('e2');}
+   assert.equal(state.confirmed,2);
+   if(count===5)return {tool:{name:'browser_verify_text_visible',arguments:{text:'Saved'}}};
+   return {done:true};
+  },call:async(name,args)=>name==='browser_click'?observed(args.ref==='e1'?open:save,page):native(verify),source:request=>{
+   assert.equal(JSON.parse(request.prompt).confirmed_authored_actions,2);
+   return {automation_code:[goto,open,save,verify].join('\n')};
+  }});
+ const built=await f.run();
+ assert.deepEqual(f.calls.filter(call=>call.name==='browser_click').map(call=>call.args.ref),['e1','e2']);
+ assert.equal(built.side_effects.browser_actions,2);
+});
+
+test('a scoped snapshot cannot turn an ambiguous named manual action into a mutation or an invented draft', async () => {
+ const one = '- row "Order 100":\n  - button "Save" [ref=e16]';
+ const two = '- row "Order 200":\n  - button "Save" [ref=e17]';
+ const observed = (code,nodes) => ({content:[{type:'text',text:`${native(code).content[0].text}\n### Snapshot\n${nodes}`}]});
+ const catalog=tools.map(tool=>tool.name==='browser_snapshot'?{...tool,inputSchema:{type:'object',properties:{depth:{type:'number'}}}}:tool);
+ const f=fixture({catalog,steps:[{id:'current',step_order:1,step_type:'web',action:'Click the "Save" button',expected_result:'Saved is visible'}],
+  navigation:observed(goto,`${one}\n${two}`),actor:(request,count)=>{
+   if(count===1)return {tool:{name:'browser_snapshot',arguments:{depth:2}}};
+   if(count===2)return {tool:{name:'browser_click',arguments:{ref:'e16'}}};
+   const packet=JSON.parse(request.prompt);
+   assert.equal(packet.host_feedback.code,'AUTOMATION_UPSTREAM_AUTHORED_ACTION_TARGET_AMBIGUOUS');
+   return {blocked_reason:'The user needs to identify which order to save'};
+  },call:async () => observed('',one),source:()=>{assert.fail('An ambiguous live target cannot authorize source generation');}});
+ await assert.rejects(f.run(),error=>error.code==='AUTOMATION_DEPENDENCY_MISSING'&&error.blocked_steps[0].required_context.some(text=>text.includes('Disambiguate action-1')));
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_snapshot']);
+ assert.equal(f.saved.length,0);
+});
+
+test('explicit named action limits are rejected before browser or model dispatch', async () => {
+ for(const repeat of [0,21,100]){
+  const f=fixture({steps:[{id:'current',step_order:1,step_type:'web',action:`Click "Save" ${repeat} times`}]});
+  await assert.rejects(f.run(),{code:'AUTOMATION_UPSTREAM_AUTHORED_ACTION_LIMIT',active_step_id:'current',failure_stage:'context'});
+  assert.equal(f.calls.length,0);
+  assert.equal(f.requests.length,0);
+ }
+});
+
+test('a successful native check for another target leaves a pinned authored outcome pending', async () => {
+ const checked = 'await expect(page.getByRole("button",{name:"Cancel",exact:true})).toBeVisible();';
+ const expected = 'await expect(page.getByRole("button",{name:"Save",exact:true})).toBeVisible();';
+ const f=fixture({steps:[{id:'current',step_order:1,step_type:'web',action:'Inspect the form',expected_result:'The "Save" button is visible'}],
+  actor:(_request,count)=>count===1?{tool:{name:'browser_verify_text_visible',arguments:{text:'Cancel'}}}:{done:true},
+  call:async()=>native(checked),source:[goto,expected].join('\n')});
+ const result=await f.run();
+ assert.equal(result.browser_evidence.sections[0].native_check_success_after_last_action_count,1);
+ assert.equal(result.browser_evidence.sections[0].authored_outcome_count,1);
+ assert.equal(result.browser_evidence.sections[0].authored_outcomes_confirmed,0);
+ assert.equal(result.browser_evidence.sections[0].expected_result_evidence,'source_assertions_pending_execution');
 });
 
 test('an intervening same-page action does not allow a confirmed submission to repeat',async()=>{
@@ -150,6 +312,7 @@ test('a locator parse message embedded after a native action or in page content 
 
 test('native checkbox choices require explicit boolean data and refresh the page before another action',async()=>{
  const check='await page.getByRole("checkbox",{name:"Updates",exact:true}).check();';
+ const verifyUpdates='await expect(page.getByRole("checkbox",{name:"Updates",exact:true})).toBeChecked();';
  const form=value=>({name:'browser_fill_form',arguments:{fields:[{target:'e16',name:'Updates',type:'checkbox',value}]}});
  const catalog=[...tools,{name:'browser_fill_form',inputSchema:{type:'object',properties:{fields:{type:'array',items:{type:'object'}}},required:['fields']}}];
  const steps=[{id:'updates',step_order:1,step_type:'web',action:'Check the Updates checkbox',expected_result:'Updates is checked'}];
@@ -176,7 +339,7 @@ test('native checkbox choices require explicit boolean data and refresh the page
   assert.deepEqual(packet.current_section_progress.confirmed_native_actions,['browser_navigate','browser_fill_form']);
   return {done:true};
  },call:async name=>name==='browser_fill_form'?native(check):{content:[{type:'text',text:'### Snapshot\n- checkbox "Updates" [checked] [ref=e18]'}]},
- source:[goto,check,verify].join('\n')});
+ source:[goto,check,verifyUpdates].join('\n')});
  const result=await f.run();
  assert.deepEqual(f.calls.map(item=>item.name),['browser_navigate','browser_fill_form','browser_snapshot']);
  assert.equal(f.calls[1].args.fields[0].value,'true');
@@ -226,6 +389,19 @@ test('an authored dropdown parameter must be selected natively and a committed w
   }
   assert.deepEqual(f.calls.map(item=>item.name),['browser_navigate','browser_select_option']);
  }
+});
+
+test('an unconfigured runtime value cannot be silently typed as an empty input',async()=>{
+ const step={id:'address',step_order:1,step_type:'web',action:'Enter @r.address into Address',expected_result:'Address retains @r.address',parameter_references:['r.address']};
+ const f=fixture({steps:[step],parameterBindings:{parameterValues:{'r.address':''},defaultedParameterNames:['r.address']},
+  actor:()=>assert.fail('Generation cannot ask for a browser action using the synthesized blank.'),call:()=>assert.fail('No action should be dispatched.'),
+  source:[goto,'await page.getByLabel("Address",{exact:true}).fill(params["r.address"]);',
+   'await expect(page.getByLabel("Address",{exact:true})).toHaveValue(params["r.address"]);'].join('\n')});
+ const result=await f.run();
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate']);
+ assert.equal(result.browser_evidence.live_validation.kind,'missing_input');
+ assert.deepEqual(result.browser_evidence.live_validation.required_parameters,['r.address']);
+ assert.match(f.saved[0].automation_code,/fill\(params\["r\.address"\]\)/);
 });
 
 test('three native read-only verifications share one actor decision and keep their exact sequential results',async()=>{
@@ -318,6 +494,87 @@ test('automatic native snapshots consume the existing section call allowance wit
  const f=fixture({navigation:link,maxCallsPerSection:3,actor:()=>({tool:type('e16','Ada')}),call:async name=>name==='browser_snapshot'?{content:[{type:'text',text:'### Snapshot\n```yaml\n- textbox "First" [ref=e16]\n```'}]}:{content:[...native(fill('First','Ada')).content,{type:'text',text:'### Snapshot\n- [Snapshot](artifacts/filled.yml)'}]}});
  await assert.rejects(f.run(),/inline native snapshot.*call allowance/);
  assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_snapshot','browser_type']);assert.equal(f.saved.length,0);assert.equal(f.closed,1);
+});
+
+test('after a confirmed transition, a transient snapshot error retries only the read and retains the action',async()=>{
+ const events=[];
+ const click='await page.getByRole("button",{name:"Save",exact:true}).click();';
+ const snapError={isError:true,content:[{type:'text',text:'### Error\nError: page.ariaSnapshot: Execution context was destroyed, most likely because of a navigation.'}]};
+ const f=fixture({onProgress:async event=>events.push(event),actor:(request,count)=>{
+  if(count===1)return {tool:{name:'browser_click',arguments:{ref:'e1'}}};
+  const packet=JSON.parse(request.prompt);
+  assert.equal(packet.latest_observation.tool,'browser_snapshot');
+  assert.match(packet.latest_observation.result.content[0].text,/Fresh saved outcome/);
+  assert.ok(packet.current_section_progress.confirmed_native_actions.includes('browser_click'));
+  return {done:true};
+ },call:async(name,args,calls)=>name==='browser_click'
+   ?{content:[{type:'text',text:`### Ran Playwright code\n\x60\x60\x60js\n${click}\n\x60\x60\x60\n### Snapshot\n- [Snapshot](artifacts/saved.yml)`}]}
+   :calls.filter(call=>call.name==='browser_snapshot').length===1?snapError:{content:[{type:'text',text:'### Snapshot\n- status "Fresh saved outcome"'}]},
+ source:[goto,click,verify].join('\n')});
+ await f.run();
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_click','browser_snapshot','browser_snapshot']);
+ assert.equal(events.filter(event=>event.phase==='automation.agent.upstream.observation.retry').length,1);
+ assert.equal(f.saved.length,1);
+});
+
+test('a permanently unavailable transition snapshot keeps the confirmed action and the draft unverified',async()=>{
+ const click='await page.getByRole("button",{name:"Save",exact:true}).click();';
+ const f=fixture({actor:(request,count)=>{
+  if(count===1)return {tool:{name:'browser_click',arguments:{ref:'e1'}}};
+  if(count===3){
+   const packet=JSON.parse(request.prompt);
+   assert.equal(packet.host_feedback.code,'AUTOMATION_UPSTREAM_OUTCOME_CHECK_REQUIRED');
+   assert.equal(packet.host_feedback.tool,'browser_snapshot');
+   assert.ok(!packet.available_tools.includes('browser_click'));
+  }
+  return {done:true};
+ },call:async name=>name==='browser_click'
+   ?{content:[{type:'text',text:`### Ran Playwright code\n\x60\x60\x60js\n${click}\n\x60\x60\x60\n### Snapshot\n- [Snapshot](artifacts/saved.yml)`}]}
+   :{isError:true,content:[{type:'text',text:'### Error\nError: Target page, context or browser has been closed'}]},
+ source:[goto,click,verify].join('\n')});
+ const built=await f.run();
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_click','browser_snapshot']);
+ assert.equal(built.browser_evidence.live_validation.kind,'application_blocker');
+ assert.match(built.browser_evidence.live_validation.reason,/confirmed the last action/);
+ assert.equal(built.browser_evidence.sections[0].expected_result_evidence,'blocked');
+ assert.equal(f.saved[0].automation_code.split('.click()').length,2);
+});
+
+test('repeated invalid model decisions end with precise recovery guidance and no browser mutation',async()=>{
+ const events=[];
+ const f=fixture({onProgress:async event=>events.push(event),actor:(request,count)=>{
+  if(count>1)assert.equal(JSON.parse(request.prompt).host_feedback.code,'AI_INVALID_JSON');
+  return 'Private provider body with invalid JSON';
+ }});
+ await assert.rejects(f.run(),error=>error.code==='AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED'&&error.failure_stage==='model'
+  &&error.action_outcome==='not_attempted'&&error.retry_safe===true&&error.recovery_action==='retry_build');
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate']);
+ assert.equal(f.actors,3);
+ const failure=events.find(event=>event.phase==='automation.llm.failed');
+ assert.equal(failure.details.recovery_action,'retry_build');
+ assert.deepEqual(failure.details.pending_step_ids,['current']);
+ assert.match(failure.message,/invalid browser request after correction feedback/);
+ assert.doesNotMatch(JSON.stringify(failure),/Private provider body/);
+});
+
+test('the actor receives interpretable outcome requirements alongside the original manual expectation',async()=>{
+ const step={id:'current',step_order:1,step_type:'web',action:'Verify the page state',
+  expected_result:'The Continue button is visible and enabled; Email retains @t.email.',parameter_references:['t.email']};
+ const f=fixture({steps:[step],parameterBindings:{parameterValues:{'t.email':'fixture@example.test'}},actor:request=>{
+  const packet=JSON.parse(request.prompt);
+  assert.equal(packet.current_section.expected_result,step.expected_result);
+  assert.deepEqual(packet.current_section_outcomes.map(({kind,target,expected})=>({kind,target,expected})),[
+   {kind:'visible',target:'Continue',expected:undefined},{kind:'enabled',target:'Continue',expected:undefined},
+   {kind:'exact value',target:'Email',expected:{parameter:'t.email'}}
+  ]);
+  assert.match(packet.outcome_planning,/after the final action/);
+  return {done:true};
+ },source:[goto,
+   'await expect(page.getByRole("button",{name:"Continue",exact:true})).toBeVisible();',
+   'await expect(page.getByRole("button",{name:"Continue",exact:true})).toBeEnabled();',
+   'await expect(page.getByLabel("Email",{exact:true})).toHaveValue(params["t.email"]);'].join('\n')});
+ const result=await f.run();
+ assert.equal(result.browser_evidence.sections[0].expected_result_evidence,'source_assertions_pending_execution');
 });
 
 test('a section deadline is checked between native batch actions',async t=>{

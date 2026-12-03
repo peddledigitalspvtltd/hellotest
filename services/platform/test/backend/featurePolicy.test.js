@@ -71,3 +71,27 @@ test("all published dependencies target known features and hard/optional sets do
     for (const collaborator of collaborators) { assert.ok(known.has(collaborator)); assert.notEqual(collaborator, feature); }
   }
 });
+
+test("native Story and Test Case reviews use separate managed profiles and availability", async t => {
+  const profiles = require("../../shared/aiFeatureCatalog.json");
+  const bindings = [
+    ["/requirements/:id/ai-groom-preview", "ai.requirement.grooming", "hellotest.ai.story_grooming"],
+    ["/requirements/:id/ai-groom-jobs", "ai.requirement.grooming", "hellotest.ai.story_grooming"],
+    ["/requirements/:id/ai-impact-preview", "ai.quality.story_assurance", "hellotest.ai.story_assurance"],
+    ["/requirements/:id/ai-impact-preview", "ai.requirement.change_impact", "hellotest.ai.story_assurance"],
+    ["/test-cases/:id/ai-impact-preview", "ai.quality.test_case_assurance", "hellotest.ai.test_case_assurance"],
+    ["/test-cases/:id/ai-impact-preview", "ai.test_case.change_impact", "hellotest.ai.test_case_assurance"]
+  ];
+  stored(t, { "hellotest.ai.story_grooming": false, "hellotest.ai.test_authoring": false });
+  for (const [route, key, flag] of bindings) {
+    const profile = profiles.find(item => item.id === key);
+    assert.equal(profile.feature_flag, flag);
+    assert.equal(profile.configuration_owner, "admin");
+    assert.ok(profile.defaults.task && profile.defaults.prompt && profile.defaults.guardrails);
+    assert.deepEqual(policy.getFeatureKeysForRoute("POST", route), [flag]);
+  }
+  assert.equal(await policy.isEnabled("hellotest.ai.story_grooming"), false);
+  assert.equal(await policy.isEnabled("hellotest.ai.story_assurance"), true);
+  assert.equal(await policy.isEnabled("hellotest.ai.test_case_assurance"), false);
+  assert.deepEqual(await policy.getDisabledPermissionCodes(["requirement.ai"]), []);
+});

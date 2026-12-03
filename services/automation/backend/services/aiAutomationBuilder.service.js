@@ -440,8 +440,10 @@ exports.buildAutomationForCase = async ({
       })));
 
   const caseStartedAt = Date.now();
+  const { caseBuildFailure, caseBuildSuccess, canRestartBuild, preserveCommittedBuild } = require('../lib/build/automationBuildOutcome');
+  let result;
   try {
-    const result = await buildCaseCore({
+    result = await buildCaseCore({
       test_case_id: normalizedCaseId,
       paired_browser_bridge_id,
       integration_id,
@@ -461,32 +463,34 @@ exports.buildAutomationForCase = async ({
       captured_actions,
       captured_network,
       additional_context,
-  agent_context,
+      agent_context,
       transaction_id: transaction.id
     });
 
     if (!result.generated_step_count) throw new Error("Automation builder did not produce any executable step updates.");
-    const engineMetadata=result.build_engine?{build_engine:result.build_engine,
-      ...(result.browser_evidence?.transport==='upstream_playwright_mcp'?{browser_driver:require("../lib/build/automationBuildPipelineOptions").UPSTREAM_BROWSER_DRIVER}:{})}:{};
+    const outcome = caseBuildSuccess(result, Date.now()-caseStartedAt);
+    const draftNeedsReview = outcome.outcome_status === 'draft_needs_review';
+    const message = `Instructions saved for ${result.generated_step_count} sections. ${result.verification_status === 'verified' ? 'Isolated verification passed.'
+      : draftNeedsReview ? 'Review the interruption and fix the reported issue before running this draft.' : 'Review the saved instructions and run the case to verify them.'}`;
 
     await workspaceTransactionService.updateTransaction(transaction.id, {
       status: result.generated_step_count ? "completed" : "failed",
       related_kind: "test_case",
       related_id: result.test_case_id,
-      description: result.generated_step_count
-        ? `Generated instructions for ${result.generated_step_count} sections. ${result.verification_status==='verified'?'The saved source passed isolated verification.':'Isolated verification has not passed.'}`
-        : "Automation builder did not produce any step updates.",
+      description: message,
       metadata: {
-        ...engineMetadata,
+        ...(outcome.build_engine ? { build_engine: outcome.build_engine } : {}),
+        ...(outcome.browser_driver ? { browser_driver: outcome.browser_driver } : {}),
         current_phase: "completed",
-        outcome_status: "generated",
+        outcome_status: outcome.outcome_status,
         verification_status:result.verification_status,
-        phase_message: `Instructions saved for ${result.generated_step_count} sections. ${result.verification_status==='verified'?'Isolated verification passed.':'Review the verification result before execution.'}`,
+        phase_message: message,
         generated: 1,
+        drafts_needing_review: draftNeedsReview ? 1 : 0,
         failed: 0,
         output_test_case_ids: [result.test_case_id],
         retry_test_case_ids: [],
-        case_outcomes: [{test_case_id:result.test_case_id,title:result.title,status:"generated",generated_step_count:result.generated_step_count,completion_attempts:result.completion_attempts,verification_status:result.verification_status,verification:result.verification,duration_ms:Date.now()-caseStartedAt,...engineMetadata}],
+        case_outcomes: [outcome],
         progress_percent: 100,
         total_items: 1,
         processed_items: 1,
@@ -507,7 +511,9 @@ exports.buildAutomationForCase = async ({
     };
   } catch (error) {
     if(execution_guard?.signal.aborted||error.code==="BATCH_JOB_LEASE_LOST")throw execution_guard?.signal.reason||error;
-    const message = error instanceof Error ? error.message : "Automation build failed";
+    preserveCommittedBuild(error, { result });
+    const outcome = caseBuildFailure(error, { caseId: normalizedCaseId, title: testCase.title, duration: Date.now()-caseStartedAt });
+    const message = outcome.message;
     await workspaceTransactionService.updateTransaction(transaction.id, {
       status: "failed",
       description: message,
@@ -515,8 +521,8 @@ exports.buildAutomationForCase = async ({
         current_phase: "failed",
         outcome_status: "incomplete",
         failed: 1,
-        retry_test_case_ids: error.effect_dispatched ? [] : [normalizedCaseId],
-        case_outcomes: [{test_case_id:error.automation_test_case_id||normalizedCaseId,source_test_case_id:error.source_test_case_id,title:testCase.title,status:error.saved_sections||["AUTOMATION_BUILD_INCOMPLETE","AUTOMATION_DEPENDENCY_MISSING"].includes(error.code)?"incomplete":"failed",message,error:message,code:error.code,error_code:error.code||null,failure_stage:error.failure_stage||null,...require('../lib/browser/automationBrowserTransportError').browserStartupDiagnostics(error),...(error.code==='AUTOMATION_BROWSER_NAVIGATION_HTTP_ERROR'&&Number.isInteger(error.http_status)&&error.http_status>=400&&error.http_status<=599?{http_status:error.http_status}:{}),active_step_id:error.active_step_id,failed_step_id:error.active_step_id,active_manual_step_ids:error.active_manual_step_ids,changes_saved:Boolean(error.saved_sections),saved_sections:error.saved_sections||0,saved_step_ids:error.saved_step_ids||[],completed_sections:error.completed_sections,total_sections:error.total_sections,pending_step_ids:error.pending_step_ids,blocked_steps:error.blocked_steps,effect_dispatched:error.effect_dispatched===true,outcome_unknown:error.outcome_unknown===true}],
+        retry_test_case_ids: canRestartBuild(error) ? [normalizedCaseId] : [],
+        case_outcomes: [outcome],
         progress_percent: 100,
         error: message
       },
@@ -527,7 +533,8 @@ exports.buildAutomationForCase = async ({
       phase: "automation.failed",
       message,
       details: {
-        test_case_id: normalizedCaseId,active_step_id:error.active_step_id,active_manual_step_ids:error.active_manual_step_ids,error_code:error.code||null
+        test_case_id: outcome.test_case_id, active_step_id: outcome.active_step_id, active_manual_step_ids: outcome.active_manual_step_ids,
+        error_code: outcome.error_code, recovery_action: outcome.recovery_action
       }
     });
     throw error;
@@ -612,8 +619,10 @@ exports.buildAutomationBatch = async ({
 
   const created = [];
   const errors = [];
-  const caseOutcomes=[];
-  const retryableErrors=[];
+  const caseOutcomes = [];
+  const retryableErrors = [];
+  const restartableIds = new Set(targetIds);
+  const { caseBuildFailure, caseBuildSuccess, canRestartBuild, canRetryBuildAutomatically } = require('../lib/build/automationBuildOutcome');
   let stoppedByThreshold = false;
 
   for (const [index, testCaseId] of targetIds.entries()) {
@@ -643,9 +652,11 @@ exports.buildAutomationBatch = async ({
     });
 
     const caseStartedAt = Date.now();
+    let caseTitle;
     try {
       const scopedCase = await selectCaseWithScope.get(testCaseId);
       if (!scopedCase || scopedCase.app_type_id !== appTypeId) throw new Error("Every selected automation case must belong to the batch application.");
+      caseTitle = scopedCase.title;
       const pinnedStartUrl = start_urls_by_case_id && Object.hasOwn(start_urls_by_case_id,testCaseId)
         ? start_urls_by_case_id[testCaseId] : start_url !== undefined ? start_url : scopedCase.automation_start_url;
       if(transactionId){
@@ -670,40 +681,25 @@ exports.buildAutomationBatch = async ({
         parameter_values:parameter_values_by_case?.[testCaseId],
         parameter_plan_key:parameter_plan_keys_by_case?.[testCaseId],
         additional_context,
-  agent_context,
+        agent_context,
         transaction_id: transactionId
       });
       if (!result.generated_step_count) throw new Error("Automation builder did not produce any executable step updates.");
       created.push(result);
-      caseOutcomes.push({test_case_id:result.test_case_id,source_test_case_id:result.source_test_case_id,title:result.title,status:"generated",generated_step_count:result.generated_step_count,completion_attempts:result.completion_attempts,verification_status:result.verification_status,verification:result.verification,duration_ms:Date.now()-caseStartedAt});
+      for (const id of [testCaseId, result.test_case_id, result.source_test_case_id]) restartableIds.delete(id);
+      caseOutcomes.push(caseBuildSuccess(result, Date.now()-caseStartedAt));
     } catch (error) {
       if(execution_guard?.signal.aborted||error.code==="BATCH_JOB_LEASE_LOST")throw execution_guard?.signal.reason||error;
-      if(!error.nonRetryable&&!["AI_INSTRUCTION_MISSING","AI_FEATURE_UNMAPPED","AI_CONFIGURATION_INVALID"].includes(error.code)&&[408,425,429,500,502,503,504].includes(Number(error.statusCode||error.status)))retryableErrors.push(error);
-      errors.push({
-        test_case_id: error.automation_test_case_id||testCaseId,
-        source_test_case_id:error.source_test_case_id,
-        message: error instanceof Error ? error.message : "Automation build failed",
-        code: error.code || null,
-        error_code: error.code || null,
-        duration_ms: Date.now()-caseStartedAt,
-        failure_stage: error.failure_stage || null,
-        ...require('../lib/browser/automationBrowserTransportError').browserStartupDiagnostics(error),...(error.code==='AUTOMATION_BROWSER_NAVIGATION_HTTP_ERROR'&&Number.isInteger(error.http_status)&&error.http_status>=400&&error.http_status<=599?{http_status:error.http_status}:{}),
-        active_step_id:error.active_step_id,failed_step_id:error.active_step_id,active_manual_step_ids:error.active_manual_step_ids,
-        completed_sections: error.completed_sections,
-        saved_sections:error.saved_sections||0,
-        saved_step_ids:error.saved_step_ids||[],
-        total_sections: error.total_sections,
-        pending_step_ids: error.pending_step_ids,
-        blocked_steps:error.blocked_steps,
-        effect_dispatched:error.effect_dispatched===true,
-        outcome_unknown:error.outcome_unknown===true
-      });
-      caseOutcomes.push({...errors[errors.length-1],status:error.saved_sections||["AUTOMATION_BUILD_INCOMPLETE","AUTOMATION_DEPENDENCY_MISSING"].includes(error.code)?"incomplete":"failed",changes_saved:Boolean(error.saved_sections)});
+      if (canRetryBuildAutomatically(error)) retryableErrors.push(error);
+      const outcome = caseBuildFailure(error, { caseId: testCaseId, title: caseTitle, duration: Date.now()-caseStartedAt });
+      if (!canRestartBuild(error)) for (const id of [testCaseId, outcome.test_case_id, outcome.source_test_case_id]) restartableIds.delete(id);
+      errors.push(outcome);
+      caseOutcomes.push(outcome);
       await appendEvent(transactionId, {
         level: "error",
         phase: "automation.case.failed",
         message: `Automation build failed for case ${testCaseId}.`,
-        details: errors[errors.length - 1]
+        details: outcome
       });
     }
 
@@ -729,9 +725,10 @@ exports.buildAutomationBatch = async ({
     await updateTransaction(transactionId,{metadata:{case_outcomes:caseOutcomes,retry_test_case_ids:targetIds,current_phase:"automation.agent.retry",phase_message:"A temporary provider or context service failure interrupted generation. The durable agent worker will apply its bounded retry policy."}});
     throw retryableErrors[0];
   }
-  const outcomeStatus=!created.length?"incomplete":errors.length||skippedCount?"partial":"generated";
+  const needsReview = caseOutcomes.filter(outcome => outcome.outcome_status === 'draft_needs_review').length;
+  const outcomeStatus = !created.length ? 'incomplete' : errors.length || skippedCount ? 'partial' : needsReview ? 'draft_needs_review' : 'generated';
   const verifiedCount=created.filter(result=>result.verification_status==='verified').length;
-  const outcomeMessage=`Generated instructions for ${created.length} of ${targetIds.length} cases; ${errors.length} failed and ${skippedCount} skipped. ${verifiedCount} saved source(s) passed isolated verification.`;
+  const outcomeMessage = `Saved instructions for ${created.length} of ${targetIds.length} cases. ${errors.length} failed and ${skippedCount} were skipped. ${verifiedCount} passed isolated verification.${needsReview ? ` ${needsReview} saved draft${needsReview === 1 ? ' needs' : 's need'} review.` : ''}`;
   const registeredTargets=transactionId?(await workspaceTransactionService.getTransaction(transactionId)).metadata?.output_test_case_ids||[]:[];
 
   await updateTransaction(transactionId, {
@@ -748,24 +745,25 @@ exports.buildAutomationBatch = async ({
       total_items: targetIds.length,
       processed_items: processedCount,
       generated: created.length,
+      drafts_needing_review: needsReview,
       failed: errors.length,
       skipped: skippedCount,
       failure_threshold: failureThreshold,
       stopped_by_failure_threshold: stoppedByThreshold,
       progress_percent: 100,
       output_test_case_ids: require('./automationBuildTargets.service').mergeTargets(registeredTargets,created.map(result=>result.test_case_id)),
-      retry_test_case_ids: targetIds.filter(id => !created.some(result => result.test_case_id === id || result.source_test_case_id === id)
-        && !errors.some(error => error.effect_dispatched && (error.test_case_id === id || error.source_test_case_id === id))),
+      retry_test_case_ids: [...restartableIds],
       sample_errors: errors.slice(0, 10)
     },
     completed_at: new Date().toISOString()
   });
   await appendEvent(transactionId, {
-    level: !created.length ? "error" : errors.length||skippedCount ? "warning" : "success",
+    level: !created.length ? "error" : errors.length||skippedCount||needsReview ? "warning" : "success",
     phase: "automation.agent.finished",
     message: outcomeMessage,
     details: {
       generated: created.length,
+      drafts_needing_review: needsReview,
       failed: errors.length,
       skipped: skippedCount,
       failure_threshold: failureThreshold,
@@ -776,6 +774,7 @@ exports.buildAutomationBatch = async ({
 
   return {
     generated: created.length,
+    drafts_needing_review: needsReview,
     failed: errors.length,
     skipped: skippedCount,
     created,

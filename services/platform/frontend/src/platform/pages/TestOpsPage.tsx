@@ -763,7 +763,7 @@ export function TestOpsPage({ initialView = "batch-process" }: { initialView?: T
             subtitle="Select one case for an immediate AI build or choose several for a background batch."
           >
             {!appTypeId ? <div className="empty-state compact">Select a web app type to load manual cases.</div> : null}
-            {testCasesQuery.isLoading ? <TileCardSkeletonGrid /> : null}
+            {testCasesQuery.isLoading ? <TileCardSkeletonGrid label="Loading manual cases" /> : null}
             {!testCasesQuery.isLoading && appTypeId && !manualCases.length ? (
               <div className="empty-state compact">No manual cases are waiting for automation in this app type.</div>
             ) : null}
@@ -1036,7 +1036,7 @@ export function TestOpsPage({ initialView = "batch-process" }: { initialView?: T
               </div>
             }
           >
-            {transactionsQuery.isLoading ? <TileCardSkeletonGrid /> : null}
+            {transactionsQuery.isLoading ? <TileCardSkeletonGrid label="Loading jobs" /> : null}
             {!transactionsQuery.isLoading && batchTransactions.length ? (
               batchProcessViewMode === "list" ? (
                 <DataTable

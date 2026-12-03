@@ -18,6 +18,16 @@ test("a narrative composes accepted statements into a single paragraph with exac
   assert.match(contracts.applyAnswerContract({}, answer, context).content, /^A retry retains the original order\. Checkout reports expired cards\. \[e1\] \[e2\]/);
 });
 
+test("a grounded Markdown list retains its line breaks alongside a short introduction", () => {
+  const introduction = "To review a defect, follow these steps.";
+  const steps = "1. Open the Defects page.\n2. Select the defect.";
+  const context = packet("How do I review a defect?", [evidence("guide", introduction + "\n" + steps)]);
+  const answer = build(context, [claim(introduction, "guide"), claim(steps, "guide")]);
+  assert.equal(answer.claims[1].text, steps);
+  assert.deepEqual(answer.answer.paragraphs.map(item => item.text), [introduction, steps]);
+  assert.ok(contracts.applyAnswerContract({}, answer, context).content.includes(steps));
+});
+
 test("bullets and copied output use accepted claims and reject rewritten unsupported statements", () => {
   const text = "The reviewer reruns the checkout workflow.";
   const context = packet("List the verified steps", [evidence("e1", text)]);

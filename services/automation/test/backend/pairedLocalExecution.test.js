@@ -1,8 +1,10 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const {createService,security}=require('../../backend/services/pairedLocalExecution.service');
 const execution={id:'execution',project_id:'project',status:'queued',created_by:'owner'};
-function fixture({marked=false,hooksOnly=false}={}) {
+function fixture({marked=false,hooksOnly=false,recordedSource,objectRepository,apiRequest}={}) {
   const rows=new Map(),runs=new Map([[execution.id,{...execution}]]),calls=[];
+  const automationSource=recordedSource || (marked ? '// @hellotest-parameter-bindings expressions-v1\nawait page.locator("#field").fill(params["r.value"]);' : '');
+  const automationSteps=automationSource ? [{automation_code:automationSource}] : apiRequest ? [{step_type:'api',api_request:apiRequest}] : [];
   let active=true,allowed=true,prepared=0;
   const store={transaction:fn=>(...args)=>fn(...args),prepare:sql=>({
     get:async(...values)=>{
@@ -28,8 +30,9 @@ function fixture({marked=false,hooksOnly=false}={}) {
       prepared++;return {local_run_count:input.plan.eligibleCases.length,envelopes:input.plan.eligibleCases.map(item=>({engine_run_id:item.engine_run_id,
         hellotest_execution_id:execution.id,hellotest_test_case_id:item.case_snapshot.test_case_id,project:{id:'project'},
         run_parameters:{password:'PRIVATE_RUNTIME_VALUE'},
-        steps:marked&&!hooksOnly?[{automation_code:'// @hellotest-parameter-bindings expressions-v1\nawait page.locator("#field").fill(params["r.value"]);'}]:[],
-        hooks:marked&&hooksOnly?[{steps:[{automation_code:'// @hellotest-parameter-bindings expressions-v1\nawait page.locator("#field").fill(params["r.value"]);'}]}]:[],
+        object_repository:objectRepository,
+        steps:hooksOnly?[]:automationSteps,
+        hooks:hooksOnly&&automationSteps.length?[{steps:automationSteps}]:[],
         callback:input.callbackFor(item)}))};
     }}});
   const input={execution:{...execution},user:{id:'owner'},agentId:'machine',applicationOrigin:'https://app.example.test',requestHash:security.digest('input'),
@@ -40,12 +43,54 @@ test('paired dispatch freezes an encrypted scoped plan and claims without contac
   t.mock.method(globalThis,'fetch',()=>assert.fail('Preparing or claiming local work never probes a runner.'));
   const f=fixture(),result=await f.service.prepare(f.input),row=[...f.rows.values()][0];
   assert.equal(result.id,execution.id);assert.equal(result.local_dispatch.execution_id,execution.id);
+  assert.equal(result.local_dispatch.required_agent_capabilities,undefined);
   assert.match(result.local_dispatch.claim_url,/https:\/\/app.example.test\/api\/executions\/execution\/local-dispatch\/claim$/);
   assert.ok(!JSON.stringify(row).includes('PRIVATE_RUNTIME_VALUE'));assert.ok(!JSON.stringify(result).includes('signing_secret'));
   const input={executionId:execution.id,grantToken:result.local_dispatch.grant_token,agentId:'machine'};
   const claimed=await f.service.claim(input);assert.equal(claimed.envelopes.length,2);assert.equal(claimed.envelopes[0].run_parameters.password,'PRIVATE_RUNTIME_VALUE');
   assert.notEqual(claimed.envelopes[0].callback.signing_secret,claimed.envelopes[1].callback.signing_secret);
   assert.deepEqual(await f.service.claim(input),claimed);assert.equal(f.prepared(),1);
+});
+test('recorded readiness requires a capable agent in case steps and hooks without releasing the frozen plan',async()=>{
+ for(const [hooksOnly,recordedSource] of [
+  [false,'await web.waitForRecordedTarget(target, { enabled: true });'],
+  [true,'await web.waitForRecordedReadiness();']
+ ]){
+  const f=fixture({hooksOnly,recordedSource}), prepared=await f.service.prepare(f.input), row=[...f.rows.values()][0];
+  assert.deepEqual(prepared.local_dispatch.required_agent_capabilities,['recorded_waits_v1']);
+  assert.deepEqual((await f.service.prepare(f.input)).local_dispatch,prepared.local_dispatch);
+  const grant={executionId:execution.id,grantToken:prepared.local_dispatch.grant_token,agentId:'machine',agentCapabilities:['parameter_expressions_v1']};
+  await assert.rejects(f.service.claim(grant),{code:'PAIRED_LOCAL_AGENT_UPGRADE_REQUIRED',statusCode:409});
+  assert.equal(row.state,'pending');
+  const result=await f.service.claim({...grant,agentCapabilities:[...grant.agentCapabilities,'recorded_waits_v1']});
+  assert.equal(result.envelopes.length,2);
+  assert.equal(row.state,'claimed');
+ }
+});
+test('recorded locator alternatives require the new agent capability even when readiness already works',async()=>{
+ const recordedSource='const target = await web.resolveRecordedTarget([page.locator("#field"), page.getByLabel("Field")]); await web.waitForRecordedTarget(target, "editable");';
+ const f=fixture({recordedSource}), prepared=await f.service.prepare(f.input);
+ assert.deepEqual(prepared.local_dispatch.required_agent_capabilities,['recorded_waits_v1','recorded_locators_v1']);
+ const grant = {executionId:execution.id,grantToken:prepared.local_dispatch.grant_token,agentId:'machine',agentCapabilities:['recorded_waits_v1']};
+ await assert.rejects(f.service.claim(grant),{code:'PAIRED_LOCAL_AGENT_UPGRADE_REQUIRED'});
+ assert.equal([...f.rows.values()][0].state,'pending');
+ const result=await f.service.claim({...grant,agentCapabilities:['recorded_waits_v1','recorded_locators_v1']});
+ assert.equal(result.envelopes.length,2);
+});
+test('a frozen popup close or scoped repository requires the new context capability before claim',async()=>{
+ for(const options of [
+  {hooksOnly:true,recordedSource:'await web.waitForCurrentTabClosed();'},
+  {recordedSource:'await page.locator("Workspace.Apply").click();',objectRepository:[{locator:'frameLocator("#task").getByRole("button", {name:"Apply"})'}]},
+  {recordedSource:'await page.locator("Workspace.Apply").click();',objectRepository:[{locator:'#apply',metadata:{repository_page_scope:'popup'}}]}
+ ]){
+  const f=fixture(options),prepared=await f.service.prepare(f.input),row=[...f.rows.values()][0];
+  assert.deepEqual(prepared.local_dispatch.required_agent_capabilities,['recorded_browser_contexts_v1']);
+  const grant={executionId:execution.id,grantToken:prepared.local_dispatch.grant_token,agentId:'machine',agentCapabilities:['recorded_waits_v1','recorded_locators_v1']};
+  await assert.rejects(f.service.claim(grant),{code:'PAIRED_LOCAL_AGENT_UPGRADE_REQUIRED',statusCode:409});
+  assert.equal(row.state,'pending');
+  assert.equal((await f.service.claim({...grant,agentCapabilities:[...grant.agentCapabilities,'recorded_browser_contexts_v1']})).envelopes.length,2);
+  assert.equal(row.state,'claimed');
+ }
 });
 test('lost acknowledgements reuse an immutable owner/machine-bound dispatch and reject changed selection inputs',async()=>{
   const f=fixture(),first=await f.service.prepare(f.input),again=await f.service.prepare(f.input);
@@ -66,6 +111,16 @@ test('API claims with marked sections or hooks require runtime capability before
   }
   const accepted=await f.service.claim({...grant,agentCapabilities:['parameter_expressions_v1']});
   assert.equal(accepted.envelopes.length,2);assert.equal(row.state,'claimed');
+ }
+});
+test('linked API outputs require a capable paired runtime before any case leaves the queue',async()=>{
+ for(const apiRequest of [{url:'/orders/{@r.order_id}'},{url:'/orders',captures:[{path:'header:etag',parameter:'@r.version'}]}]){
+  const f=fixture({hooksOnly:true,apiRequest}),prepared=await f.service.prepare(f.input),row=[...f.rows.values()][0];
+  assert.deepEqual(prepared.local_dispatch.required_agent_capabilities,['api_response_bindings_v1']);
+  const grant={executionId:execution.id,grantToken:prepared.local_dispatch.grant_token,agentId:'machine',agentCapabilities:['recorded_browser_contexts_v1']};
+  await assert.rejects(f.service.claim(grant),{code:'PAIRED_LOCAL_AGENT_UPGRADE_REQUIRED',statusCode:409});
+  assert.equal(row.state,'pending');
+  assert.equal((await f.service.claim({...grant,agentCapabilities:['api_response_bindings_v1']})).envelopes.length,2);
  }
 });
 test('a preparation failure leaves its Run available for the same request to retry',async()=>{

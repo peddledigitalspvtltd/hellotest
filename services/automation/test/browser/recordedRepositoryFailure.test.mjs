@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { createPlaywrightCodeBindings } from '../../../../testengine/backend/dist/lib/playwrightBindings.js';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const file = new URL('../../backend/services/aiAutomationBuilder.service.js', import.meta.url), require = createRequire(file);
-const { chromium } = require('../../../../testengine/backend/node_modules/playwright');
 const { createBrowserParameterResolver } = require("../../backend/lib/parameters/automationBrowserParameters");
 const source = await readFile(file, 'utf8'), database = { prepare: () => ({ all: async () => [], get: async () => null, run: async () => ({ changes: 1 }) }) };
 const hostModule = { exports: {} };
@@ -23,7 +23,12 @@ const host = hostModule.exports;
 test('a newly recorded plan replays with observed locators when optional repository learning fails', { timeout: 30000 }, async t => {
   const server = createServer((_request, response) => {
     response.setHeader('Content-Type', 'text/html');
-    response.end('<!doctype html><label>Name<input id="name"></label><button onclick="document.querySelector(\'output\').textContent=document.querySelector(\'input\').value">Save</button><output></output>');
+    response.end(`<!doctype html><label>Name<input id="name"></label><button disabled>Save</button><output></output>
+      <script>
+        const input = document.querySelector('input'), button = document.querySelector('button');
+        input.addEventListener('input', () => setTimeout(() => { button.disabled = false; }, 250));
+        button.addEventListener('click', () => { document.querySelector('output').textContent += input.value; });
+      </script>`);
   });
   server.listen(0, '127.0.0.1');await once(server, 'listening');t.after(() => new Promise(resolve => server.close(resolve)));
   const origin = `http://127.0.0.1:${server.address().port}`, testCase = { id: 'case', project_id: 'project', app_type_id: 'app', automated: 'yes', automation_status: 'ready', title: 'Observed flow' };
@@ -59,9 +64,24 @@ test('a newly recorded plan replays with observed locators when optional reposit
   const executable = rows.map(row => row.automation_code).join('\n');
   assert.doesNotMatch(executable, /Unpersisted\./);
   assert.match(executable, /page\.getByLabel/);assert.match(executable, /page\.getByRole/);
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_EXECUTABLE || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' });t.after(() => browser.close());
-  const page = await browser.newPage(), bindings = createPlaywrightCodeBindings(page, { interpolate: value => value, resolveLocator: value => value, resolveUrl: value => value });
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  await new AsyncFunction('page', executable)(bindings.page);
-  assert.equal(await page.locator('output').textContent(), 'Recorded name');
+  const artifactRoot = await mkdtemp(join(tmpdir(), 'hellotest-recorded-repository-'));
+  process.env.ARTIFACT_ROOT = artifactRoot;
+  if (process.env.CHROME_EXECUTABLE && !process.env.PLAYWRIGHT_EXECUTABLE_PATH) process.env.PLAYWRIGHT_EXECUTABLE_PATH = process.env.CHROME_EXECUTABLE;
+  const { createWebRunSession } = await import('../../../../testengine/backend/dist/lib/webEngine.js');
+  const playback = createWebRunSession({
+    engine_run_id: 'recorded-repository-failure', browser: 'chromium', headless: true, web_engine: { active: 'playwright' },
+    run_timeout_seconds: 15, max_repair_attempts: 0,
+    artifact_policy: { trace_mode: 'off', video_mode: 'off', screenshot_on_failure: false, screenshot_on_success: false }, steps: []
+  });
+  t.after(async () => { await playback.stop(); await rm(artifactRoot, { recursive: true, force: true }); });
+  await playback.start();
+  for (const row of rows) {
+    const replay = await playback.runStep({ ...row, order: row.step_order });
+    assert.equal(replay.status, 'passed', replay.note);
+  }
+  const verified = await playback.runStep({
+    id: 'verify', order: 4, step_type: 'web', action: 'Verify that Save handled the recorded name once',
+    automation_code: 'await expect(page.locator("output")).toHaveText("Recorded name");'
+  });
+  assert.equal(verified.status, 'passed', verified.note);
 });

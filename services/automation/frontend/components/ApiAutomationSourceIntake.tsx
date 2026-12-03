@@ -1,6 +1,6 @@
 import { Input } from "@hellotest/platform/frontend/src/shared/components/Input";
 import { useRef, useState } from 'react';
-import { API_SOURCE_LIMITS, parseApiSourceIntake, type ApiAutomationSourceResult, type ApiSourceFormat } from '../../shared/apiSourceIntake.mjs';
+import { parseApiSourceIntake, readApiSourceFile, type ApiAutomationSourceResult, type ApiSourceFormat } from '../../shared/apiSourceIntake.mjs';
 import './ApiAutomationSourceIntake.css';
 
 export type { ApiAutomationSourceResult };
@@ -25,18 +25,18 @@ export function ApiAutomationSourceIntake({disabled = false,hasSteps = false,com
     {!compact ? <div className="api-source-intake-heading"><strong>Start from API requests</strong><p>One API case, one step per request. Import a contract or captured journey, then review the request order and assertions before building or running.</p></div> : null}
     <div className="api-source-intake-controls">
       <label className="form-field"><span>Source format</span><select aria-label="API source format" disabled={disabled||reading} value={format} onChange={event=>{revision.current++;setFormat(event.target.value as ApiSourceFormat);setResult(null);setError('');}}>
-        <option value="auto">Auto detect</option><option value="openapi">OpenAPI / Swagger JSON or YAML</option><option value="postman">Postman collection</option><option value="curl">cURL requests</option><option value="har">HAR capture</option>
+        <option value="auto">Auto detect</option><option value="openapi">OpenAPI / Swagger JSON or YAML</option><option value="postman">Postman collection</option><option value="curl">cURL requests</option><option value="har">HAR capture or ZIP</option>
       </select></label>
-      <label className="form-field"><span>Source file</span><Input aria-label="API source file" disabled={disabled||reading} type="file" accept=".json,.yaml,.yml,.har,.txt,.curl,.sh" onChange={async event=>{
+      <label className="form-field"><span>Source file</span><Input aria-label="API source file" disabled={disabled||reading} type="file" accept=".json,.yaml,.yml,.har,.zip,.txt,.curl,.sh" onChange={async event=>{
         const file=event.target.files?.[0];if(!file)return;
         const current=++revision.current;setResult(null);setSource('');setFileName('');setError('');setReading(true);
-        try{if(file.size>API_SOURCE_LIMITS.maxBytes)throw new Error('API sources are limited to 2 MB. Split this source into smaller cases.');const value=await file.text();if(current===revision.current){setSource(value);setFileName(file.name);}}
+        try{const value=await readApiSourceFile(file);if(current===revision.current){setSource(value);setFileName(file.name);}}
         catch(failure){if(current===revision.current)setError(failure instanceof Error?failure.message:'The API source could not be read.');}
         finally{if(current===revision.current)setReading(false);event.target.value='';}
       }}/></label>
     </div>
     <label className="form-field"><span>API source{fileName?` · ${fileName}`:''}</span><textarea aria-label="API source" spellCheck={false} disabled={disabled||reading} rows={compact ? 4 : 7} value={source} placeholder={compact ? 'Paste OpenAPI, Postman, cURL, or HAR source' : 'curl https://api.example.com/items\ncurl -X POST https://api.example.com/items -H "Content-Type: application/json" --data-raw \'{"name":"Example"}\''} onChange={event=>changeSource(event.target.value)}/></label>
-    <small>{compact ? 'Up to 200 requests and 2 MB. Local preview replaces credentials with private references.' : 'Up to 200 requests and 2 MB. This prepares steps locally. Files and commands are never executed. Credentials are replaced with private parameter references.'}</small>
+    <small>Up to 200 requests, 2 MB of source text, or a 20 MB HAR ZIP. Preview replaces credentials with private references.</small>
     <div className="api-source-intake-actions"><button className="ghost-button" type="button" disabled={disabled||reading||!source.trim()} onClick={()=>{
       try{setResult(parseApiSourceIntake(source,{format}));setError('');}catch(failure){setResult(null);setError(failure instanceof Error?failure.message:'This API source could not be parsed.');}
     }}>{reading?'Reading source…':'Review requests'}</button>{source?<button className="ghost-button" type="button" disabled={disabled||reading} onClick={()=>changeSource('')}>Clear source</button>:null}</div>

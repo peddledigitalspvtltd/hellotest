@@ -1,33 +1,83 @@
 const { fail } = require('./endpointPolicy');
 
 const MAX_CHECKPOINT_BYTES = 4 * 1024 * 1024;
+const RECENT_BUILD_EVENTS = 6;
 const rows = value => Array.isArray(value) ? value : [];
+const stages = new Map([
+  ['automation.agent.case.started', 'planning'],
+  ['automation.agent.flow.planning', 'planning'],
+  ['automation.agent.flow.planned', 'planning'],
+  ['automation.agent.section.started', 'building'],
+  ['automation.agent.section.completed', 'building'],
+  ['automation.agent.generation.partitioned', 'retrying'],
+  ['automation.agent.browser.startup_retry', 'retrying'],
+  ['automation.agent.model.transport.retry', 'retrying'],
+  ['automation.agent.model.proposal.retry', 'retrying'],
+  ['automation.agent.upstream.observation.retry', 'retrying'],
+  ['automation.agent.section.blocked', 'needs_attention'],
+  ['automation.agent.validation.blocked', 'needs_attention'],
+  ['automation.agent.browser.failed', 'needs_attention'],
+  ['automation.agent.save.failed', 'needs_attention'],
+  ['automation.llm.failed', 'needs_attention'],
+  ['automation.agent.verification', 'verification']
+]);
 
 // Workflow previews only publish complete cases. Interpret sparse progress
 // against the authored plan and keep any reported section count monotonic.
 function createBuildProgress(steps, projectMessage) {
-  let completedSections, activeStepOrder, percent = 0;
-  const orders = new Map(steps.map(step => [step.id, step.step_order]));
+  let completedSections, activeStepOrder, activeStage, percent = 0;
+  const recentActivity = [];
+  const byId = new Map(steps.map(step => [step.id, step]));
+  const byOrder = new Map(steps.map(step => [step.step_order, step]));
   return event => {
     const details = event.details ?? {};
+    if (!byOrder.size && event.phase === 'automation.agent.flow.planned' && details.flow_source === 'agent_brief') {
+      const planned = rows(details.steps);
+      if (planned.length <= 200 && planned.every((step,index)=>step?.step_order === index+1 && typeof step.step_id === 'string'
+        && (step.step_type === 'web' || step.step_type === 'api')) && new Set(planned.map(step=>step.step_id)).size === planned.length) {
+        for (const step of planned) { byId.set(step.step_id,step); byOrder.set(step.step_order,step); }
+      }
+    }
+    const stage = stages.get(event.phase);
+    if (stage) activeStage = stage;
     const stepId = details.active_step_id || details.step_id;
-    const order = stepId ? orders.get(stepId) : details.step_order;
-    if (Number.isInteger(order) && order > 0 && order <= steps.length) activeStepOrder = Math.max(activeStepOrder ?? 0, order);
+    const step = stepId ? byId.get(stepId) : byOrder.get(details.step_order);
+    if (stage === 'verification') activeStepOrder = undefined;
+    else if (step && (event.phase === 'automation.agent.section.started' || !activeStepOrder || step.step_order >= activeStepOrder)) {
+      // An explicit section start can revisit an earlier authored step. Late
+      // or sparse notices from a prior section must preserve the current one.
+      activeStepOrder = step.step_order;
+    }
     const completed = details.completed_sections ?? details.saved_sections;
     if (Number.isInteger(completed)) {
-      completedSections = Math.max(completedSections ?? 0, Math.min(steps.length, completed));
+      completedSections = Math.max(completedSections ?? 0, Math.min(byOrder.size, completed));
     }
-    const reported = completedSections == null ? event.percent : completedSections * 100 / steps.length;
+    const reported = completedSections == null || !byOrder.size ? event.percent : completedSections * 100 / byOrder.size;
     if (Number.isFinite(reported)) percent = Math.max(percent, Math.min(99, Math.round(reported)));
-    const message = typeof event.message === 'string' ? event.message : 'Generating automation.';
+    const receivedVerification = stage === 'verification' && details.verification?.status === 'passed';
+    const message = receivedVerification ? 'Checking the execution receipt against this draft.'
+      : typeof event.message === 'string' ? event.message : 'Generating automation.';
     const previewMessage = message.replace('Previously saved sections remain in Plan.',
       'The manual case and test data are unchanged. Automation generation did not finish.');
+    const activeMessage = projectMessage(previewMessage).slice(0, 500);
+    const runtime = byOrder.get(activeStepOrder)?.step_type;
+    if (stage) {
+      const entry = { stage, message: activeMessage, ...(activeStepOrder != null ? { step_order: activeStepOrder } : {}) };
+      const previous = recentActivity.at(-1);
+      if (previous?.stage !== entry.stage || previous.message !== entry.message || previous.step_order !== entry.step_order) {
+        recentActivity.push(entry);
+        if (recentActivity.length > RECENT_BUILD_EVENTS) recentActivity.shift();
+      }
+    }
     return { percent, automation_progress: {
       active_phase: typeof event.phase === 'string' ? event.phase.slice(0, 120) : 'automation.agent.started',
-      active_message: projectMessage(previewMessage).slice(0, 500),
+      active_message: activeMessage,
+      ...(activeStage ? { stage: activeStage } : {}),
       ...(activeStepOrder != null ? { active_step_order: activeStepOrder } : {}),
+      ...(runtime === 'web' || runtime === 'api' ? { active_runtime: runtime } : {}),
       ...(completedSections != null ? { completed_sections: completedSections } : {}),
-      total_sections: steps.length
+      ...(recentActivity.length ? { recent_activity: recentActivity.slice() } : {}),
+      total_sections: byOrder.size
     }, ...(event.phase === 'automation.agent.browser.startup_retry' ? { automation_startup_retry: true } : {}) };
   };
 }

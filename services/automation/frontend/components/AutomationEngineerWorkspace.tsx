@@ -10,7 +10,7 @@ import { AutomationInstructionPreview } from "./AutomationInstructionPreview";
 import { capabilityView } from "@hellotest/platform/frontend/src/platform/capabilities/CapabilityView";
 import { formatAutomationSourceLines } from "../lib/automationInstructions";
 import { engineerProgressFrontier, engineerStepFinished } from "../lib/automationEngineerProgress";
-import { automationSemanticIssueMessage, type AutomationSemanticIssue, type AutomationStepBuildError } from "../lib/automationActivityMonitoring";
+import { automationSemanticIssueMessage, type AutomationLiveValidationBlocker, type AutomationSemanticIssue, type AutomationStepBuildError } from "../lib/automationActivityMonitoring";
 import { projectEngineerStepData, type EngineerParameterResolution } from "../lib/automationEngineerData";
 import { generationApplicabilityNotice } from "../lib/automationGenerationApplicability";
 import "./AutomationEngineerWorkspace.css";
@@ -42,13 +42,14 @@ const codeFormats = [
 ] as const;
 type CodeFormat = typeof codeFormats[number]["id"];
 const buildErrorTitle = (error: AutomationStepBuildError) => error.code?.startsWith("AUTOMATION_SEMANTIC_REVIEW_") ? "Expected result needs review" : error.code?.startsWith("AUTOMATION_PREREQUISITE_") ? "Missing step needs review" : ["AUTOMATION_BROWSER_SECTION_BLOCKED", "AUTOMATION_BROWSER_CHECK_STALLED"].includes(error.code || "") ? "Step needs review" : error.phase?.includes("dependencies") || error.code === "AUTOMATION_DEPENDENCY_MISSING" ? "Context required" : error.phase?.includes("save") ? "Instructions could not be saved" : error.phase?.includes("output.invalid") || error.phase?.includes("incomplete") ? "Instructions need correction" : error.phase?.includes("browser") || error.phase?.includes("action") ? "Browser action could not finish" : "Generation could not finish";
-function statusFor(step: AutomationAgentWorkspaceStep, initial: boolean, stopped: boolean, savedLabel: string) {
+function statusFor(step: AutomationAgentWorkspaceStep, initial: boolean, stopped: boolean, incomplete: boolean, draft: boolean, savedLabel: string) {
   if (initial) return { value: "retained", label: "Existing section" };
-  if (step.instruction_status === "saved") return { value: "saved", label: savedLabel };
+  if (step.instruction_status === "saved") return { value: draft ? "draft" : "saved", label: savedLabel };
   if (step.instruction_status?.startsWith("validated")) return { value: "validated", label: "Validated draft" };
   if (stopped && (step.status === "in_progress" || step.instruction_status === "requested")) return { value: "stopped", label: "Stopped" };
+  if (step.status === "needs_attention" || incomplete && step.status === "in_progress") return { value: "attention", label: "Needs attention" };
+  if (stopped || incomplete) return { value: "retained", label: "Not reached" };
   if (step.status === "in_progress") return { value: "working", label: "Developing" };
-  if (step.status === "needs_attention") return { value: "attention", label: "Needs attention" };
   if (step.instruction_status === "requested") return { value: "queued", label: "Requested from model" };
   return { value: "queued", label: "Queued" };
 }
@@ -60,10 +61,10 @@ const observedUrl = (value: unknown) => {
 const observedTime = (value: unknown) => { const time = new Date(text(value));return Number.isNaN(time.getTime()) ? "" : time.toLocaleTimeString(); };
 
 /** Immutable protected previews are evidence of development, never proof of execution. */
-export function AutomationEngineerWorkspace({ projectId, appTypeId, activityId, caseId, caseTitle, initialSteps = [], initialManualSteps = [], initialManualLoading = false, initialParameterValues = {}, steps, manualSteps, cases, application, buildDataArtifacts, stepErrors = [], buildStartupFailureCaseId, verificationByCase = {}, progressionPolicy, historical = false, stopped = false, working, incomplete }: {
+export function AutomationEngineerWorkspace({ projectId, appTypeId, activityId, caseId, caseTitle, initialSteps = [], initialManualSteps = [], initialManualLoading = false, initialParameterValues = {}, steps, manualSteps, cases, application, buildDataArtifacts, stepErrors = [], buildStartupFailureCaseId, verificationByCase = {}, liveBlockersByCase = {}, onReviewInputs, progressionPolicy, historical = false, stopped = false, working, incomplete }: {
   projectId: string; appTypeId: string; activityId?: string; caseId?: string; caseTitle?: string; initialSteps?: AutomationAgentInitialStep[]; initialManualSteps?: AutomationAgentInitialManualStep[]; initialManualLoading?: boolean;
   initialParameterValues?: Record<string,string>;
-  steps: AutomationAgentWorkspaceStep[]; manualSteps: AutomationAgentWorkspaceStep[]; cases: CaseSummary[]; application?: unknown; buildDataArtifacts?: Record<string, string>; stepErrors?: AutomationStepBuildError[]; buildStartupFailureCaseId?: string; verificationByCase?: Record<string,unknown>; progressionPolicy?: string; historical?: boolean; stopped?: boolean; working: boolean; incomplete: boolean;
+  steps: AutomationAgentWorkspaceStep[]; manualSteps: AutomationAgentWorkspaceStep[]; cases: CaseSummary[]; application?: unknown; buildDataArtifacts?: Record<string, string>; stepErrors?: AutomationStepBuildError[]; buildStartupFailureCaseId?: string; verificationByCase?: Record<string,unknown>; liveBlockersByCase?: Record<string,AutomationLiveValidationBlocker>; onReviewInputs?: (caseId: string) => void; progressionPolicy?: string; historical?: boolean; stopped?: boolean; working: boolean; incomplete: boolean;
 }) {
   const { can } = useCapabilityAccess(projectId);
   const sourceAllowed = ["automation.view", "automation.build", "automation.code.view", "automation.ai"].every(permission => can(permission));
@@ -118,8 +119,9 @@ export function AutomationEngineerWorkspace({ projectId, appTypeId, activityId, 
   const strictProgression = progressionPolicy === "performed_generated_saved";
   const frontierIndex = engineerProgressFrontier(progressRows, strictProgression);
   const automaticIndex = historical ? Math.max(0, progressRows.findIndex(row => row.status === "in_progress")) : frontierIndex;
-  const revealed = (index: number) => historical || index <= frontierIndex;
-  const selectable = (index: number) => revealed(index) && (index === frontierIndex || engineerStepFinished(progressRows[index], strictProgression) || historical);
+  const reviewAllSteps = historical || !working && (incomplete || stopped);
+  const revealed = (index: number) => reviewAllSteps || index <= frontierIndex;
+  const selectable = (index: number) => revealed(index) && (reviewAllSteps || index === frontierIndex || engineerStepFinished(progressRows[index], strictProgression));
   const chosenIndex = rows.findIndex((row, index) => stepKey(row, index) === selectedKey);
   const selectedIndex = follow || chosenIndex < 0 || !selectable(chosenIndex) ? automaticIndex : chosenIndex;
   const selected = rows[selectedIndex];
@@ -228,7 +230,12 @@ export function AutomationEngineerWorkspace({ projectId, appTypeId, activityId, 
   const verification=record(verificationByCase[activeCase]);
   const verificationFailure=record(verification.failure);
   const replayPassed = verification.status === "passed" && Boolean(text(verification.verification_id).trim() && text(verification.source_fingerprint).trim());
-  const savedLabel = replayPassed ? "Saved · Replay passed" : "Saved · Not run";
+  const liveBlocker = liveBlockersByCase[activeCase];
+  const isLiveBlockedDraft = (row?: AutomationAgentWorkspaceStep) => Boolean(row && !replayPassed && liveBlocker
+    && (!liveBlocker.stepOrder || !row.step_order || row.step_order >= liveBlocker.stepOrder));
+  const savedLabel = (row?: AutomationAgentWorkspaceStep) => isLiveBlockedDraft(row) ? "Saved draft · Needs review"
+    : replayPassed ? "Saved · Replay passed" : verification.status === "failed" ? row?.step_id && row.step_id === verificationFailure.step_id
+      ? "Saved · Replay failed" : "Saved · Unverified" : "Saved · Not run";
   const activityObservation = usePreviewObservation && manualObservationMatches(sectionEvidence) ? sectionEvidence : latestMatchesSelection ? observation : sectionObservation && manualObservationMatches(sectionEvidence) ? sectionEvidence : {};
   const selectedActions = manual && selected?.manual_step_id ? selected.browser_actions ?? (section?.browser_actions || []).filter(action => action.active_manual_step_ids?.includes(selected.manual_step_id!) || !action.active_manual_step_ids?.length && !sharedManualSection) : selected?.browser_actions || [];
   const actionName = (tool: string) => tool.replace(/^browser_/, "").replace(/_/g, " ");
@@ -245,14 +252,14 @@ export function AutomationEngineerWorkspace({ projectId, appTypeId, activityId, 
         if (!revealed(index)) return <li key={stepKey(row,index)} data-status="queued" data-agent-queued="true"><button type="button" data-step-index={index} disabled aria-label={`Step ${row.step_order || index + 1} queued; waiting for the previous step to be performed, generated and saved`}><span className="automation-engineer-command-number">{row.step_order || index + 1}</span><span className="automation-engineer-queued-placeholder" aria-hidden="true"><span className="automation-engineer-wave is-title"/><span className="automation-engineer-wave is-detail"/><span className="automation-engineer-wave is-status"/></span><span className="automation-engineer-command-arrow" aria-hidden="true"/></button></li>;
         const mapped = manual && row.section_step_id ? sectionsById.get(row.section_step_id) : undefined;
         const progress = progressRows[index];
-        const status = !activityId && manual ? { value: index === 0 ? "idle" : "queued", label: index === 0 ? "Ready to automate" : "Waiting for previous step" } : statusFor(progress, !manual && initial, stopped, savedLabel);
+        const status = !activityId && manual ? { value: index === 0 ? "idle" : "queued", label: index === 0 ? "Ready to automate" : "Waiting for previous step" } : statusFor(progress, !manual && initial, stopped, incomplete, isLiveBlockedDraft(mapped || progress), savedLabel(mapped || progress));
         const busy = working && index === frontierIndex && (status.value === "working" || progress.instruction_status === "requested" || status.value === "validated");
         const errors = errorsFor(row);
         return <li key={stepKey(row, index)} data-status={status.value} data-agent-current={working && index === frontierIndex || undefined}><button type="button" data-step-index={index} disabled={!selectable(index)} aria-busy={busy || undefined} aria-current={selectedIndex === index ? "step" : undefined} onClick={() => choose(index)} onKeyDown={event => {
           const available = rows.flatMap((_, candidate) => selectable(candidate) ? [candidate] : []);
           const next = event.key === "ArrowDown" ? available.find(candidate => candidate > index) ?? -1 : event.key === "ArrowUp" ? available.filter(candidate => candidate < index).pop() ?? -1 : event.key === "Home" ? available[0] ?? -1 : event.key === "End" ? available[available.length - 1] ?? -1 : -1;
           if (next >= 0 && next < rows.length) {event.preventDefault();choose(next);listRef.current?.querySelectorAll<HTMLButtonElement>(":scope > li > button")[next]?.focus();}
-        }}><span className="automation-engineer-command-number">{draftReady(progress) ? <IconCheck aria-hidden="true" size={16}/> : row.step_order || index + 1}</span><span className="automation-engineer-command-copy"><strong>{plain(row.action) || "Untitled step"}</strong>{row.expected_result ? <span className="automation-engineer-command-expected"><b>Expected result</b><span>{plain(row.expected_result)}</span></span> : null}<small><span className="automation-engineer-command-state">{busy ? <span className="automation-engineer-step-loader" aria-hidden="true"/> : null}{status.label}</span>{manual && mapped ? <span>{`Section ${mapped.step_order || ""}`}</span> : null}{row.attempt ? <span>Attempt {row.attempt}</span> : null}{errors.length ? <span className="automation-engineer-command-error" data-resolved={errors.every(error => error.resolved_at) || undefined}><IconAlertCircle aria-hidden="true" size={12}/>{errors.length} {errors.every(error => error.resolved_at) ? "earlier issue" : "build issue"}{errors.length === 1 ? "" : "s"}</span> : null}</small></span><IconArrowRight aria-hidden="true" className="automation-engineer-command-arrow" size={15}/></button></li>;
+        }}><span className="automation-engineer-command-number">{status.value === "draft" ? <IconFileText aria-hidden="true" size={16}/> : draftReady(progress) ? <IconCheck aria-hidden="true" size={16}/> : row.step_order || index + 1}</span><span className="automation-engineer-command-copy"><strong>{plain(row.action) || "Untitled step"}</strong>{row.expected_result ? <span className="automation-engineer-command-expected"><b>Expected result</b><span>{plain(row.expected_result)}</span></span> : null}<small><span className="automation-engineer-command-state">{busy ? <span className="automation-engineer-step-loader" aria-hidden="true"/> : null}{status.label}</span>{manual && mapped ? <span>{`Section ${mapped.step_order || ""}`}</span> : null}{row.attempt ? <span>Attempt {row.attempt}</span> : null}{errors.length ? <span className="automation-engineer-command-error" data-resolved={errors.every(error => error.resolved_at) || undefined}><IconAlertCircle aria-hidden="true" size={12}/>{errors.length} {errors.every(error => error.resolved_at) ? "earlier issue" : "build issue"}{errors.length === 1 ? "" : "s"}</span> : null}</small></span><IconArrowRight aria-hidden="true" className="automation-engineer-command-arrow" size={15}/></button></li>;
       })}</ol> : working ? <><p className="automation-engineer-planning-label" role="status">Planning the first step</p><ol className="automation-engineer-command-list" aria-label="Planned automation steps">{[1,2,3].map(number => <li key={number} data-status="queued" data-agent-queued="true"><button type="button" disabled aria-label={`Step ${number} awaiting the behavior plan`}><span className="automation-engineer-command-number">{number}</span><span className="automation-engineer-queued-placeholder" aria-hidden="true"><span className="automation-engineer-wave is-title"/><span className="automation-engineer-wave is-detail"/><span className="automation-engineer-wave is-status"/></span><span className="automation-engineer-command-arrow" aria-hidden="true"/></button></li>)}</ol></> : <div className="automation-engineer-placeholder"><IconFileText aria-hidden="true" size={24}/><strong>No sections recorded</strong><p>Start the Build Agent to develop the case from its requirements and instructions.</p></div>}
       </div>
     </div>
@@ -272,11 +279,11 @@ export function AutomationEngineerWorkspace({ projectId, appTypeId, activityId, 
         {activeEvidenceTab === "snapshot" && (evidenceQuery.data?.partial || evidenceQuery.data?.truncated) ? <p className="automation-engineer-partial-note">Partial page observation</p> : null}
       </section>}
       <section className="automation-engineer-implementation" aria-label="Generated section implementation">
-        <header><div><IconCode aria-hidden="true" size={17}/><h3>{section ? `${section.step_order || selectedIndex + 1}. ${plain(section.action) || "Section implementation"}` : "Section implementation"}</h3></div><span>{generationNotice?.historical ? "Historical generation · Not run" : section?.instruction_status === "saved" ? savedLabel : preview ? "Validated draft · Not saved" : "Awaiting preview"}</span></header>
+        <header><div><IconCode aria-hidden="true" size={17}/><h3>{section ? `${section.step_order || selectedIndex + 1}. ${plain(section.action) || "Section implementation"}` : "Section implementation"}</h3></div><span>{generationNotice?.historical ? "Historical generation · Not run" : section?.instruction_status === "saved" ? savedLabel(section) : preview ? "Validated draft · Not saved" : "Awaiting preview"}</span></header>
         {generationNotice ? <div className="automation-engineer-generation-version" role="note" aria-label="Generation applicability"><strong>{generationNotice.title}</strong><span>{generationNotice.message}</span></div> : null}
         {sourceAllowed && unresolvedErrors.length > 0 && codeTab !== "errors" ? <div className="automation-engineer-build-error-notice" role="alert"><p>{plain(unresolvedErrors[0].message)}</p><button type="button" className="ghost-button compact" onClick={() => setCodeTab("errors")}>View build errors</button></div> : null}
         {dataAllowed && selectedData && (selectedData.missing.length || selectedData.deferred.length || selectedData.private.length) ? <div className="automation-engineer-parameter-status" aria-label="Selected step test data">
-          {selectedData.missing.length ? <p><strong>Test data needed</strong><span>Configure these parameter values under Plan or in the linked data set, then retry this case.</span>{selectedData.missing.map(name=><code key={name}>@{name}</code>)}</p> : null}
+          {selectedData.missing.length ? <p><strong>Test data needed</strong><span>Configure these values in Test Data or the linked data set.</span>{selectedData.missing.map(name=><code key={name}>@{name}</code>)}{onReviewInputs ? <button className="ghost-button compact" type="button" onClick={()=>onReviewInputs(activeCase)}>Open Test Data</button> : null}</p> : null}
           {selectedData.deferred.length ? <p><span>Random values are fixed when the build starts.</span>{selectedData.deferred.map(name=><code key={name}>@{name}</code>)}</p> : null}
           {selectedData.private.length ? <p><span>Protected values remain as references in activity.</span>{selectedData.private.map(name=><code key={name}>@{name}</code>)}</p> : null}
         </div> : null}

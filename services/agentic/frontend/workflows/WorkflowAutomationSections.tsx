@@ -1,6 +1,7 @@
 import { WorkflowCodeView } from './WorkflowCodeView';
 import { WorkflowDataView } from './WorkflowDataView';
 import { automationArtifactSections, type SprintAutomation } from './sprintDraftResults';
+import type { StepApiRequest, StepApiValidation } from '@hellotest/platform/frontend/src/types';
 
 const evidenceLabels = {
   blocked: 'Live grounding blocked',
@@ -9,6 +10,35 @@ const evidenceLabels = {
   native_check_observed: 'Browser check observed during generation',
   source_assertions_pending_execution: 'Generated assertions await execution'
 };
+
+const comparisons = {eq:'equals', ne:'does not equal', contains:'contains', matches:'matches', exists:'exists', lt:'is under', lte:'is at most', gt:'is over', gte:'is at least'};
+
+function ResponseCheck({check}: {check: StepApiValidation}) {
+  const expected = check.expected === '' ? 'empty text' : check.expected;
+  const compare = comparisons[check.operator || 'eq'];
+  if (check.kind === 'json_schema') return <>Response matches the reviewed JSON schema</>;
+  if (check.kind === 'header_present') return <>Header <code>{check.target}</code> is present</>;
+  if (check.kind === 'body_contains' || check.kind === 'body_not_contains') return <>Response body {check.kind === 'body_contains' ? 'contains' : 'excludes'} <code>{expected}</code></>;
+  if (check.kind === 'status') return <>Response status {compare} <code>{expected}</code></>;
+  if (check.kind === 'response_time') return <>Response time {compare} <code>{expected} ms</code></>;
+  return <>{check.kind === 'header' ? 'Header' : 'Response field'} <code>{check.target}</code> {compare}{check.operator !== 'exists' && <> <code>{expected}</code></>}</>;
+}
+
+function ApiAutomationSection({api}: {api: StepApiRequest}) {
+  const checks = api.validations || [];
+  const captures = api.captures?.filter(capture => capture.path && capture.parameter) || [];
+  return <>
+    <p><code>{api.method || 'GET'} {api.url}</code></p>
+    {checks.length > 0 && <ul aria-label="Response checks">{checks.map((check, index) => <li key={index}><ResponseCheck check={check}/></li>)}</ul>}
+    {captures.length > 0 && <ul aria-label="Response values used by later steps">{captures.map((capture, index) => <li key={index}>
+      Save <code>{capture.path}</code> as <code>{capture.parameter?.startsWith('@') ? capture.parameter : `@${capture.parameter}`}</code>
+    </li>)}</ul>}
+    <details>
+      <summary>Native API request</summary>
+      <WorkflowDataView value={api} defaultMode="json" jsonLabel="Native API request and assertions" copyJsonLabel="Copy native API request" />
+    </details>
+  </>;
+}
 
 export function WorkflowAutomationSections({ draft }: { draft: SprintAutomation }) {
   const sections = automationArtifactSections(draft);
@@ -24,10 +54,7 @@ export function WorkflowAutomationSections({ draft }: { draft: SprintAutomation 
         {step.action && <h4>{step.action}</h4>}
         {step.expected_result && <p><strong>Expected result</strong> {step.expected_result}</p>}
         {check && <p className="studio-caption">{check}</p>}
-        {api && <details open>
-          <summary><code>{api.method || 'GET'} {api.url}</code></summary>
-          <WorkflowDataView value={api} defaultMode="json" jsonLabel="Native API request and assertions" copyJsonLabel="Copy native API request" />
-        </details>}
+        {api && <ApiAutomationSection api={api}/>}
         {Boolean(instructions?.length) && <ol aria-label="HelloTest instructions">
           {instructions?.map(instruction => <li key={instruction.operation_id}>
             <strong>{instruction.label}</strong>{instruction.args.length > 0 && <> <code>{instruction.args.join(' ')}</code></>}
@@ -36,6 +63,9 @@ export function WorkflowAutomationSections({ draft }: { draft: SprintAutomation 
         </ol>}
       </section>;
     })}
+    {draft.synthetic_test_data?.length ? <ul aria-label="Synthetic test inputs">{draft.synthetic_test_data.map(({parameter}) => <li key={parameter}>
+      <code>@{parameter}</code> · Synthetic test value{draft.parameter_values?.[parameter] && <> · <code>{draft.parameter_values[parameter]}</code></>}
+    </li>)}</ul> : null}
     {draft.executable?.code && (!apiOnly || draft.executable.framework === 'playwright') &&
       <WorkflowCodeView code={draft.executable.code} filename={draft.executable.filename} />}
   </>;

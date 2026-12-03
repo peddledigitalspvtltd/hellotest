@@ -1,0 +1,134 @@
+.editable-import {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.modal-card.import-modal-card:is(.requirement-import-modal-card, .test-case-import-modal-card) {
+  width: min(92rem, 100%) !important;
+}
+
+.modal-card.import-modal-card:is(.requirement-import-modal-card, .test-case-import-modal-card):has(.editable-import__viewport) {
+  height: min(90dvh, 68rem);
+}
+
+.modal-card.import-modal-card:is(.requirement-import-modal-card, .test-case-import-modal-card) .import-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  max-height: none;
+}
+
+.import-modal-body > .editable-import {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.editable-import__toolbar,
+.editable-import__footer,
+.editable-import__pager,
+.editable-import__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.editable-import__toolbar,
+.editable-import__footer {
+  justify-content: space-between;
+}
+
+.editable-import__toolbar h3,
+.editable-import__toolbar p,
+.editable-import__editor p { margin: 0; }
+.editable-import__toolbar p { margin-top: 0.25rem; }
+.editable-import__pager { font-size: 0.875rem; }
+.editable-import__pager input { width: 5rem; min-width: 0; }
+.editable-import__actions { justify-content: flex-end; }
+
+.editable-import__editor {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--panel-strong);
+}
+
+.editable-import__editor textarea { width: 100%; min-width: 0; resize: vertical; }
+.editable-import .editable-import__viewport {
+  max-width: 100%;
+  max-height: min(58dvh, 38rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.import-modal-body > .editable-import > .editable-import__viewport {
+  flex: 1 1 auto;
+  min-height: min(10rem, 22dvh);
+  max-height: none;
+}
+.editable-import .editable-import__viewport .editable-import__table {
+  min-width: 100%;
+  max-width: none;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  margin: 0;
+}
+.editable-import .editable-import__table :is(th, td) {
+  padding: 0 0.5rem;
+  vertical-align: middle;
+}
+.editable-import .editable-import__table thead :is(th, td) {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--panel-strong);
+}
+.editable-import .editable-import__table :is(.editable-import__row-label, .editable-import__delete) {
+  position: sticky;
+  z-index: 1;
+  background: var(--panel-strong);
+  text-align: center;
+  white-space: nowrap;
+}
+.editable-import__row-label { left: 0; border-right: 1px solid var(--line); }
+.editable-import__delete { right: 0; border-left: 1px solid var(--line); }
+.editable-import .editable-import__table thead :is(.editable-import__row-label, .editable-import__delete) { z-index: 3; }
+.editable-import .editable-import__table .editable-import__spacer { padding: 0; border: 0; }
+.editable-import__column { display: flex; align-items: center; justify-content: space-between; gap: 0.25rem; }
+.editable-import__column span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.editable-import .editable-import__remove {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 1.875rem;
+  height: 1.875rem;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  color: var(--danger, var(--ui-red-text));
+}
+.editable-import .editable-import__remove:hover:not(:disabled) {
+  color: var(--danger, var(--ui-red-text));
+  border-color: currentColor;
+}
+.editable-import__cell {
+  display: block;
+  width: 100%;
+  min-height: 2rem;
+  padding: 0.25rem 0.375rem;
+  border: 1px solid transparent;
+  border-radius: 0.375rem;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.editable-import__cell:not(:disabled):hover { border-color: var(--line); background: var(--panel-strong); }

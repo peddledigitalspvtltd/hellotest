@@ -104,7 +104,10 @@
       "hellotest.ai.execution_analysis",
       "hellotest.ai.quality_insights",
       "hellotest.ai.requirement_design",
+      "hellotest.ai.story_assurance",
+      "hellotest.ai.story_grooming",
       "hellotest.ai.test_authoring",
+      "hellotest.ai.test_case_assurance",
       "hellotest.ai.test_data_generation"
     ]
   },

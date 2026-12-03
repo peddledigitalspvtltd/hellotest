@@ -5,13 +5,12 @@ import { takeAgentProposal } from "@hellotest/platform/frontend/src/lib/agentPro
 import { platformApi } from '@hellotest/platform/frontend/api.client';
 import { uploadStoryPromptFiles, validateStoryPromptFiles, type PendingStoryAttachments } from '../lib/storyPromptAttachments';
 import { capabilityView } from "@hellotest/platform/frontend/src/platform/capabilities/CapabilityView";
-const AiLifecycleReview = capabilityView<import("react").ComponentProps<typeof import("@hellotest/ai/frontend/components/AiLifecycleReview")["AiLifecycleReview"]>>("ai", "AiLifecycleReview", () => import("@hellotest/ai/frontend/components/AiLifecycleReview"), "AI review");
 const AiDesignStudioModal = capabilityView<import("react").ComponentProps<typeof import("@hellotest/ai/frontend/components/AiDesignStudioModal")["AiDesignStudioModal"]> & {}>("ai", "AiDesignStudioModal", () => import("@hellotest/ai/frontend/components/AiDesignStudioModal"), "ai");
 const StoryChangeImpactDialog = capabilityView<import("react").ComponentProps<typeof import("@hellotest/ai/frontend/components/StoryChangeImpactDialog")["StoryChangeImpactDialog"]> & {}>("ai", "StoryChangeImpactDialog", () => import("@hellotest/ai/frontend/components/StoryChangeImpactDialog"), "ai");
 const StoryAiStudioShell = capabilityView<import("react").ComponentProps<typeof import("@hellotest/ai/frontend/components/StoryAiStudioShell")["StoryAiStudioShell"]> & {}>("ai", "StoryAiStudioShell", () => import("@hellotest/ai/frontend/components/StoryAiStudioShell"), "ai");
 const LinkedDefectsPanel = capabilityView<import("react").ComponentProps<typeof import("@hellotest/testing/frontend/components/LinkedDefectsPanel")["LinkedDefectsPanel"]> & {}>("testing", "LinkedDefectsPanel", () => import("@hellotest/testing/frontend/components/LinkedDefectsPanel"), "testing");
 const StoryGroomingWorkspace = capabilityView<import("react").ComponentProps<typeof import("@hellotest/ai/frontend/components/StoryGroomingWorkspace")["StoryGroomingWorkspace"]> & {}>("ai", "StoryGroomingWorkspace", () => import("@hellotest/ai/frontend/components/StoryGroomingWorkspace"), "ai");
-import { ChangeEvent, CSSProperties, Dispatch, DragEvent as ReactDragEvent, FormEvent, Fragment, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, SetStateAction, useDeferredValue, useEffect, useId, useMemo, useRef, useState, useTransition } from "react";
+import { CSSProperties, Dispatch, DragEvent as ReactDragEvent, FormEvent, Fragment, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, SetStateAction, useDeferredValue, useEffect, useId, useMemo, useRef, useState, useTransition } from "react";
 import { createPortal } from "react-dom";
 import { useSplitActionMenu } from "@hellotest/platform/frontend/src/shared/hooks/useSplitActionMenu";
 import {
@@ -25,7 +24,6 @@ import {
   IconCheck,
   IconChecklist,
   IconDatabase,
-  IconDownload,
   IconFileDescription,
   IconFilter,
   IconLibraryPlus,
@@ -42,7 +40,7 @@ import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } f
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@hellotest/platform/frontend/src/auth/AuthContext";
 import { useAiLlmDefault } from "@hellotest/integration/frontend/hooks/useAiLlmDefault";
-import { AiReviewControls } from "@hellotest/ai/frontend/components/AiReviewControls";
+import { AiReviewContextControls } from "@hellotest/ai/frontend/components/AiReviewControls";
 import { AiLlmSelect } from "@hellotest/ai/frontend/components/AiLlmSelect";
 
 import { ArtifactAssuranceWorkspace } from "@hellotest/ai/frontend/components/ArtifactAssuranceWorkspace";
@@ -94,7 +92,7 @@ import { MetricMethodologyInfo } from "@hellotest/ai/frontend/components/MetricM
 import { PageHeader } from "@hellotest/platform/frontend/src/shared/components/PageHeader";
 import { Panel } from "@hellotest/platform/frontend/src/shared/components/Panel";
 import { QualityMetricStrip, type QualityMetric } from "@hellotest/dashboard/frontend/components/QualityMetricStrip";
-import { RichTextEditor, richTextToPlainText } from "@hellotest/platform/frontend/src/platform/components/RichTextEditor";
+import { RichTextContent, RichTextEditor, richTextToPlainText } from "@hellotest/platform/frontend/src/platform/components/RichTextEditor";
 import { SpecKitEditor } from "../components/SpecKitEditor";
 import { StatusBadge } from "@hellotest/platform/frontend/src/shared/components/StatusBadge";
 
@@ -160,12 +158,11 @@ import {
   resolveRequirementSprintAssignment
 } from "../lib/requirementSprintDetails";
 import { parseStoryAcceptanceCriteria, storyAcceptanceCriteria } from "../lib/storyAcceptanceCriteria";
-import { createStoryImportTemplate, parseRequirementCsv, resolveImportedRequirementPlanning, validateStoryImportMetadata, type ImportedRequirementRow } from "../lib/requirementImport";
+import { StoryBulkImportDialog } from "../components/StoryBulkImportDialog";
 import { findByRoutableId, getRoutableId } from "@hellotest/platform/frontend/src/shared/lib/urlSelection";
 import { readDefaultCatalogViewMode } from "@hellotest/platform/frontend/src/shared/lib/viewPreferences";
 import type { AiDesignImageInput, AiDesignedTestCaseCandidate, ExecutionResult, Integration, Issue, Requirement, RequirementDefectLink, RequirementIteration, RequirementRelatedItem, RequirementRelease, StoryGroomingPreviewResponse, TestCase, User } from "@hellotest/platform/frontend/src/types";
 import "./RequirementsPage.ai.css";
-import "./RequirementsPage.import.css";
 import "./RequirementsPage.authoring.css";
 
 type RequirementDraft = {
@@ -690,6 +687,10 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
   const canDeleteAttachments = can("attachment.delete");
   const canUseRequirementAi = can("requirement.ai")
     && areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.ai.requirement_design"]);
+  const canUseStoryAssurance = canUseRequirementAi
+    && areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.ai.story_assurance"]);
+  const canUseStoryGrooming = canUseRequirementAi
+    && areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.ai.story_grooming"]);
   const canUseAiBugCreation = can("feedback.create")
     && areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.ai.bug_triage"]);
   const canUseAutomationWorkspace = areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.automation.workspace"]);
@@ -787,9 +788,10 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
   useEffect(() => {
     if ((activeTraceabilityTab === "cases" && !canViewTestCases)
       || (activeTraceabilityTab === "defects" && !canViewBugs)
-      || (["grounding", "grooming"].includes(activeTraceabilityTab) && !canUseRequirementAi)
+      || (activeTraceabilityTab === "grounding" && !canUseStoryAssurance)
+      || (activeTraceabilityTab === "grooming" && !canUseStoryGrooming)
       || (activeTraceabilityTab === "history" && !canViewRequirementResults)) setActiveTraceabilityTab("details");
-  }, [activeTraceabilityTab, canViewTestCases, canViewBugs, canViewRequirementResults, canUseRequirementAi]);
+  }, [activeTraceabilityTab, canViewTestCases, canViewBugs, canViewRequirementResults, canUseStoryAssurance, canUseStoryGrooming]);
   const [storyGroomingByRequirementId, setStoryGroomingByRequirementId] = useState<Record<string, StoryGroomingPreviewResponse>>({});
   const [storyGroomingReviewedInputsByRequirementId, setStoryGroomingReviewedInputsByRequirementId] = useState<Record<string, string>>({});
   const [storyGroomingContextChangedByRequirementId, setStoryGroomingContextChangedByRequirementId] = useState<Record<string, boolean>>({});
@@ -820,17 +822,11 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
   const [isAiStudioOpen, setIsAiStudioOpen] = useState(false);
   const [aiRequirementId, setAiRequirementId] = useState("");
   const [integrationId, setIntegrationId] = useState("");
-  const [storyAssuranceIntegrationId, setStoryAssuranceIntegrationId] = useState("");
-  const [storyGroomingIntegrationId, setStoryGroomingIntegrationId] = useState("");
-  const [storyAssurancePromptGuidance, setStoryAssurancePromptGuidance] = useState<string | undefined>();
   const [storyAssuranceContext, setStoryAssuranceContext] = useState("");
   const [storyAssuranceContextBusy, setStoryAssuranceContextBusy] = useState(false);
-  const [storyGroomingPromptGuidance, setStoryGroomingPromptGuidance] = useState<string | undefined>();
   const [storyGroomingContext, setStoryGroomingContext] = useState("");
   const [storyGroomingContextBusy, setStoryGroomingContextBusy] = useState(false);
   useEffect(() => {
-    setStoryAssuranceIntegrationId(""); setStoryGroomingIntegrationId("");
-    setStoryAssurancePromptGuidance(undefined); setStoryGroomingPromptGuidance(undefined);
     setStoryAssuranceContext(""); setStoryGroomingContext("");
   }, [projectId, selectedRequirementId]);
   const [maxCases, setMaxCases] = useState(AI_DESIGN_DEFAULT_DRAFT_COUNT);
@@ -851,10 +847,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
   const [previewMessage, setPreviewMessage] = useState("");
   const [previewTone, setPreviewTone] = useState<"success" | "error">("success");
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
-  const [importRows, setImportRows] = useState<ImportedRequirementRow[]>([]);
-  const [importWarnings, setImportWarnings] = useState<string[]>([]);
-  const [importErrors, setImportErrors] = useState<string[]>([]);
-  const [importFileName, setImportFileName] = useState("");
   const [isOptimizeModalOpen, setIsOptimizeModalOpen] = useState(false);
   const [isRequirementAiSidebarCollapsed, setIsRequirementAiSidebarCollapsed] = useState(false);
   const [requirementAiSidebarWidth, setRequirementAiSidebarWidth] = useState(readStoryAiContextPaneWidth);
@@ -1364,7 +1356,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
       api.requirementIterations.assignRequirements(id, requirementIds, append ?? true)
   });
   const deleteRequirementIteration = useMutation({ mutationFn: api.requirementIterations.delete });
-  const bulkImportRequirements = useMutation({ mutationFn: api.requirements.bulkImport });
   const updateRequirement = useMutation({
     mutationFn: ({ id, input }: { id: string; input: Parameters<typeof api.requirements.update>[1] }) =>
       api.requirements.update(id, input)
@@ -1574,9 +1565,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     () => asArray(integrationsQuery.data).filter((integration) => !isRovoIntegrationId(integration.id)),
     [integrationsQuery.data]
   );
-  const storyAssuranceDefaultIntegrationId = useAiLlmDefault({ usageKey: "ai.quality.story_assurance", projectId, integrations: can("integration.view") ? integrations : undefined });
-  const storyImpactDefaultIntegrationId = useAiLlmDefault({ usageKey: "ai.requirement.change_impact", projectId, integrations: can("integration.view") ? integrations : undefined });
-  const storyGroomingDefaultIntegrationId = useAiLlmDefault({ usageKey: "ai.requirement.grooming", projectId, integrations: can("integration.view") ? integrations : undefined });
   const storyDefaultIntegrationId = useAiLlmDefault({ usageKey: requirementAiMode === "improve" ? "ai.requirement.optimization" : "ai.requirement.creation", projectId, integrations, enabled: isOptimizeModalOpen });
   const users = asArray<User>(usersQuery.data);
   const requiredJiraRequirementFields = requirementCreateMetadataQuery.data?.required_fields || [];
@@ -2922,21 +2910,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
   }, [aiRequirementId, selectedRequirement]);
 
   useEffect(() => {
-    if (!isImportModalOpen) {
-      return;
-    }
-
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !bulkImportRequirements.isPending) {
-        setIsImportModalOpen(false);
-      }
-    };
-
-    window.addEventListener("keydown", handleEscape);
-    return () => window.removeEventListener("keydown", handleEscape);
-  }, [bulkImportRequirements.isPending, isImportModalOpen]);
-
-  useEffect(() => {
     if (!isAiStudioOpen) {
       return;
     }
@@ -3265,10 +3238,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
       return;
     }
 
-    setImportRows([]);
-    setImportWarnings([]);
-    setImportErrors([]);
-    setImportFileName("");
     setIsImportModalOpen(true);
   };
 
@@ -4020,73 +3989,11 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     }
   };
 
-  const handleRequirementImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-
-    if (!file) {
-      return;
-    }
-
-    try {
-      if (file.size > 48 * 1024 * 1024) throw new Error('The CSV exceeds 48 MB. Split it into smaller imports.');
-      const text = await file.text();
-      const parsed = parseRequirementCsv(text);
-
-      setImportRows(parsed.rows);
-      setImportWarnings(parsed.warnings);
-      setImportErrors(parsed.errors);
-      setImportFileName(file.name);
-      setMessageTone(parsed.rows.length && !parsed.errors.length ? "success" : "error");
-      setMessage(
-        parsed.errors.length ? `Correct ${parsed.errors.length} CSV validation issue${parsed.errors.length === 1 ? '' : 's'} before importing.` : parsed.rows.length
-          ? `Prepared ${parsed.rows.length} ${parsed.rows.length === 1 ? "Story" : "Stories"} from ${file.name}.`
-          : parsed.warnings[0] || "No Stories could be parsed from the CSV file."
-      );
-    } catch (error) {
-      setImportRows([]);
-      setImportErrors([error instanceof Error ? error.message : 'Unable to parse CSV.']);
-      showError(error, "Unable to read the CSV file");
-    } finally {
-      event.target.value = "";
-    }
-  };
-
-  const handleBulkImportRequirements = async () => {
-    if (!canImportRequirements) {
-      showError(null, "Permission required to import Stories.");
-      return;
-    }
-
-    if (!projectId || !importRows.length || importErrors.length) {
-      return;
-    }
-
-    try {
-      if (requirementIterationsQuery.isLoading || requirementReleasesQuery.isLoading || requirementCreateMetadataQuery.isLoading) throw new Error("Wait for Story fields, Sprint and Release choices to load before importing.");
-      if (!requirementCreateMetadataQuery.data || requirementCreateMetadataQuery.isError || requirementIterationsQuery.isError || requirementReleasesQuery.isError) throw new Error("Story field or planning metadata could not be loaded. Refresh before importing.");
-      const rows = resolveImportedRequirementPlanning(validateStoryImportMetadata(importRows, requirementCreateMetadataQuery.data), asArray<RequirementIteration>(requirementIterationsQuery.data).filter(item => item.project_id === projectId), requirementReleases);
-      if (rows.some(row => row.iteration_id || row.release_id) && !canUpdateRequirementIterations) throw new Error("Sprint and Release update permission is required to import these assignments.");
-      if (rows.some(row => row.story_id) && !canUpdateRequirements) throw new Error("Story update permission is required for rows with a Story ID.");
-      if (rows.some(row => row.linked_test_cases !== undefined) && !canEditCaseLinks) throw new Error("Test Case update permission is required to import test links.");
-      if (rows.some(row => row.linked_bugs !== undefined) && !canEditBugLinks) throw new Error("Defect management permission is required to import Defect links.");
-      const response = await bulkImportRequirements.mutateAsync({
-        project_id: projectId,
-        rows
-      });
-
-      setMessageTone("success");
-      setMessage(`Story import queued. Track progress in TestOps batch process ${response.transaction_id.slice(0, 8)}.`);
-      setImportWarnings([]);
-      setImportErrors([]);
-      setImportRows([]);
-      setImportFileName("");
-      setIsImportModalOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ["workspace-transactions"] });
-      await refresh();
-      navigate(`/testops?process=${encodeURIComponent(response.transaction_id)}`);
-    } catch (error) {
-      showError(error, "Unable to import Stories");
-    }
+  const handleStoryImportQueued = async (transactionId: string) => {
+    showSuccess(`Story import queued. Track progress in TestOps batch process ${transactionId.slice(0, 8)}.`);
+    setIsImportModalOpen(false);
+    await refresh();
+    navigate(`/testops?process=${encodeURIComponent(transactionId)}`);
   };
 
   const handleExportRequirements = async () => {
@@ -5552,8 +5459,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     && previewRequirementImpact.variables.input.review_purpose === "assurance"
     && JSON.stringify(previewRequirementImpact.variables.input.proposed_change) === selectedRequirementAssuranceFingerprint
     && (previewRequirementImpact.variables.input.additional_context || "") === storyAssuranceContext
-    && previewRequirementImpact.variables.input.prompt_guidance === (storyAssurancePromptGuidance ?? getPrompt("ai.quality.story_assurance"))
-    && (previewRequirementImpact.variables.input.integration_id || "") === (storyAssuranceIntegrationId || storyAssuranceDefaultIntegrationId)
   );
   const requirementAssurancePreviewMatchesDraft = Boolean(
     requirementAssuranceRequestMatchesDraft
@@ -5572,14 +5477,12 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     && previewRequirementChangeImpact.variables?.requirementId === selectedRequirement.id
     && JSON.stringify(previewRequirementChangeImpact.variables.input.proposed_change) === selectedRequirementAssuranceFingerprint
     && (previewRequirementChangeImpact.variables.input.additional_context || "") === storyAssuranceContext
-    && previewRequirementChangeImpact.variables.input.prompt_guidance === (storyAssurancePromptGuidance ?? getPrompt("ai.requirement.change_impact"))
-    && (previewRequirementChangeImpact.variables.input.integration_id || "") === (storyAssuranceIntegrationId || storyImpactDefaultIntegrationId)
   );
   const selectedRequirementImpactPreview = requirementImpactRequestMatchesDraft
     ? previewRequirementChangeImpact.data
     : null;
   const runRequirementImpactAnalysis = (force = false) => {
-    if (!selectedRequirement || !projectId || !canUseRequirementAi || previewRequirementChangeImpact.isPending || storyAssuranceContextBusy) return;
+    if (!selectedRequirement || !projectId || !canUseStoryAssurance || previewRequirementChangeImpact.isPending || storyAssuranceContextBusy) return;
     if (!force && requirementImpactRequestMatchesDraft && previewRequirementChangeImpact.data) return;
     previewRequirementChangeImpact.reset();
     previewRequirementChangeImpact.mutate({
@@ -5588,8 +5491,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
         project_id: projectId,
         review_purpose: "change-impact",
         proposed_change: selectedRequirementAssuranceProposedChange,
-        integration_id: storyAssuranceIntegrationId || storyImpactDefaultIntegrationId || undefined,
-        prompt_guidance: storyAssurancePromptGuidance ?? getPrompt("ai.requirement.change_impact"),
         additional_context: storyAssuranceContext,
         assurance_baseline: selectedRequirementLocalAssurance
       }
@@ -5601,7 +5502,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
     ? "fallback"
     : requirementAssurancePreviewMatchesDraft && (previewRequirementImpact.data?.assurance_review || previewRequirementImpact.data?.assurance) ? "ai" : "local";
   const runRequirementAssuranceAnalysis = () => {
-    if (!selectedRequirement || !projectId || !canUseRequirementAi || previewRequirementImpact.isPending || storyAssuranceContextBusy) return;
+    if (!selectedRequirement || !projectId || !canUseStoryAssurance || previewRequirementImpact.isPending || storyAssuranceContextBusy) return;
     previewRequirementImpact.reset();
     previewRequirementImpact.mutate({
       requirementId: selectedRequirement.id,
@@ -5609,8 +5510,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
         project_id: projectId,
         review_purpose: "assurance",
         proposed_change: selectedRequirementAssuranceProposedChange,
-        integration_id: storyAssuranceIntegrationId || storyAssuranceDefaultIntegrationId || undefined,
-        prompt_guidance: (storyAssurancePromptGuidance ?? getPrompt("ai.quality.story_assurance")),
         additional_context: storyAssuranceContext,
         assurance_baseline: selectedRequirementLocalAssurance
       }
@@ -5628,15 +5527,13 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
       : null;
   const storyGroomingInput = {
     project_id: projectId,
-    integration_id: storyGroomingIntegrationId || storyGroomingDefaultIntegrationId || undefined,
-    prompt_guidance: storyGroomingPromptGuidance ?? getPrompt("ai.requirement.grooming"),
     additional_context: storyGroomingContext,
     proposed_change: selectedRequirementAssuranceProposedChange
   };
   const storyGroomingReviewContextChanged = Boolean(selectedRequirement && selectedStoryGrooming
     && storyGroomingReviewedInputsByRequirementId[selectedRequirement.id] !== JSON.stringify(storyGroomingInput));
   const runStoryGrooming = () => {
-    if (!selectedRequirement || !projectId || !canUseRequirementAi || previewStoryGrooming.isPending || storyGroomingContextBusy) return;
+    if (!selectedRequirement || !projectId || !canUseStoryGrooming || previewStoryGrooming.isPending || storyGroomingContextBusy) return;
     setActiveTraceabilityTab("grooming");
     previewStoryGrooming.reset();
     previewStoryGrooming.mutate({
@@ -6150,7 +6047,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
             </div>
             <span className="sr-only" role="status">{requirementsQuery.isPlaceholderData ? "Updating matching Stories…" : ""}</span>
             <TileBrowserPane className="requirement-card-list" scrollKey={`requirements:${projectId}:${workspaceMode}:${catalogViewMode}`}>
-              {isRequirementCatalogLoading ? <TileCardSkeletonGrid /> : null}
+              {isRequirementCatalogLoading ? <TileCardSkeletonGrid label={`Loading ${workspaceMode}`} /> : null}
 
               {!isRequirementCatalogLoading && iterationTileEntries.length && catalogViewMode === "tile" ? (
                 <div className="tile-browser-grid">
@@ -6502,9 +6399,9 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                       <SparkIcon />
                       <span>AI Complete Story</span>
                     </button>) : null}
-                    {canUseRequirementAi ? (<button
+                    {canUseStoryGrooming ? (<button
                       className="primary-button requirement-detail-ai-action requirement-detail-ai-groom"
-                      disabled={!canUseRequirementAi || !projectId || previewStoryGrooming.isPending || storyGroomingContextBusy}
+                      disabled={!canUseStoryGrooming || !projectId || previewStoryGrooming.isPending || storyGroomingContextBusy}
                       onClick={() => setActiveTraceabilityTab("grooming")}
                       title="Build an evidence-backed business and technical grooming review"
                       type="button"
@@ -6544,8 +6441,8 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                     { value: "details", label: "Details", description: "Scope and ownership", icon: <PencilIcon /> },
                     { value: "related", label: "Related items", description: "Connected delivery work", icon: <IconLink />, count: selectedRequirement.related_items?.length || 0 },
                     { value: "comments", label: "Comments", description: "Team decisions", icon: <IconMessage /> },
-                    ...(canUseRequirementAi ? [{ value: "grounding" as const, label: "AI Story Assurance", description: "Evidence and risk", icon: <IconShieldCheck /> }] : []),
-                    ...(canUseRequirementAi
+                    ...(canUseStoryAssurance ? [{ value: "grounding" as const, label: "AI Story Assurance", description: "Evidence and risk", icon: <IconShieldCheck /> }] : []),
+                    ...(canUseStoryGrooming
                       ? [{ value: "grooming" as const, label: "AI Grooming", description: "Readiness review", icon: <IconBolt /> }]
                       : []),
                     { value: "evidence", label: "Attachments", description: "Supporting evidence", icon: <IconPaperclip /> },
@@ -6824,12 +6721,12 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                     />
                   </div>
                 ) : null}
-                {canUseRequirementAi && activeTraceabilityTab === "grounding" ? (
+                {canUseStoryAssurance && activeTraceabilityTab === "grounding" ? (
                   <div className="detail-section-panel requirement-detail-wide-panel" role="tabpanel">
                     <ArtifactAssuranceWorkspace key={`assurance-${selectedRequirement.id}`}
-                      providerControl={<AiReviewControls key={`story-assurance-${projectId}-${selectedRequirement.id}`} usageKey="ai.quality.story_assurance" promptMaxLength={12_000} projectId={projectId} appTypeId={appTypeId} integrations={integrations} integrationId={storyAssuranceIntegrationId} onIntegrationIdChange={setStoryAssuranceIntegrationId} promptGuidance={storyAssurancePromptGuidance} onPromptGuidanceChange={setStoryAssurancePromptGuidance} additionalContext={storyAssuranceContext} onAdditionalContextChange={setStoryAssuranceContext} artifactIds={[selectedRequirement.id]} artifactContext={JSON.stringify(selectedRequirementAssuranceProposedChange)} disabled={previewRequirementImpact.isPending} onBusyChange={setStoryAssuranceContextBusy} />}
+                      providerControl={<AiReviewContextControls key={`story-assurance-${projectId}-${selectedRequirement.id}`} usageKey="ai.quality.story_assurance" projectId={projectId} appTypeId={appTypeId} additionalContext={storyAssuranceContext} onAdditionalContextChange={setStoryAssuranceContext} artifactIds={[selectedRequirement.id]} artifactContext={JSON.stringify(selectedRequirementAssuranceProposedChange)} disabled={previewRequirementImpact.isPending} onBusyChange={setStoryAssuranceContextBusy} />}
                       analysis={selectedRequirementAssurance}
-                      analysisDisabled={!canUseRequirementAi || !projectId || previewRequirementImpact.isPending || storyAssuranceContextBusy}
+                      analysisDisabled={!canUseStoryAssurance || !projectId || previewRequirementImpact.isPending || storyAssuranceContextBusy}
                       analysisNotice={requirementAssurancePreviewMatchesDraft && previewRequirementImpact.data?.fallback_used ? previewRequirementImpact.data.fallback_reason : null}
                       analysisError={previewRequirementImpact.error instanceof Error && requirementAssuranceRequestMatchesDraft ? previewRequirementImpact.error.message : null}
                       analysisSource={selectedRequirementAssuranceSource}
@@ -6856,14 +6753,13 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                       stepReferences={requirementAssurancePreviewMatchesDraft ? previewRequirementImpact.data?.assurance_review?.story_step_references : undefined}
                       title="Story quality & design analysis"
                     />
-                    {can("agentic_workflow.run") && areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.ai.agentic_workflows"]) && <AiLifecycleReview projectId={projectId} inputs={{ story_id: selectedRequirement.id }} integrations={integrations} features={["coverage-assurance", "quality-graph"]} title="Acceptance coverage & quality graph" />}
                   </div>
                 ) : null}
-                {activeTraceabilityTab === "grooming" && canUseRequirementAi ? (
+                {activeTraceabilityTab === "grooming" && canUseStoryGrooming ? (
                   <div className="detail-section-panel requirement-detail-wide-panel" role="tabpanel">
                     <StoryGroomingWorkspace
-                      providerControl={<AiReviewControls key={`story-grooming-${projectId}-${selectedRequirement.id}`} usageKey="ai.requirement.grooming" projectId={projectId} appTypeId={appTypeId} integrations={integrations} integrationId={storyGroomingIntegrationId} onIntegrationIdChange={setStoryGroomingIntegrationId} promptGuidance={storyGroomingPromptGuidance} onPromptGuidanceChange={setStoryGroomingPromptGuidance} additionalContext={storyGroomingContext} onAdditionalContextChange={setStoryGroomingContext} artifactIds={[selectedRequirement.id]} artifactContext={JSON.stringify(selectedRequirementAssuranceProposedChange)} disabled={previewStoryGrooming.isPending} onBusyChange={setStoryGroomingContextBusy} />}
-                      disabled={!canUseRequirementAi || !projectId || previewStoryGrooming.isPending || storyGroomingContextBusy}
+                      providerControl={<AiReviewContextControls key={`story-grooming-${projectId}-${selectedRequirement.id}`} usageKey="ai.requirement.grooming" projectId={projectId} appTypeId={appTypeId} additionalContext={storyGroomingContext} onAdditionalContextChange={setStoryGroomingContext} artifactIds={[selectedRequirement.id]} artifactContext={JSON.stringify(selectedRequirementAssuranceProposedChange)} disabled={previewStoryGrooming.isPending} onBusyChange={setStoryGroomingContextBusy} />}
+                      disabled={!canUseStoryGrooming || !projectId || previewStoryGrooming.isPending || storyGroomingContextBusy}
                       error={previewStoryGrooming.error instanceof Error && storyGroomingMutationMatchesSelection ? previewStoryGrooming.error.message : null}
                       failure={storyGroomingMutationMatchesSelection ? groomingJob.failure || (previewStoryGrooming.error instanceof Error ? previewStoryGrooming.error : null) : null}
                       canViewModelCalls={can("ops.view")}
@@ -7586,130 +7482,15 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
         />
       ) : null}
 
-      {isImportModalOpen ? (
-        <div
-          className="modal-backdrop"
-          onClick={() => !bulkImportRequirements.isPending && setIsImportModalOpen(false)}
-          role="presentation"
-        >
-          <div
-            aria-labelledby="bulk-requirement-import-title"
-            aria-modal="true"
-            className="modal-card import-modal-card requirement-import-modal-card"
-            onClick={(event) => event.stopPropagation()}
-            role="dialog"
-          >
-            <div className="import-modal-header">
-              <div className="import-modal-title">
-                <div className="modal-title-info-row">
-                  <h2 className="dialog-title" id="bulk-requirement-import-title">Bulk import Stories</h2>
-                  <InfoTooltip
-                    label="Story CSV import guidance"
-                    title="Story CSV import guidance"
-                    content={<>
-                      <p>Use the current Story fields and native Sprint/Release IDs in the template. Status options: {(requirementCreateMetadataQuery.data?.workflow_statuses?.statuses || []).map(status => status.value).join(', ') || 'Loading…'}. Priority: 1 (Critical) through 5 (Lowest). Lists and custom fields accept JSON, preserving commas and multiline text.</p>
-                      <p>Leave Story ID empty to create; existing title/reference matches are preserved. To update, export the Story and retain its Story ID and Expected Revision. Empty CSV cells preserve saved values; use [] to clear a list. Track each row and download results in Batch Process.</p>
-                    </>}
-                  />
-                </div>
-              </div>
-              <div className="requirement-import-header-actions">
-                <button className="ghost-button compact template-download-action" type="button" disabled={!requirementCreateMetadataQuery.data || requirementCreateMetadataQuery.isError || requirementIterationsQuery.isLoading || requirementReleasesQuery.isLoading || requirementIterationsQuery.isError || requirementReleasesQuery.isError} onClick={() => {
-                  if (requirementCreateMetadataQuery.data) downloadCsvRecords('hellotest-story-import-template.csv', [createStoryImportTemplate(requirementCreateMetadataQuery.data, asArray<RequirementIteration>(requirementIterationsQuery.data).filter(item => item.project_id === projectId), requirementReleases)]);
-                }}><IconDownload aria-hidden="true" size={16} /><span>Download Story Template</span></button>
-              <DialogCloseButton
-                disabled={bulkImportRequirements.isPending}
-                label="Close Story import"
-                onClick={() => setIsImportModalOpen(false)}
-              />
-              </div>
-            </div>
-
-            <div className="import-modal-body">
-              <FormField label="CSV File" hint="Title is required.">
-                <input accept=".csv,text/csv" onChange={(event) => void handleRequirementImportFile(event)} type="file" />
-              </FormField>
-
-              <div className="detail-summary">
-                <strong>{importFileName || "No CSV loaded yet"}</strong>
-                <span>{importRows.length} row{importRows.length === 1 ? "" : "s"} parsed{importErrors.length ? ` · ${importErrors.length} validation issues` : ''}.</span>
-              </div>
-
-              {importErrors.length ? <div className="empty-state compact error-message" role="alert">{importErrors.slice(0, 10).map((error, index) => <div key={index}>{error}</div>)}{importErrors.length > 10 ? <div>And {importErrors.length - 10} more issues. Correct the CSV and reload it.</div> : null}</div> : null}
-
-              {importWarnings.length ? (
-                <div className="empty-state compact">
-                  {importWarnings.slice(0, 6).map((warning) => (
-                    <div key={warning}>{warning}</div>
-                  ))}
-                </div>
-              ) : null}
-
-              {importRows.length ? (
-                <div className="table-wrap import-preview-table">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Title</th>
-                        <th>References</th>
-                        <th>Labels</th>
-                        <th>Sprint</th>
-                        <th>Fix Version</th>
-                        <th>Release</th>
-                        <th>Priority</th>
-                        <th>Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {importRows.slice(0, 25).map((row, index) => (
-                        <tr key={`${row.title}-${index}`}>
-                          <td>{row.title}</td>
-                          <td>{formatReferenceList(row.external_references) || "-"}</td>
-                          <td>{formatReferenceList(row.labels) || "-"}</td>
-                          <td>{row.iteration_id || row.sprint || "-"}</td>
-                          <td>{row.fix_version || "-"}</td>
-                          <td>{row.release_id || row.release || "-"}</td>
-                          <td>{row.priority ?? "-"}</td>
-                          <td>{row.status || "-"}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {importRows.length > 25 ? <p className="muted">Showing the first 25 of {importRows.length} rows. All validated rows will be queued.</p> : null}
-                </div>
-              ) : null}
-            </div>
-
-            <div className="action-row import-modal-actions">
-              <button
-                className="ghost-button"
-                disabled={!importRows.length || bulkImportRequirements.isPending}
-                onClick={() => {
-                  setImportRows([]);
-                  setImportWarnings([]);
-                  setImportErrors([]);
-                  setImportFileName("");
-                }}
-                type="button"
-              >
-                Clear preview
-              </button>
-              {canImportRequirements ? (<button
-                className="primary-button requirement-import-submit-button"
-                disabled={!canImportRequirements || !projectId || !importRows.length || Boolean(importErrors.length) || bulkImportRequirements.isPending || requirementCreateMetadataQuery.isLoading || requirementCreateMetadataQuery.isError}
-                onClick={() => void handleBulkImportRequirements()}
-                type="button"
-              >
-                {bulkImportRequirements.isPending
-                  ? "Queuing..."
-                  : importRows.length
-                    ? `Queue ${importRows.length} ${importRows.length === 1 ? "Story" : "Stories"}`
-                    : "Queue Stories"}
-              </button>) : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
+      {isImportModalOpen ? <StoryBulkImportDialog key={projectId} projectId={projectId}
+        metadata={requirementCreateMetadataQuery.data}
+        loadingMetadata={requirementCreateMetadataQuery.isLoading || requirementIterationsQuery.isLoading || requirementReleasesQuery.isLoading}
+        metadataError={requirementCreateMetadataQuery.isError || requirementIterationsQuery.isError || requirementReleasesQuery.isError}
+        iterations={asArray<RequirementIteration>(requirementIterationsQuery.data).filter(item => item.project_id === projectId)}
+        releases={requirementReleases} canImport={canImportRequirements} canUpdate={canUpdateRequirements}
+        canUpdatePlanning={canUpdateRequirementIterations} canEditCaseLinks={canEditCaseLinks} canEditBugLinks={canEditBugLinks}
+        submit={api.requirements.bulkImport} onQueued={transactionId => void handleStoryImportQueued(transactionId)}
+        onClose={() => setIsImportModalOpen(false)}/> : null}
 
       {!isOptimizeModalOpen?storyAttachmentRetryNotice:null}
       {pendingAiCaseEvidence.some(item => item.projectId === projectId) ? (
@@ -8592,7 +8373,7 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                       />
                       <span>
                         <strong>{label}</strong>
-                        <small>{value || "No suggestion"}</small>
+                        {key !== "description" ? <small>{value || "No suggestion"}</small> : null}
                       </span>
                     </label>
                   ))}
@@ -8601,13 +8382,22 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                     Selecting Description package applies the reviewed description, acceptance criteria, risks, and open questions together. Gherkin remains separately controlled by the checkbox above.
                   </p>
                   <div className="detail-summary">
-                    <strong>Change summary</strong>
-                    <span>{asArray(optimizationSuggestion.change_summary).join(" ") || "No summary returned."}</span>
+                    <strong>Description</strong>
+                    <RichTextContent value={optimizationSuggestion.description} fallback="No description returned." />
                   </div>
-                  <div className="detail-summary">
-                    <strong>Acceptance criteria</strong>
-                    <span>{asArray(optimizationSuggestion.acceptance_criteria).join(" ") || "No acceptance criteria returned."}</span>
-                  </div>
+                  {([
+                    ["Change summary", optimizationSuggestion.change_summary, "No summary returned."],
+                    ["Acceptance criteria", optimizationSuggestion.acceptance_criteria, "No acceptance criteria returned."],
+                    ["Risks", optimizationSuggestion.risks, "No risks returned."],
+                    ["Open questions", optimizationSuggestion.open_questions, "No open questions returned."]
+                  ] as const).map(([label, entries, emptyMessage]) => (
+                    <div className="detail-summary" key={label}>
+                      <strong>{label}</strong>
+                      {entries?.length ? (
+                        <ul>{entries.map((entry, index) => <li key={index}>{entry}</li>)}</ul>
+                      ) : <span>{emptyMessage}</span>}
+                    </div>
+                  ))}
                   {includeGherkin ? (
                     <div className="detail-summary ai-gherkin-section">
                       <strong>Gherkin scenarios</strong>
@@ -8616,14 +8406,6 @@ export function RequirementsPage({ workspaceMode = "backlog" }: { workspaceMode?
                         : <span>No Gherkin scenarios returned.</span>}
                     </div>
                   ) : null}
-                  <div className="detail-summary">
-                    <strong>Risks</strong>
-                    <span>{asArray(optimizationSuggestion.risks).join(" ") || "No risks returned."}</span>
-                  </div>
-                  <div className="detail-summary">
-                    <strong>Open questions</strong>
-                    <span>{asArray(optimizationSuggestion.open_questions).join(" ") || "No open questions returned."}</span>
-                  </div>
                   </div>
                 ) : (
                   <div className="empty-state compact">

@@ -424,7 +424,7 @@ return (
             ) : null}
 
             {(isExecutionRunsView(testRunsView) ? executionsQuery.isLoading : testRunsView === "scheduled-runs" ? executionSchedulesQuery.isLoading : workspaceTransactionsQuery.isLoading) ? (
-              <TileCardSkeletonGrid />
+              <TileCardSkeletonGrid label={isExecutionRunsView(testRunsView) ? "Loading test runs" : testRunsView === "scheduled-runs" ? "Loading test plans" : "Loading jobs"} />
             ) : null}
 
             {!(isExecutionRunsView(testRunsView) ? executionsQuery.isLoading : testRunsView === "scheduled-runs" ? executionSchedulesQuery.isLoading : workspaceTransactionsQuery.isLoading) ? (

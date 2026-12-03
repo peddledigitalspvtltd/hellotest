@@ -10,13 +10,18 @@ const nodes=[];
 const visit=node=>{nodes.push(node);ts.forEachChild(node,visit);};visit(source);
 const property=(node,name)=>node.properties.find(item=>ts.isPropertyAssignment(item)&&item.name.getText(source)===name);
 
-function pageBinding(file,name,dependencies) {
+function pageBinding(file,name,dependencies,localBindings=[]) {
   const page=ts.createSourceFile(file,readFileSync(new URL(file,import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
-  let binding;
-  const find=node=>{if(ts.isVariableDeclaration(node)&&node.name.getText(page)===name)binding=node.initializer;ts.forEachChild(node,find);};
-  find(page);assert.ok(binding,`Find actual ${name} binding`);
-  const javascript=ts.transpileModule(`const implementation = ${binding.getText(page)};`,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
-  return new Function(...Object.keys(dependencies),`${javascript}\nreturn implementation;`)(...Object.values(dependencies));
+  const declarations=new Map();
+  const names=[...localBindings,name];
+  const find=node=>{if(ts.isVariableDeclaration(node)&&names.includes(node.name.getText(page)))declarations.set(node.name.getText(page),node.initializer);ts.forEachChild(node,find);};
+  find(page);
+  const code=names.map(binding=>{
+    assert.ok(declarations.get(binding),`Find actual ${binding} binding`);
+    return `const ${binding} = ${declarations.get(binding).getText(page)};`;
+  }).join('\n');
+  const javascript=ts.transpileModule(code,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText;
+  return new Function(...Object.keys(dependencies),`${javascript}\nreturn ${name};`)(...Object.values(dependencies));
 }
 
 test('ordinary case saves preserve own opaque private values and policy while public previews omit them',()=>{
@@ -87,7 +92,7 @@ test('automation flushes edited or explicitly reselected parameters before build
     canUpdateAutomationCase:true,canViewTestData:true,selectedParameterSuite:null,activeCaseSuiteIds:[],suiteParameterValues:{},hasPermission:()=>false,session:{},
     api:{testCases:{update:async(id,input)=>{writes.push({id,input});return{revision:8};}}},
     automationCaseDetailQueryKey:()=>['case'],queryClient:{setQueriesData:(query,update)=>cache.push(update(activeCase))}};
-  const flush=pageBinding('../../../automation/frontend/workspaces/case/useAutomationCaseServices.tsx','flushAutomationBuildParameters',dependencies);
+  const flush=pageBinding('../../../automation/frontend/workspaces/case/useAutomationCaseServices.tsx','flushAutomationBuildParameters',dependencies,['parameterChanges']);
   await flush(['another-case']);assert.equal(writes.length,0);
   await flush(['automation']);
   assert.deepEqual(writes[0].input.parameter_values,{'r.blank':''});
@@ -96,6 +101,6 @@ test('automation flushes edited or explicitly reselected parameters before build
   assert.equal(Object.hasOwn(writes[0].input.parameter_values,'t.private_input'),false);
   assert.equal(cache[0].revision,8);
   assert.deepEqual(activeCase.parameter_values,{'r.blank':''});
-  const denied=pageBinding('../../../automation/frontend/workspaces/case/useAutomationCaseServices.tsx','flushAutomationBuildParameters',{...dependencies,canUpdateAutomationCase:false});
+  const denied=pageBinding('../../../automation/frontend/workspaces/case/useAutomationCaseServices.tsx','flushAutomationBuildParameters',{...dependencies,canUpdateAutomationCase:false},['parameterChanges']);
   await assert.rejects(denied(['automation']),/Case update and Test Data access/);assert.equal(writes.length,1);
 });

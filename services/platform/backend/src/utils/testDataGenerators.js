@@ -12,6 +12,23 @@ const GENERATOR_ALIAS_TEMPLATES = {
   today: "{{date:YYYY-MM-DD}}",
   timestamp: "{{date:ISO}}"
 };
+const SAFE_AUTOMATION_SAMPLE_TEMPLATES = Object.freeze({
+  'r.synthetic_label': 'QA Record {{randomString:10}}',
+  'r.synthetic_name': 'QA Sample',
+  'r.synthetic_note': 'Sample note for functional testing',
+  'r.synthetic_email': 'qa-{{randomString:12}}@example.invalid'
+});
+const SAFE_AUTOMATION_SAMPLE_REFERENCE = /(?<![A-Za-z0-9_])@(r\.synthetic_(?:label|name|note|email))(?![A-Za-z0-9_-])/gi;
+const safeAutomationSampleTemplate = key => Object.hasOwn(SAFE_AUTOMATION_SAMPLE_TEMPLATES,key) ? SAFE_AUTOMATION_SAMPLE_TEMPLATES[key] : undefined;
+function isSafeSyntheticAlias(key,value) {
+  const template = safeAutomationSampleTemplate(key);
+  if (!template || typeof value !== 'string') return false;
+  const sample = /^(.*)\{\{randomString:(\d+)\}\}(.*)$/.exec(template);
+  if (!sample) return value === template;
+  const [,prefix,length,suffix] = sample;
+  const random = value.slice(prefix.length,value.length-suffix.length);
+  return value.startsWith(prefix) && value.endsWith(suffix) && random.length === Number(length) && /^[A-Za-z0-9]+$/.test(random);
+}
 
 const clampLength = (value, fallback, maximum) => {
   const numeric = Number.parseInt(String(value || ""), 10);
@@ -139,6 +156,10 @@ const referencedParameterGeneratorTemplates = (snapshot, steps = []) => {
       const key = `${/^@t\./i.test(match[0]) ? "t" : "r"}.${alias}`;
       if (!Object.hasOwn(existing, key)) templates[key] = GENERATOR_ALIAS_TEMPLATES[alias];
     }
+    for (const match of String(source || '').matchAll(SAFE_AUTOMATION_SAMPLE_REFERENCE)) {
+      const key = match[1].toLowerCase();
+      if (!Object.hasOwn(existing, key)) templates[key] = safeAutomationSampleTemplate(key);
+    }
   }
   return templates;
 };
@@ -213,5 +234,7 @@ module.exports = {
   materializeVariableSnapshot,
   freezeReferencedParameterGenerators,
   referencedParameterGeneratorTemplates,
+  safeAutomationSampleTemplate,
+  isSafeSyntheticAlias,
   materializeTemplateValue
 };

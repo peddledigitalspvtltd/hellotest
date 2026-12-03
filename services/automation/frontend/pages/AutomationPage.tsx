@@ -32,7 +32,7 @@ export function AutomationPage({ initialView = 'cases' }: { initialView?: 'cases
   const engineer = initialView === 'engineer';
   return <AutomationAuthoringProvider projectId={projectId} appTypeId={appTypeId}>
     <RecordingContinuity currentCaseId={initialView === 'repository' ? '' : caseId}/>
-    <Suspense fallback={<LoadingState label={initialView === 'repository' ? 'Loading object repository' : caseId ? 'Loading automation case' : 'Loading automation cases'}/>}>
+    <Suspense fallback={<LoadingState label={initialView === 'repository' ? 'Loading objects' : caseId ? 'Loading automation case' : 'Loading test automation'}/>}>
       {initialView === 'repository' ? <ObjectRepositoryPage/> : caseId ? <AutomationCaseDetailPage engineer={engineer}/> : <AutomationCasesPage engineer={engineer}/>}
     </Suspense>
   </AutomationAuthoringProvider>;

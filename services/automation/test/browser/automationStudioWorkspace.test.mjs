@@ -29,7 +29,7 @@ test('automation studio preserves section drafts, precondition order, AI scope a
     api.testSteps.update=async(id,input)=>{window.calls.push({kind:'update',id,input});const target=steps.find(step=>step.id===id);Object.assign(target,input);return {...target};};
     api.testCases.buildAutomationBatch=async input=>{window.calls.push({kind:'build',id:input.test_case_ids[0],input});return {transaction_id:'build-job'};};
     api.testCases.startRecorderSession=async(id,input)=>{window.calls.push({kind:'record-start',id,input});return {id:'record-session',status:'running',recorder_mode:input.recorder_mode,actions:[{index:1,type:'fill',text:'Customer name',value:'Alice',url:'https://checkout.test/'+('long-path/').repeat(12),locator:'[data-testid="'+('customer-account-').repeat(10)+'"]'},{index:2,type:'fill',text:'Password',value:'fixture-only-password',locator:'input[type="password"]'},{index:3,type:'fill',text:'Region',locator:'#region',value:'West'}],network:[{index:1,method:'POST',status:200,url:'https://checkout.test/api/'+('checkout/').repeat(12)+'?access_token=recorder-query-private',content_type:'application/json; charset=utf-8'}]};};
-    api.testCases.finishRecorderSession=async(id,sessionId,input)=>{window.calls.push({kind:'record-finish',id,sessionId,input});if(window.failRecording)throw new Error('Recording save temporarily unavailable');return {test_case_id:id,generated_step_count:0,learned_locator_count:0,idempotent_replay:true};};
+    api.testCases.finishRecorderSession=async(id,sessionId,input)=>{window.calls.push({kind:'record-finish',id,sessionId,input});if(window.failRecording)throw new Error('Recording save temporarily unavailable');if(input.case_data)Object.assign(item,input.case_data);return {test_case_id:id,generated_step_count:0,learned_locator_count:0,idempotent_replay:true,case_data_saved:Boolean(input.case_data)};};
     api.executions.createLocalRun=async input=>{window.calls.push({kind:'local',input});if(window.failRun)throw new Error('Local Test Engine unavailable');return {id:'local-run',started:true,automated_case_count:1,local_run_count:1,execution_mode:'local'};};
     api.executions.planRevisions=async input=>({case_revisions:await Promise.all(input.test_case_ids.map(async test_case_id=>({test_case_id,revision:(await api.testCases.get(test_case_id)).revision,content_hash:'a'.repeat(64)})))});
     api.executions.create=async input=>{window.calls.push({kind:'remote',input});return {id:'remote-run',started:true,automated_case_count:1,queued_for_engine_count:1,execution_mode:'remote'};};
@@ -113,7 +113,7 @@ test('automation studio preserves section drafts, precondition order, AI scope a
     await page.getByRole('tab',{name:/Build tools/}).click();
     await page.getByRole('button',{name:'Prioritize assertions',exact:true}).click();
     await expect(page.getByLabel('Build instructions (optional)',{exact:true})).toHaveValue('Prioritize assertions.');
-    const headerBounds=await page.locator('.automation-build-header h3').boundingBox();const launchBounds=await page.getByRole('button',{name:/Open quality agents/}).boundingBox();assert.ok(launchBounds.x>=headerBounds.x+headerBounds.width||launchBounds.y>=headerBounds.y+headerBounds.height,'quality launcher does not overlap the studio title');await page.screenshot({path:screenshotRoot+'/studio-ai-desktop.png',fullPage:true});
+    const headerBounds=await page.getByRole('group',{name:'Build method',exact:true}).boundingBox();const launchBounds=await page.getByRole('button',{name:/Open quality agents/}).boundingBox();assert.ok(launchBounds.x>=headerBounds.x+headerBounds.width||launchBounds.y>=headerBounds.y+headerBounds.height,'quality launcher does not overlap the build method');await page.screenshot({path:screenshotRoot+'/studio-ai-desktop.png',fullPage:true});
     for(const width of [768,390]) {
       await page.setViewportSize({width,height:844});
       await expect(page.locator('.automation-ai-studio')).toBeVisible();
@@ -138,7 +138,7 @@ test('automation studio preserves section drafts, precondition order, AI scope a
     await page.getByRole('tab',{name:/Build tools/}).click();
     await page.getByRole('button',{name:/Record & playback/}).click();
     await expect(page.getByRole('button',{name:'Check local',exact:true})).toBeVisible();await expect(page.getByRole('button',{name:'Settings',exact:true})).toBeVisible();await expect(page.getByRole('button',{name:'Review step plan',exact:true})).toHaveCount(0);await expect(page.getByRole('button',{name:'Play saved plan',exact:true})).toHaveCount(0);
-    await page.getByRole('button',{name:'Remote browser',exact:true}).click();
+    await page.getByRole('button',{name:'Remote Browser',exact:true}).click();
     await page.getByRole('button',{name:'Save recording to plan',exact:true}).waitFor();
     assert.doesNotMatch(await page.locator('.recorder-session-insights').innerText(),/fixture-only-password|recorder-query-private/);
     await page.getByLabel('Step 1 input parameter',{exact:true}).selectOption('@t.user');
@@ -160,7 +160,7 @@ test('automation studio preserves section drafts, precondition order, AI scope a
       const recording=page.locator('.automation-recording-workspace');
       assert.ok(await recording.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'recording fits '+width);
       const recordingBounds=await recording.boundingBox();assert.ok(recordingBounds.x>=0&&recordingBounds.x+recordingBounds.width<=width+1,'recording is inside viewport at '+width);
-      for(const row of await recording.locator('.recorder-insight-action').all()) {
+      for(const row of await recording.locator('section.recorder-insight-panel .recorder-insight-action').all()) {
         assert.ok(await row.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'captured action fits '+width);
         assert.ok(await row.evaluate(el=>el.scrollHeight<=el.clientHeight+1),'captured instructions are fully visible '+width+' '+JSON.stringify(await row.evaluate(el=>({height:el.clientHeight,scroll:el.scrollHeight,maxHeight:getComputedStyle(el).maxHeight,grid:getComputedStyle(el).gridTemplateRows,parentHeight:el.parentElement.clientHeight,parentGrid:getComputedStyle(el.parentElement).gridTemplateRows}))));
         const copy=await row.locator('.recorder-insight-copy').boundingBox();
@@ -188,7 +188,8 @@ test('automation studio preserves section drafts, precondition order, AI scope a
     const recorded=await page.evaluate(()=>window.calls.filter(call=>call.kind==='record-finish').at(-1));
     assert.equal(recorded.id,'case1');assert.equal(recorded.input.test_environment_id,'qa');assert.equal(recorded.input.test_configuration_id,'chrome');
     assert.deepEqual(recorded.input.parameter_bindings,[{source_action_index:1,parameter_reference:'@t.user'},{source_action_index:2,parameter_reference:'@t.password'},{source_action_index:3,parameter_reference:'@s.recorded_region'}]);
-    assert.ok(await page.evaluate(()=>window.updates.some(input=>input.parameter_values?.['t.password']==='fixture-only-password')),'new recording parameters persist before finish');
+    assert.equal(recorded.input.case_data?.parameter_values?.['t.password'],'fixture-only-password','new recording parameters are saved with the recording');
+    assert.ok(await page.evaluate(()=>window.updates.every(input=>input.parameter_values?.['t.password']===undefined)),'a failed finish does not save the recording parameter through a separate case update');
     assert.ok(await page.evaluate(()=>window.calls.some(call=>call.kind==='suite-update'&&call.input.parameter_values?.['s.recorded_region']==='West')),'new suite recording defaults persist');
     await expect(page.getByRole('tab',{name:/^Plan/})).toHaveAttribute('aria-selected','true');
     await expect(page.getByRole('button',{name:'Save recording to plan',exact:true})).toHaveCount(0);

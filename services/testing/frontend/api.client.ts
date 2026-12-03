@@ -56,6 +56,18 @@ import { waitForCasePreview, type CasePreviewJob } from "./lib/casePreviewJob";
 
 type CasePreviewOptions<T> = { signal?: AbortSignal; requestId?: string; resume?: boolean; onProgress?: (job: CasePreviewJob<T>) => void };
 
+export type RecorderCaseDataPatch = {
+  expected_revision: number;
+  parameter_values?: Record<string, string>;
+  test_data_set_ids?: string[];
+  test_data_options?: Pick<TestDataOptions, 'override_shared_sections' | 'parameter_overrides' | 'private_parameter_names'>;
+};
+
+type RecorderFinishResponse = AutomationBuildResponse & {
+  case_data_saved?: true;
+  recorder_session?: { id: string; action_count: number; network_count: number };
+};
+
 async function requestCasePreview<T extends object>(kind: "design" | "authoring", input: { app_type_id: string }, options: CasePreviewOptions<T> & { requestId: string }) {
   const signal = options.signal || new AbortController().signal;
   const route = "/test-cases/ai-preview-jobs";
@@ -76,12 +88,21 @@ type TestCaseImportSourceValue = "csv" | "junit_xml" | "testng_xml" | "postman_c
 
 type TestCaseImportBatchInput = {
   row_offset?: number;
+  row_numbers?: number[];
   file_name?: string;
   import_source: TestCaseImportSourceValue;
   rows: Array<Record<string, unknown>>;
 };
 
 type TestCaseImportValidationError = { file_name: string; row: number; message: string };
+
+type TestCaseImportInput = {
+  app_type_id: string;
+  requirement_id?: string;
+  import_source?: TestCaseImportSourceValue;
+  rows?: Array<Record<string, unknown>>;
+  batches?: TestCaseImportBatchInput[];
+};
 
 const MAX_IMPORT_REQUEST_BYTES = 4 * 1024 * 1024;
 
@@ -116,31 +137,26 @@ const splitRowsForImport = (rows: Array<Record<string, unknown>>) => {
   return chunks;
 };
 
-const splitTestCaseImportInput = (input: {
-  app_type_id: string;
-  requirement_id?: string;
-  import_source?: TestCaseImportSourceValue;
-  rows?: Array<Record<string, unknown>>;
-  batches?: TestCaseImportBatchInput[];
-}) => {
-  const payloads: Array<typeof input> = [];
+const splitTestCaseImportInput = (input: TestCaseImportInput) => {
+  const payloads: TestCaseImportInput[] = [];
 
   if (input.batches?.length) {
     input.batches.forEach((batch) => {
-      let rowOffset = batch.row_offset || 0;
+      let rowIndex = 0;
       splitRowsForImport(batch.rows || []).forEach((rows, index) => {
         payloads.push({
           app_type_id: input.app_type_id,
           requirement_id: input.requirement_id,
           import_source: input.import_source,
           batches: [{
-            file_name: index ? `${batch.file_name || "import"} part ${index + 1}` : batch.file_name,
+            file_name: index && !batch.row_numbers ? `${batch.file_name || "import"} part ${index + 1}` : batch.file_name,
             import_source: batch.import_source,
-            row_offset: rowOffset,
+            row_offset: (batch.row_offset || 0) + rowIndex,
+            row_numbers: batch.row_numbers?.slice(rowIndex, rowIndex + rows.length),
             rows
           }]
         });
-        rowOffset += rows.length;
+        rowIndex += rows.length;
       });
     });
   } else if (input.rows?.length) {
@@ -156,6 +172,19 @@ const splitTestCaseImportInput = (input: {
 
   return payloads.length ? payloads : [input];
 };
+
+async function validateTestCaseImportPayloads(payloads: TestCaseImportInput[]) {
+  const validationErrors: TestCaseImportValidationError[] = [];
+  let validationFailures = 0;
+  for (const payload of payloads) {
+    const validation = await request<{ failed: number; errors: TestCaseImportValidationError[] }>("/test-cases/import/validate", {
+      method: "POST", body: JSON.stringify(payload)
+    });
+    validationFailures += validation.failed;
+    validationErrors.push(...validation.errors.slice(0, Math.max(0, 100 - validationErrors.length)));
+  }
+  if (validationFailures) throw Object.assign(new Error(`Correct ${validationFailures} invalid import row${validationFailures === 1 ? "" : "s"} before queuing.`), { import_validation_errors: validationErrors });
+}
 
 export const testingApi = {
 testCaseDefects: {
@@ -415,25 +444,10 @@ testCases: {
       request<{ deleted: boolean }>(`/test-cases/${id}/reject-generated`, {
         method: "DELETE"
       }),
-    bulkImport: async (input: {
-      app_type_id: string;
-      requirement_id?: string;
-      import_source?: TestCaseImportSourceValue;
-      rows?: Array<Record<string, unknown>>;
-      batches?: TestCaseImportBatchInput[];
-    }) => {
+    validateBulkImport: (input: TestCaseImportInput) => validateTestCaseImportPayloads(splitTestCaseImportInput(input)),
+    bulkImport: async (input: TestCaseImportInput) => {
       const payloads = splitTestCaseImportInput(input);
-
-      const validationErrors: TestCaseImportValidationError[] = [];
-      let validationFailures = 0;
-      for (const payload of payloads) {
-        const validation = await request<{ failed: number; errors: TestCaseImportValidationError[] }>("/test-cases/import/validate", {
-          method: "POST", body: JSON.stringify(payload)
-        });
-        validationFailures += validation.failed;
-        validationErrors.push(...validation.errors.slice(0, Math.max(0, 100 - validationErrors.length)));
-      }
-      if (validationFailures) throw Object.assign(new Error(`Correct ${validationFailures} invalid import row${validationFailures === 1 ? "" : "s"} before queuing.`), { import_validation_errors: validationErrors });
+      await validateTestCaseImportPayloads(payloads);
 
       const responses: BatchQueueResponse[] = [];
       for (const [index, payload] of payloads.entries()) {
@@ -638,10 +652,10 @@ testCases: {
         ? startPairedRecording(() => request(`/test-cases/${id}/automation/recorder-session`, { method: "POST", body: JSON.stringify({ ...input, local_transport: "paired-agent" }) }),
           prepared => request(`/test-cases/${id}/automation/recorder-session/${encodeURIComponent(prepared.transaction_id || "")}/start-rejected`, { method: "POST", body: JSON.stringify({ paired_recording_id: prepared.paired_recording_id }) }))
         : request<RecorderSessionResponse>(`/test-cases/${id}/automation/recorder-session`, { method: "POST", body: JSON.stringify(input || {}) }),
-    finishRecorderSession: (id: string, sessionId: string, input?: { transaction_id?: string; integration_id?: string; additional_context?: string; recorder_mode?: "local" | "remote"; recorder_target?: "web" | "mobile"; engine_base_url?: string; test_environment_id?: string; test_configuration_id?: string; test_data_set_id?: string; target_step_id?: string; included_action_indices?: number[]; excluded_action_indices?: number[]; parameter_bindings?: Array<{ source_action_index: number; parameter_reference: string }> }) =>
+    finishRecorderSession: (id: string, sessionId: string, input?: { transaction_id?: string; integration_id?: string; additional_context?: string; recorder_mode?: "local" | "remote"; recorder_target?: "web" | "mobile"; engine_base_url?: string; test_environment_id?: string; test_configuration_id?: string; test_data_set_id?: string; target_step_id?: string; included_action_indices?: number[]; excluded_action_indices?: number[]; parameter_bindings?: Array<{ source_action_index: number; parameter_reference: string }>; case_data?: RecorderCaseDataPatch }) =>
       isPairedRecording(sessionId)
-        ? finishPairedRecording(sessionId, capture => request<AutomationBuildResponse & { recorder_session?: { id: string; action_count: number; network_count: number } }>(`/test-cases/${id}/automation/recorder-session/${sessionId}/finish`, { method: "POST", body: JSON.stringify({ ...input, ...capture }) }), { discard: input?.included_action_indices?.length === 0 })
-        : request<AutomationBuildResponse & { recorder_session?: { id: string; action_count: number; network_count: number } }>(`/test-cases/${id}/automation/recorder-session/${sessionId}/finish`, { method: "POST", body: JSON.stringify(input || {}) }),
+        ? finishPairedRecording(sessionId, capture => request<RecorderFinishResponse>(`/test-cases/${id}/automation/recorder-session/${sessionId}/finish`, { method: "POST", body: JSON.stringify({ ...input, ...capture }) }), { discard: input?.included_action_indices?.length === 0 })
+        : request<RecorderFinishResponse>(`/test-cases/${id}/automation/recorder-session/${sessionId}/finish`, { method: "POST", body: JSON.stringify(input || {}) }),
     update: (id: string, input: Partial<{ app_type_id: string; suite_id: string; suite_ids: string[]; title: string; description: string; external_references: string[]; labels: string[]; parameter_values: Record<string, string>; automated: "yes" | "no"; automation_status: "not_automated" | "ready" | "incomplete"; automation_case_type: TestCase["automation_case_type"]; manual_test_case_id: string | null; manual_test_case_ids: string[]; execution_hooks: TestCase["execution_hooks"]; authoring_mode: "structured" | "gherkin"; test_case_type: TestCase["test_case_type"]; gherkin_document: string | null; test_data_set_ids: string[]; test_data_options: TestDataOptions; priority: number; status: string; requirement_id: string; requirement_ids: string[]; author_id: string; reviewer_id: string | null; review_status: TestCase["review_status"]; review_history: TestCase["review_history"]; ai_quality_score: number | null; expected_revision: number; steps: Array<{ id?: string; test_case_id?: string; step_order?: number; action?: string | null; expected_result?: string | null; step_type?: TestStep["step_type"]; automation_code?: string | null; api_request?: TestStep["api_request"]; group_id?: string | null; group_name?: string | null; group_kind?: "local" | "reusable" | null; reusable_group_id?: string | null }> }>) =>
       request<{ updated: boolean; revision: number }>(`/test-cases/${id}`, { method: "PUT", body: JSON.stringify(input) }),
     review: (id: string, input: { review_status: "accepted" | "changes_requested"; comment?: string; expected_updated_at?: string; expected_revision?: number }) =>

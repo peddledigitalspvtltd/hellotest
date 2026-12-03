@@ -17,10 +17,15 @@ export type AutomationRepositoryField = {
   objectName: string;
   htmlTag: string;
   pageUrl: string;
+  popupScope?: PortableRepositoryPageScope | null;
+  recordedFallbacks?: string[];
 };
+export type PortableRepositoryPageScope = { route: string; routeHash?: string };
 
 export function buildAutomationRepositoryFields(rows: PortableRepositoryRow[]): AutomationRepositoryField[];
 export function preparePlaywrightRepository(rows?: PortableRepositoryRow[]): {
   objects: Record<string, string>;
   repositoryIssues: Record<string, string>;
+  repositoryPageScopes: Record<string, PortableRepositoryPageScope>;
+  repositoryRecordedFallbacks: Record<string, string[]>;
 };

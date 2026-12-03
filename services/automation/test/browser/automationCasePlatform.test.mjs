@@ -44,7 +44,7 @@ test('automation platform selection is mandatory, constrains steps and recording
     const userRow=parameterDialog.locator('.step-parameter-row').filter({has:page.locator('code').filter({hasText:/^@t\.user$/})});
     await userRow.locator('textarea').first().fill('Recorded customer');await page.keyboard.press('Escape');
     await page.getByRole('tab',{name:/^Build tools/}).click();await page.getByRole('button',{name:/Record & playback/}).click();await page.getByLabel('Start URL (required)',{exact:true}).fill('https://fixture.example.test');
-    await page.getByRole('button',{name:'Remote browser',exact:true}).click();await page.waitForFunction(()=>window.recorderStarts.length===1);
+    await page.getByRole('button',{name:'Remote Browser',exact:true}).click();await page.waitForFunction(()=>window.recorderStarts.length===1);
     const recorded=await page.evaluate(()=>window.recorderStarts[0]);assert.equal(recorded.parameters['t.user'],'Recorded customer','edited parameters are saved before the recorder snapshots them');assert.equal(recorded.input.test_suite_id,'suite');
     await page.reload();await page.getByRole('button',{name:'Back to automation case tiles',exact:true}).click();
     const openCreate=page.getByRole('button',{name:'Create automation case',exact:true});

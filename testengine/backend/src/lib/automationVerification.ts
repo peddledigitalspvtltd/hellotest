@@ -8,6 +8,7 @@ import { expect as playwrightExpect } from "playwright/test";
 import { createInspectionProxy } from "./inspectionProxy.js";
 import { assertRemoteInspectionUrl } from "./inspectionSecurity.js";
 import { createPlaywrightCodeBindings, usesExpressionParameterBindings } from "./playwrightBindings.js";
+import { createPlaywrightReadiness } from "./playwrightReadiness.js";
 import { captureAutomationBrowserSnapshot } from "./automationMcp.js";
 import { resolveRepositoryLocator } from "./repositoryLocator.js";
 import { compileRecordedProgram, parameterKey, parameterTemplateParts, hasInvalidParameterTemplate, recordedRoleNameParameter,
@@ -173,6 +174,7 @@ export async function runAutomationVerification(input: AutomationVerificationReq
   }
   if (options.signal?.aborted) { result.status = "cancelled"; return result; }
   let browser: Browser | undefined, context: BrowserContext | undefined, page: Page | undefined;
+  let readiness: ReturnType<typeof createPlaywrightReadiness> | undefined;
   let proxy: Awaited<ReturnType<typeof createInspectionProxy>> | undefined;
   let active: { section: Section; operation: Operation; index: number } | undefined;
   let actionStarted = false, timedOut = false, cancelled = false, traceStarted = false;
@@ -201,10 +203,14 @@ export async function runAutomationVerification(input: AutomationVerificationReq
     });
     await context.tracing.start({ screenshots: false, snapshots: true, sources: false }); traceStarted = true;
     page = await context.newPage();
+    const pageReadiness = readiness = createPlaywrightReadiness(page, { domTimeoutMs: 5_000, networkTimeoutMs: 1_500 });
+    // Verification has one hard deadline. Leave most of that time for the
+    // reviewed actions and outcomes, even if the page never goes idle.
+    const afterNavigation = () => pageReadiness.afterNavigation(Math.min(1_500, Math.floor(remaining() / 4)));
     if (request.navigation_timeout_ms !== undefined) page.setDefaultNavigationTimeout(Math.min(request.navigation_timeout_ms, remaining()));
     context.on("page", candidate => { if (candidate !== page) void candidate.close(); });
     const parameters = Object.freeze(Object.assign(Object.create(null), request.parameters)) as Record<string, string>;
-    const bindingsForSection = (section: Section, assertionTimeout: number, literalRoleName: boolean) => createPlaywrightCodeBindings(page!, { parameterExpressions: usesExpressionParameterBindings(section.automation_code), literalRoleName, assertionTimeout, resolveLocator: value => value, resolveUrl: value => value,
+    const bindingsForSection = (section: Section, assertionTimeout: number, literalRoleName: boolean) => createPlaywrightCodeBindings(page!, { parameterExpressions: usesExpressionParameterBindings(section.automation_code), literalRoleName, assertionTimeout, afterNavigation, beforeFrameAction: pageReadiness.beforeFrameAction, resolveLocator: value => value, resolveUrl: value => value,
       interpolate: value => {
         const key = parameterKey(value);
         if (key) return parameters[key];
@@ -220,7 +226,8 @@ export async function runAutomationVerification(input: AutomationVerificationReq
           return parameters[part.key];
         }).join("") : value;
       } });
-    await page.goto(request.start_url, { waitUntil: "domcontentloaded", timeout: Math.min(request.navigation_timeout_ms ?? remaining(), remaining()) });
+    await page.goto(request.start_url, { waitUntil: "commit", timeout: Math.min(request.navigation_timeout_ms ?? remaining(), remaining()) });
+    await afterNavigation();
     for (const section of request.sections) {
       for (let index = 0; index < section.operations.length; index++) {
         if (cancelled || timedOut || remaining() <= 1) throw invalid();
@@ -229,6 +236,8 @@ export async function runAutomationVerification(input: AutomationVerificationReq
           ? nativeAutomationAssertionTimeoutMs(operation.arguments.assertion, request.assertion_timeout_ms) : ACTION_TIMEOUT_MS));
         const remainingOperation = () => Math.max(1, operationDeadline - Date.now());
         page.setDefaultNavigationTimeout(Math.min(operation.name === 'browser_navigate' ? request.navigation_timeout_ms ?? 15_000 : 15_000, remaining()));
+        if (!READ_ONLY.has(operation.name)) await pageReadiness.beforeAction(remainingOperation());
+        if (cancelled || timedOut || Date.now() >= operationDeadline) throw invalid();
         const compiled = compileRecordedProgram([operation]);
         const roleName = recordedRoleNameParameter(operation.arguments.locator);
         // Each statement is rendered by the same atomically checked grammar.
@@ -280,6 +289,7 @@ export async function runAutomationVerification(input: AutomationVerificationReq
     }
   } finally {
     clearTimeout(timer); options.signal?.removeEventListener("abort", abort);
+    readiness?.dispose();
     if (traceStarted && context) {
       if (result.status === "passed") await context.tracing.stop().catch(() => undefined);
       else {

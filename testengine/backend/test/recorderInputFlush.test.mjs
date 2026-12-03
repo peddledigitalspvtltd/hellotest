@@ -36,11 +36,45 @@ test('saving before the input debounce fires captures the final value and waits 
   finish();await flushed;assert.equal(completed, true);assert.equal(state.timers.size, 0);
 });
 
+test('private fields carry a capture hint with the stable tag and ID locator', async () => {
+  const state = recorder();
+  state.input.type = 'password';
+  state.input.labels = [{ textContent: 'Sign-in key' }];
+  state.input.value = 'fixture-credential';
+  state.fire('input'); await state.window.__hellotestRecorderFlush();
+  assert.equal(state.events[0].private_input, true);
+  assert.equal(state.events[0].locator, 'input#name');
+
+  state.input.type = 'text';
+  state.input.getAttribute = name => ({ id: 'field-2', autocomplete: 'section-signin one-time-code' })[name] || '';
+  state.input.value = '987654';
+  state.fire('input'); await state.window.__hellotestRecorderFlush();
+  assert.equal(state.events[1].private_input, true);
+});
+
 test('a change event cancels its pending timer and cannot later reorder a recorded click', async () => {
   const state = recorder();state.input.value = 'Customer';state.fire('input');state.fire('change');
   const button = { ...state.input, tagName: 'BUTTON', innerText: 'Save', closest() { return this; } };
   state.fire('click', { target: button });await state.window.__hellotestRecorderFlush();
   assert.deepEqual(state.events.map(event => event.type), ['change', 'click']);assert.equal(state.timers.size, 0);
+});
+
+test('blurring a button or unedited field does not invent a fill action', async () => {
+  const state = recorder();
+  const button = { ...state.input, tagName: 'BUTTON', type: 'submit', value: 'submit-form', innerText: 'Save' };
+  state.input.value = 'Existing account';
+  state.fire('blur');
+  state.fire('input', { target: button });
+  state.fire('change', { target: button });
+  state.fire('blur', { target: button });
+  await state.window.__hellotestRecorderFlush();
+  assert.deepEqual(state.events, []);
+
+  state.input.value = 'Edited account';
+  state.fire('input');
+  state.fire('blur');
+  await state.window.__hellotestRecorderFlush();
+  assert.deepEqual(state.events.map(event => [event.type, event.value]), [['change', 'Edited account']]);
 });
 
 test('stop and action boundaries flush final absolute viewport scroll including a return to zero', async () => {
@@ -61,6 +95,6 @@ test('nested-container scroll captures its locator and position rather than wind
   const panel = { ...state.input, tagName: 'DIV', type: '', scrollLeft: 10, scrollTop: 80, getAttribute: name => name === 'id' ? 'panel' : '' };
   state.fire('scroll', { target: panel });
   await state.window.__hellotestRecorderFlush();
-  assert.equal(state.events[0].locator, '#panel');
+  assert.equal(state.events[0].locator, 'div#panel');
   assert.deepEqual(JSON.parse(state.events[0].value), { x: 10, y: 80, target: 'element' });
 });

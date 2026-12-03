@@ -20,6 +20,9 @@ async function loadSource({run,node,user,access,automationSteps}) {
   const projects = await scopes.resolveTestCaseProjectIds(source.id);
   if (projects.length !== 1 || projects[0] !== run.project_id) throw fail('The selected manual Test Case must belong to the workflow project.', 403);
   if (source.automated === 'yes') throw Object.assign(fail('Select a manual Test Case as the source.', 422), {code:'AUTOMATION_MANUAL_CASE_REQUIRED'});
+  if (source.authoring_mode === 'gherkin' && (typeof source.gherkin_document !== 'string' || !source.gherkin_document.trim())) {
+    throw Object.assign(fail('Supply the saved Gherkin document before building automation.', 422), {code:'AUTOMATION_CASE_STEPS_INVALID'});
+  }
   const authored = source.authoring_mode === 'gherkin' && source.gherkin_document ? [] : await steps.getTestSteps({test_case_id:source.id});
   const hooks = source.execution_hooks || [];
   if (hooks.some(hook => hook.target_kind === 'suite')) await access(user,run.project_id,['suite.view']);
@@ -32,35 +35,40 @@ async function loadSource({run,node,user,access,automationSteps}) {
       group_kind:step.group_kind === 'reusable' ? 'local' : step.group_kind, group_name:step.group_name})) };
   if (draft.test_data_set_ids.length) await access(user,run.project_id,['data.view']);
   draft.steps = await automationSteps(draft);
-  if (!draft.steps.length || draft.steps.length > 200) throw Object.assign(fail('The manual Test Case must have 1 to 200 authored steps or expanded Gherkin steps.', 422), {code:'AUTOMATION_CASE_STEPS_INVALID'});
-  const appTypeKind = source.app_type_kind || 'web';
-  const runtime = inputs.caseRuntime(draft, appTypeKind, inputs.validateNodeOptions(node.data));
+  if (draft.steps.length > 200) throw Object.assign(fail('The manual Test Case may have at most 200 authored or expanded Gherkin steps.', 422), {code:'AUTOMATION_CASE_STEPS_INVALID'});
+  const appTypeKind = source.app_type_kind || (draft.steps.length ? 'web' : null);
+  const runtime = inputs.caseRuntime(draft, appTypeKind, inputs.validateNodeOptions(node.data), {allowBrief:true});
+  const startUrlFallback = source.automation_start_url || inputs.authoredBrowserStartUrl(runtime.briefRuntime === 'web'
+    ? [{step_type:'web',action:draft.description}] : runtime.nativeSteps);
   // The full case runner resolves and authorizes linked setup and cleanup.
   // The authoring browser can inspect the entry without running a partial case.
-  return {source,draft,appTypeKind,...runtime,
+  return {source,draft,appTypeKind,startUrlFallback,...runtime,
     ...(hooks.length ? {interactive:false,verificationMode:'generate_only',verificationDriver:'native'} : {})};
 }
 
-async function prepareInputs({run,node,user,access,draft,resolved,signal,authoredIntentMode = 'inspect'}) {
+async function prepareInputs({run,node,user,access,draft,resolved,briefRuntime,signal,authoredIntentMode = 'inspect'}) {
   const configured = testData.configuredInputs(resolved);
-  const preparedData = await testData.prepareCase({run,node,user,access,draft,steps:draft.steps,configured,signal,authoredIntentMode});
-  const bound = testData.automationDraftWithData(draft,preparedData,{omitUnresolvedAiTemplates:true});
+  const dataSteps = briefRuntime ? [{step_order:1,step_type:briefRuntime,action:draft.description}] : draft.steps;
+  const preparedData = await testData.prepareCase({run,node,user,access,draft,steps:dataSteps,configured,signal,authoredIntentMode});
+  const bound = testData.automationDraftWithData({...draft,steps:dataSteps},preparedData,{omitUnresolvedAiTemplates:true});
   const supplied = inputs.caseInputs(bound,bound.steps,resolved);
-  return { preparedData, supplied, availableNames:[...supplied.availableParameterNames,
+  const inputSteps = supplied.draft.steps;
+  if (briefRuntime) supplied.draft = {...supplied.draft, automation_case_type:briefRuntime, description:inputSteps[0].action, steps:[]};
+  return { preparedData, supplied, inputSteps, availableNames:[...supplied.availableParameterNames,
     ...Object.values(preparedData.parameter_bindings || {}),...preparedData.pending_authored_intents || []] };
 }
 
 async function execute({run,node,user,signal,onProgress,access,automationSteps,fingerprint,taskGuidance,dataPreparationGap,draftParameterInputGap,generateCase,manualAutomationBuildIssue,agentPresentation}) {
   const loaded = await loadSource({run,node,user,access,automationSteps});
-  const {source,draft,appTypeKind,nativeSteps,inspectBrowser,interactive,verificationMode,verificationDriver,requestedVerification} = loaded;
+  const {source,draft,appTypeKind,startUrlFallback,nativeSteps,briefRuntime,inspectBrowser,interactive,verificationMode,verificationDriver,requestedVerification} = loaded;
   const sourceFingerprint = fingerprint(draft);
   const manualCase = {id:source.id, display_id:source.display_id, title:source.title, revision:source.revision, source_fingerprint:sourceFingerprint};
-  const resolved = await inputs.resolveNodeInputs({run,node,user,access,startUrlFallback:source.automation_start_url});
-  const prepared = await prepareInputs({run,node,user,access,draft,resolved,signal});
+  const resolved = await inputs.resolveNodeInputs({run,node,user,access,startUrlFallback});
+  const prepared = await prepareInputs({run,node,user,access,draft,resolved,briefRuntime,signal});
   const { supplied } = prepared;
   let { preparedData } = prepared;
   const findInputGap = input => dataPreparationGap(input.preparedData,draft,source.id,0)
-    || draftParameterInputGap(input.supplied.inputDraft,input.supplied.draft.steps,source.id,0,input.availableNames);
+    || draftParameterInputGap(input.supplied.inputDraft,input.inputSteps,source.id,0,input.availableNames);
   const inputGap = findInputGap(prepared);
   const wrap = (data, status) => {
     const output = {artifact_task:'automation-engineer',generation_mode:'native',publication_status:'proposal',requires_human_review:true,
@@ -76,21 +84,25 @@ async function execute({run,node,user,signal,onProgress,access,automationSteps,f
       ...automation_progress, total: 1, processed: 0
     } });
   };
+  const publishProgress = agentPresentation?.progress === false ? undefined : progress;
+  await publishProgress?.({ phase: 'automation.agent.case.started', message: 'Preparing the authored Test Case for automation.',
+    details: { step_order: nativeSteps[0]?.step_order } });
   let generated;
   try {
-    generated = await generateCase({run,node,user,signal,interactive,requestedVerification,identity:{manual_test_case_id:source.id,source_fingerprint:sourceFingerprint,browser_mode:resolved.browserMode,
+    generated = await generateCase({run,node,user,signal,interactive,briefRuntime,requestedVerification,identity:{manual_test_case_id:source.id,source_fingerprint:sourceFingerprint,browser_mode:resolved.browserMode,
+      ...(briefRuntime ? {brief_runtime:briefRuntime} : {}),
       ...(preparedData.test_data_set_revision ? {test_data_set_revision:preparedData.test_data_set_revision} : {})},
       iterationPath:['manual_case',source.id],supplied,
       ...(preparedData.pending_authored_intents?.length ? { prepareBuildInputs: async () => {
-        const input = await prepareInputs({run,node,user,access,draft,resolved,signal,authoredIntentMode:'execute'});
+        const input = await prepareInputs({run,node,user,access,draft,resolved,briefRuntime,signal,authoredIntentMode:'execute'});
         return { ...input, inputGap:findInputGap(input) };
       } } : {}), builderInput:{
-        project_id:run.project_id,app_type_id:run.app_type_id,app_type_kind:appTypeKind,user_id:user.id,
+        project_id:run.project_id,app_type_id:run.app_type_id,app_type_kind:appTypeKind || briefRuntime,user_id:user.id,
         integration_id:node.data.llmIntegrationId || run.input_payload.integration_id || undefined,
         inspect_browser:inspectBrowser,allow_browser_actions:interactive,verification_mode:verificationMode,verification_driver:verificationDriver,
         test_environment_id:resolved.testEnvironmentId || undefined,test_data_set_id:preparedData.test_data_set_id,
-        expected_test_data_set_revision:preparedData.test_data_set_revision,additional_context:taskGuidance(node),
-        onProgress:agentPresentation?.progress === false ? undefined : progress
+        expected_test_data_set_revision:preparedData.test_data_set_revision,additional_context:briefRuntime ? undefined : taskGuidance(node),
+        onProgress:publishProgress
       }});
   } catch (error) {
     if (error.systemic_failure || error.outcome_unknown || error.transactionOutcomeUnknown || signal?.aborted

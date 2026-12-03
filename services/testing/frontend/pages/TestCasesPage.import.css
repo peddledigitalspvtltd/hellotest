@@ -1,17 +1,11 @@
-.test-case-import-modal-card {
-  width: min(64rem, 100%);
-}
-
-.test-case-import-modal-card .import-modal-body {
-  grid-template-columns: minmax(0, 1fr);
-  max-height: min(64vh, 44rem);
-}
-
-.test-case-import-modal-card .import-modal-body .record-grid,
-.test-case-import-modal-card .import-modal-body .metric-strip {
+.test-case-import-modal-card .import-modal-body .record-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) minmax(0, 1fr);
   gap: 0.75rem;
+}
+
+.test-case-import-modal-card .import-modal-body .record-grid.test-case-import-controls--multiple {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1fr);
 }
 
 .test-case-import-modal-card .import-modal-header > button {
@@ -22,7 +16,8 @@
   .test-case-import-modal-card .import-modal-header {
     flex-wrap: wrap;
   }
-  .test-case-import-modal-card .import-modal-body .record-grid {
+  .test-case-import-modal-card .import-modal-body .record-grid,
+  .test-case-import-modal-card .import-modal-body .record-grid.test-case-import-controls--multiple {
     grid-template-columns: minmax(0, 1fr);
   }
 }

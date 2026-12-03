@@ -2,7 +2,7 @@ const { parse, parseExpressionAt } = require('acorn');
 const { nativeConstraintValiditySource } = require("./automationNativeValidity");
 const { fieldValidationStateSource, legacyFieldValidationStateSource } = require("./automationFieldValidity");
 const { effectiveInputTypeSource } = require("./automationInputType");
-const { compileRecordedProgram, recordedLocatorSource, recordedRoleNameParameter, validRecordedFramePath } = require("../browser/automationRecordedProgram");
+const { compileRecordedProgram, parseScopedRepositoryLocator, recordedLocatorSource, recordedRoleNameParameter, validRecordedFramePath } = require("../browser/automationRecordedProgram");
 const { normalizeParameterKey } = require('@hellotest/platform/backend/src/utils/stepParameterResolution');
 const { recordedScopedSelectionLocatorSource } = require("./automationOptionParameterBinding");
 
@@ -85,6 +85,22 @@ function locator(node, aliases) {
   if (node?.type === 'Identifier') return aliases.get(node.name) || null;
   if (!isCall(node) || !member(node.callee)) return null;
   const method = member(node.callee);
+  if (['getByRole', 'getByLabel'].includes(method) && isCall(node.callee.object) && member(node.callee.object.callee) === 'locator') {
+    const owner = node.callee.object, frame = framePath(owner.callee.object);
+    const scope = quoted(owner.arguments[0]), value = quoted(node.arguments[0]), options = node.arguments[1];
+    if (!frame || owner.arguments.length !== 1 || node.arguments.length !== 2 || !bounded(scope) || !bounded(value)
+      || options?.type !== 'ObjectExpression') return null;
+    const properties = [];
+    for (const property of options.properties) {
+      if (property.type !== 'Property' || property.kind !== 'init' || property.computed || property.method || property.shorthand) return null;
+      const key = property.key.name ?? property.key.value;
+      if (key === 'exact' && property.value.type === 'Literal' && property.value.value === true) properties.push('"exact":true');
+      else if (key === 'name' && bounded(quoted(property.value))) properties.push(`"name":${JSON.stringify(quoted(property.value))}`);
+      else return null;
+    }
+    const candidate = `locator(${JSON.stringify(scope)}).${method}(${JSON.stringify(value)}, {${properties.join(',')}})`;
+    return parseScopedRepositoryLocator(candidate) ? targetArguments(candidate, frame) : null;
+  }
   if (method === 'getByText' && isCall(node.callee.object) && member(node.callee.object.callee) === 'locator') {
     const scopeCall = node.callee.object, frame = framePath(scopeCall.callee.object), scope = quoted(scopeCall.arguments[0]), name = quoted(node.arguments[0]);
     const options = node.arguments[1], property = options?.properties?.[0];
@@ -101,7 +117,8 @@ function locator(node, aliases) {
     const base = locator(node.callee.object, aliases);
     // Repository locator parsing permits one explicit suffix, never an
     // implicit first match or an arbitrary locator chain.
-    if (!base || /\.(?:first|last|nth)\(/.test(base.locator) || recordedScopedSelectionLocatorSource(base.locator) || recordedRoleNameParameter(base.locator)) return null;
+    if (!base || /\.(?:first|last|nth)\(/.test(base.locator) || parseScopedRepositoryLocator(base.locator)
+      || recordedScopedSelectionLocatorSource(base.locator) || recordedRoleNameParameter(base.locator)) return null;
     if (method !== 'nth') return node.arguments.length === 0 ? { ...base, locator: `${base.locator}.${method}()` } : null;
     const index = node.arguments[0];
     return node.arguments.length === 1 && index?.type === 'Literal' && Number.isInteger(index.value)

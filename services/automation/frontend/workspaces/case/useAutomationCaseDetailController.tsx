@@ -206,6 +206,10 @@ export function useAutomationCaseDetailController(defaultTab?: Parameters<typeof
             return;
         }
         if (activeCase && caseIds.includes(activeCase.id)) {
+            if (activeCase.automation_status === "incomplete") {
+                showError(new Error("Complete the automation plan and review its executable instructions before starting a run."), "Automation plan is incomplete.");
+                return;
+            }
             if (dataActions.saveAutomationDataSettings.isPending || dataActions.saveAutomationHooks.isPending || dataActions.saveAutomationParameters.isPending || dataActions.updateAutomationCase.isPending) {
                 showError(new Error("Wait for the case save to finish before reviewing a run."), "Case save in progress");
                 return;
@@ -248,13 +252,16 @@ export function useAutomationCaseDetailController(defaultTab?: Parameters<typeof
           ||saved.origin.suiteId&&lastAutomationSuiteParameterSeedRef.current?.suiteId!==saved.origin.suiteId)return;
         const draft={caseValues:testCaseParameterValues,suiteValues:suiteParameterValues,
           privateNames:privateCaseParameterDraft.scope===caseParameterPrivacyScope?privateCaseParameterDraft.names:[],
-          overrideNames:caseParameterOverrideDraftRef.current.scope===caseParameterPrivacyScope?[...caseParameterOverrideDraftRef.current.names].sort():[]};
+          overrideNames:caseParameterOverrideDraftRef.current.scope===caseParameterPrivacyScope?[...caseParameterOverrideDraftRef.current.names].sort():[],
+          caseDataSettings:{dataSetId:state.caseDataSetId,overrideSharedSections:state.overrideSharedSteps}};
         if(recordingDraftRestoreRef.current!==saved.operationId&&saved.parameterDraft){
             const retained=saved.parameterDraft;
             if(JSON.stringify(draft)!==JSON.stringify(retained)){
                 setTestCaseParameterValues({...retained.caseValues});setSuiteParameterValues({...retained.suiteValues});
                 setPrivateCaseParameterDraft({scope:caseParameterPrivacyScope,names:[...retained.privateNames]});
                 caseParameterOverrideDraftRef.current={scope:caseParameterPrivacyScope,names:new Set(retained.overrideNames)};
+                setCaseDataSetId(retained.caseDataSettings.dataSetId);
+                setOverrideSharedSteps(retained.caseDataSettings.overrideSharedSections);
                 return;
             }
         }
@@ -263,7 +270,7 @@ export function useAutomationCaseDetailController(defaultTab?: Parameters<typeof
             try{authoring.recordingDraftChanged(saved.origin.caseId,saved.operationId,draft);}
             catch(error){showError(error,'This parameter draft could not be retained across navigation.');}
         }
-    },[recording?.operationId,recording?.parameterDraft,activeCase?.id,selectedParameterSuiteId,testCaseParameterValues,suiteParameterValues,privateCaseParameterDraft,caseParameterPrivacyScope]);
+    },[recording?.operationId,recording?.parameterDraft,activeCase?.id,selectedParameterSuiteId,testCaseParameterValues,suiteParameterValues,privateCaseParameterDraft,caseParameterPrivacyScope,state.caseDataSetId,state.overrideSharedSteps]);
     const currentAuthoringState=authoring.caseState(selectedCaseId);
 const activeAgentBuildStatus=currentAuthoringState.phase==="building"?(currentAuthoringState.build.status==="submitting"?"queued":currentAuthoringState.build.status):agentBuildTracking?.projectId===projectId&&agentBuildTracking.caseIds.includes(selectedCaseId)?agentBuildStatus:"idle";
 const authoringNotice=currentAuthoringState.phase==="conflict"?currentAuthoringState.message:currentAuthoringState.phase==="record_starting"?"The recorder is starting. Wait for its receipt before starting another operation.":currentAuthoringState.phase==="record_saving"?"The recording is being saved.":currentAuthoringState.phase==="recording"?"Finish this recording before building another plan.":currentAuthoringState.phase==="building"?"This case has an active build. Review or stop that activity before recording.":"";

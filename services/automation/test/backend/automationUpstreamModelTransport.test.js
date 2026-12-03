@@ -139,6 +139,28 @@ test('bounded proposal retries retain exponential jitter and log only reviewed t
   assert.doesNotMatch(JSON.stringify(events),/PRIVATE_|token=/);
 });
 
+test('the production browser completion reports safe per-section provider retries before returning its proposal',async t=>{
+ let attempts=0;
+ const actual=setup(t,async()=>{
+  if(++attempts===1)throw Object.assign(connectionReset(),{message:'PRIVATE_PROVIDER_MESSAGE https://private.fixture/?token=SECRET'});
+  if(attempts===2)return new Response('PRIVATE_PROVIDER_MESSAGE',{status:503});
+  return accepted({done:true});
+ });
+ const file=require.resolve('../../backend/services/builder/programGeneration');
+ const body=fs.readFileSync(file,'utf8');
+ const declaration=body.slice(body.indexOf('function browserModelCompletion'),body.indexOf('async function generateWebProgram'));
+ const factory=new Function('require','ports',declaration+'\nreturn browserModelCompletion;')(require,{requestChatCompletion:actual});
+ const progress=[];
+ const complete=factory({integration,featureKey,resolver:{redactUpstream:value=>value},assertAccess:async()=>{},onProgress:async event=>progress.push(event)});
+ assert.deepEqual(JSON.parse(await complete({phase:'upstream_source',step:{id:'section-2'},prompt:'Return the corrected section source.'})),{done:true});
+ assert.equal(attempts,3);
+ assert.deepEqual(progress.map(event=>[event.phase,event.details.active_step_id,event.details.model_phase,event.details.attempt,event.details.http_status]),[
+  ['automation.agent.model.transport.retry','section-2','upstream_source',2,undefined],
+  ['automation.agent.model.transport.retry','section-2','upstream_source',3,503]
+ ]);
+ assert.doesNotMatch(JSON.stringify(progress),/PRIVATE_PROVIDER_MESSAGE|private\.fixture|SECRET/);
+});
+
 test('accepted truncated, refused, malformed and partially received generations are terminal without transport regeneration', async t => {
   let calls = 0, response;
   const complete = setup(t, async () => {calls++; return response();});

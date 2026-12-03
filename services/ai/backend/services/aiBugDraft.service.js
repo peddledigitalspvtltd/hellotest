@@ -2,6 +2,7 @@ const lifecycle = require("./generationLifecycle");
 const db = require("@hellotest/platform/backend/src/db");
 const aiLlmSelectionService = require("@hellotest/integration/backend/services/aiLlmSelection.service");
 const {normalizeReferenceList} = require("@hellotest/platform/backend/src/utils/externalReferences");
+const { formatAiBulletText } = require("@hellotest/platform/backend/src/utils/aiBulletText");
 const {normalizeReferenceImages} = require('@hellotest/platform/backend/src/utils/aiReferenceImages');
 const {requireAiAssessment} = require("@hellotest/platform/backend/src/utils/requireAiAssessment");
 const {BUG_DRAFT_USAGE_KEY,DRAFT_FIELDS,normalizeText,normalizeImageAssets,normalizeExternalLinks,unique,loadEvidence,buildEvidenceSources,buildPromptContextSnapshot,deterministicDraft,normalizeCandidate,requestLlmDraft,hasWrittenIncident,buildProcessingSnapshot,fingerprint,extractLabeledSection,extractHeadedSection,BUG_DRAFT_CONTEXT_LIMITS} = require('./bugDraftGrounding');
@@ -167,6 +168,9 @@ const preview = async ({ onProgress, user, project_id, intent, evidence, additio
   return {
     draft: {
       ...normalized.draft,
+      message: formatAiBulletText(normalized.draft.message, { maxLength: 18_000 }),
+      expected_result: formatAiBulletText(normalized.draft.expected_result, { maxLength: 8_000, multipleOnly: true }),
+      actual_result: formatAiBulletText(normalized.draft.actual_result, { maxLength: 8_000, multipleOnly: true }),
       linked_test_run_id: context.run?.id || "",
       linked_test_case_ids: context.cases.map((item) => item.id),
       linked_test_suite_ids: rawContext.linked_test_suite_ids,

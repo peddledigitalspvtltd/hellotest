@@ -4,14 +4,19 @@ const permissions = require('@hellotest/platform/backend/services/permission.ser
 const projects = require('@hellotest/platform/backend/public/projectAccess');
 const flags = require('@hellotest/platform/backend/services/featureFlag.service');
 const security = require("../lib/build/pairedLocalSecurity");
+const { envelopeSteps, requiredRecordingCapabilities } = require('../lib/recording/recordingRuntimeCapabilities');
 const {assertExpectedRevision} = require('@hellotest/platform/backend/src/utils/revision');
 const {fail,id,origin,digest,derive,equal,seal,open,publicApiBase} = security;
 const aad = row => `${row.id}:${row.execution_id}:${row.actor_id}`;
 const token = row => derive('execution-claim',row.id,row.execution_id,row.actor_id,row.agent_id,row.grant_nonce);
 const callbackKey = (row,engineRunId,testCaseId) => derive('execution-callback',row.id,row.execution_id,row.actor_id,engineRunId,testCaseId,row.grant_nonce);
-const receipt = row => ({protocol_version:1,execution_id:row.execution_id,dispatch_id:row.id,
-  claim_url:`${publicApiBase(row.application_origin)}/executions/${encodeURIComponent(row.execution_id)}/local-dispatch/claim`,
-  grant_token:token(row),expires_at:new Date(row.claim_expires_at).toISOString()});
+const receipt = (row, bundle) => {
+  const required = requiredRecordingCapabilities(bundle.envelopes);
+  return {protocol_version:1,execution_id:row.execution_id,dispatch_id:row.id,
+    claim_url:`${publicApiBase(row.application_origin)}/executions/${encodeURIComponent(row.execution_id)}/local-dispatch/claim`,
+    grant_token:token(row),expires_at:new Date(row.claim_expires_at).toISOString(),
+    ...(required.length ? { required_agent_capabilities: required } : {})};
+};
 const parameterMode = import('../../shared/automationParameterMode.mjs');
 
 function createService(dependencies={}) {
@@ -41,7 +46,7 @@ function createService(dependencies={}) {
         // no new plan or callback credentials are created here.
         if(current.state!=='claimed'&&new Date(current.claim_expires_at).getTime()<=Date.now())throw fail('The original local dispatch has expired or stopped. Inspect its results before starting a new Run.',409,'PAIRED_LOCAL_EXPIRED');
         if(!['queued','running'].includes(locked.status)&&current.state!=='claimed')throw fail('This Run has finished. Create a new Run to execute its saved cases.',409,'PAIRED_LOCAL_RUN_FINISHED');
-        return {id:execution.id,started:true,execution_mode:'local',local_dispatch:receipt(current),idempotent_replay:true};
+        return {id:execution.id,started:true,execution_mode:'local',local_dispatch:receipt(current,open(current.envelope_cipher,aad(current))),idempotent_replay:true};
       }
       if(!['queued','running'].includes(locked.status))throw fail('This Run has finished. Create a new Run before local execution.',409,'PAIRED_LOCAL_RUN_FINISHED');
       if(locked.status==='queued')assertExpectedRevision(locked.revision,expectedRevision,'Run');
@@ -61,7 +66,7 @@ function createService(dependencies={}) {
         VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(row.id,row.execution_id,row.project_id,row.actor_id,row.agent_id,row.application_origin,row.request_hash,row.grant_nonce,cipher,row.claim_expires_at,row.callback_expires_at);
       await store.prepare("UPDATE executions SET execution_mode='local',trigger='local',status='running',started_at=COALESCE(started_at,CURRENT_TIMESTAMP),revision=revision+1 WHERE id=? AND status IN ('queued','running')").run(execution.id);
       const {envelopes:omitted,...summary}=prepared;
-      return {id:execution.id,started:true,execution_mode:'local',...summary,local_dispatch:receipt(row)};
+      return {id:execution.id,started:true,execution_mode:'local',...summary,local_dispatch:receipt(row,value)};
     })();
   }
   async function resolveGrant({executionId,grantToken,agentId,control=false}) {
@@ -79,9 +84,12 @@ function createService(dependencies={}) {
     if(row.state==='cancelled'||execution.status!=='running')throw fail('The local Run is no longer running.',409,'PAIRED_LOCAL_RUN_FINISHED');
     const bundle=open(row.envelope_cipher,aad(row));
     const {usesExpressionParameterBindings}=await parameterMode;
-    const marked=bundle.envelopes.some(envelope=>[...(envelope.steps||[]),...(envelope.hooks||[]).flatMap(hook=>hook.steps||[])].some(step=>usesExpressionParameterBindings(step.automation_code)));
-    if(marked&&(!Array.isArray(input.agentCapabilities)||!input.agentCapabilities.includes('parameter_expressions_v1')))
+    const steps=bundle.envelopes.flatMap(envelopeSteps);
+    const capabilities=Array.isArray(input.agentCapabilities)?input.agentCapabilities:[];
+    if(steps.some(step=>usesExpressionParameterBindings(step.automation_code))&&!capabilities.includes('parameter_expressions_v1'))
       throw fail('Update the paired local agent from Local agent setup before running this saved native parameter program. Its source requires parameter_expressions_v1; no browser actions were dispatched.',409,'PAIRED_LOCAL_AGENT_UPGRADE_REQUIRED');
+    if(requiredRecordingCapabilities(bundle.envelopes).some(capability => !capabilities.includes(capability)))
+      throw fail('Update the paired local agent from Local agent setup before starting this Run. The updated agent supports its saved browser contexts, locator resolution and readiness waits.',409,'PAIRED_LOCAL_AGENT_UPGRADE_REQUIRED');
     await store.prepare("UPDATE automation_paired_dispatches SET state='claimed',claimed_at=COALESCE(claimed_at,CURRENT_TIMESTAMP) WHERE id=? AND state IN ('pending','claimed')").run(row.id);
     return bundle;
   }

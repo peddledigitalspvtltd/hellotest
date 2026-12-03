@@ -142,6 +142,22 @@ test('Library acceptance validates every edited draft and exact Story identity b
   }
 });
 
+test('Story case design and Library acceptance preserve typed API contract inputs, checks and captures', async () => {
+  const apiRequest={method:'POST',url:'https://billing.example/invoices',headers:[{key:'Authorization',value:'Bearer @r.invoice_token'}],
+    body_mode:'json',body:'{"name":"@t.label"}',validations:[{kind:'status',expected:'201'}],captures:[{path:'$.id',parameter:'r.invoice_id'}]};
+  const item={...draft(),parameter_values:{label:'QA sample'},steps:[{step_type:'api',action:'Create the invoice',expected_result:'The invoice is created with status 201.',api_request:apiRequest}]};
+  const current=fixture({testCases:[item]}), service=load('requirementDesign.service',current.overrides);
+  const built=await service.previewRequirementsTestCases({appType,requirements:[story],max_cases:1});
+  assert.deepEqual(built.cases[0].steps[0].api_request,apiRequest);
+  await service.acceptGeneratedTestCases({appType,requirements:[story],cases:built.cases,created_by:'author'});
+  assert.deepEqual(current.writes[0].steps[0].api_request,apiRequest);
+  const invalid={...item,steps:[{...item.steps[0],api_request:{...apiRequest,headers:[{key:'Authorization',value:'Bearer PRIVATE_LITERAL'}]}}]};
+  const rejected=fixture({testCases:[invalid]});
+  await assert.rejects(load('requirementDesign.service',rejected.overrides).previewRequirementsTestCases({appType,requirements:[story],max_cases:1}),
+    {code:'AI_NATIVE_CONTRACT_INVALID'});
+  assert.deepEqual(rejected.writes,[]);
+});
+
 test('Story project scope is checked before provider calls or Library writes', async () => {
   const foreignStory = { ...story, project_id: 'another-project' };
   for (const mode of ['generate', 'improve', 'accept']) {

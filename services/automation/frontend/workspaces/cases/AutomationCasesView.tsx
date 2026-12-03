@@ -102,7 +102,17 @@ const clearFilters = () => filterCatalog(EMPTY_AUTOMATION_CATALOG_FILTERS);
 return (<div className={`page-content page-content--automation${""}`}>
       {confirmationDialog}
           {(canInspectRepository || canUseRecorder || canRunLocalAutomation || canUseAutomationBuilder) ? <RepositoryAgentSetup connection={inspectAgent}/> : null}
-      {!engineer && <PageHeader className="automation-cases-page-header" eyebrow={automationPageHeader.eyebrow} title={automationPageHeader.title} description={automationPageHeader.description} actions={(canInspectRepository || canUseRecorder || canRunLocalAutomation || canUseAutomationBuilder) ? <RepositoryAgentStatus connection={inspectAgent}/> : undefined} meta={undefined}/>}
+      {!engineer && (
+        <PageHeader
+          className="automation-cases-page-header"
+          eyebrow={automationPageHeader.eyebrow}
+          title={automationPageHeader.title}
+          description={automationPageHeader.description}
+          titleActions={canInspectRepository || canUseRecorder || canRunLocalAutomation || canUseAutomationBuilder
+            ? <RepositoryAgentStatus connection={inspectAgent} />
+            : undefined}
+        />
+      )}
 
       {!engineer && <>
         {automationMetricsQuery.isError ? <div role="alert">Automation metrics could not be loaded. <button className="link-button" type="button" onClick={() => void automationMetricsQuery.refetch()}>Retry</button></div> : null}
@@ -162,7 +172,7 @@ return (<div className={`page-content page-content--automation${""}`}>
                   </button> : null}
                 </div>
               </div>)}>
-            {testCasesQuery.isLoading ? <TileCardSkeletonGrid /> : null}
+            {testCasesQuery.isLoading ? <TileCardSkeletonGrid label="Loading test automation" /> : null}
             {testCasesQuery.isError && !automatedCases.length ? <div className="workspace-access-state" role="alert"><h2>Automation cases couldn’t be loaded</h2><button className="ghost-button" type="button" onClick={() => void testCasesQuery.refetch()}>Retry</button></div> : null}
             {testCasesQuery.isSuccess && !automatedCases.length && (activeAutomationCaseSearchCount
                 ? <div className="empty-state compact"><p>No automation cases match these filters.</p><button className="ghost-button" type="button" onClick={clearFilters}>Clear filters</button></div>

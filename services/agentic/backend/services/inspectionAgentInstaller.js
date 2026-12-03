@@ -52,13 +52,13 @@ await run(process.execPath, [join(directory, "node_modules", "playwright", "cli.
 for (const [name, source] of Object.entries(modules)) await writeFile(join(directory, name), source, { mode: 0o600 });
 const launcher = \`import Fastify from "fastify";
 import { registerRecorderRoutes } from "./recorder.js";
-import { registerPairedLocalExecutionRoutes } from "./pairedLocalExecution.js";
+import { PAIRED_SOURCE_CAPABILITIES, registerPairedLocalExecutionRoutes } from "./pairedLocalExecution.js";
 import { registerAutomationPlaywrightMcp, PLAYWRIGHT_MCP_RUNTIME } from "./automationPlaywrightMcp.js";
 import { createCorsHook, resolveCorsPolicy, constantTimeSecretMatches } from "./testEngineSecurity.js";
 const app = Fastify({ logger: { level: "warn" } });
 app.addHook("onRequest", createCorsHook(resolveCorsPolicy()));
 app.options("/*", async (_req, reply) => reply.code(204).send());
-app.get("/health", async () => ({ ok: true, ready: true, service: "hellotest-inspection-agent", supported_web_engines: ["playwright"], execution_protocol_version: 1, capabilities: { repository_inspection: true, local_execution: true, parameter_expressions_v1: true, playwright_mcp_runtime: PLAYWRIGHT_MCP_RUNTIME } }));
+app.get("/health", async () => ({ ok: true, ready: true, service: "hellotest-inspection-agent", supported_web_engines: ["playwright"], execution_protocol_version: 1, capabilities: { repository_inspection: true, local_execution: true, ...PAIRED_SOURCE_CAPABILITIES, playwright_mcp_runtime: PLAYWRIGHT_MCP_RUNTIME } }));
 await registerAutomationPlaywrightMcp(app, async (request, reply) => {
   if (request.headers.origin !== process.env.HELLOTEST_PAIRED_ORIGIN || !constantTimeSecretMatches(String(request.headers["x-hellotest-agent-token"] || ""), process.env.HELLOTEST_INSPECTOR_TOKEN || "")) {
     reply.code(403).send({ code: "LOCAL_AGENT_UNPAIRED", message: "Pair this browser with the HelloTest local agent before starting a local build." });

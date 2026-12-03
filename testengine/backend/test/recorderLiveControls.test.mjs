@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { setImmediate as settle } from "node:timers/promises";
 import vm from "node:vm";
 import test from "node:test";
 
@@ -34,13 +35,15 @@ function mountControls({ token = "test-token", fails = false, inspect = false, e
     clientHeight = 508;
     hidden = true;
     disabled = false;
+    options = [];
     addEventListener(name, handler) { this.handlers[name] = handler; }
     setAttribute(name, value) { this.attrs[name] = value; }
     getAttribute(name) { return this.attrs[name]; }
     focus() { focused = this; }
     contains() { return false; }
     querySelector() { return get("summary"); }
-    getContext() { return { drawImage() {} }; }
+    getContext() { return { clearRect() {}, drawImage() {} }; }
+    replaceChildren(...options) { this.options = options; }
     getBoundingClientRect() { return { left: 0, top: 0, width: parseFloat(this.style.width), height: parseFloat(this.style.height) }; }
     async fire(name, fields = {}) { return this.handlers[name]?.({ preventDefault() {}, ...fields }); }
   }
@@ -52,30 +55,37 @@ function mountControls({ token = "test-token", fails = false, inspect = false, e
   get("escapeKey").setAttribute("data-key", "Escape");
   class EventSource extends Element {
     constructor(url) { super(); stream = this; this.url = url; }
+    close() {}
   }
   class Image extends Element {
     set src(value) { this.handlers.load?.(); }
   }
   const context = {
-    URL, URLSearchParams, Image, EventSource,
+    URL, URLSearchParams, AbortSignal, Image, EventSource,
+    Option: class { constructor(label, value) { this.label = label; this.value = value; } },
     ResizeObserver: class { constructor(callback) { resize = callback; } observe() {} },
     document: { body: get("body"), getElementById: get, querySelectorAll: (selector) => selector === "[data-key]" ? [get("escapeKey")] : [], addEventListener() {} },
     fetch: async (url, options) => {
+      if (new URL(url, "http://engine.test").pathname.endsWith("/tabs")) {
+        const id = pageId || "tab-one";
+        return { ok: true, json: async () => ({ active_page_id: id, tabs: [{ id, title: "Test browser" }] }) };
+      }
       requests.push(JSON.parse(options.body));
       requestUrls.push(url);
       return { ok: !fails, json: async () => ({ message: "Input unavailable" }) };
     },
     window: { location: { search: `?${new URLSearchParams({ token, page_id: pageId, ...(embedded ? { embedded: "repository-inspect", parent_origin: parentOrigin, parent_frame: frameId } : {}) })}` },
       parent, addEventListener: (event, handler) => { windowHandlers[event] = handler; },
-      EventSource, requestAnimationFrame: (fn) => fn(), setTimeout: () => 1, clearTimeout() {} }
+      EventSource, requestAnimationFrame: (fn) => fn(), setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {} }
   };
   vm.runInNewContext(renderHtml(inspect).match(/<script>([\s\S]*?)<\/script>/)[1], context);
-  return { get, requests, requestUrls, states, streamUrl: () => stream.url,
+  return { get, requests, requestUrls, states, settle, streamUrl: () => stream.url,
     command: (command, value, overrides = {}) => windowHandlers.message({ source: parent, origin: parentOrigin,
       data: { type: "hellotest:recorder:command", session_id: "test-session", frame_id: frameId, command, value }, ...overrides }),
-    focused: () => focused, resize: () => resize(), frame: (width, height) => stream.fire("frame", {
-    data: JSON.stringify({ data: "frame", metadata: { deviceWidth: width, deviceHeight: height } })
-  }) };
+    focused: () => focused, resize: () => resize(), frame: async (width, height) => {
+      await settle();
+      await stream.fire("frame", { data: JSON.stringify({ data: "frame", metadata: { deviceWidth: width, deviceHeight: height } }) });
+    } };
 }
 
 test("fit uses both available dimensions and pointer positions map to the remote browser", async () => {
@@ -83,8 +93,10 @@ test("fit uses both available dimensions and pointer positions map to the remote
   await view.frame(1600, 1000);
   assert.equal(view.get("screen").style.width, "800px");
   assert.equal(view.get("screen").style.height, "500px");
-  await view.get("screen").fire("pointerdown", { button: 0, clientX: 200, clientY: 150 });
-  assert.deepEqual(view.requests[0], { type: "click", x: 400, y: 300 });
+  await view.get("screen").fire("click", { detail: 1, clientX: 200, clientY: 150 });
+  await view.settle();
+  assert.deepEqual(view.requests[0], { type: "click", x: 400, y: 300, button: "left", click_count: 1 });
+  assert.equal(new URL(view.requestUrls[0], "http://engine.test").searchParams.get("page_id"), "tab-one");
 
   view.get("viewport").clientHeight = 258;
   view.resize();
@@ -99,6 +111,7 @@ test("fit uses both available dimensions and pointer positions map to the remote
 
 test("successful typing clears its draft and returns focus to the browser", async () => {
   const view = mountControls();
+  await view.frame(1600, 1000);
   await view.get("typeToggle").fire("click");
   assert.equal(view.get("actionPanel").hidden, false);
   view.get("textInput").value = "Hello world";
@@ -111,6 +124,7 @@ test("successful typing clears its draft and returns focus to the browser", asyn
 
 test("failed actions preserve the draft and Escape restores the corresponding toolbar control", async () => {
   const view = mountControls({ fails: true });
+  await view.frame(1600, 1000);
   await view.get("typeToggle").fire("click");
   view.get("textInput").value = "Keep this text";
   await view.get("textForm").fire("submit");
@@ -127,8 +141,10 @@ test("failed actions preserve the draft and Escape restores the corresponding to
 
 test("remote key controls retain focus and Shift+Tab can leave the canvas", async () => {
   const view = mountControls();
+  await view.frame(1600, 1000);
   view.get("moreControls").open = true;
   await view.get("escapeKey").fire("click");
+  await view.settle();
   assert.deepEqual(view.requests[0], { type: "press", key: "Escape" });
   assert.equal(view.get("moreControls").open, false);
   assert.equal(view.focused(), view.get("screen"));

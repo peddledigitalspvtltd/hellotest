@@ -58,6 +58,8 @@ const loadBuilderTestFunctions = (records) => {
     if (id === "crypto") return require("crypto");
     if (dependencyName(id) === "testStepAutomation") return automationUtils;
     if (dependencyName(id) === "automationGeneratedProgram") return require("../../../automation/backend/lib/build/automationGeneratedProgram");
+    if (dependencyName(id) === "automationApiParameterContract") return require("../../../automation/backend/lib/build/automationApiParameterContract");
+    if (dependencyName(id) === "automationApiIntent") return require("../../../automation/backend/lib/build/automationApiIntent");
     if (dependencyName(id) === "automationReadiness.service") return require("../../../automation/backend/services/automationReadiness.service");
     if (dependencyName(id) === "testStep.service") return { updateTestStep: async (id, update, options) => { assert.equal(options.syncSharedGroup, false); return Object.assign(records.get(id), update); } };
     return {};
@@ -233,6 +235,7 @@ test("automation status endpoint authorizes the transaction project and reports 
   let transaction = { id: "build", category: "automation_build", project_id: "project", status: "running", metadata: { progress_percent: 45, test_case_id: "automation-output" } };
   const checks = [];
   const register = loadService("../../../testing/backend/routes/testCases.routes.js", {
+    "./testCaseImport.routes": () => {},
     "@hellotest/platform/backend/services/workspaceTransaction.service": { getTransaction: async () => transaction },
     "@hellotest/automation/activity": {activity:async row=>({...row,events:[{id:"section-event",message:"Validated section instructions"}],events_has_more:false})},
     "@hellotest/platform/backend/public/projectAccess": { getProject: async (projectId, userId) => { checks.push(["project", projectId, userId]); } }

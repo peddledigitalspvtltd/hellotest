@@ -170,6 +170,36 @@ test("a browser-blocked local connection stays disconnected and can be paused fo
   harness.unmount();
 });
 
+test("background polling cannot interrupt an explicit connection check", async () => {
+  const harness = createHarness();
+  harness.flush();
+  const manual = harness.current.check();
+  harness.flush();
+  const [timerId, poll] = harness.timers.entries().next().value;
+  harness.timers.delete(timerId);
+  await poll();
+  assert.equal(harness.probes.length, 1);
+  assert.equal(harness.probes[0].signal.aborted, false);
+  harness.probes[0].resolve(new Response(JSON.stringify({ ready: true, service: "hellotest-inspection-agent", protocol_version: 1 })));
+  assert.ok(await manual);
+  harness.flush();
+  assert.equal(harness.current.state, "connected");
+  harness.unmount();
+});
+
+test("a connection result from a paused check cannot be shown as a failed check", async () => {
+  const harness = createHarness();
+  harness.flush();
+  const manual = harness.current.check();
+  harness.flush();
+  harness.current.pauseChecks();
+  harness.probes[0].reject(new TypeError("Fetch aborted"));
+  assert.equal(await manual, undefined);
+  harness.flush();
+  assert.equal(harness.current.state, "unchecked");
+  harness.unmount();
+});
+
 for (const localExecution of [true, false]) test(`paired inspection advertises execution readiness truthfully (${localExecution})`, async () => {
   const harness = createHarness(); harness.flush(); const task = harness.current.check();
   harness.probes[0].resolve(new Response(JSON.stringify({ready:true,service:"hellotest-inspection-agent",protocol_version:1,agent_id:"device",capabilities:{local_execution:localExecution},execution_protocol_version:1})));

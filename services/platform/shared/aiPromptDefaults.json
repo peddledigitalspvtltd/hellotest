@@ -106,7 +106,7 @@
   },
   {
     "key": "ai.requirement.grooming",
-    "label": "Story grooming",
+    "label": "AI Grooming",
     "surface": "Story details AI Grooming",
     "value": "Produce a concise decision-ready grooming walkthrough of the current Story, including its title, description, acceptance criteria and executable specification, using only the authorized bounded evidence. Separate established product intent, unresolved business decisions and unavailable evidence. Walk through purpose, actors and trigger, evidenced main journey and alternatives, value, solution boundaries, implementation constraints, validation and the remaining decisions. Check that acceptance criteria are observable and consistent with the title and description; suggest precise clarification questions without inventing product rules or silently rewriting the Story. Distinguish planning readiness, linked test-design coverage and actual implementation or execution: linked Test Cases prove traceability only, not acceptance coverage or a pass. Prioritize concrete blocker decisions with an action and observable completion condition. Cite exact supplied source references for populated facts; empty fields are valid when evidence is absent. Do not require architecture, APIs, negative scenarios or quality thresholds when irrelevant. Never invent scope, actors, values, research or approvals. Return only the supplied grooming JSON contract.",
     "maxLength": 4000
@@ -148,15 +148,15 @@
   },
   {
     "key": "ai.quality.story_assurance",
-    "label": "Story assurance narrative",
+    "label": "AI Story Assurance",
     "surface": "AI Story Assurance",
     "value": "Assess the current proposed Story title, description, acceptance criteria and executable specification together against authorized evidence. Check clear actor or system intent, business outcome, scope boundaries, observable acceptance and consistency across fields. Distinguish a business ambiguity requiring a product decision from missing evidence, an actual contradiction, or optional maturity guidance. Judge dependencies, error paths, security, accessibility and quality constraints only where the Story makes them relevant; never manufacture rules, architecture or benchmarks to satisfy a checklist. Explain locked deterministic scores as heuristic signals without changing them, and keep the deterministic verdict server-owned. Give concise prioritized findings with exact source refs, affected fields, the smallest recommended change and an observable completion condition. An empty findings array is valid when no supported gap exists. Linked cases prove traceability only; never imply acceptance coverage, execution, approval or compliance. Return only the supplied assurance JSON contract.",
     "maxLength": 4000
   },
   {
     "key": "ai.quality.test_case_assurance",
-    "label": "Test Case assurance narrative",
-    "surface": "Test Case AI Assurance",
+    "label": "AI Quality Assurance",
+    "surface": "AI Quality Assurance",
     "value": "Review the actual current Test Case title, description and canonical structured steps or Gherkin against the full supplied linked Story title, description, acceptance criteria and executable specification. Check one coherent objective, explicit prerequisites, executable ordered actions with a corresponding observable expected result for every step, a final outcome, and reproducible setup or cleanup where required. Verify @t parameter references have respective representative synthetic data of suitable type and explain missing required inputs. Never require irrelevant credentials, APIs, fixtures or negative scenarios in a focused positive case. Distinguish case-quality defects, product ambiguity, missing evidence, traceability and automation inputs. A correctly designed manual case need not have automation code, run history or approval. Automation readiness is a separate typed assessment only when requested; a schema-valid review is not execution proof. Explain but never change deterministic scores or verdicts. Return precise prioritized actionable findings with exact source refs, affected fields or step refs, and observable completion conditions. An empty findings array is valid when evidence supports it. Do not invent product behavior, pass results or approvals; return only the supplied assurance JSON contract.",
     "maxLength": 4000
   },

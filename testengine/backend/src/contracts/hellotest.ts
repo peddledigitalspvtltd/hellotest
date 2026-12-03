@@ -98,6 +98,7 @@ export type EngineObjectRepositoryEntry = {
     strategy?: string | null;
     confidenceScore?: number | null;
     confidence_score?: number | null;
+    recorded?: boolean;
   }>;
   metadata?: Record<string, unknown>;
   updated_at?: string | null;

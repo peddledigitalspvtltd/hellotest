@@ -1,10 +1,12 @@
-import { resolveRepositoryLocator } from "./repositoryLocator.js";
+import { repositoryFrameLocator, resolveRepositoryLocator, splitRepositoryFrameLocator } from "./repositoryLocator.js";
+import { createPlaywrightCodeBindings } from "./playwrightBindings.js";
 import { validateInspectionLocatorCandidates } from "./inspectionLocatorCandidates.js";
 import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { chromium, type BrowserContext, type Locator, type Page, type Request } from "playwright";
+import { clearTimeout as clearEvidenceTimeout, setTimeout as setEvidenceTimeout } from "node:timers";
+import { chromium, type BrowserContext, type Frame, type Locator, type Page, type Request } from "playwright";
 import type { FastifyBaseLogger, FastifyInstance, FastifyRequest } from "fastify";
 import { constantTimeSecretMatches, extractTestEngineSecrets, resolveTestEngineSharedSecret } from "./testEngineSecurity.js";
 import { assertRemoteInspectionUrl, InspectionTargetError } from "./inspectionSecurity.js";
@@ -30,13 +32,18 @@ type RecorderAction = {
     | "drag"
     | "drop";
   locator?: string | null;
+  locator_alternatives?: string[];
   text?: string | null;
   value?: string | null;
+  private_input?: boolean;
   url?: string | null;
   page_id?: string | null;
+  opener_page_id?: string | null;
   page_title?: string | null;
   frame_scope?: "main" | "child";
   frame_url?: string | null;
+  frame_path?: string[];
+  unverified_target?: boolean;
   click_count?: number | null;
   remote_input_id?: string | null;
   keyboard_activation_id?: string | null;
@@ -125,6 +132,9 @@ type RecorderInspectSelectionResult = {
 type RecorderInspectResult = {
   captured_at: string;
   page_id: string | null;
+  repository_page_scope?: "popup";
+  repository_page_url?: string;
+  observed_route_sha256?: string;
   page_title: string | null;
   page_url: string | null;
   screen_dom: string | null;
@@ -184,6 +194,9 @@ const SCREENCAST_EVERY_NTH_FRAME = Math.max(1, Math.min(6, Number.parseInt(proce
 const RECORDER_ORPHAN_TTL_MS = Math.max(60_000, Number.parseInt(process.env.RECORDER_ORPHAN_TTL_MS || String(3 * 60_000), 10));
 const RECORDER_CLEANUP_INTERVAL_MS = Math.max(15_000, Number.parseInt(process.env.RECORDER_CLEANUP_INTERVAL_MS || "30000", 10));
 const recorderPageIds = new WeakMap<Page, string>();
+const recorderActionFrames = new WeakMap<RecorderAction, Frame>();
+const recorderActionTokens = new WeakMap<RecorderAction, string>();
+const pendingRecorderEvidence = new WeakMap<RecorderSession, Set<Promise<unknown>>>();
 const recorderAttachedPages = new WeakSet<Page>();
 
 const LIVE_VIEW_HTML_CACHE_SECONDS = 0;
@@ -307,7 +320,8 @@ const touchSession = (session: RecorderSession) => {
 
 export const pushRecorderAction = (
   session: RecorderSession,
-  action: Omit<RecorderAction, "index" | "timestamp"> & Partial<Pick<RecorderAction, "index" | "timestamp">>
+  action: Omit<RecorderAction, "index" | "timestamp"> & Partial<Pick<RecorderAction, "index" | "timestamp">>,
+  frame?: Frame
 ): RecorderAction | null => {
   if (session.paused) {
     return null;
@@ -330,6 +344,7 @@ export const pushRecorderAction = (
       return (candidateType === "fill" || candidateType === "change" || candidateType === "upload" || candidateType === "select" || candidateType === "check" || candidateType === "uncheck")
         && candidate.locator === actionLocator
         && candidate.page_id === actionPageId
+        && candidate.frame_scope === action.frame_scope && recorderActionFrames.get(candidate) === frame
         && Number.isFinite(candidateTime) && Number.isFinite(nextTime) && nextTime >= candidateTime && nextTime - candidateTime <= 12_000;
     })() ? candidate : null;
 
@@ -337,6 +352,7 @@ export const pushRecorderAction = (
       recentEditableAction.type = action.type;
       recentEditableAction.text = action.text ?? recentEditableAction.text;
       recentEditableAction.value = action.value ?? recentEditableAction.value;
+      if (action.private_input) recentEditableAction.private_input = true;
       recentEditableAction.url = action.url ?? recentEditableAction.url;
       recentEditableAction.page_id = action.page_id ?? recentEditableAction.page_id;
       recentEditableAction.page_title = action.page_title ?? recentEditableAction.page_title;
@@ -351,11 +367,15 @@ export const pushRecorderAction = (
     locator: action.locator ?? null,
     text: action.text ?? null,
     value: action.value ?? null,
+    ...(action.private_input ? { private_input: true } : {}),
     url: action.url ?? null,
     page_id: action.page_id ?? null,
     page_title: action.page_title ?? null,
+    ...(action.opener_page_id ? { opener_page_id: action.opener_page_id } : {}),
     frame_scope: action.frame_scope,
     frame_url: action.frame_url ?? null,
+    ...(action.frame_path ? { frame_path: action.frame_path } : {}),
+    ...(action.unverified_target ? { unverified_target: true } : {}),
     click_count: action.click_count ?? null,
     remote_input_id: action.remote_input_id ?? null,
     keyboard_activation_id: action.keyboard_activation_id ?? null,
@@ -365,6 +385,7 @@ export const pushRecorderAction = (
     timestamp: actionTimestamp
   };
 
+  if (frame) recorderActionFrames.set(entry, frame);
   pushBounded(session.actions, entry, MAX_ACTIONS);
   return entry;
 };
@@ -421,94 +442,368 @@ const serializeSession = (session: RecorderSession, options: { includeLiveViewPa
 
 const recorderInitScript = `
 (() => {
-  if (window.__hellotestRecorderInstalled) return;
-  window.__hellotestRecorderInstalled = true;
+  if (window.__hellotestRecorderDocument === document) return;
+  window.__hellotestRecorderDocument = document;
 
   const clean = (value) => String(value || "").replace(/\\s+/g, " ").trim();
   const cssEscape = (value) => {
     if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(value);
     return String(value || "").replace(/[^A-Za-z0-9_-]/g, "\\\\$&");
   };
-  const visibleText = (element) => clean(element.innerText || element.textContent || "").slice(0, 120);
+  const visibleText = (element) => clean(element?.innerText || element?.textContent || "").slice(0, 120);
   const attr = (element, name) => clean(element.getAttribute(name) || "");
-  const cssPath = (element) => {
-    const parts = [];
-    let current = element;
-    while (current && current.nodeType === Node.ELEMENT_NODE && parts.length < 5) {
-      const tag = current.tagName.toLowerCase();
-      const id = attr(current, "id");
-      if (id) {
-        parts.unshift("#" + cssEscape(id));
-        break;
-      }
-      const name = attr(current, "name");
-      const testId = attr(current, "data-testid") || attr(current, "data-test") || attr(current, "data-qa");
-      if (testId) {
-        parts.unshift(tag + "[data-testid=\\"" + testId.replaceAll('"', "\\\\\\"") + "\\"]");
-        break;
-      }
-      if (name) {
-        parts.unshift(tag + "[name=\\"" + name.replaceAll('"', "\\\\\\"") + "\\"]");
-        break;
-      }
-      const parent = current.parentElement;
-      if (!parent) {
-        parts.unshift(tag);
-        break;
-      }
-      const siblings = Array.from(parent.children).filter((sibling) => sibling.tagName === current.tagName);
-      const index = siblings.indexOf(current);
-      parts.unshift(siblings.length > 1 ? tag + ":nth-of-type(" + (index + 1) + ")" : tag);
-      current = parent;
+  const testAttributes = ["data-testid", "data-test", "data-qa", "data-cy", "data-test-id", "data-pw"];
+  const attributeSelector = (name, value) => "[" + name + '="' + cssEscape(value) + '"]';
+  const tagOf = (element) => element.tagName.toLowerCase();
+  const queryRoots = (start) => {
+    const roots = [start];
+    if (start.shadowRoot) roots.push(start.shadowRoot);
+    for (const scope of roots) {
+      if (typeof scope.querySelectorAll !== "function") continue;
+      for (const node of scope.querySelectorAll("*")) if (node.shadowRoot) roots.push(node.shadowRoot);
     }
-    return parts.join(" > ");
+    return roots;
   };
-  const locatorFor = (element) => {
-    if (!element || element.nodeType !== Node.ELEMENT_NODE) return "body";
-    const editableChild = !["input", "textarea", "select"].includes(element.tagName.toLowerCase()) && !element.isContentEditable
-      ? element.querySelector("input,textarea,select,[contenteditable=true],[role=textbox]")
-      : null;
-    if (editableChild) return locatorFor(editableChild);
-    const quoted = (value) => JSON.stringify(String(value || ""));
-    const testId = attr(element, "data-testid") || attr(element, "data-test") || attr(element, "data-qa");
-    if (testId) return "getByTestId(" + quoted(testId) + ")";
-    const aria = attr(element, "aria-label");
-    const placeholder = attr(element, "placeholder");
-    const label = element.labels && element.labels[0] ? clean(element.labels[0].innerText || element.labels[0].textContent || "") : "";
-    const role = attr(element, "role")
-      || (element.tagName.toLowerCase() === "button" ? "button" : "")
-      || (element.tagName.toLowerCase() === "a" ? "link" : "")
-      || (element.tagName.toLowerCase() === "select" ? "combobox" : "")
-      || (["input", "textarea"].includes(element.tagName.toLowerCase()) && !["checkbox", "radio", "file"].includes(String(element.type || "").toLowerCase()) ? "textbox" : "")
-      || (element.tagName.toLowerCase() === "input" && ["checkbox", "radio"].includes(String(element.type || "").toLowerCase()) ? String(element.type || "").toLowerCase() : "");
-    const accessibleName = aria || label || visibleText(element);
-    if (role && accessibleName) return "getByRole(" + quoted(role) + ", { name: " + quoted(accessibleName) + " })";
-    if (label) return "getByLabel(" + quoted(label) + ")";
-    if (placeholder) return "getByPlaceholder(" + quoted(placeholder) + ")";
-    if (aria) return "[aria-label=\\"" + aria.replaceAll('"', "\\\\\\"") + "\\"]";
-    const id = attr(element, "id");
-    if (id) return "#" + cssEscape(id);
-    const name = attr(element, "name");
-    if (name) return element.tagName.toLowerCase() + "[name=\\"" + name.replaceAll('"', "\\\\\\"") + "\\"]";
-    const text = visibleText(element);
-    if ((role || ["button", "a"].includes(element.tagName.toLowerCase())) && text) return "getByText(" + quoted(text) + ")";
-    if (text && text.length <= 80) return "getByText(" + quoted(text) + ")";
-    return cssPath(element);
+  const find = (selector, roots) => roots.flatMap(root => Array.from(root.querySelectorAll(selector)));
+  const identifies = (selector, element, roots) => {
+    try {
+      const matches = find(selector, roots);
+      return matches.length === 1 && matches[0] === element;
+    } catch {
+      return false;
+    }
+  };
+  const stableId = (element) => {
+    const id = element.getAttribute("id");
+    const generated = /^:|^_r_|^«r[a-z0-9]+»$|^(?:radix-|headlessui-|react-aria-|react-select-\\d|mui-\\d|ember\\d|__BVID__\\d|ext-gen\\d)|^(?:(?:cdk|mat)-[a-z-]+-|v-)\\d+(?:-|$)|(?:^|[-_])(?:[0-9]{4,}|[0-9a-f]{8,})(?:$|[-_])/i;
+    return id && id.length <= 160 && !generated.test(id)
+      ? "#" + cssEscape(id) : "";
+  };
+  const testSelectors = (element) => testAttributes.flatMap((key) => {
+    const value = element.getAttribute(key);
+    if (!value || value.length > 160) return [];
+    const css = attributeSelector(key, value);
+    return [{ css, source: key === "data-testid" ? "getByTestId(" + JSON.stringify(value) + ")" : css }];
+  });
+  const safeIdentityText = value => Boolean(value && value.length <= 120 && /\\p{L}/u.test(value)
+    && !/[@\\u0000-\\u001f\\u007f]|:\\/\\/|\\d{7,}/.test(value));
+  const formSelectors = (element) => {
+    const tag = tagOf(element);
+    if (!["input", "textarea", "select", "button"].includes(tag)) return [];
+    const candidates = [];
+    const add = (attribute, value) => {
+      if (value?.length && value.length <= 160) candidates.push({ attribute, css: tag + attributeSelector(attribute, value) });
+    };
+    const name = element.getAttribute("name");
+    add("name", name);
+    const autocomplete = element.getAttribute("autocomplete");
+    if (autocomplete && /^[a-z0-9][a-z0-9 -]*$/i.test(autocomplete) && !/^(?:on|off)$/i.test(autocomplete)) add("autocomplete", autocomplete);
+    const type = element.getAttribute("type");
+    if ((tag === "input" && /^(?:email|password|file|search|checkbox|radio|submit|tel|url)$/i.test(type))
+      || (tag === "button" && /^submit$/i.test(type))) add("type", type);
+    const action = tag === "button" || tag === "input" && /^(?:button|submit|reset)$/i.test(type)
+      ? element.getAttribute("value") : "";
+    if (name?.length && name.length <= 160) {
+      const purpose = action?.length <= 160 && safeIdentityText(action)
+        ? attributeSelector("value", action)
+        : candidates.find(item => item.attribute === "autocomplete" || item.attribute === "type")?.css.slice(tag.length);
+      if (purpose) candidates.push({ attribute: "name", css: tag + attributeSelector("name", name) + purpose });
+    }
+    return candidates;
+  };
+  const referencedLabels = (element) => {
+    const reference = attr(element, "aria-labelledby");
+    const root = element.getRootNode?.() || document;
+    return reference && typeof root.getElementById === "function"
+      ? reference.split(/\\s+/).map(id => root.getElementById(id)).filter(Boolean)
+      : [];
+  };
+  const accessibleText = (node, referenced = false) => {
+    if (!referenced && (node.hidden || node.getAttribute?.("aria-hidden") === "true")) return "";
+    if (!node.childNodes) return node.innerText || node.textContent || "";
+    return [...node.childNodes].map(child => child.nodeType === Node.ELEMENT_NODE ? accessibleText(child) : child.textContent || "").join("");
+  };
+  const roleName = (element) => {
+    const labels = referencedLabels(element);
+    if (labels.length) return clean(labels.map(label => accessibleText(label, true)).join(" "));
+    const nativeLabels = Array.from(element.labels || []);
+    // For button inputs, the markup value is the label. Never read the
+    // live value of an editable field when constructing its locator.
+    const buttonValue = tagOf(element) === "input" && /^(?:button|submit|reset)$/i.test(element.type)
+      ? attr(element, "value") : "";
+    const content = element.isContentEditable || /^(?:input|select|textarea)$/.test(tagOf(element)) ? "" : accessibleText(element);
+    return clean(attr(element, "aria-label") || nativeLabels.map(label => accessibleText(label)).join(" ")
+      || attr(element, "alt") || buttonValue || content || attr(element, "title"));
+  };
+  const labelText = (element) => {
+    const labels = referencedLabels(element);
+    const text = node => node.textContent || node.innerText || "";
+    return clean(labels.length ? labels.map(text).join(" ") : attr(element, "aria-label") || Array.from(element.labels || []).map(text).join(" "));
+  };
+  const controls = "button,a[href],input,select,textarea,summary,option,img,dialog,[role],[aria-label],[aria-labelledby]";
+  const roleFor = (element) => {
+    const declared = attr(element, "role").split(" ")[0];
+    if (declared) return declared;
+    const tag = tagOf(element);
+    const type = clean(element.type || element.getAttribute("type")).toLowerCase() || "text";
+    if (tag === "button" || tag === "summary" || tag === "input" && ["button", "submit", "reset", "image"].includes(type)) return "button";
+    if (tag === "a" && element.getAttribute("href")) return "link";
+    if (tag === "select") return element.multiple || Number(element.size) > 1 ? "listbox" : "combobox";
+    if (tag === "textarea") return "textbox";
+    if (tag === "option") return "option";
+    if (tag === "img") return "img";
+    if (tag === "dialog") return "dialog";
+    if (tag !== "input") return "";
+    if (type === "number") return "spinbutton";
+    if (["checkbox", "radio"].includes(type)) return type;
+    if (!["text", "search", "email", "tel", "url"].includes(type)) return "";
+    return element.getAttribute("list") ? "combobox" : type === "search" ? "searchbox" : "textbox";
+  };
+  const positionSelector = (element) => {
+    const tag = tagOf(element);
+    const siblings = Array.from(element.parentNode?.children || element.parentElement?.children || []).filter(sibling => sibling.tagName === element.tagName);
+    return siblings.length > 1 ? tag + ":nth-of-type(" + (siblings.indexOf(element) + 1) + ")" : tag;
+  };
+  const composedParent = (element) => element.parentElement || element.getRootNode?.()?.host || null;
+  const visibleRolePeer = element => {
+    if (window.getComputedStyle?.(element).visibility === "hidden") return false;
+    for (let node = element; node; node = composedParent(node)) {
+      // aria-hidden suppresses a role even if the element itself is rendered.
+      if (node.getAttribute("aria-hidden") === "true" || window.getComputedStyle?.(node).display === "none") return false;
+    }
+    return true;
+  };
+  const scopeAnchors = element => {
+    const tag = tagOf(element);
+    const name = element.getAttribute("name");
+    const label = element.getAttribute("aria-label");
+    const landmark = /^(?:form|fieldset|section|dialog|article|aside|nav|main|table|tr|li|menu|ul|ol)$/.test(tag)
+      || /^(?:dialog|region|group|row|listitem|menu|list|form)$/.test(attr(element, "role"));
+    const labelRef = landmark && element.getAttribute("aria-labelledby");
+    const refs = labelRef && referencedLabels(element);
+    return [...testSelectors(element).map(item => item.css), stableId(element),
+      ["form", "fieldset"].includes(tag) && name?.length <= 160 && name && tag + attributeSelector("name", name),
+      landmark && safeIdentityText(label) && tag + attributeSelector("aria-label", label),
+      refs?.length && labelRef.length <= 160 && refs.every(stableId) && tag + attributeSelector("aria-labelledby", labelRef)].filter(Boolean);
+  };
+  const exactTextSelector = (element, name) => {
+    const tag = tagOf(element);
+    const exact = ":text-is(" + JSON.stringify(name) + ")";
+    return Array.from(element.childNodes).some(node => node.nodeType === Node.TEXT_NODE && clean(node.textContent) === name)
+      ? tag + exact : tag + ":has(" + exact + ")";
+  };
+  const collectionKey = (item, target, roots) => {
+    const tag = tagOf(item);
+    if (!["tr", "li"].includes(tag) || item.closest("form,thead,[data-private],[data-sensitive],[contenteditable]")) return "";
+    const children = Array.from(item.children);
+    const keyNodes = tag === "tr"
+      ? children.filter(child => child.matches("th:not([scope=col]):not([scope=colgroup])")).concat(children[0]?.matches("td") ? [children[0]] : [])
+      : children.filter(child => child.matches("h1,h2,h3,h4,h5,h6,strong,b,span,[role=heading]"));
+    const sensitive = "input,select,textarea,button,[role=button],[data-private],[data-sensitive],[contenteditable]";
+    const peers = keyNodes.length ? find(tag, roots) : [];
+    for (const key of keyNodes.slice(0, 4)) {
+      if (key.contains(target) || key.matches(sensitive) || key.querySelector(sensitive) || !visibleRolePeer(key)) continue;
+      const value = clean(key.innerText);
+      if (value !== clean(key.textContent) || !safeIdentityText(value)
+        || /^(?:actions?|details|edit|item|name|none|n\\/a|status|active|pending|untitled)$/i.test(value)
+        || /password|credential|secret|(?:access|auth)[- ]token|api[- ]?key|one[- ]time code/i.test(value)) continue;
+      const duplicate = peers.some(peer => peer !== item && Array.from(peer.children).some(child => child.tagName === key.tagName
+        && clean(child.textContent) === value));
+      if (!duplicate) return tag + ":has(> " + exactTextSelector(key, value) + ")";
+    }
+    return "";
+  };
+  const scopedCandidateGroups = (element, targetSelectors, weakSelectors, name, roots) => {
+    const path = [positionSelector(element)];
+    const contracts = [];
+    const descriptive = [];
+    const fallback = [];
+    let collection = "";
+    const tag = tagOf(element);
+    let depth = 0;
+    for (let parent = composedParent(element); parent; parent = composedParent(parent)) {
+      // Ancestor contracts should describe a nearby component rather than the
+      // application root. Keep an independent structural fallback for simple DOM.
+      const anchors = depth++ < 10 && contracts.length < 2 ? scopeAnchors(parent) : [];
+      let children;
+      for (const anchor of anchors) {
+        if (!identifies(anchor, parent, roots)) continue;
+        children ||= queryRoots(parent);
+        // Playwright CSS combinators pierce open roots. The browser's own
+        // querySelectorAll needs an explicit list of those scopes.
+        const contract = targetSelectors.find(selector => identifies(selector, element, children));
+        if (contract) contracts.push(anchor + " " + contract);
+        if (!descriptive.length) {
+          const comparable = name && find(tag, children).filter(candidate => clean(candidate.textContent) === name);
+          if (comparable?.length === 1 && comparable[0] === element) {
+            descriptive.push(anchor + " " + exactTextSelector(element, name));
+          }
+          const weak = weakSelectors.find(selector => identifies(selector, element, children));
+          if (weak) descriptive.push(anchor + " " + weak);
+        }
+        const relative = path.join(" > ");
+        if (!fallback.length && (identifies(relative, element, children) || element.getRootNode?.()?.host)) fallback.push(anchor + " > " + relative);
+        if (contracts.length >= 2) break;
+      }
+      if (!collection && !contracts.length && depth <= 10 && (name || targetSelectors.length) && ["tr", "li"].includes(tagOf(parent))) {
+        const key = collectionKey(parent, element, roots);
+        if (key) {
+          children ||= queryRoots(parent);
+          const selector = targetSelectors.find(candidate => identifies(candidate, element, children));
+          const comparable = name && find(tag, children).filter(candidate => clean(candidate.textContent) === name);
+          if (selector || (comparable?.length === 1 && comparable[0] === element)) {
+            collection = key + " " + (selector || exactTextSelector(element, name));
+          }
+        }
+      }
+      path.unshift(positionSelector(parent));
+    }
+    const structural = path.join(" > ");
+    if (identifies(structural, element, roots) || element.getRootNode?.()?.host) fallback.push(structural);
+    return { contracts, descriptive, collection, fallback };
+  };
+  const scopedSelectors = (element, targetSelectors, roots = queryRoots(document)) => {
+    const { contracts, fallback } = scopedCandidateGroups(element, targetSelectors, [], "", roots);
+    return contracts[0] || fallback[0] || "";
+  };
+  const scopedSemanticSelectors = (element, roots) => {
+    const role = roleFor(element);
+    const name = role && roleName(element);
+    const label = labelText(element);
+    if (!name && !label) return [];
+    const selectors = [];
+    let depth = 0;
+    for (let parent = composedParent(element); parent && depth++ < 10; parent = composedParent(parent)) {
+      if (["html", "body"].includes(tagOf(parent))) break;
+      const [anchor, alternative] = scopeAnchors(parent).filter(selector => identifies(selector, parent, roots));
+      if (!anchor) continue;
+      const peers = find(controls, queryRoots(parent));
+      const matchesRole = peer => roleFor(peer) === role && roleName(peer) === name && visibleRolePeer(peer);
+      const roleSelector = name && name.length <= 120 && matchesRole(element) && !peers.some(peer => peer !== element && matchesRole(peer))
+        ? "getByRole(" + JSON.stringify(role) + ", { name: " + JSON.stringify(name) + ", exact: true })" : null;
+      const labelSelector = label && label.length <= 120 && !peers.some(peer => peer !== element && labelText(peer) === label)
+        ? "getByLabel(" + JSON.stringify(label) + ", { exact: true })" : null;
+      const descendant = roleSelector || labelSelector;
+      if (!descendant) continue;
+      const scoped = (owner, selector) => "locator(" + JSON.stringify(owner) + ")." + selector;
+      selectors.push(scoped(anchor, descendant));
+      if (alternative) selectors.push(scoped(alternative, descendant));
+      if (roleSelector && labelSelector) selectors.push(scoped(anchor, labelSelector));
+      if (selectors.length >= 3) break;
+    }
+    return selectors.slice(0, 3);
+  };
+  const locatorCandidatesFor = (element) => {
+    if (!element || element.nodeType !== Node.ELEMENT_NODE) return [];
+    const roots = queryRoots(document);
+    const contracts = testSelectors(element);
+    const tag = tagOf(element);
+    const forms = formSelectors(element);
+    const candidates = [];
+    const exact = (method, value) => method + "(" + JSON.stringify(value) + ", { exact: true })";
+    const unique = selector => identifies(selector, element, roots);
+    const id = stableId(element);
+    const uniqueId = id && (unique(id) || typeof document.querySelectorAll !== "function");
+    if (uniqueId) candidates.push(tag + id);
+    candidates.push(...contracts.filter(candidate => unique(candidate.css)).map(candidate => candidate.source));
+    candidates.push(...forms.filter(candidate => candidate.attribute === "name" && unique(candidate.css)).map(candidate => candidate.css));
+
+    const peers = typeof document.querySelectorAll === "function" ? find(controls, roots) : [element];
+    const role = roleFor(element);
+    const accessibleName = role && roleName(element);
+    if (accessibleName && accessibleName.length <= 120 && !peers.some(candidate => candidate !== element
+      && roleFor(candidate) === role && roleName(candidate) === accessibleName && visibleRolePeer(candidate)))
+      candidates.push("getByRole(" + JSON.stringify(role) + ", { name: " + JSON.stringify(accessibleName) + ", exact: true })");
+    const label = labelText(element);
+    if (label && label.length <= 120 && peers.filter(candidate => labelText(candidate) === label).length === 1)
+      candidates.push(exact("getByLabel", label));
+    const placeholder = element.getAttribute("placeholder");
+    const placeholderSelector = safeIdentityText(placeholder) && attributeSelector("placeholder", placeholder);
+    if (placeholderSelector && unique(placeholderSelector)) candidates.push(exact("getByPlaceholder", placeholder));
+    const aria = element.getAttribute("aria-label");
+    const ariaSelector = safeIdentityText(aria) && tag + attributeSelector("aria-label", aria);
+    const alt = element.getAttribute("alt");
+    const title = element.getAttribute("title");
+    const description = element.getAttribute("aria-description");
+    const descriptionSelector = safeIdentityText(description) && tag + attributeSelector("aria-description", description);
+    const href = tag === "a" && element.getAttribute("href");
+    const linkSelector = href && /^\\/[a-z][a-z-]*(?:\\/[a-z][a-z-]*)*\\/?$/i.test(href) && tag + attributeSelector("href", href);
+    const text = /^(?:body|html|input|textarea|select|option)$/.test(tag) || element.isContentEditable
+      || element.closest?.("[data-private],[data-sensitive],[contenteditable]:not([contenteditable=false])") ? "" : clean(element.textContent);
+    const name = safeIdentityText(text) ? text : "";
+    const strongScope = [id && tag + id, ...contracts.map(item => item.css), ...forms.filter(item => item.attribute === "name").map(item => item.css),
+      ariaSelector, placeholderSelector, linkSelector].filter(Boolean);
+    const weakScope = [...forms.filter(item => item.attribute !== "name").map(item => item.css), descriptionSelector].filter(Boolean);
+    // A lone type can be present on another form later. Prefer a stable form
+    // or component ancestor and an identifying relationship before a type.
+    const scoped = scopedCandidateGroups(element, strongScope, weakScope, name, roots);
+    candidates.push(...scoped.contracts, ...scoped.descriptive);
+    candidates.push(...scopedSemanticSelectors(element, roots));
+    if (ariaSelector && unique(ariaSelector)) candidates.push(ariaSelector);
+    if (safeIdentityText(alt) && unique(attributeSelector("alt", alt))) candidates.push(exact("getByAltText", alt));
+    if (safeIdentityText(title) && unique(attributeSelector("title", title))) candidates.push(exact("getByTitle", title));
+    if (name && find(tag, roots).filter(candidate => clean(candidate.textContent) === name).length === 1) candidates.push(exact("getByText", name));
+    if (linkSelector && unique(linkSelector)) candidates.push(linkSelector);
+    if (scoped.collection) candidates.push(scoped.collection);
+    if (descriptionSelector && unique(descriptionSelector)) candidates.push(descriptionSelector);
+    candidates.push(...forms.filter(candidate => candidate.attribute !== "name" && unique(candidate.css)).map(candidate => candidate.css));
+    candidates.push(...scoped.fallback);
+    return [...new Set(candidates.filter(Boolean))];
+  };
+  const locatorFor = element => locatorCandidatesFor(element)[0] || null;
+  const frameOwnerCandidates = (element) => {
+    const tag = tagOf(element);
+    if (!["iframe", "frame"].includes(tag)) return [];
+    const attrs = ["name", "title"].map(key => ({ key, value: element.getAttribute(key) }));
+    const src = element.getAttribute("src");
+    if (src && !/[?#]/.test(src) && !/^(?:about:|data:|blob:|javascript:)/i.test(src)) attrs.push({ key: "src", value: src });
+    const candidates = [...testSelectors(element).map(candidate => tag + candidate.css), stableId(element),
+      ...attrs.filter(({ value }) => value && value.length <= 160).map(({ key, value }) => tag + attributeSelector(key, value))].filter(Boolean);
+    // Scope repeated owner attributes under a unique ancestor. A positional
+    // fallback may change when another application frame is inserted.
+    const scoped = scopedSelectors(element, candidates);
+    if (scoped && !scoped.includes(":nth-of-type(") && !scoped.startsWith("html") && scoped.includes(" ")) candidates.push(scoped);
+    return candidates;
+  };
+  const originalEventElement = event => event.composedPath?.().find(node => node?.nodeType === Node.ELEMENT_NODE) || event.target;
+  const clickControl = "button,a[href],input,select,textarea,label,summary,[contenteditable=true],[role=button],[role=link],[role=option],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=combobox],[role=switch],[role=checkbox],[role=radio],[role=tab],[role=slider],[aria-haspopup]";
+  const clickableTarget = (element) => {
+    let contract;
+    for (let current = element; current?.nodeType === Node.ELEMENT_NODE; current = composedParent(current)) {
+      if (current.matches?.(clickControl)) return current;
+      if (!contract && testAttributes.some(attribute => current.hasAttribute?.(attribute))) contract = current;
+    }
+    return contract || element;
   };
   window.__hellotestRecorderLocatorFor = locatorFor;
+  window.__hellotestRecorderClickableTargetFor = clickableTarget;
   window.__hellotestRecorderVisibleTextFor = visibleText;
+  window.__hellotestRecorderLocatorSemantics = { roleFor, roleName, labelText, stableId, formSelectors, queryRoots, scopedSelectors, scopedSemanticSelectors };
+  window.__hellotestRecorderFrameOwnerCandidates = frameOwnerCandidates;
   const pendingEmissions = new Set();
-  const emit = (event) => {
+  const actionTargets = new Map();
+  let actionTargetSequence = 0;
+  window.__hellotestRecorderActionTarget = token => actionTargets.get(token);
+  const emit = (event, target) => {
     if (typeof window.__hellotestRecorderEmit === "function") {
+      const candidates = target ? locatorCandidatesFor(target) : [];
+      const token = candidates.length && actionTargets.size < 120 ? String(++actionTargetSequence) : null;
+      if (token) actionTargets.set(token, target);
       const pending = window.__hellotestRecorderEmit({
         ...event,
+        ...(target ? { locator: candidates[0] || null } : {}),
+        ...(target && target.nodeType === Node.ELEMENT_NODE && !["body", "html", "canvas"].includes(tagOf(target)) ? { semantic_target: true } : {}),
+        ...(token ? { locator_candidates: candidates, target_token: token } : {}),
         source: "page-recorder",
         remote_input_id: window.__hellotestRecorderRemoteInputId || null,
         url: window.location.href,
         timestamp: new Date().toISOString()
       }).catch(() => {});
       pendingEmissions.add(pending);
-      pending.finally(() => pendingEmissions.delete(pending));
+      pending.finally(() => {
+        pendingEmissions.delete(pending);
+        if (token) actionTargets.delete(token);
+      });
     }
   };
   const inputTimers = new Map();
@@ -525,9 +820,9 @@ const recorderInitScript = `
     pendingScrollTarget = null;
     if (!target) return;
     const viewport = target === document || target === document.documentElement || target === document.body;
-    emit({ type: "scroll", locator: viewport ? "viewport" : locatorFor(target), text: "Scroll",
+    emit({ type: "scroll", locator: viewport ? "viewport" : null, text: "Scroll",
       value: JSON.stringify({ x: viewport ? window.scrollX || 0 : target.scrollLeft || 0,
-        y: viewport ? window.scrollY || 0 : target.scrollTop || 0, target: viewport ? "viewport" : "element" }) });
+        y: viewport ? window.scrollY || 0 : target.scrollTop || 0, target: viewport ? "viewport" : "element" }) }, viewport ? null : target);
   };
   const lastInputValues = new WeakMap();
   const controlLabel = (target) => attr(target, "name") || attr(target, "placeholder") || attr(target, "aria-label") || visibleText(target);
@@ -549,8 +844,13 @@ const recorderInitScript = `
       text: first ? first.label || first.value : controlLabel(target)
     };
   };
+  const recordableInput = target => {
+    const tag = String(target?.tagName || "").toLowerCase();
+    const type = String(target?.type || "").toLowerCase();
+    return tag === "select" || tag === "textarea" || tag === "input" && !["button", "hidden", "image", "reset", "submit"].includes(type);
+  };
   const recordInput = (target, type) => {
-    if (!target || !("value" in target)) return;
+    if (!recordableInput(target)) return;
     const tag = String(target.tagName || "").toLowerCase();
     const inputType = String(target.type || "").toLowerCase();
     if (inputType === "file") {
@@ -560,10 +860,9 @@ const recorderInitScript = `
       lastInputValues.set(target, fileNames);
       emit({
         type: "upload",
-        locator: locatorFor(target),
         text: controlLabel(target) || fileNames || "File upload",
         value: fileNames
-      });
+      }, target);
       return;
     }
     if (tag === "select") {
@@ -573,10 +872,9 @@ const recorderInitScript = `
       lastInputValues.set(target, selected.value);
       emit({
         type: "select",
-        locator: locatorFor(target),
         text: selected.text || controlLabel(target),
         value: selected.value
-      });
+      }, target);
       return;
     }
     if (inputType === "checkbox" || inputType === "radio") {
@@ -587,22 +885,23 @@ const recorderInitScript = `
       lastInputValues.set(target, value);
       emit({
         type: checked ? "check" : "uncheck",
-        locator: locatorFor(target),
         text: controlLabel(target),
         value
-      });
+      }, target);
       return;
     }
     const value = String(target.value || "");
     const previous = lastInputValues.get(target);
     if (previous === value) return;
     lastInputValues.set(target, value);
+    const autocomplete = attr(target, "autocomplete").toLowerCase().split(/\\s+/);
+    const privateInput = inputType === "password" || autocomplete.some(token => ["current-password", "new-password", "one-time-code"].includes(token));
     emit({
       type,
-      locator: locatorFor(target),
       text: controlLabel(target),
-      value
-    });
+      value,
+      ...(privateInput ? { private_input: true } : {})
+    }, target);
   };
 
   const flushInputs = () => {
@@ -624,58 +923,61 @@ const recorderInitScript = `
 
   document.addEventListener("click", (event) => {
     flushInputs();
-    const target = event.target && event.target.closest ? event.target.closest("button,a,input,select,textarea,[role=button],[role=link],[role=option],[role=menuitem],[role=combobox],[aria-haspopup],[data-testid],[data-test],[data-qa]") : event.target;
+    const target = clickableTarget(originalEventElement(event));
     emit({
       type: "click",
-      locator: locatorFor(target),
       text: visibleText(target),
       click_count: event.detail,
       x: event.clientX,
       y: event.clientY,
       keyboard_activation_id: event.detail === 0 ? keyboardActivation : null
-    });
+    }, target);
   }, true);
 
   document.addEventListener("dblclick", (event) => {
-    const target = event.target && event.target.closest ? event.target.closest("button,a,input,select,textarea,[role=button],[role=link],[data-testid],[data-test],[data-qa]") : event.target;
-    emit({ type: "dblclick", locator: locatorFor(target), text: visibleText(target), click_count: event.detail });
+    const target = clickableTarget(originalEventElement(event));
+    emit({ type: "dblclick", text: visibleText(target), click_count: event.detail }, target);
   }, true);
 
   document.addEventListener("contextmenu", (event) => {
-    const target = event.target && event.target.closest ? event.target.closest("button,a,input,select,textarea,[role=button],[role=link],[data-testid],[data-test],[data-qa]") : event.target;
-    emit({ type: "rightclick", locator: locatorFor(target), text: visibleText(target) });
+    const target = clickableTarget(originalEventElement(event));
+    emit({ type: "rightclick", text: visibleText(target) }, target);
   }, true);
 
   document.addEventListener("input", (event) => {
-    const target = event.target;
-    if (!target || !("value" in target)) return;
+    observeInteractionRoots(event);
+    const target = originalEventElement(event);
+    if (!recordableInput(target)) return;
     const existing = inputTimers.get(target);
     if (existing) clearTimeout(existing);
     inputTimers.set(target, setTimeout(() => { inputTimers.delete(target); recordInput(target, "fill"); }, 800));
   }, true);
 
-  document.addEventListener("change", (event) => {
-    const timer = inputTimers.get(event.target);
+  const change = (event) => {
+    const target = originalEventElement(event);
+    const timer = inputTimers.get(target);
     if (timer) clearTimeout(timer);
-    inputTimers.delete(event.target);
-    recordInput(event.target, "change");
-  }, true);
+    inputTimers.delete(target);
+    recordInput(target, "change");
+  };
+  document.addEventListener("change", change, true);
 
   document.addEventListener("blur", (event) => {
-    const target = event.target;
-    if (!target || !("value" in target)) return;
+    const target = originalEventElement(event);
     const existing = inputTimers.get(target);
-    if (existing) clearTimeout(existing);
+    if (!existing) return;
+    clearTimeout(existing);
     inputTimers.delete(target);
     recordInput(target, "change");
   }, true);
 
   document.addEventListener("keydown", (event) => {
     const key = event.key === " " ? "Space" : String(event.key || "");
-    if (!["Enter", "Space", "Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(key)) return;
-    const tag = String(event.target && event.target.tagName || "").toLowerCase();
-    const inputType = String(event.target && event.target.type || "").toLowerCase();
-    if (key === "Space" && (event.target && event.target.isContentEditable || tag === "textarea" || tag === "input" && !["button", "submit", "reset", "checkbox", "radio"].includes(inputType))) return;
+    if (!["Enter", "Space", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(key)) return;
+    const target = originalEventElement(event);
+    const tag = String(target?.tagName || "").toLowerCase();
+    const inputType = String(target?.type || "").toLowerCase();
+    if (key === "Space" && (target?.isContentEditable || tag === "textarea" || tag === "input" && !["button", "submit", "reset", "checkbox", "radio"].includes(inputType))) return;
     flushInputs();
     if (["Enter", "Space"].includes(key)) {
       if (keyboardActivationTimer) clearTimeout(keyboardActivationTimer);
@@ -685,11 +987,10 @@ const recorderInitScript = `
     }
     emit({
       type: key === "Tab" ? "tab" : "press",
-      locator: locatorFor(event.target),
       text: key,
       value: key,
       keyboard_activation_id: keyboardActivation
-    });
+    }, target);
   }, true);
 
   document.addEventListener("keyup", (event) => {
@@ -703,31 +1004,54 @@ const recorderInitScript = `
   }, true);
 
   document.addEventListener("dragstart", (event) => {
-    emit({ type: "drag", locator: locatorFor(event.target), text: visibleText(event.target) });
+    const target = originalEventElement(event);
+    emit({ type: "drag", text: visibleText(target) }, target);
   }, true);
 
   document.addEventListener("drop", (event) => {
-    emit({ type: "drop", locator: locatorFor(event.target), text: visibleText(event.target) });
+    const target = originalEventElement(event);
+    emit({ type: "drop", text: visibleText(target) }, target);
   }, true);
 
-  document.addEventListener("scroll", (event) => {
-    const target = event.target;
+  const scroll = (event) => {
+    const target = originalEventElement(event);
     if (pendingScrollTarget && pendingScrollTarget !== target) flushScroll();
     pendingScrollTarget = target;
     if (scrollTimer) clearTimeout(scrollTimer);
     scrollTimer = setTimeout(flushScroll, 150);
-  }, true);
+  };
+  document.addEventListener("scroll", scroll, true);
 
-  document.addEventListener("submit", (event) => {
+  const submit = (event) => {
     flushInputs();
-    emit({
-      type: "submit",
-      locator: locatorFor(event.target),
-      text: visibleText(event.target)
-    });
-  }, true);
+    const target = originalEventElement(event);
+    emit({ type: "submit", text: visibleText(target) }, target);
+  };
+  document.addEventListener("submit", submit, true);
 
-  window.addEventListener("popstate", () => emit({ type: "navigation", locator: "location", text: document.title }));
+  // Change, scroll and submit may stay within a shadow root. Observe roots on
+  // the user's interaction path without patching the application's DOM APIs.
+  const observedRoots = new WeakSet();
+  const handledLocalEvents = new WeakSet();
+  const locally = listener => event => {
+    if (event.composed || handledLocalEvents.has(event)) return;
+    handledLocalEvents.add(event);
+    listener(event);
+  };
+  const observeInteractionRoots = event => {
+    for (const root of event.composedPath?.() || []) {
+      if (!root?.host || !root.addEventListener || observedRoots.has(root)) continue;
+      observedRoots.add(root);
+      root.addEventListener("change", locally(change), true);
+      root.addEventListener("scroll", locally(scroll), true);
+      root.addEventListener("submit", locally(submit), true);
+    }
+  };
+  for (const event of ["pointerdown", "focusin", "wheel"]) document.addEventListener(event, observeInteractionRoots, { capture: true, passive: true });
+
+  if (window.__hellotestRecorderPopstate) window.removeEventListener("popstate", window.__hellotestRecorderPopstate);
+  window.__hellotestRecorderPopstate = () => emit({ type: "navigation", locator: "location", text: document.title });
+  window.addEventListener("popstate", window.__hellotestRecorderPopstate);
 })();
 `;
 
@@ -780,6 +1104,92 @@ const createRecorderExtension = async (userDataDir: string) => {
   return extensionDir;
 };
 
+const RECORDER_EVIDENCE_TIMEOUT_MS = 1_200;
+const recorderOrigin = (value: string) => {
+  try {
+    const parsed = new URL(value);
+    return ["http:", "https:"].includes(parsed.protocol) ? parsed.origin : null;
+  } catch { return null; }
+};
+
+async function boundedRecorderEvidence<T>(task: Promise<T>): Promise<T | undefined> {
+  let cancelTimeout: (() => void) | undefined;
+  try {
+    return await Promise.race([task, new Promise<undefined>(resolve => {
+      const timer = setEvidenceTimeout(resolve, RECORDER_EVIDENCE_TIMEOUT_MS);
+      cancelTimeout = () => clearEvidenceTimeout(timer);
+    })]);
+  } catch {
+    return undefined;
+  } finally { cancelTimeout?.(); }
+}
+
+const trackRecorderEvidence = <T>(session: RecorderSession, task: Promise<T>) => {
+  const pending = pendingRecorderEvidence.get(session) || new Set();
+  pendingRecorderEvidence.set(session, pending);
+  pending.add(task);
+  void task.then(() => pending.delete(task), () => pending.delete(task));
+  return task;
+};
+
+async function captureRecorderFramePath(frame: Frame, pageOrigin: string | null): Promise<string[] | undefined> {
+  if (!pageOrigin) return;
+  const owners: Array<{ frame: Frame; parent: Frame }> = [];
+  for (let current = frame, parent = current.parentFrame(); parent; current = parent, parent = current.parentFrame()) {
+    if (owners.length >= 3 || recorderOrigin(current.url()) !== pageOrigin || recorderOrigin(parent.url()) !== pageOrigin) return;
+    owners.unshift({ frame: current, parent });
+  }
+  if (!owners.length) return;
+
+  const selectors = await Promise.all(owners.map(async ({ frame: child, parent }) => {
+    // A sandboxed frame can have an opaque security origin even with a same-origin URL.
+    if (await child.evaluate(() => self.origin) !== pageOrigin) return;
+    const owner = await child.frameElement();
+    try {
+      const candidates = await owner.evaluate(element => {
+        const recorderWindow = window as typeof window & { __hellotestRecorderFrameOwnerCandidates?: (owner: Element) => string[] };
+        return element instanceof Element ? recorderWindow.__hellotestRecorderFrameOwnerCandidates?.(element) || [] : [];
+      });
+      const matched = await Promise.all(candidates.filter(candidate => candidate.length <= 500).slice(0, 10).map(async candidate => {
+        try {
+          return await parent.locator(candidate).evaluateAll((elements, selected) => elements.length === 1 && elements[0] === selected, owner)
+            ? candidate : undefined;
+        } catch { return undefined; }
+      }));
+      return matched.find(Boolean);
+    } finally { await owner.dispose().catch(() => undefined); }
+  }));
+  return selectors.every((selector): selector is string => Boolean(selector)) ? selectors : undefined;
+}
+
+const isDurableRecorderAlternative = (selector: string) => (
+  /^(?:getByRole|getByLabel|getByPlaceholder|getByTestId|getByText|getByAltText|getByTitle)\(/.test(selector)
+  || /^locator\(.+\)\.getBy(?:Role|Label)\(/.test(selector)
+  // A scope anchor alone offers no evidence about a bare-tag descendant.
+  || /#|\[(?:data-test(?:-?id)?|data-qa|data-cy|data-pw|name|aria-label|aria-description|href|autocomplete)=|:text-is\(/.test(selector)
+    && !/[\s>]\s*[a-z][\w-]*$/i.test(selector)
+) && !/:nth-(?:child|of-type|match)\(|^xpath=|\.(?:first|last|nth)\(/.test(selector);
+
+async function validateRecorderActionLocator(frame: Frame, token: string, candidates: string[]): Promise<string[] | null | undefined> {
+  const verified = await Promise.all(candidates.map(async candidate => {
+    try {
+      return await resolveRepositoryLocator(frame, candidate).evaluateAll((elements, key) => {
+        const recorderWindow = window as typeof window & { __hellotestRecorderActionTarget?: (token: string) => Element | undefined };
+        const target = recorderWindow.__hellotestRecorderActionTarget?.(key);
+        if (!target?.isConnected) return null;
+        return elements.length === 1 && elements[0] === target;
+      }, token);
+    } catch { return null; }
+  }));
+  const matched = candidates.filter((_candidate, index) => verified[index] === true);
+  if (matched.length) return matched;
+  // A target that disappears during the very action just captured can no
+  // longer be compared. Retain its synchronous DOM evidence in that case.
+  return verified.includes(false) ? null : undefined;
+}
+
+const installRecorderDocument = (frame: Frame) => boundedRecorderEvidence(frame.evaluate(recorderInitScript).catch(() => undefined));
+
 const attachPageCapture = (session: RecorderSession, page: Page, logger: FastifyBaseLogger) => {
   if (recorderAttachedPages.has(page)) {
     return;
@@ -787,21 +1197,29 @@ const attachPageCapture = (session: RecorderSession, page: Page, logger: Fastify
 
   recorderAttachedPages.add(page);
   const pageId = getRecorderPageId(page);
+  // A same-origin popup can reuse its initial Window while replacing the
+  // about:blank Document. Reinstall the per-document listeners on commit.
+  for (const frame of page.frames()) void installRecorderDocument(frame);
 
-  void (async () => {
-    pushRecorderAction(session, {
-      type: "tab",
-      locator: "browser.tab",
-      text: "Tab opened",
-      value: null,
-      url: page.url(),
-      page_id: pageId,
-      page_title: await resolvePageTitle(page),
-      source: "browser"
-    });
-  })();
+  const opened = pushRecorderAction(session, {
+    type: "tab",
+    locator: "browser.tab",
+    text: "Tab opened",
+    value: null,
+    url: page.url(),
+    page_id: pageId,
+    page_title: null,
+    source: "browser"
+  });
+  if (opened) void trackRecorderEvidence(session, boundedRecorderEvidence(Promise.all([page.opener(), resolvePageTitle(page)])).then(evidence => {
+    if (!evidence) return;
+    const [opener, title] = evidence;
+    if (opener && opener.context() === session.context) opened.opener_page_id = getRecorderPageId(opener);
+    opened.page_title = title;
+  }));
 
   page.on("close", () => {
+    if (session.status !== "running") return;
     pushRecorderAction(session, {
       type: "tab",
       locator: "browser.tab",
@@ -812,25 +1230,31 @@ const attachPageCapture = (session: RecorderSession, page: Page, logger: Fastify
       page_title: null,
       source: "browser"
     });
+    if (session.active_page_id === pageId) {
+      const remaining = session.context.pages().filter(candidate => !candidate.isClosed());
+      const opener = remaining.find(candidate => getRecorderPageId(candidate) === opened?.opener_page_id);
+      session.active_page_id = getRecorderPageId(opener || remaining.at(-1));
+    }
   });
 
   page.on("framenavigated", (frame) => {
+    void installRecorderDocument(frame);
     if (frame !== page.mainFrame()) {
       return;
     }
 
-    void (async () => {
-      pushRecorderAction(session, {
-        type: "navigation",
-        locator: "location",
-        text: page.url(),
-        value: null,
-        url: page.url(),
-        page_id: pageId,
-        page_title: await resolvePageTitle(page),
-        source: "browser"
-      });
-    })();
+    const url = frame.url();
+    const navigation = pushRecorderAction(session, {
+      type: "navigation",
+      locator: "location",
+      text: url,
+      value: null,
+      url,
+      page_id: pageId,
+      page_title: null,
+      source: "browser"
+    });
+    if (navigation) void trackRecorderEvidence(session, boundedRecorderEvidence(resolvePageTitle(page)).then(title => { navigation.page_title = title || null; }));
   });
 
   page.on("requestfinished", (request) => {
@@ -925,18 +1349,30 @@ const serializeRecorderPage = async (page: Page) => ({
   url: page.url()
 });
 
-const installInspectMode = async (page: Page) => {
-  await page.evaluate(() => {
+const installInspectDocument = async (frame: Frame, generation: string) => {
+  await frame.evaluate((sessionGeneration) => {
     const inspectWindow = window as typeof window & {
+      __hellotestInspectGeneration?: string;
       __hellotestInspectCleanup?: () => void;
       __hellotestInspectResult?: unknown;
       __hellotestInspectSelections?: unknown[];
       __hellotestInspectTargets?: Map<string, Element>;
-      __hellotestRecorderLocatorFor?: (element: Element | null) => string | null;
       __hellotestRecorderVisibleTextFor?: (element: Element | null) => string | null;
+      __hellotestRecorderLocatorSemantics?: {
+        roleFor: (element: Element) => string;
+        roleName: (element: Element) => string;
+        labelText: (element: Element) => string;
+        stableId: (element: Element) => string;
+        formSelectors: (element: Element) => { attribute: string; css: string }[];
+        queryRoots: (document: Document) => ParentNode[];
+        scopedSelectors: (element: Element, selectors: string[]) => string;
+        scopedSemanticSelectors: (element: Element, roots: ParentNode[]) => string[];
+      };
     };
 
+    if (inspectWindow.__hellotestInspectGeneration === sessionGeneration) return;
     inspectWindow.__hellotestInspectCleanup?.();
+    inspectWindow.__hellotestInspectGeneration = sessionGeneration;
     inspectWindow.__hellotestInspectResult = null;
     inspectWindow.__hellotestInspectSelections = [];
     inspectWindow.__hellotestInspectTargets = new Map();
@@ -966,78 +1402,70 @@ const installInspectMode = async (page: Page) => {
         .join("") || "element";
     };
     const locatorCandidates = (element: Element) => {
-      // Identify the clicked node itself. Recorder action heuristics may
-      // redirect a container to an editable descendant and cannot supply this.
       const parts: string[] = [];
       for (let current: Element | null = element; current; current = current.parentElement) {
         const siblings = current.parentElement ? [...current.parentElement.children].filter(child => child.tagName === current!.tagName) : [];
         parts.unshift(current.tagName.toLowerCase() + (siblings.length > 1 ? `:nth-of-type(${siblings.indexOf(current) + 1})` : ""));
       }
       const structuralLocator = parts.join(" > ");
-      const testAttribute = ["data-testid", "data-test", "data-qa", "data-cy"]
-        .map((attribute) => ({ attribute, value: clean(element.getAttribute(attribute)) }))
-        .find((candidate) => candidate.value);
-      const aria = clean(element.getAttribute("aria-label"));
-      const explicitRole = clean(element.getAttribute("role"));
-      const label = element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement
-        ? clean(element.labels?.[0]?.innerText || element.labels?.[0]?.textContent || "")
-        : "";
-      const accessibleName = aria || label || clean(inspectWindow.__hellotestRecorderVisibleTextFor?.(element));
-      const id = clean(element.getAttribute("id"));
-      const name = clean(element.getAttribute("name"));
-      const placeholder = clean(element.getAttribute("placeholder"));
+      const attributeSelector = (attribute: string, value: string) => `[${attribute}="${cssEscape(value)}"]`;
+      const testContracts = ["data-testid", "data-test", "data-qa", "data-cy", "data-test-id", "data-pw"].flatMap(attribute => {
+        const value = element.getAttribute(attribute);
+        return value && value.length <= 160 ? [{ attribute, value, css: attributeSelector(attribute, value) }] : [];
+      });
+      const semantics = inspectWindow.__hellotestRecorderLocatorSemantics;
+      const semanticRole = semantics?.roleFor(element);
+      const accessibleName = semanticRole && semantics?.roleName(element);
+      const label = semantics?.labelText(element);
+      const id = element.getAttribute("id");
+      const stableId = semantics?.stableId(element);
       const text = inspectWindow.__hellotestRecorderVisibleTextFor?.(element);
       const tag = element.tagName.toLowerCase();
-      const inputType = clean(element.getAttribute("type")).toLowerCase();
+      const qualifiedId = stableId && tag + stableId;
+      const forms = semantics?.formSelectors(element) || [];
+      const placeholder = element.getAttribute("placeholder");
+      const placeholderSelector = placeholder && attributeSelector("placeholder", placeholder);
+      const aria = element.getAttribute("aria-label");
+      const ariaSelector = aria && `${tag}${attributeSelector("aria-label", aria)}`;
       const quoted = (value: string) => JSON.stringify(value);
-      const dynamicValue = (value: string) => /(?:^|[-_])(?:\d{4,}|[a-f0-9]{8,}|[a-z0-9]{12,})(?:$|[-_])/i.test(value);
+      const roots = semantics?.queryRoots(document) || [document];
       const safeCount = (selector: string) => {
         try {
-          return document.querySelectorAll(selector).length;
+          return roots.reduce((count, root) => count + root.querySelectorAll(selector).length, 0);
         } catch {
           return 0;
         }
       };
-      const accessibleText = (candidate: Element) => clean(
-        candidate.getAttribute("aria-label")
-        || (candidate instanceof HTMLInputElement || candidate instanceof HTMLTextAreaElement || candidate instanceof HTMLSelectElement
-          ? candidate.labels?.[0]?.innerText || candidate.labels?.[0]?.textContent
-          : "")
-        || inspectWindow.__hellotestRecorderVisibleTextFor?.(candidate)
-      );
-      const roleFor = (candidate: Element) => {
-        const candidateTag = candidate.tagName.toLowerCase();
-        const candidateType = clean(candidate.getAttribute("type")).toLowerCase();
-        return clean(candidate.getAttribute("role"))
-          || (candidateTag === "button" || (candidateTag === "input" && ["button", "submit", "reset", "image"].includes(candidateType)) ? "button" : "")
-          || (candidateTag === "a" ? "link" : "")
-          || (candidateTag === "select" ? "combobox" : "")
-          || (candidateTag === "textarea" || (candidateTag === "input" && !["button", "submit", "reset", "image", "checkbox", "radio", "file"].includes(candidateType)) ? "textbox" : "")
-          || (candidateTag === "input" && ["checkbox", "radio"].includes(candidateType) ? candidateType : "");
-      };
-      const semanticRole = explicitRole || roleFor(element);
+      const scopeTargets = [...testContracts.map(item => item.css), ...forms.map(item => item.css), placeholderSelector, ariaSelector]
+        .filter((selector): selector is string => Boolean(selector));
+      const contracts = [stableId, ...testContracts.map(item => item.css), ...forms.filter(item => item.attribute === "name").map(item => item.css)];
+      const scoped = !contracts.some(selector => selector && safeCount(selector) === 1)
+        && semantics?.scopedSelectors(element, [...scopeTargets, tag]);
+      const scopedContract = Boolean(scoped && scopeTargets.some(selector => scoped.endsWith(" " + selector)));
       return [
-        testAttribute ? {
-          locator: testAttribute.attribute === "data-testid"
-            ? `getByTestId(${quoted(testAttribute.value)})`
-            : `[${testAttribute.attribute}="${testAttribute.value.replace(/"/g, '\\"')}"]`,
-          strategy: testAttribute.attribute, confidenceScore: 0.99,
-          matchCount: safeCount(`[${testAttribute.attribute}="${cssEscape(testAttribute.value)}"]`), stabilitySignals: ["explicit test contract", testAttribute.attribute], warning: null
-        } : null,
-        semanticRole && accessibleName ? {
-          locator: `getByRole(${quoted(semanticRole)}, { name: ${quoted(accessibleName)} })`, strategy: "playwright role + name", confidenceScore: 0.97,
-          matchCount: [...document.querySelectorAll("button,a,input,select,textarea,[role]")].filter((candidate) => {
-            return roleFor(candidate) === semanticRole && accessibleText(candidate) === accessibleName;
-          }).length,
+        qualifiedId ? { locator: qualifiedId, strategy: "stable id", confidenceScore: 1, matchCount: safeCount(qualifiedId), stabilitySignals: ["stable id", "element tag"], warning: null } : null,
+        ...testContracts.map(({ attribute, value, css }) => ({
+          locator: attribute === "data-testid" ? `getByTestId(${quoted(value)})` : css,
+          strategy: attribute, confidenceScore: 0.99, matchCount: safeCount(css), stabilitySignals: ["explicit test contract", attribute], warning: null
+        })),
+        ...forms.map(({attribute, css}) => ({ locator: css, strategy: attribute + " attribute", confidenceScore: attribute === "name" ? 0.98 : attribute === "autocomplete" ? 0.88 : 0.84,
+          matchCount: safeCount(css), stabilitySignals: ["semantic form attribute", attribute], warning: null })),
+        // The engine supplies the match count for Playwright's semantic selectors.
+        semanticRole && accessibleName && accessibleName.length <= 160 ? {
+          locator: `getByRole(${quoted(semanticRole)}, { name: ${quoted(accessibleName)}, exact: true })`, strategy: "playwright role + name", confidenceScore: 0.97,
+          matchCount: 1,
           stabilitySignals: ["user-facing role", "accessible name"], warning: null
         } : null,
-        label ? { locator: `getByLabel(${quoted(label)})`, strategy: "playwright label", confidenceScore: 0.95, matchCount: [...document.querySelectorAll("input,select,textarea")].filter((candidate) => accessibleText(candidate) === label).length, stabilitySignals: ["form label", "user-facing"], warning: null } : null,
-        placeholder ? { locator: `getByPlaceholder(${quoted(placeholder)})`, strategy: "playwright placeholder", confidenceScore: 0.91, matchCount: safeCount(`[placeholder="${cssEscape(placeholder)}"]`), stabilitySignals: ["user-facing placeholder"], warning: null } : null,
-        aria ? { locator: `${tag}[aria-label="${aria.replace(/"/g, '\\"')}"]`, strategy: "aria-label", confidenceScore: 0.9, matchCount: safeCount(`${tag}[aria-label="${cssEscape(aria)}"]`), stabilitySignals: ["accessible name"], warning: null } : null,
-        id && !dynamicValue(id) ? { locator: `#${cssEscape(id)}`, strategy: "stable id", confidenceScore: 0.88, matchCount: safeCount(`#${cssEscape(id)}`), stabilitySignals: ["stable id"], warning: null } : null,
-        id && dynamicValue(id) ? { locator: `#${cssEscape(id)}`, strategy: "dynamic id", confidenceScore: 0.42, matchCount: safeCount(`#${cssEscape(id)}`), stabilitySignals: ["unique in current DOM"], warning: "ID appears generated and may change between builds." } : null,
-        name ? { locator: `${tag}[name="${name.replace(/"/g, '\\"')}"]`, strategy: "name attribute", confidenceScore: 0.84, matchCount: safeCount(`${tag}[name="${cssEscape(name)}"]`), stabilitySignals: ["semantic form attribute"], warning: null } : null,
-        text && ["button", "a"].includes(tag) ? { locator: `getByText(${quoted(text)})`, strategy: "playwright text", confidenceScore: 0.72, matchCount: [...document.querySelectorAll(tag)].filter((candidate) => clean(candidate.textContent) === clean(text)).length, stabilitySignals: ["user-facing text"], warning: "Visible copy can change with content or localization." } : null,
+        label && label.length <= 160 ? { locator: `getByLabel(${quoted(label)}, { exact: true })`, strategy: "playwright label", confidenceScore: 0.95, matchCount: 1, stabilitySignals: ["form label", "user-facing"], warning: null } : null,
+        scoped && scoped !== structuralLocator && !scoped.includes(":nth-of-type(") ? { locator: scoped, strategy: "scoped CSS", confidenceScore: scopedContract ? 0.94 : 0.86, matchCount: safeCount(scoped), stabilitySignals: ["unique ancestor", "target selector"], warning: null } : null,
+        ...(semantics?.scopedSemanticSelectors(element, roots) || []).map(locator => ({
+          locator, strategy: locator.includes(".getByRole(") ? "scoped Playwright role + name" : "scoped Playwright label",
+          confidenceScore: 0.92, matchCount: 1, stabilitySignals: ["unique ancestor", "exact accessible target"], warning: null
+        })),
+        placeholder ? { locator: `getByPlaceholder(${quoted(placeholder)}, { exact: true })`, strategy: "playwright placeholder", confidenceScore: 0.91, matchCount: 1, stabilitySignals: ["user-facing placeholder"], warning: null } : null,
+        ariaSelector ? { locator: ariaSelector, strategy: "aria-label", confidenceScore: 0.9, matchCount: safeCount(ariaSelector), stabilitySignals: ["accessible name"], warning: null } : null,
+        id && !stableId ? { locator: `#${cssEscape(id)}`, strategy: "dynamic id", confidenceScore: 0.42, matchCount: safeCount(`#${cssEscape(id)}`), stabilitySignals: ["unique in current DOM"], warning: "ID appears generated and may change between builds." } : null,
+        text && ["button", "a"].includes(tag) ? { locator: `getByText(${quoted(text)}, { exact: true })`, strategy: "playwright text", confidenceScore: 0.72, matchCount: 1, stabilitySignals: ["user-facing text"], warning: "Visible copy can change with content or localization." } : null,
         { locator: structuralLocator, strategy: "css", confidenceScore: 0.55, matchCount: safeCount(structuralLocator), stabilitySignals: ["DOM fallback"], warning: "Structural selectors are a last-resort fallback." }
       ].filter((candidate): candidate is { locator: string; strategy: string; confidenceScore: number; matchCount: number; stabilitySignals: string[]; warning: string | null } => Boolean(candidate))
         .filter((candidate, index, candidates) => candidates.findIndex((other) => other.locator === candidate.locator) === index)
@@ -1070,15 +1498,17 @@ const installInspectMode = async (page: Page) => {
       delete target.dataset.hellotestPreviousOutline;
       delete target.dataset.hellotestPreviousBoxShadow;
     };
+    const matchingHighlights = (selector: string) => (inspectWindow.__hellotestRecorderLocatorSemantics?.queryRoots(document) || [document])
+      .flatMap(root => Array.from(root.querySelectorAll(selector)));
     const clearHoverHighlight = () => {
-      document.querySelectorAll("[data-hellotest-inspect-highlight='true']").forEach((node) => {
+      matchingHighlights("[data-hellotest-inspect-highlight='true']").forEach((node) => {
         const target = node as HTMLElement;
         delete target.dataset.hellotestInspectHighlight;
         restoreInspectStyle(target);
       });
     };
     const clearSelectionHighlight = () => {
-      document.querySelectorAll("[data-hellotest-inspect-selection='true']").forEach((node) => {
+      matchingHighlights("[data-hellotest-inspect-selection='true']").forEach((node) => {
         const target = node as HTMLElement;
         delete target.dataset.hellotestInspectSelection;
         restoreInspectStyle(target);
@@ -1131,17 +1561,16 @@ const installInspectMode = async (page: Page) => {
       ].slice(-80);
       inspectWindow.__hellotestInspectResult = selection;
     };
-    const candidateElement = (target: EventTarget | null, path?: EventTarget[]) => {
-      const composedTarget = path?.find((item) => item instanceof Element) || target;
-      return composedTarget instanceof Element
-        ? composedTarget.closest("input,button,select,textarea,a,[role],label,[data-testid],[data-test],[data-qa],[data-cy]") || composedTarget
-        : null;
+    const candidateElement = (target: EventTarget | null, path: EventTarget[]) => {
+      const elements = path.filter((item): item is Element => item instanceof Element);
+      return elements.find(element => element.matches("input,button,select,textarea,a,[role],label,[data-testid],[data-test],[data-qa],[data-cy]"))
+        || elements[0] || (target instanceof Element ? target : null);
     };
     const hoverHandler = (event: MouseEvent) => {
       if (hoverFrame) return;
+      const element = candidateElement(event.target, event.composedPath());
       hoverFrame = window.requestAnimationFrame(() => {
         hoverFrame = 0;
-        const element = candidateElement(event.target, event.composedPath());
         if (element && element !== lastHoveredElement) {
           lastHoveredElement = element;
           highlight(element);
@@ -1193,7 +1622,57 @@ const installInspectMode = async (page: Page) => {
       lastHoveredElement = null;
       clearHoverHighlight();
     };
-  });
+  }, generation);
+};
+
+const repositoryInspectModes = new WeakMap<Page, { generation: string; origin: string | null; frames: Set<Frame>; navigate: (frame: Frame) => void }>();
+
+const cleanupInspectDocument = (frame: Frame, generation?: string) => frame.evaluate((requestedGeneration) => {
+  const inspectWindow = window as typeof window & { __hellotestInspectGeneration?: string; __hellotestInspectCleanup?: () => void };
+  if (requestedGeneration && inspectWindow.__hellotestInspectGeneration !== requestedGeneration) return;
+  inspectWindow.__hellotestInspectCleanup?.();
+}, generation).catch(() => undefined);
+
+const stopInspectMode = async (page: Page) => {
+  const mode = repositoryInspectModes.get(page);
+  if (!mode) return;
+  repositoryInspectModes.delete(page);
+  page.off("framenavigated", mode.navigate);
+  const liveFrames = page.frames();
+  await Promise.all([...mode.frames].filter(frame => liveFrames.includes(frame)
+    && (frame === page.mainFrame() || recorderOrigin(frame.url()) === mode.origin))
+    .map(frame => cleanupInspectDocument(frame, mode.generation)));
+};
+
+const installInspectMode = async (page: Page) => {
+  await stopInspectMode(page);
+  const generation = randomUUID();
+  const origin = recorderOrigin(page.url());
+  const frames = new Set<Frame>();
+  const install = async (frame: Frame) => {
+    if (frame !== page.mainFrame() && !await boundedRecorderEvidence(captureRecorderFramePath(frame, origin))) return;
+    if (repositoryInspectModes.get(page)?.generation !== generation || recorderOrigin(page.url()) !== origin) return;
+    frames.add(frame);
+    await installInspectDocument(frame, generation);
+    if (repositoryInspectModes.get(page)?.generation !== generation) await cleanupInspectDocument(frame, generation);
+  };
+  const navigate = (frame: Frame) => { void install(frame).catch(() => undefined); };
+  repositoryInspectModes.set(page, { generation, origin, frames, navigate });
+  page.on("framenavigated", navigate);
+  try {
+    const main = page.mainFrame();
+    await Promise.all([install(main), ...page.frames().filter(frame => frame !== main).map(frame => install(frame).catch(() => undefined))]);
+  } catch (error) {
+    await stopInspectMode(page);
+    throw error;
+  }
+};
+
+const resolveInspectionRepositoryLocator = (page: Page, expression: string) => {
+  if (!splitRepositoryFrameLocator(expression)) return resolveRepositoryLocator(page, expression);
+  const bindings = createPlaywrightCodeBindings(page, {resolveLocator: value => value, resolveUrl: value => value,
+    interpolate: value => value, assertionTimeout: 1_200, actionTimeout: 1_200});
+  return bindings.resolveScopedRepository(expression);
 };
 
 const captureValidatedRepositoryLocator = async (
@@ -1213,7 +1692,7 @@ const captureValidatedRepositoryLocator = async (
   };
 
   try {
-    const locator = resolveRepositoryLocator(page, locatorText);
+    const locator = resolveInspectionRepositoryLocator(page, locatorText);
     const matchCount = await locator.count();
     if (matchCount !== 1) {
       return {
@@ -1226,7 +1705,7 @@ const captureValidatedRepositoryLocator = async (
       };
     }
 
-    const target = locator.first();
+    const target = locator;
     const evidence = await target.evaluate((element) => {
       const ancestor = element.closest("form,[role=dialog],section,fieldset,main,article") || element.parentElement;
       const cleanClone = (source: Element | null, limit: number) => {
@@ -1280,7 +1759,7 @@ const captureValidatedRepositoryLocator = async (
 };
 
 const highlightRepositoryElement = async (page: Page, expression: string, label?: string | null, retainExisting = false) => {
-  const locator = resolveRepositoryLocator(page, expression);
+  const locator = resolveInspectionRepositoryLocator(page, expression);
   const count = await locator.count();
   if (!count) return { found: false, locator: expression, match_count: 0 };
   if (count !== 1) throw new Error(`Locator matches ${count} elements. Refine and validate a unique locator before highlighting.`);
@@ -1331,9 +1810,15 @@ const highlightRepositoryElement = async (page: Page, expression: string, label?
   }, { locator: expression, label: label || null, retainExisting, durationMs: REPOSITORY_HIGHLIGHT_DURATION_MS }, { timeout: 3000 });
 };
 
-const clearRepositoryHighlights = async (page: Page) =>
-  page.evaluate(() => {
-    document.querySelectorAll("[data-hellotest-repository-highlight='true'],[data-hellotest-inspect-selection='true'],[data-hellotest-inspect-highlight='true']").forEach((node) => {
+const clearRepositoryHighlights = async (page: Page) => {
+  const origin = recorderOrigin(page.url());
+  await Promise.all(page.frames().map(async frame => {
+    if (frame !== page.mainFrame() && !(await boundedRecorderEvidence(captureRecorderFramePath(frame, origin)))) return;
+    await frame.evaluate(() => {
+      const roots: ParentNode[] = [document];
+      for (const root of roots) for (const element of root.querySelectorAll("*")) if (element.shadowRoot) roots.push(element.shadowRoot);
+      const highlighted = "[data-hellotest-repository-highlight='true'],[data-hellotest-inspect-selection='true'],[data-hellotest-inspect-highlight='true']";
+      roots.flatMap(root => Array.from(root.querySelectorAll(highlighted))).forEach((node) => {
       const element = node as HTMLElement;
       element.style.outline = element.dataset.hellotestRepositoryPreviousOutline || element.dataset.hellotestInspectPreviousOutline || element.dataset.hellotestPreviousOutline || "";
       element.style.outlineOffset = element.dataset.hellotestRepositoryPreviousOutlineOffset || element.dataset.hellotestInspectPreviousOutlineOffset || "";
@@ -1354,17 +1839,11 @@ const clearRepositoryHighlights = async (page: Page) =>
       delete element.dataset.hellotestInspectSelection;
       delete element.dataset.hellotestInspectHighlight;
       delete element.dataset.hellotestInspectHighlightToken;
-    });
-    document.getElementById("__hellotestRepositoryHighlightLabel")?.remove();
-  });
-
-const stopInspectMode = async (page: Page) =>
-  page.evaluate(() => {
-    const inspectWindow = window as typeof window & {
-      __hellotestInspectCleanup?: () => void;
-    };
-    inspectWindow.__hellotestInspectCleanup?.();
-  });
+      });
+      document.getElementById("__hellotestRepositoryHighlightLabel")?.remove();
+    }).catch(() => undefined);
+  }));
+};
 
 const enrichRemoteClickAction = async (
   session: RecorderSession,
@@ -1377,23 +1856,31 @@ const enrichRemoteClickAction = async (
   try {
     const target = await page.evaluate(
       ({ x: clientX, y: clientY }) => {
-        const element = document.elementFromPoint(clientX, clientY);
+        let element = document.elementFromPoint(clientX, clientY);
+        while (element?.shadowRoot) {
+          const inner = element.shadowRoot.elementFromPoint(clientX, clientY);
+          if (!inner || inner === element) break;
+          element = inner;
+        }
         const recorderWindow = window as typeof window & {
           __hellotestRecorderLocatorFor?: (element: Element | null) => string | null;
+          __hellotestRecorderClickableTargetFor?: (element: Element | null) => Element | null;
           __hellotestRecorderVisibleTextFor?: (element: Element | null) => string | null;
         };
+        const target = recorderWindow.__hellotestRecorderClickableTargetFor?.(element) || element;
         const locator =
           typeof recorderWindow.__hellotestRecorderLocatorFor === "function"
-            ? recorderWindow.__hellotestRecorderLocatorFor(element)
+            ? recorderWindow.__hellotestRecorderLocatorFor(target)
             : null;
         const text =
           typeof recorderWindow.__hellotestRecorderVisibleTextFor === "function"
-            ? recorderWindow.__hellotestRecorderVisibleTextFor(element)
-            : String(element?.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120);
+            ? recorderWindow.__hellotestRecorderVisibleTextFor(target)
+            : String(target?.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120);
 
         return {
           locator: locator || null,
           text: text || null,
+          frameOwner: element?.matches("iframe,frame") === true,
           url: window.location.href,
           title: document.title || null
         };
@@ -1401,7 +1888,7 @@ const enrichRemoteClickAction = async (
       { x, y }
     ).catch(() => null);
 
-    if (!target?.locator && !target?.text) {
+    if (!target?.locator && !target?.text && !target?.frameOwner) {
       return;
     }
 
@@ -1411,6 +1898,12 @@ const enrichRemoteClickAction = async (
       return;
     }
 
+    if (target.frameOwner) {
+      // A top-level hit on the frame owner is not the captured child click.
+      action.frame_scope = "child";
+      action.unverified_target = true;
+      return;
+    }
     action.locator = normalizeText(target.locator) || action.locator || null;
     action.text = normalizeText(target.text) || action.text || null;
     action.url = normalizeText(target.url) || action.url || page.url();
@@ -1419,6 +1912,11 @@ const enrichRemoteClickAction = async (
     logger.debug({ error, sessionId: session.id, actionIndex }, "Unable to enrich remote recorder click action");
   }
 };
+
+const stampRemoteRecorderInput = (page: Page, inputId: string | null) => boundedRecorderEvidence(Promise.all(page.frames().map(frame =>
+  frame.evaluate(value => {
+    (window as typeof window & { __hellotestRecorderRemoteInputId?: string | null }).__hellotestRecorderRemoteInputId = value;
+  }, inputId).catch(() => undefined))));
 
 const readRecorderToken = (request: FastifyRequest) => {
   const query = request.query as { token?: unknown } | null;
@@ -1543,6 +2041,22 @@ const renderLiveViewHtml = (session: RecorderSession) => {
       position: relative;
       gap: 5px;
       min-width: 0;
+    }
+    .recorder-tabs {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .recorder-tabs[hidden] { display: none; }
+    .recorder-tabs select {
+      min-height: 36px;
+      max-width: min(200px, 42vw);
+      padding: 4px 8px;
+      border: 1px solid #dfe4dc;
+      border-radius: 8px;
+      color: inherit;
+      background: transparent;
+      font: inherit;
     }
     #dimensionText {
       margin-left: 2px;
@@ -1785,6 +2299,10 @@ const renderLiveViewHtml = (session: RecorderSession) => {
       <strong>HelloTest Live builder</strong>
     </div>`}
     <nav class="commandbar" aria-label="Browser controls">
+    ${inspectMode ? "" : `<div class="recorder-tabs" id="recorderTabs" hidden>
+      <select aria-label="Browser tab" id="tabPicker"></select>
+      <button class="secondary" type="button" id="closeTabButton">Close tab</button>
+    </div>`}
     <button id="addressToggle" aria-controls="actionPanel" aria-expanded="false" type="button">Go</button>
     <button id="typeToggle" aria-controls="actionPanel" aria-expanded="false" class="secondary" type="button">Type</button>
     <button class="secondary" data-key="Tab" type="button">Tab</button>
@@ -1827,7 +2345,7 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     const sessionId = ${sessionId};
     const inspectMode = ${JSON.stringify(inspectMode)};
     const token = new URLSearchParams(window.location.search).get("token") || "";
-    const selectedPageId = new URLSearchParams(window.location.search).get("page_id") || "";
+    let selectedPageId = new URLSearchParams(window.location.search).get("page_id") || "";
     const parentFrameId = new URLSearchParams(window.location.search).get("parent_frame") || "";
     const parentOrigin = (() => {
       const value = new URLSearchParams(window.location.search).get("parent_origin") || "";
@@ -1855,10 +2373,22 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     const moreControls = document.getElementById("moreControls");
     const address = document.getElementById("address");
     const textInput = document.getElementById("textInput");
+    const recorderTabs = document.getElementById("recorderTabs");
+    const tabPicker = document.getElementById("tabPicker");
+    const closeTabButton = document.getElementById("closeTabButton");
+    let stream = null;
+    let streamPageId = "";
+    let streamReady = inspectMode;
+    let changingTab = false;
+    let refreshingTabs = false;
+    let tabEpoch = 0;
+    let tabOptions = "";
     let pendingInputs = 0;
+    let inputQueue = Promise.resolve();
     let wheelTimer = null;
     let wheelDeltaX = 0;
     let wheelDeltaY = 0;
+    let wheelPoint = null;
     let frameSequence = 0;
     let clickMarkerTimer = null;
     let actualSize = false;
@@ -1898,10 +2428,11 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     };
     scaleToggle.addEventListener("click", () => setActualSize(!actualSize));
 
+    const sessionPath = "/api/v1/recorder/sessions/" + encodeURIComponent(sessionId);
     const withToken = (path) => path + "?token=" + encodeURIComponent(token)
       + (selectedPageId ? "&page_id=" + encodeURIComponent(selectedPageId) : "");
-    const streamUrl = () => withToken("/api/v1/recorder/sessions/" + encodeURIComponent(sessionId) + "/stream");
-    const inputUrl = () => withToken("/api/v1/recorder/sessions/" + encodeURIComponent(sessionId) + "/input");
+    const streamUrl = () => withToken(sessionPath + "/stream");
+    const inputUrl = () => withToken(sessionPath + "/input");
 
     const setStatus = (text, isError = false) => {
       statusText.textContent = text;
@@ -1925,33 +2456,38 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     };
 
     const send = async (payload) => {
-      if (!token) {
-        lastInputError = "Live session unavailable";
+      if (!token || !inspectMode && (!selectedPageId || changingTab || !streamReady)) {
+        lastInputError = token ? "Wait for the selected browser tab to appear" : "Live session unavailable";
         setStatus(lastInputError, true);
         return false;
       }
+      if (payload.type !== "scroll" && wheelTimer) flushWheel();
       markInputStarted();
+      const url = inputUrl();
+      const dispatch = async () => {
+        try {
+          const response = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-HelloTest-Recorder-Token": token },
+            body: JSON.stringify(payload)
+          });
 
-      try {
-        const response = await fetch(inputUrl(), {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-HelloTest-Recorder-Token": token },
-          body: JSON.stringify(payload)
-        });
+          if (!response.ok) {
+            const body = await response.json().catch(() => null);
+            throw new Error(body?.message || "Recorder input failed");
+          }
 
-        if (!response.ok) {
-          const body = await response.json().catch(() => null);
-          throw new Error(body?.message || "Recorder input failed");
+          markInputFinished();
+          return true;
+        } catch (error) {
+          pendingInputs = Math.max(0, pendingInputs - 1);
+          lastInputError = error instanceof Error ? error.message : "Input failed";
+          setStatus(lastInputError, true);
+          return false;
         }
-
-        markInputFinished();
-        return true;
-      } catch (error) {
-        pendingInputs = Math.max(0, pendingInputs - 1);
-        lastInputError = error instanceof Error ? error.message : "Input failed";
-        setStatus(lastInputError, true);
-        return false;
-      }
+      };
+      inputQueue = inputQueue.then(dispatch);
+      return inputQueue;
     };
 
     const renderFrame = (frame) => {
@@ -1971,6 +2507,7 @@ const renderLiveViewHtml = (session: RecorderSession) => {
         }
 
         screenContext.drawImage(image, 0, 0, screen.width || image.width, screen.height || image.height);
+        streamReady = true;
         dimensionText.textContent = screen.width && screen.height ? screen.width + " x " + screen.height : "";
         reportState();
 
@@ -1998,22 +2535,30 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     };
 
     const connectStream = () => {
+      stream?.close();
+      stream = null;
+      streamPageId = selectedPageId;
+      streamReady = inspectMode;
+      frameSequence += 1;
+      if (!inspectMode) screenContext?.clearRect(0, 0, screen.width, screen.height);
+      if (!inspectMode && !selectedPageId) return setStatus("No open browser tabs", true);
       if (!window.EventSource || !token) {
         setStatus("Live stream unavailable", true);
         return;
       }
 
-      const source = new EventSource(streamUrl());
+      const source = stream = new EventSource(streamUrl());
 
       source.addEventListener("open", () => {
-        setStatus(lastInputError || readyStatus, Boolean(lastInputError));
+        if (stream === source) setStatus(lastInputError || (streamReady ? readyStatus : "Connecting"), Boolean(lastInputError));
       });
 
       source.addEventListener("ready", () => {
-        setStatus(lastInputError || readyStatus, Boolean(lastInputError));
+        if (stream === source) setStatus(lastInputError || (streamReady ? readyStatus : "Connecting"), Boolean(lastInputError));
       });
 
       source.addEventListener("frame", (event) => {
+        if (stream !== source) return;
         try {
           const frame = JSON.parse(event.data);
           renderFrame(frame);
@@ -2023,12 +2568,76 @@ const renderLiveViewHtml = (session: RecorderSession) => {
       });
 
       source.addEventListener("error", () => {
+        if (stream !== source) return;
+        streamReady = inspectMode;
         setStatus("Reconnecting live stream", true);
       });
     };
 
-    screen.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0) return;
+    const refreshTabs = async () => {
+      if (!token || refreshingTabs || changingTab) return;
+      refreshingTabs = true;
+      const epoch = tabEpoch;
+      try {
+        const response = await fetch(withToken(sessionPath + "/tabs"), { cache: "no-store", signal: AbortSignal.timeout(3000) });
+        if (!response.ok) throw new Error("Browser tabs could not be loaded");
+        const inventory = await response.json();
+        if (epoch !== tabEpoch) return;
+        const tabs = Array.isArray(inventory.tabs) ? inventory.tabs : [];
+        if (!tabs.some(item => item.id === selectedPageId)) selectedPageId = inventory.active_page_id || tabs[0]?.id || "";
+        const options = tabs.map((item, index) => [String(item.id), item.title || "Tab " + (index + 1)]);
+        const signature = JSON.stringify(options);
+        if (signature !== tabOptions) {
+          tabOptions = signature;
+          tabPicker.replaceChildren(...options.map(([value, label]) => new Option(label, value)));
+        }
+        tabPicker.value = selectedPageId;
+        recorderTabs.hidden = tabs.length < 2;
+        closeTabButton.disabled = tabs.length < 2;
+        if (streamPageId !== selectedPageId || !stream && selectedPageId) {
+          lastInputError = "";
+          connectStream();
+        }
+      } catch (error) {
+        if (!stream) setStatus(error.message || "Browser tabs could not be loaded", true);
+      } finally { refreshingTabs = false; }
+    };
+
+    const manageTab = async (command, pageId) => {
+      if (!pageId || changingTab || pendingInputs || wheelTimer) {
+        tabPicker.value = selectedPageId;
+        return;
+      }
+      changingTab = true;
+      tabEpoch += 1;
+      tabPicker.disabled = true;
+      closeTabButton.disabled = true;
+      setStatus(command === "close" ? "Closing tab" : "Switching tab");
+      try {
+        const response = await fetch(withToken(sessionPath + "/tabs/" + command), {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-HelloTest-Recorder-Token": token },
+          body: JSON.stringify({page_id: pageId})
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.message || "Unable to change the selected tab");
+        selectedPageId = result.active_page_id || "";
+        lastInputError = "";
+        connectStream();
+      } catch (error) {
+        setStatus(error.message || "Unable to change the selected tab", true);
+      } finally {
+        changingTab = false;
+        tabPicker.disabled = false;
+        closeTabButton.disabled = tabPicker.options.length < 2;
+        tabPicker.value = selectedPageId;
+        void refreshTabs();
+      }
+    };
+    tabPicker?.addEventListener("change", () => void manageTab("activate", tabPicker.value));
+    closeTabButton?.addEventListener("click", () => void manageTab("close", selectedPageId));
+
+    const screenClick = (event, button) => {
       if (!screen.width || !screen.height) return;
       event.preventDefault();
       const rect = screen.getBoundingClientRect();
@@ -2036,8 +2645,10 @@ const renderLiveViewHtml = (session: RecorderSession) => {
       const y = Math.round((event.clientY - rect.top) * (screen.height / rect.height));
       showClickMarker(event.clientX, event.clientY);
       screen.focus({ preventScroll: true });
-      send({ type: "click", x, y });
-    });
+      send({ type: "click", x, y, button, click_count: button === "left" && event.detail === 2 ? 2 : 1 });
+    };
+    screen.addEventListener("click", (event) => screenClick(event, "left"));
+    screen.addEventListener("contextmenu", (event) => screenClick(event, "right"));
 
     screen.addEventListener("keydown", (event) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -2048,25 +2659,34 @@ const renderLiveViewHtml = (session: RecorderSession) => {
         send({ type: "type", text: event.key });
         return;
       }
-      if (["Enter", "Tab", "Escape", "Backspace", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) {
+      if (["Enter", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) {
         event.preventDefault();
         send({ type: "press", key: event.key });
       }
     });
 
+    const flushWheel = () => {
+      if (!wheelTimer) return;
+      window.clearTimeout(wheelTimer);
+      wheelTimer = null;
+      const payload = { type: "scroll", delta_x: wheelDeltaX, delta_y: wheelDeltaY, ...wheelPoint };
+      wheelDeltaX = 0;
+      wheelDeltaY = 0;
+      wheelPoint = null;
+      send(payload);
+    };
+
     screen.addEventListener("wheel", (event) => {
       event.preventDefault();
+      if (!streamReady || changingTab) return;
+      const rect = screen.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) wheelPoint = {
+        x: Math.max(0, Math.round((event.clientX - rect.left) * screen.width / rect.width)),
+        y: Math.max(0, Math.round((event.clientY - rect.top) * screen.height / rect.height))
+      };
       wheelDeltaX += event.deltaX;
       wheelDeltaY += event.deltaY;
-      if (wheelTimer) return;
-      wheelTimer = window.setTimeout(() => {
-        const deltaX = wheelDeltaX;
-        const deltaY = wheelDeltaY;
-        wheelDeltaX = 0;
-        wheelDeltaY = 0;
-        wheelTimer = null;
-        send({ type: "scroll", delta_x: deltaX, delta_y: deltaY });
-      }, 80);
+      if (!wheelTimer) wheelTimer = window.setTimeout(flushWheel, 80);
     }, { passive: false });
 
     const closeActionPanel = (restoreFocus = false) => {
@@ -2174,7 +2794,12 @@ const renderLiveViewHtml = (session: RecorderSession) => {
     });
 
     reportState();
-    connectStream();
+    if (inspectMode) connectStream();
+    else if (token) {
+      void refreshTabs();
+      const tabPoll = window.setInterval(refreshTabs, 750);
+      window.addEventListener("pagehide", () => { window.clearInterval(tabPoll); stream?.close(); }, { once: true });
+    } else setStatus("Live session unavailable", true);
   </script>
 </body>
 </html>`;
@@ -2182,10 +2807,11 @@ const renderLiveViewHtml = (session: RecorderSession) => {
 
 const stopSession = async (session: RecorderSession) => {
   if (session.status === "running") {
-    await Promise.all(session.context.pages().flatMap(page => page.frames()).map(frame => frame.evaluate(async () => {
+    await boundedRecorderEvidence(Promise.all(session.context.pages().flatMap(page => page.frames()).map(frame => frame.evaluate(async () => {
       const recorderWindow = window as typeof window & { __hellotestRecorderFlush?: () => Promise<void> };
       await recorderWindow.__hellotestRecorderFlush?.();
-    }).catch(() => undefined)));
+    }).catch(() => undefined))));
+    await boundedRecorderEvidence(Promise.all([...(pendingRecorderEvidence.get(session) || [])]));
     session.status = "stopped";
   }
 
@@ -2245,12 +2871,16 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
     reply.header("cache-control", "no-store");
     if (!agentToken) { reply.code(409); return { ready: false, code: "INSPECTION_AGENT_NOT_CONFIGURED", message: "Restart the local agent using the pairing command from Object Repository." }; }
     const ready = await access(chromium.executablePath()).then(() => true, () => false);
-    const execution = (app as FastifyInstance & { pairedLocalExecution?: { agent_id: string; execution_protocol_version: number; local_execution: boolean; parameter_expressions_v1?: boolean } }).pairedLocalExecution;
+    const execution = (app as FastifyInstance & { pairedLocalExecution?: { agent_id: string; execution_protocol_version: number; local_execution: boolean; parameter_expressions_v1?: boolean; recorded_waits_v1?: boolean; recorded_locators_v1?: boolean; recorded_browser_contexts_v1?: boolean; api_response_bindings_v1?: boolean } }).pairedLocalExecution;
     return { ready, service: "hellotest-inspection-agent", protocol_version: 1,
       agent_id: execution?.agent_id || null,
       execution_protocol_version: execution?.execution_protocol_version || null,
       supported_web_engines: execution ? ["playwright"] : [],
       capabilities: { repository_inspection: true, local_execution: Boolean(execution?.local_execution), local_browser_build: Boolean(execution?.local_execution), parameter_expressions_v1: execution?.parameter_expressions_v1 === true,
+        recorded_waits_v1: execution?.recorded_waits_v1 === true,
+        recorded_locators_v1: execution?.recorded_locators_v1 === true,
+        recorded_browser_contexts_v1: execution?.recorded_browser_contexts_v1 === true,
+        api_response_bindings_v1: execution?.api_response_bindings_v1 === true,
         playwright_mcp_runtime: (app as FastifyInstance & { playwrightMcpRuntime?: unknown }).playwrightMcpRuntime || null },
       ...(ready ? {} : { message: "Chromium is not installed. Run the setup command again to install Playwright browsers." }) };
   });
@@ -2289,7 +2919,7 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
     }
 
     const pages = session.context.pages().filter((page) => !page.isClosed());
-    const activePage = await resolveActivePage(session);
+    const activePage = pages.length ? await resolveActivePage(session) : null;
     const activePageId = getRecorderPageId(activePage);
 
     return {
@@ -2325,13 +2955,38 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
     }
     try {
       const page = await resolveRecorderPage(session, pageId);
+      await Promise.all(page.frames().map(installRecorderDocument));
       await page.bringToFront();
+      if (session.purpose !== 'repository-inspect' && session.active_page_id !== pageId) {
+        pushRecorderAction(session, { type: 'tab', locator: 'browser.tab', text: 'Tab activated', url: page.url(),
+          page_id: pageId, source: 'remote-control' });
+      }
       session.active_page_id = getRecorderPageId(page);
       touchSession(session);
       return { session_id: session.id, active_page_id: session.active_page_id, page: await serializeRecorderPage(page) };
     } catch (error) {
       reply.code(409);
       return { message: error instanceof Error ? error.message : "Unable to activate the selected browser tab" };
+    }
+  });
+
+  app.post('/api/v1/recorder/sessions/:id/tabs/close', async (request, reply) => {
+    const session = sessions.get((request.params as { id: string }).id);
+    if (!session) return reply.code(404).send({ message: 'Recorder session not found' });
+    if (!requireRecorderToken(request, session)) return reply.code(403).send({ message: 'Recorder live view token is invalid or expired' });
+    if (session.status !== 'running' || session.purpose === 'repository-inspect') return reply.code(409).send({ message: 'Closing a tab requires a running recording session.' });
+    const pageId = normalizeText((request.body as { page_id?: string } | null)?.page_id);
+    if (!pageId) return reply.code(400).send({ message: 'page_id is required' });
+    if (session.context.pages().filter(page => !page.isClosed()).length <= 1) return reply.code(409).send({ message: 'Keep one browser tab open while recording.' });
+    try {
+      const page = await resolveRecorderPage(session, pageId);
+      const url = page.url();
+      await Promise.all([page.waitForEvent('close', { timeout: 5000 }), page.close({ runBeforeUnload: true })]);
+      pushRecorderAction(session, { type: 'tab', locator: 'browser.tab', text: 'Tab closed', url, page_id: pageId, source: 'remote-control' });
+      touchSession(session);
+      return { session_id: session.id, active_page_id: session.active_page_id };
+    } catch (error) {
+      return reply.code(409).send({ message: error instanceof Error ? error.message : 'Unable to close the selected browser tab' });
     }
   });
 
@@ -2399,7 +3054,7 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
 
   app.post("/api/v1/recorder/sessions/:id/highlight", async (request, reply) => {
     const params = request.params as { id: string };
-    const body = request.body as { page_id?: string | null; locator?: string | null; label?: string | null; retain_existing?: boolean; clear_existing?: boolean } | null;
+    const body = request.body as { page_id?: string | null; expected_page_url?: string | null; locator?: string | null; label?: string | null; retain_existing?: boolean; clear_existing?: boolean } | null;
     const session = sessions.get(params.id);
     const locator = normalizeText(body?.locator);
 
@@ -2418,6 +3073,7 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
 
     try {
       const page = await resolveRecorderPage(session, body?.page_id);
+      if (body?.expected_page_url && page.url() !== body.expected_page_url) throw new Error("The captured browser tab has navigated. Return to the captured screen before highlighting.");
       await page.bringToFront().catch(() => undefined);
       if (body?.clear_existing === true) {
         await clearRepositoryHighlights(page);
@@ -2440,6 +3096,7 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
     const params = request.params as { id: string };
     const body = request.body as {
       page_id?: string | null;
+      expected_page_url?: string | null;
       fields?: Array<{ locator?: string | null; name?: string | null }>;
     } | null;
     const session = sessions.get(params.id);
@@ -2469,6 +3126,7 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
 
     try {
       const page = await resolveRecorderPage(session, body?.page_id);
+      if (body?.expected_page_url && page.url() !== body.expected_page_url) throw new Error("The captured browser tab has navigated. Return to the captured screen or inspect its current fields.");
       await page.bringToFront().catch(() => undefined);
       await clearRepositoryHighlights(page).catch(() => undefined);
 
@@ -2504,6 +3162,7 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
       ]);
       const capturedAt = new Date().toISOString();
       const pageUrl = page.url();
+      if (body?.expected_page_url && pageUrl !== body.expected_page_url) throw new Error("The captured browser tab changed during validation. Reinspect the current screen.");
       const allUnique = fields.every((field) => field.is_unique);
       touchSession(session);
 
@@ -2543,22 +3202,29 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
       const pageId = getRecorderPageId(page);
       const cacheKey = `${session.id}:${pageId || ""}`;
 
-      const elements = await page.evaluate(() => {
-        const inspectWindow = window as typeof window & {
-          __hellotestInspectResult?: unknown;
-          __hellotestInspectSelections?: unknown[];
-        };
-        const queued = Array.isArray(inspectWindow.__hellotestInspectSelections)
-          ? inspectWindow.__hellotestInspectSelections
-          : [];
-        const latest = inspectWindow.__hellotestInspectResult;
-        const selections = queued.length ? queued : latest ? [latest] : [];
-        inspectWindow.__hellotestInspectSelections = [];
-        inspectWindow.__hellotestInspectResult = null;
-        return selections;
-      }).catch(() => []) as RecorderInspectElement[];
+      const pageUrl = page.url();
+      const pageOrigin = recorderOrigin(pageUrl);
+      const captured = (await Promise.all(page.frames().map(async frame => {
+        const framePath = frame === page.mainFrame() ? [] : await boundedRecorderEvidence(captureRecorderFramePath(frame, pageOrigin));
+        if (!framePath) return [];
+        const elements = await frame.evaluate(() => {
+          const inspectWindow = window as typeof window & {
+            __hellotestInspectResult?: unknown;
+            __hellotestInspectSelections?: unknown[];
+          };
+          const queued = Array.isArray(inspectWindow.__hellotestInspectSelections)
+            ? inspectWindow.__hellotestInspectSelections
+            : [];
+          const latest = inspectWindow.__hellotestInspectResult;
+          const selections = queued.length ? queued : latest ? [latest] : [];
+          inspectWindow.__hellotestInspectSelections = [];
+          inspectWindow.__hellotestInspectResult = null;
+          return selections;
+        }).catch(() => []) as RecorderInspectElement[];
+        return elements.map(element => ({ frame, framePath, element }));
+      }))).flat();
 
-      const validElements = elements.filter((element) =>
+      const validElements = captured.filter(({ element }) =>
         element
         && typeof element === "object"
         && typeof element.locator === "string"
@@ -2625,35 +3291,58 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
           timeout: 5_000
         }).catch(() => null);
       };
-      const selections = await Promise.all(validElements.map(async (element) => {
-        const validatedCandidates = await validateInspectionLocatorCandidates(page, element.locator_candidates || [], element.selection_token);
+      const checkedSelections = await Promise.all(validElements.map(async ({ frame, framePath, element }) => {
+        const validatedCandidates = await validateInspectionLocatorCandidates(frame, element.locator_candidates || [], element.selection_token);
         const primary = validatedCandidates[0];
+        const capturedElement = primary?.locator || element.locator;
         element = { ...element, locator: primary?.locator || element.locator, locator_kind: primary?.strategy || element.locator_kind,
           locator_candidates: primary ? validatedCandidates : (element.locator_candidates || []).map(candidate => ({ ...candidate, matchCount: 0, recommended: false,
             warning: "The captured field is no longer available. Reinspect it before using this locator." })) };
-        if (element.selection_token) await page.evaluate(token => {
+        if (element.selection_token) await frame.evaluate(token => {
           (window as typeof window & { __hellotestInspectTargets?: Map<string, Element> }).__hellotestInspectTargets?.delete(token);
         }, element.selection_token).catch(() => undefined);
-        const [elementScreenshot, ancestorScreenshot] = await Promise.all([
-          screenshotClip(element.rect),
-          screenshotClip(element.ancestor_rect)
-        ]);
+        let elementScreenshot: Buffer | null, ancestorScreenshot: Buffer | null;
+        if (framePath.length) {
+          const currentPath = await boundedRecorderEvidence(captureRecorderFramePath(frame, pageOrigin));
+          if (!primary || JSON.stringify(currentPath) !== JSON.stringify(framePath) || page.url() !== pageUrl) return null;
+          const scope = (locator: string) => repositoryFrameLocator(framePath, locator);
+          element = { ...element, locator: scope(capturedElement), locator_candidates: validatedCandidates.map(candidate => ({ ...candidate, locator: scope(candidate.locator) })) };
+          elementScreenshot = await resolveInspectionRepositoryLocator(page, element.locator).screenshot({
+            type: "jpeg", quality: SCREENCAST_QUALITY, timeout: 2_000
+          }).catch(() => null);
+          ancestorScreenshot = null;
+        } else {
+          [elementScreenshot, ancestorScreenshot] = await Promise.all([screenshotClip(element.rect), screenshotClip(element.ancestor_rect)]);
+        }
         return {
           element,
           element_screenshot_url: elementScreenshot ? `data:image/jpeg;base64,${elementScreenshot.toString("base64")}` : null,
           ancestor_screenshot_url: ancestorScreenshot ? `data:image/jpeg;base64,${ancestorScreenshot.toString("base64")}` : null
         };
       }));
+      const selections = checkedSelections.filter((selection): selection is RecorderInspectSelectionResult => selection !== null);
+      if (!selections.length) {
+        reply.code(204);
+        return "";
+      }
       const primarySelection = selections.at(-1) as RecorderInspectSelectionResult;
+      const popup = await page.opener().catch(() => null);
+      if (page.url() !== pageUrl) throw new Error("The selected browser tab navigated during capture. Inspect its current fields.");
+      const popupUrl = popup && recorderOrigin(pageUrl) ? new URL(pageUrl) : null;
 
       const result: RecorderInspectResult = {
         captured_at: new Date().toISOString(),
         page_id: pageId,
+        ...(popupUrl ? {
+          repository_page_scope: "popup" as const,
+          repository_page_url: popupUrl.origin + popupUrl.pathname,
+          ...(popupUrl.search || popupUrl.hash ? { observed_route_sha256: createHash("sha256").update(popupUrl.href).digest("hex") } : {})
+        } : {}),
         page_title: pageTitle,
-        page_url: page.url(),
+        page_url: pageUrl,
         screen_dom: screenDom || null,
         accessibility_tree: accessibilityTree || null,
-        screen_fingerprint: createHash("sha256").update(`${page.url()}\n${screenDom}`).digest("hex"),
+        screen_fingerprint: createHash("sha256").update(`${pageUrl}\n${screenDom}`).digest("hex"),
         screen_screenshot_url: screenshot ? `data:image/jpeg;base64,${screenshot.toString("base64")}` : null,
         element_screenshot_url: primarySelection.element_screenshot_url,
         ancestor_screenshot_url: primarySelection.ancestor_screenshot_url,
@@ -2886,6 +3575,8 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
       y?: unknown;
       text?: unknown;
       key?: unknown;
+      button?: unknown;
+      click_count?: unknown;
       url?: unknown;
       delta_x?: unknown;
       delta_y?: unknown;
@@ -2899,14 +3590,20 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
       if (type === "click") {
         const x = normalizePositiveNumber(body?.x);
         const y = normalizePositiveNumber(body?.y);
+        const button = body?.button ?? 'left';
+        const clickCount = body?.click_count ?? 1;
 
         if (x === null || y === null) {
           reply.code(400);
           return { message: "click input requires non-negative x and y coordinates" };
         }
+        if (button !== 'left' && button !== 'right' || clickCount !== 1 && (clickCount !== 2 || button !== 'left')) {
+          return reply.code(400).send({ message: 'Click input requires a left or right button and a supported click count.' });
+        }
 
+        const remoteInputId = randomUUID();
         const action = pushRecorderAction(session, {
-          type: "click",
+          type: button === 'right' ? 'rightclick' : clickCount === 2 ? 'dblclick' : 'click',
           locator: null,
           text: `Click at ${x}, ${y}`,
           value: null,
@@ -2915,12 +3612,24 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
           page_title: null,
           x,
           y,
+          click_count: clickCount,
+          remote_input_id: remoteInputId,
           source: "remote-control"
         });
-        if (action) {
-          void enrichRemoteClickAction(session, page, action.index, x, y, app.log);
+        if (action) await enrichRemoteClickAction(session, page, action.index, x, y, app.log);
+        await stampRemoteRecorderInput(page, remoteInputId);
+        try {
+          if (clickCount === 1) {
+            await page.mouse.click(x, y, { button });
+          } else {
+            // The viewer already sent the first click in this pair. Send only
+            // the second press and release, with the browser's click count.
+            await page.mouse.move(x, y);
+            await page.mouse.down({ clickCount });
+            await page.mouse.up({ clickCount });
+          }
         }
-        await page.mouse.click(x, y);
+        finally { await stampRemoteRecorderInput(page, null); }
       } else if (type === "type") {
         const text = clipRawText(body?.text, REMOTE_TEXT_LIMIT);
 
@@ -2936,9 +3645,14 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
         }
 
         const remoteInputId = randomUUID();
-        await page.evaluate((inputId) => { (window as typeof window & { __hellotestRecorderRemoteInputId?: string | null }).__hellotestRecorderRemoteInputId = inputId; }, remoteInputId);
+        const inChildFrame = await boundedRecorderEvidence(page.evaluate(() => {
+          let active = document.activeElement;
+          while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+          return active?.matches('iframe,frame') === true;
+        }));
+        await stampRemoteRecorderInput(page, remoteInputId);
         try { await page.keyboard.press(key); }
-        finally { await page.evaluate(() => { (window as typeof window & { __hellotestRecorderRemoteInputId?: string | null }).__hellotestRecorderRemoteInputId = null; }).catch(() => undefined); }
+        finally { await stampRemoteRecorderInput(page, null); }
         pushRecorderAction(session, {
           type: "press",
           locator: "keyboard",
@@ -2947,12 +3661,17 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
           url: page.url(),
           page_id: getRecorderPageId(page),
           page_title: await resolvePageTitle(page),
+          ...(inChildFrame ? { frame_scope: "child", unverified_target: true } : {}),
           source: "remote-control",
           remote_input_id: remoteInputId
         });
       } else if (type === "scroll") {
         const deltaX = Number(body?.delta_x) || 0;
         const deltaY = Number(body?.delta_y) || 0;
+        const x = normalizePositiveNumber(body?.x);
+        const y = normalizePositiveNumber(body?.y);
+        if (!Number.isFinite(deltaX) || !Number.isFinite(deltaY) || Math.abs(deltaX) > 100000000 || Math.abs(deltaY) > 100000000
+          || (x === null) !== (y === null)) return reply.code(400).send({ message: 'Scroll input requires finite deltas and an optional viewport point.' });
         pushRecorderAction(session, {
           type: "scroll",
           locator: "viewport",
@@ -2961,8 +3680,10 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
           url: page.url(),
           page_id: getRecorderPageId(page),
           page_title: await resolvePageTitle(page),
-          source: "remote-control"
+          source: "remote-control",
+          ...(x !== null && y !== null ? { x, y } : {})
         });
+        if (x !== null && y !== null) await page.mouse.move(x, y);
         await page.mouse.wheel(deltaX, deltaY);
       } else if (type === "goto") {
         const url = normalizeUrl(body?.url);
@@ -3160,17 +3881,24 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
         const type = normalizeText(payload.type) || "click";
         const normalizedType = RECORDER_ACTION_TYPES.has(type as RecorderAction["type"]) ? type as RecorderAction["type"] : "click";
         const sourcePage = source.page || null;
+        const sourceFrame = source.frame;
+        const child = sourceFrame && sourcePage && sourceFrame !== sourcePage.mainFrame();
+        const pageUrl = sourcePage?.url() || null;
+        const locator = normalizeText(payload.locator);
+        const token = typeof payload.target_token === "string" && /^\d{1,10}$/.test(payload.target_token) ? payload.target_token : null;
 
         const recorded = pushRecorderAction(session, {
           type: normalizedType,
-          locator: normalizeText(payload.locator),
+          locator,
           text: normalizeText(payload.text),
           value: ["fill", "change", "upload", "select", "check", "uncheck", "press", "tab", "scroll"].includes(normalizedType) && typeof payload.value === 'string' ? payload.value : null,
-          url: normalizeText(payload.url) || sourcePage?.url() || null,
+          private_input: ["fill", "change"].includes(normalizedType) && payload.private_input === true,
+          url: child ? pageUrl : normalizeText(payload.url) || pageUrl,
           page_id: getRecorderPageId(sourcePage),
           page_title: null,
-          frame_scope: source.frame && sourcePage && source.frame !== sourcePage.mainFrame() ? "child" : "main",
-          frame_url: source.frame && sourcePage && source.frame !== sourcePage.mainFrame() ? source.frame.url() : null,
+          frame_scope: child ? "child" : "main",
+          frame_url: child ? sourceFrame.url() : null,
+          unverified_target: payload.semantic_target === true && !locator,
           click_count: typeof payload.click_count === "number" && Number.isSafeInteger(payload.click_count) ? payload.click_count : null,
           remote_input_id: normalizeText(payload.remote_input_id),
           keyboard_activation_id: normalizeText(payload.keyboard_activation_id),
@@ -3178,14 +3906,40 @@ export const registerRecorderRoutes = async (app: FastifyInstance) => {
           y: normalizePositiveNumber(payload.y),
           source: normalizeText(payload.source) === "page-recorder" ? "page-recorder" : "browser",
           timestamp: normalizeText(payload.timestamp) || new Date().toISOString()
+        }, sourceFrame);
+        if (!recorded) return;
+        if (token) recorderActionTokens.set(recorded, token);
+        else recorderActionTokens.delete(recorded);
+        delete recorded.locator_alternatives;
+        const candidates = Array.isArray(payload.locator_candidates) ? payload.locator_candidates
+          .filter((candidate): candidate is string => typeof candidate === "string" && candidate.length > 0 && candidate.length <= 1_000).slice(0, 12) : [];
+        const evidence = Promise.all([
+          boundedRecorderEvidence(resolvePageTitle(sourcePage)),
+          child ? boundedRecorderEvidence(captureRecorderFramePath(sourceFrame, recorderOrigin(pageUrl || ""))) : undefined,
+          token && sourceFrame && candidates.length ? boundedRecorderEvidence(validateRecorderActionLocator(sourceFrame, token, candidates)) : undefined
+        ]).then(([title, framePath, verifiedLocator]) => {
+          recorded.page_title = title || null;
+          if (token && recorderActionTokens.get(recorded) !== token) return;
+          if (framePath) recorded.frame_path = framePath;
+          if (verifiedLocator?.length) {
+            const [primary, ...alternatives] = verifiedLocator;
+            recorded.locator = primary;
+            const durable = alternatives.filter(isDurableRecorderAlternative).slice(0, 3);
+            if (durable.length) recorded.locator_alternatives = durable;
+          }
+          if (verifiedLocator === null && payload.semantic_target === true) {
+            recorded.locator = null;
+            recorded.unverified_target = true;
+          }
         });
-        if (recorded) recorded.page_title = await resolvePageTitle(sourcePage);
+        await trackRecorderEvidence(session, evidence);
       });
       await context.addInitScript(recorderInitScript);
       context.on("page", (page) => attachPageCapture(session, page, app.log));
 
       const page = context.pages()[0] || await context.newPage();
       attachPageCapture(session, page, app.log);
+      session.active_page_id = getRecorderPageId(page);
       sessions.set(id, session);
 
       if (startUrl) {

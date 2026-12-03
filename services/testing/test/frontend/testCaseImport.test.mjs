@@ -12,7 +12,8 @@ function load(url) {
   new Function('exports', 'require', source)(exports, id => id.startsWith('.') ? load(new URL(id + '.ts', url)) : require(id));
   return exports;
 }
-const { parseTestCaseCsv, buildTestCaseImportTemplate, buildImportedStepPreview } = load(new URL('../../frontend/lib/testCaseImport.ts', import.meta.url));
+const { parseTestCaseCsv, buildTestCaseImportTemplate, buildImportedStepPreview, stageTestCaseCsv,
+  stageNormalizedTestCases, validateTestCaseImportPreview } = load(new URL('../../frontend/lib/testCaseImport.ts', import.meta.url));
 const csv = records => { const headers = Object.keys(records[0]); const cell = value => '"' + (typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')).replaceAll('"', '""') + '"'; return [headers.map(cell).join(','), ...records.map(row => headers.map(key => cell(row[key])).join(','))].join('\n'); };
 test('download template roundtrips metadata, grouped steps, shared definitions and parameter data', () => {
   const rows = parseTestCaseCsv(csv(buildTestCaseImportTemplate())).rows;
@@ -76,4 +77,28 @@ test('multiline CSV, member identities, Gherkin, scoped references and legacy st
   assert.equal(row.gherkin_document, value['Gherkin Document']);
   assert.deepEqual(row.parameter_values, { number: '7', truth: 'false' });
   assert.equal(buildImportedStepPreview(row).length, 2);
+});
+
+test('editable CSV keeps original record numbers while validating changed values and ignoring removed rows and columns', () => {
+  const { preview, warnings } = stageTestCaseCsv('Title,Description,Priority,Extra\nA,,9,delete\nB,note,2,keep\nC');
+  assert.ok(warnings.length);
+  assert.equal(preview.rows[2].cells.length, 1, 'ragged rows stay compact');
+  const revised = { headers: ['Title', 'Description', 'Priority'], rows: [
+    { sourceRow: preview.rows[0].sourceRow, cells: ['Changed A', 'Revised, with a comma', '3'] },
+    preview.rows[2]
+  ] };
+  assert.deepEqual(revised.rows.map(row => row.sourceRow), [2, 4]);
+  assert.deepEqual(validateTestCaseImportPreview(revised), { failed: 0, errors: [], rows: [
+    { title: 'Changed A', description: 'Revised, with a comma', priority: 3 }, { title: 'C' }
+  ] });
+  assert.deepEqual(validateTestCaseImportPreview({ ...revised, rows: [{ sourceRow: 19, cells: ['', '', '3'] }] }),
+    { failed: 1, errors: [{ row: 19, message: 'Title is required.' }], rows: [] });
+});
+
+test('normalized source and partial-queue rows preserve structured fields and selected row numbers', () => {
+  const source = { title: 'Postman request', labels: ['smoke,kept'], steps: [{ step_type: 'api', api_request: { method: 'GET', url: '/users' } }],
+    parameter_values: { count: '0', explicit_blank: '' }, test_data_options: { override_shared_steps: false } };
+  const preview = stageNormalizedTestCases([source], [256]);
+  assert.equal(preview.rows[0].sourceRow, 256);
+  assert.deepEqual(validateTestCaseImportPreview(preview, true).rows, [source]);
 });

@@ -63,7 +63,7 @@ function Fixture() {
       <h1>Project workspace</h1><p>The application stays visible and usable while loading.</p>
       <div style={{height:1200}}>{first && <LoadingState label={label} description="Retrieving dialog details." />}</div>
     </section>
-    {second && <TileCardSkeletonGrid count={3} />}
+    {second && <TileCardSkeletonGrid label="Loading stories" />}
     {third && <WorkspacePageSkeleton label="Loading workspace" />}
     {!first && !second && !third && <button style={{position:'fixed',top:'50%',left:'50%'}} onClick={() => setReadyClicks(value => value + 1)}>Ready content {readyClicks}</button>}
   </main>;
@@ -145,7 +145,7 @@ test('12-bar shared loader stays centered, respects motion preferences, and pres
     await page.getByRole('button', { name:'Update label', exact:true }).click();
     await page.getByRole('status', { name:'Loading updated details', exact:true }).waitFor();
     await page.getByRole('button', { name:'Finish dialog', exact:true }).click();
-    await page.getByRole('status', { name:'Loading tiles', exact:true }).waitFor();
+    await page.getByRole('status', { name:'Loading stories', exact:true }).waitFor();
     await verifyCenter();
     await page.getByRole('button', { name:'Finish tiles', exact:true }).click();
     await page.getByRole('status', { name:'Loading workspace', exact:true }).waitFor();
@@ -193,7 +193,7 @@ test('12-bar shared loader stays centered, respects motion preferences, and pres
       }
     }
     await page.getByRole('button', { name:'Finish dialog', exact:true }).click();
-    await page.getByRole('status', { name:'Loading tiles', exact:true }).waitFor();
+    await page.getByRole('status', { name:'Loading stories', exact:true }).waitFor();
     // Some production dialogs intentionally keep a light canvas in dark mode.
     // The body-level loader must remain visible over those mixed surfaces too.
     await page.goto(`${baseUrl}/${name}.html`);
@@ -286,7 +286,7 @@ test('12-bar shared loader stays centered, respects motion preferences, and pres
     await advance(250);
     await verifySameIndicator();
     assert.equal(await timedLoader.evaluate(node => node.classList.contains('is-exiting')), false, 'New work restores the indicator from its fade');
-    await timingPage.getByRole('status', { name:'Loading tiles', exact:true }).waitFor();
+    await timingPage.getByRole('status', { name:'Loading stories', exact:true }).waitFor();
     assert.equal(await timedLoader.count(), 1, 'New work during exit cancels the old removal timer');
     await action('finishAll');
     await advance(180);
@@ -300,7 +300,7 @@ test('12-bar shared loader stays centered, respects motion preferences, and pres
     await action('startTiles');
     await advance(160);
     await action('finishDialog');
-    await timingPage.getByRole('status', { name:'Loading tiles', exact:true }).waitFor();
+    await timingPage.getByRole('status', { name:'Loading stories', exact:true }).waitFor();
     await verifySameIndicator();
     await advance(30);
     await action('finishAll');

@@ -737,6 +737,19 @@ body > .modal-backdrop:not(.profile-dialog-backdrop) {
   gap: 0.55rem;
 }
 
+.page-header-title-row:has(> .page-header-title-actions) {
+  display: flex;
+}
+
+.page-header-text:has(> .page-header-title-row > .page-header-title-actions) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.page-header-title-actions {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+}
+
 .page-header-title {
   font-size: clamp(1.35rem, 2vw, 1.8rem);
   line-height: 1.08;

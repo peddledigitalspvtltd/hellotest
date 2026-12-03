@@ -7,6 +7,7 @@ const member=row=>{const value=text(metadata(row).object_name)||text(row.locator
 const scope=row=>JSON.stringify([row.project_id||null,row.app_type_id||null]);
 const strings=value=>Array.isArray(value)?value.filter(item=>typeof item==='string'&&item):[];
 const routeDigest=row=>/^[a-f0-9]{64}$/.test(metadata(row).observed_route_sha256||'')?metadata(row).observed_route_sha256:null;
+const pageScope=row=>metadata(row).repository_page_scope==='popup'?'popup':'page';
 const identityKeys=['merged_into_entry_id','reference_aliases','screen_aliases','source_owners','repository_identity_version'];
 function repositoryInputMetadata(value) {const clean={...(value&&typeof value==='object'&&!Array.isArray(value)?value:{})};for(const key of identityKeys)delete clean[key];return clean;}
 function canonicalPageUrl(value) {
@@ -28,20 +29,20 @@ function canonicalizeRepositoryRows(input) {
   const rows=input.map(row=>({...row,metadata:{...metadata(row)}}));
   const byId=new Map(rows.map(row=>[row.id,row]));
   const route=row=>{const parent=byId.get(metadata(row).screen_entry_id);return parent&&scope(parent)===scope(row)&&isScreen(parent)?routeDigest(parent)||routeDigest(row):routeDigest(row);};
-  const resolve=row=>{const seen=new Set();let current=row;while(current?.metadata.merged_into_entry_id){if(seen.has(current.id))return null;seen.add(current.id);const target=byId.get(current.metadata.merged_into_entry_id);if(!target||scope(target)!==scope(row)||isScreen(target)!==isScreen(row)||route(target)!==route(row))return null;current=target;}return current;};
+  const resolve=row=>{const seen=new Set();let current=row;while(current?.metadata.merged_into_entry_id){if(seen.has(current.id))return null;seen.add(current.id);const target=byId.get(current.metadata.merged_into_entry_id);if(!target||scope(target)!==scope(row)||pageScope(target)!==pageScope(row)||isScreen(target)!==isScreen(row)||route(target)!==route(row))return null;current=target;}return current;};
   for(const row of rows)if(row.metadata.merged_into_entry_id){const target=resolve(row);if(!target||target.id===row.id)delete row.metadata.merged_into_entry_id;else row.metadata.merged_into_entry_id=target.id;}
   const namedScreens=new Map();
-  for(const row of ranked(rows.filter(isScreen)))if(canonicalPageUrl(row.page_url)){const key=scope(row)+'::'+name(row);if(!namedScreens.has(key))namedScreens.set(key,row);}
+  for(const row of ranked(rows.filter(isScreen)))if(canonicalPageUrl(row.page_url)){const key=scope(row)+'::'+pageScope(row)+'::'+name(row);if(!namedScreens.has(key))namedScreens.set(key,row);}
   const groups=new Map();
   // A parent screen supplies identity for legacy fields without their own URL.
   for(const row of rows) {
     const identity=resolve(row)||row;
     const rawParent=byId.get(identity.metadata.screen_entry_id),parent=rawParent?resolve(rawParent):null;
-    const matching=namedScreens.get(scope(row)+'::'+name(identity));
-    const parentUrl=parent&&scope(parent)===scope(row)?canonicalPageUrl(parent.page_url):null;
+    const matching=namedScreens.get(scope(row)+'::'+pageScope(identity)+'::'+name(identity));
+    const parentUrl=parent&&scope(parent)===scope(row)&&pageScope(parent)===pageScope(row)?canonicalPageUrl(parent.page_url):null;
     const url=parentUrl||canonicalPageUrl(identity.page_url)||canonicalPageUrl(matching?.page_url);
     const routeIdentity=parent&&scope(parent)===scope(row)?routeDigest(parent)||routeDigest(identity):routeDigest(identity)||(!canonicalPageUrl(identity.page_url)?routeDigest(matching):null);
-    const key=scope(row)+'::'+(url?'url:'+url:'name:'+name(identity))+(routeIdentity?'::observed-route:'+routeIdentity:'');
+    const key=scope(row)+'::'+pageScope(identity)+'::'+(url?'url:'+url:'name:'+name(identity))+(routeIdentity?'::observed-route:'+routeIdentity:'');
     const group=groups.get(key)||[];group.push(row);groups.set(key,group);
   }
   const usedScreenNames=new Map();

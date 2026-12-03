@@ -59,7 +59,11 @@ function collectCaseParameterNames(item, steps = [], { scopedOnly = false } = {}
     }
   };
   const gherkin = item.authoring_mode === "gherkin";
-  addText(item.title, gherkin); addText(item.gherkin_document, true);
+  // A recorder replacement uses its saved steps as the executable source.
+  if (item.test_data_options?.linked_manual_parameter_policy !== 'recorded_plan') {
+    addText(item.title, gherkin);
+    addText(item.gherkin_document, true);
+  }
   for (const step of steps) {
     addText(step.action, gherkin); addText(step.expected_result, gherkin);
     collectCodeParameterNames(step.automation_code).forEach(name => names.add(name));

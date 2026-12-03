@@ -1,7 +1,7 @@
 const db = require("@hellotest/platform/backend/src/db");
 const { randomUUID: uuid } = require("crypto");
 const testSuiteService = require("./testSuite.service");
-const { splitImportSequence, buildNameLookup, resolveImportRow } = require("./testCaseImportResolution");
+const { splitImportSequence, buildNameLookup, resolveImportRow, readImportRowNumbers } = require("./testCaseImportResolution");
 const { validateTestCaseImportRow } = require("@hellotest/platform/backend/src/utils/testCaseImportValidation");
 const sharedStepSyncService = require("./sharedStepSync.service");
 const mobileFeatureService = require("@hellotest/platform/backend/services/mobileFeature.service");
@@ -29,7 +29,9 @@ const {normalizeParameterLayer}=require('@hellotest/platform/backend/src/utils/s
 // A stale precedence marker must never keep shadowing live linked defaults.
 const caseDataOptions = (input, values, previousOptions) => {
   const options=normalizeDataOptions(input);
-  const previousPrivate=previousOptions?normalizeDataOptions(previousOptions).private_parameter_names||[]:[];
+  const previous=previousOptions?normalizeDataOptions(previousOptions):{};
+  if(previous.linked_manual_parameter_policy)options.linked_manual_parameter_policy=previous.linked_manual_parameter_policy;
+  const previousPrivate=previous.private_parameter_names||[];
   if(previousPrivate.length)options.private_parameter_names=[...new Set([...previousPrivate,...(options.private_parameter_names||[])])].sort();
   if(!options.parameter_overrides?.length&&!options.private_parameter_names?.length)return options;
   const ownNames=new Set(Object.keys(normalizeParameterLayer(values,'t')));
@@ -907,13 +909,17 @@ const loadImportLookups = async (appTypeId, projectId) => {
 const normalizeImportBatches = ({ batches = [], rows = [], import_source, file_name } = {}) => {
   if (Array.isArray(batches) && batches.length) {
     return batches
-      .map((batch, index) => ({
-        batch_index: index + 1,
-        file_name: normalizeText(batch?.file_name || batch?.fileName) || `Batch ${index + 1}`,
-        import_source: normalizeImportSource(batch?.import_source || batch?.importSource || import_source || "csv"),
-        row_offset: Math.max(Number(batch?.row_offset ?? batch?.rowOffset ?? 0) || 0, 0),
-        rows: Array.isArray(batch?.rows) ? batch.rows.filter((row) => row && typeof row === "object" && !Array.isArray(row)) : []
-      }))
+      .map((batch, index) => {
+        const rows = Array.isArray(batch?.rows) ? batch.rows.filter((row) => row && typeof row === "object" && !Array.isArray(row)) : [];
+        return {
+          batch_index: index + 1,
+          file_name: normalizeText(batch?.file_name || batch?.fileName) || `Batch ${index + 1}`,
+          import_source: normalizeImportSource(batch?.import_source || batch?.importSource || import_source || "csv"),
+          row_offset: Math.max(Number(batch?.row_offset ?? batch?.rowOffset ?? 0) || 0, 0),
+          row_numbers: readImportRowNumbers(batch?.row_numbers, rows.length),
+          rows
+        };
+      })
       .filter((batch) => batch.rows.length);
   }
 
@@ -1546,7 +1552,7 @@ exports.preflightTestCaseImport = async ({ app_type_id, requirement_id, rows = [
       } catch (error) {
         failed += 1;
         if (errors.length < 100) errors.push({
-          file_name: batch.file_name, row: batch.row_offset + index + 1,
+          file_name: batch.file_name, row: batch.row_numbers?.[index] ?? batch.row_offset + index + 1,
           message: (error.message || "Unable to validate Test Case").slice(0, 500)
         });
       }
@@ -1655,7 +1661,7 @@ exports.bulkImportTestCases = async ({ app_type_id, requirement_id, rows = [], c
     });
 
     for (const [index, row] of batch.rows.entries()) {
-      const rowNumber = batch.row_offset + index + 1;
+      const rowNumber = batch.row_numbers?.[index] ?? batch.row_offset + index + 1;
 
       try {
         const normalizedRow = validateTestCaseImportRow(row);

@@ -12,6 +12,34 @@ test('configured empty values remain valid and old generated source or run captu
  const resolver=createBrowserParameterResolver({caseValues:{'t.name':''},steps});
  assert.doesNotThrow(()=>assertBuildInputs(steps,resolver));
 });
+
+test('live setup distinguishes an unconfigured case input from an intentionally saved blank',()=>{
+ const steps=[{id:'configured',action:'Enter @t.reviewed_blank'},{id:'missing',action:'Enter @t.missing'}];
+ const resolver=createBrowserParameterResolver({caseValues:{'t.reviewed_blank':''},steps,defaultMissingInputs:true});
+ assert.deepEqual(missingBuildInputs(steps,resolver,{requireInteractiveSetup:true}).map(row=>[row.step_id,row.required_parameters]),[['missing',['t.missing']]]);
+ assert.deepEqual(missingBuildInputs(steps,resolver),[]);
+});
+
+test('explicit safe synthetic aliases stay separate from real, protected, blank and ordinary missing data',()=>{
+ const {isSafeSyntheticAlias}=require('@hellotest/automation/parameters');
+ const steps=[{step_type:'web',id:'input',action:'Enter @r.synthetic_label, @r.synthetic_email, @r.synthetic_name and @r.synthetic_note',expected_result:'Saved'},
+  {step_type:'web',id:'login',action:'Enter @t.password and @t.account'}];
+ const resolver=createBrowserParameterResolver({steps,caseValues:{'r.synthetic_name':''},privateParameterNames:['r.synthetic_note'],
+  environment:{variables:[{key:'r.synthetic_email',value:'approved-qa@example.test'}]},defaultMissingInputs:true});
+ assert.ok(isSafeSyntheticAlias('r.synthetic_label',resolver.publicParameterValues['r.synthetic_label']));
+ assert.equal(resolver.publicParameterValues['r.synthetic_email'],'approved-qa@example.test');
+ assert.equal(resolver.publicParameterValues['r.synthetic_name'],'');
+ assert.ok(!Object.hasOwn(resolver.publicParameterValues,'r.synthetic_note'));
+ assert.deepEqual(resolver.syntheticTestData,[{parameter:'r.synthetic_label',source:'safe_synthetic_alias'}]);
+ assert.deepEqual(missingBuildInputs(steps,resolver,{requireInteractiveSetup:true}).map(step=>step.required_parameters),[['r.synthetic_note'],['t.account','t.password']]);
+ const later=createBrowserParameterResolver({materialize:false});
+ later.registerStepReferences([{step_type:'web',action:'Enter @r.synthetic_email'}]);
+ assert.match(later.publicParameterValues['r.synthetic_email'],/@example\.invalid$/);
+ assert.equal(isSafeSyntheticAlias('r.synthetic_email','someone@real.example'),false);
+ const firstSample=later.publicParameterValues['r.synthetic_email'];
+ later.registerStepReferences([{step_type:'web',action:'Enter @r.synthetic_email'}]);
+ assert.equal(later.publicParameterValues['r.synthetic_email'],firstSample,'the same build uses one frozen sample');
+});
 test('a prior authored API capture handoff is excluded from browser-only static input checks',()=>{
  const api={id:'invoice',step_type:'api',action:'Fetch invoice with @t.http_token',api_request:{method:'GET',url:'/invoice',captures:[{path:'$.number',parameter:'t.invoice'}]}};
  const web={id:'input',step_type:'web',action:'Enter @t.invoice'};

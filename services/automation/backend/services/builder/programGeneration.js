@@ -2,6 +2,8 @@
 function createProgramGeneration(ports) {
 const exports = ports.exports;
 const require = ports.require;
+const { authoredApiIntent, assertAuthoredApiIntent } = require('../../lib/build/automationApiIntent');
+const { priorApiCaptureNames, apiCaptureContext, assertApiCaptureDependencies } = require('../../lib/build/automationApiParameterContract');
 
 
 const buildPrompt = ({
@@ -43,7 +45,11 @@ const buildPrompt = ({
     JSON.stringify(buildContext || { environment: null, configuration: null, data_set: null }),
     "",
     ports.aiInstructionBlock("ai.automation.keyword_generation", "aiAutomationBuilder.prompt.90"),
-    JSON.stringify(steps.map(ports.summarizeStep)),
+    JSON.stringify(steps.map(step => {
+      const summary = ports.summarizeStep(step);
+      if (summary.type !== 'api') return summary;
+      return { ...summary, authored_api_intent:authoredApiIntent(step), ...(step.prior_api_captures ? {prior_api_captures:step.prior_api_captures} : {}) };
+    })),
     "",
     ports.aiInstructionBlock("ai.automation.keyword_generation", "aiAutomationBuilder.prompt.91"),
     JSON.stringify(ports.summarizeScreenCatalog(cacheRows)),
@@ -102,20 +108,21 @@ const normalizeStepCandidate = (candidate, stepsById, stepsByOrder, appTypeKind)
     throw new Error("Automation output contains an unsupported runtime. Use web, api, android or ios.");
   }
   const apiRequest = candidate.api_request ?? candidate.apiRequest;
+  let normalizedRequest = null;
   if (apiRequest && ports.normalizeTestStepType(suppliedType, ports.inferAutomationStepType(step, {appTypeKind})) === "api") {
-    ports.validateGeneratedApiRequest(apiRequest, {stepOrder:step.step_order, existingRequest:step.api_request, expectedResult:step.expected_result, action:step.action});
+    normalizedRequest = ports.validateGeneratedApiRequest(apiRequest, {stepOrder:step.step_order, existingRequest:step.api_request, expectedResult:step.expected_result, action:step.action});
   }
 
   return {
     step,
     step_type: ports.normalizeTestStepType(candidate.step_type || candidate.stepType, ports.inferAutomationStepType(step, {appTypeKind})),
     automation_code: ports.normalizeRichText(candidate.automation_code || candidate.automationCode || candidate.code),
-    api_request: ports.normalizeApiRequest(candidate.api_request || candidate.apiRequest)
+    api_request: normalizedRequest || ports.normalizeApiRequest(apiRequest)
   };
 };
 
 
-const normalizeLlmBuild = (payload, steps, cacheRows, startUrl, grounding) => {
+const normalizeLlmBuild = (payload, steps, cacheRows, startUrl, grounding, {completedUpdates = []} = {}) => {
   const stepsById = new Map(steps.map((step) => [step.id, step]));
   const stepsByOrder = new Map(steps.map((step) => [Number(step.step_order || 0), step]));
   const candidates = Array.isArray(payload?.steps) ? payload.steps : [];
@@ -130,6 +137,7 @@ const normalizeLlmBuild = (payload, steps, cacheRows, startUrl, grounding) => {
   });
 
   if (byStepId.size !== steps.length) throw new Error("Automation output is incomplete. Every manual step needs an executable mapping. Retry with more context.");
+  const proposedApiUpdates = [...byStepId.values()].filter(update => update.step_type === 'api');
   const updates = steps.map((step) => {
     const candidate = byStepId.get(step.id);
     const stepType = candidate?.step_type || ports.normalizeTestStepType(step.step_type, "web");
@@ -144,8 +152,15 @@ const normalizeLlmBuild = (payload, steps, cacheRows, startUrl, grounding) => {
       catch { throw new Error(`Step ${step.step_order} contains invalid JavaScript. Retry generation.`); }
     }
     if (stepType === "api" && !candidate?.api_request?.url) throw new Error(`Step ${step.step_order} needs a complete API request.`);
-    if (stepType === 'api' && grounding?.parameters) ports.assertApiParameterBindings(step, candidate.api_request, grounding.parameters);
-    if (stepType === "api" && grounding?.apiOrigins) ports.validateApiRequestGrounding(candidate.api_request,grounding.apiOrigins,grounding.resolveText);
+    if (stepType === 'api') {
+      const earlier = priorApiCaptureNames(step,[...completedUpdates,...proposedApiUpdates],grounding?.priorApiCaptureNames);
+      if (grounding?.apiOrigins) ports.validateApiRequestGrounding(candidate.api_request,grounding.apiOrigins,grounding.resolveText);
+      assertApiCaptureDependencies(step,candidate.api_request,grounding?.apiPlan || steps,earlier);
+      if (grounding?.parameters) ports.assertApiParameterBindings(step,candidate.api_request,{
+        ...grounding.parameters,...Object.fromEntries(earlier.map(name=>[name,'']))
+      });
+      assertAuthoredApiIntent(step, candidate.api_request);
+    }
 
     return {
       step,
@@ -190,7 +205,7 @@ function projectUpstreamSteps(steps, caseType, resolver) {
   });
 }
 
-function browserModelCompletion({ integration, featureKey, resolver, assertAccess, signal, trace }) {
+function browserModelCompletion({ integration, featureKey, resolver, assertAccess, signal, trace, onProgress = async () => {} }) {
   return async ({ prompt, phase, step, nativeTools, referenceImages, timeoutMs, beforeDispatch }) => {
     await assertAccess();
     const input = resolver.redactUpstream(prompt);
@@ -199,7 +214,21 @@ function browserModelCompletion({ integration, featureKey, resolver, assertAcces
     const content = referenceImages?.length
       ? require('@hellotest/platform/backend/src/utils/aiReferenceImages').imageUserContent(input, referenceImages)
       : undefined;
-    return require('@hellotest/platform/backend/src/utils/llmTraceContext').run({
+    let retryProgress = Promise.resolve();
+    const onTransportEvent = event => {
+      if (event.event !== 'dependency.request_retry') return;
+      const status = Number.isInteger(event.status_code) && event.status_code >= 400 && event.status_code <= 599 ? event.status_code : null;
+      const details = { active_step_id: step?.id, model_phase: phase, attempt: event.attempt + 1,
+        ...(Number.isFinite(event.delay_ms) ? { delay_ms: event.delay_ms } : {}), ...(status ? { http_status: status } : {}) };
+      // The shared provider transport invokes its event hook synchronously.
+      // Queue these writes without delaying the bounded retry itself.
+      retryProgress = retryProgress.then(() => onProgress({
+        phase: 'automation.agent.model.transport.retry', level: 'warning', details,
+        message: status ? `The model provider returned HTTP ${status}. Retrying the current model request.`
+          : 'The model provider connection was interrupted. Retrying the current model request.'
+      })).catch(error => require('../../lib/build/automationProgressDiagnostics').reportDiagnosticFailure({operation:'upstream_model_retry_progress',error}));
+    };
+    try { return await require('@hellotest/platform/backend/src/utils/llmTraceContext').run({
       ...trace, generation_scope: phase, generation_section_ids: step?.id ? [step.id] : [],
       automation_case_generation: true, automation_browser_loop: true, mcp_context_depth: 1
     }, () => ports.requestChatCompletion({
@@ -208,8 +237,9 @@ function browserModelCompletion({ integration, featureKey, resolver, assertAcces
       nativeTools: actor ? nativeTools : undefined,
       ...(Number.isFinite(timeoutMs) ? { timeoutMs: Math.max(1, timeoutMs) } : {}),
       ...(repair ? { timeoutMs: Math.max(1, Math.min(30_000, timeoutMs || 30_000)), maxAttempts: 1 } : {}),
-      beforeDispatch: beforeDispatch || assertAccess
-    }));
+      beforeDispatch: beforeDispatch || assertAccess, onTransportEvent
+    })); }
+    finally { await retryProgress; }
   };
 }
 
@@ -232,7 +262,7 @@ async function generateWebProgram({ steps, automationCaseType, resolver, engine,
     apiPrompt: step => buildPrompt({ ...nativeContext.prompt, steps: [step] }),
     normalizeApiBuild: (payload, required, captureBindings = []) => normalizeLlmBuild(payload, required, [], session.startUrl, {
       ...nativeContext.grounding,
-      parameters: { ...nativeContext.grounding.parameters, ...Object.fromEntries(captureBindings.map(name => [name, ''])) }
+      apiPlan: steps, priorApiCaptureNames: captureBindings
     })
   });
 }
@@ -241,7 +271,7 @@ function generateContractProgram({ featureKey, featureProfile, grounding, reposi
   return ports.completeAutomationBuild({
     ...options,
     feedbackInstruction: ports.aiInstructionBlock(featureKey, 'automationBuild.completionFeedback'),
-    validate: (payload, required) => normalizeLlmBuild(payload, required, repositoryRows, options.startUrl, grounding),
+    validate: (payload, required, context) => normalizeLlmBuild(payload, required, repositoryRows, options.startUrl, { ...grounding, apiPlan:options.steps }, context),
     validateOutcome: async payload => {
       validateMetadata?.(payload);
       await require('@hellotest/platform/backend/src/utils/aiFeatureRuntime').validateValue(payload, featureProfile);
@@ -280,6 +310,8 @@ function authoredApiTargets(steps, resolver) {
 
 const artifactProgressPhases = new Set([
   'automation.agent.section.started', 'automation.agent.section.completed', 'automation.agent.browser.startup_retry',
+  'automation.agent.flow.planning', 'automation.agent.flow.planned',
+  'automation.agent.model.transport.retry', 'automation.agent.model.proposal.retry', 'automation.agent.upstream.observation.retry',
   'automation.agent.section.blocked', 'automation.agent.validation.blocked', 'automation.agent.verification',
   'automation.agent.browser.failed', 'automation.agent.save.failed', 'automation.llm.failed', 'automation.agent.generation.partitioned'
 ]);
@@ -313,18 +345,21 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
   const environment = await require("../../lib/build/automationBuildEnvironment").requireBuildEnvironment(test_environment_id, ports.testEnvironmentService.getTestEnvironment);
   if (environment && (environment.project_id !== project_id || environment.app_type_id && environment.app_type_id !== app_type_id)) throw Object.assign(new Error('The selected Test Environment must belong to this project and application.'), {statusCode:403});
   const source = Array.isArray(draft.steps) ? draft.steps : [];
-  if (!source.length || source.length > 200) throw Object.assign(new Error('Automation preview needs between 1 and 200 authored Test Case steps.'),{statusCode:422});
   const platform = ports.resolveAutomationDraftSteps(draft, source, { appTypeKind:app_type_kind });
   const automationCaseType = platform.automation_case_type;
-  const steps = platform.steps;
-  const hasWeb=steps.some(step=>step.step_type==='web');
+  const flowBrief=ports.normalizeRichText(additional_context)||ports.normalizeRichText(draft.description);
+  const planFromBrief=!source.length&&['web','api'].includes(automationCaseType)&&Boolean(flowBrief)&&!draft.gherkin_document;
+  if ((!source.length&&!planFromBrief)||source.length>200) throw Object.assign(new Error('Supply up to 200 authored steps, or describe the intended Web or API flow and expected outcome.'),{statusCode:422,code:'AUTOMATION_CASE_STEPS_INVALID'});
+  let steps = platform.steps;
+  const dataReferenceSteps=planFromBrief?[{action:flowBrief,expected_result:''}]:steps;
+  const hasWeb=planFromBrief&&automationCaseType==='web'||steps.some(step=>step.step_type==='web');
   if (inspect_browser && hasWeb && steps.some(step=>!['web','api'].includes(step.step_type))) throw Object.assign(
     new Error('Build browser and API sections together. Build native device sections separately using supplied selector evidence.'),
     {code:'AUTOMATION_UPSTREAM_RUNTIME_UNSUPPORTED',statusCode:422});
-  if(wantsVerification&&steps.some(step=>step.step_type!=='web'))throw Object.assign(
+  if(wantsVerification&&(!hasWeb||steps.some(step=>step.step_type!=='web')))throw Object.assign(
     new Error('Isolated verification supports complete web plans. Use a configured Test Run for API or native device sections.'),
     {code:'AUTOMATION_VERIFICATION_UNSUPPORTED',statusCode:422});
-  const startUrl=ports.normalizeAutomationStartUrl(environment?.base_url || draft.automation_start_url,{required:ports.requiresAutomationStartUrl({appTypeKind:automationCaseType,steps})});
+  const startUrl=ports.normalizeAutomationStartUrl(environment?.base_url || draft.automation_start_url,{required:planFromBrief&&hasWeb||ports.requiresAutomationStartUrl({appTypeKind:automationCaseType,steps})});
   const executionContext={test_environment_id:environment?.id || test_environment_id || null,...(selectedDataSetId?{test_data_set_id:selectedDataSetId}:{})};
   if (new Set(steps.map(step=>step.id)).size !== steps.length) throw Object.assign(new Error('Draft step identifiers must be unique.'),{statusCode:422});
   const featureKey = 'ai.agentic.automation-engineer';
@@ -334,10 +369,10 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
   const resolver=test_environment_id || selectedDataSetId
     ? await require("../../lib/parameters/automationBrowserParameters").loadBrowserParameterResolver({testCase:{...draft,project_id,app_type_id,automation_start_url:startUrl},projectId:project_id,userId:user_id,
       caseValues:{...(draft.parameter_values||{}),...runtime_parameter_values},privateParameterNames:[...(draft.test_data_options?.private_parameter_names||[]),...Object.keys(runtime_parameter_values)],
-      steps,test_environment_id,test_data_set_id:selectedDataSetId || undefined,protectSelectedDataSet:true,
+      steps:dataReferenceSteps,test_environment_id,test_data_set_id:selectedDataSetId || undefined,protectSelectedDataSet:true,
       expectedSelectedDataSetRevision:expected_test_data_set_revision,materialize:allow_browser_actions})
     : require("../../lib/parameters/automationBrowserParameters").createBrowserParameterResolver({testCase:draft,caseValues:{...(draft.parameter_values||{}),...runtime_parameter_values},
-      privateParameterNames:[...(draft.test_data_options?.private_parameter_names||[]),...Object.keys(runtime_parameter_values)],steps,materialize:allow_browser_actions});
+      privateParameterNames:[...(draft.test_data_options?.private_parameter_names||[]),...Object.keys(runtime_parameter_values)],steps:dataReferenceSteps,materialize:allow_browser_actions});
   const assertAccess = async () => {
     signal?.throwIfAborted();
     const current = await ports.getOptionalEvidenceAccess({ id: user_id }, project_id, previewPermissions);
@@ -363,10 +398,31 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
       buildContext,
       additionalContext: resolver.projectText(promptContext) },
     grounding: { appTypeKind: app_type_kind, automationCaseType, parameters: resolver.promptValues,
-      resolveText: resolver.projectText, apiOrigins: ports.navigationOrigins(startUrl, additional_context, steps, authoredApiTargets(steps, resolver)) }
+      resolveText: resolver.projectText, apiOrigins: ports.navigationOrigins(startUrl, additional_context, planFromBrief&&automationCaseType==='api'?flowBrief:undefined, steps, authoredApiTargets(steps, resolver)) }
+  };
+  const planDraftFromBrief = async browser => {
+    const planner=require('../../lib/build/automationFlowPlanning');
+    const planningApi=automationCaseType==='api';
+    let entry;
+    const deadlineMs=Date.now()+180_000;
+    const applicationEvidence=browser?await planner.observeUpstreamEntry({browser,startUrl,redact:resolver.redactUpstream,
+      assertAccess,signal,deadlineMs,onNavigation:result=>{entry=result;}}):undefined;
+    const proposed=await planner.planAutomationFlow({featureKey,allowedTypes:[automationCaseType],deadlineMs,signal,draftOnly:true,onProgress,
+      context:{user_request:planner.projectFlowPlanningBrief(flowBrief,resolver),case:projectedCase,build_context:buildContext,
+        ...(planningApi?{api_authoring:{instruction:'Describe ordered business actions, one HTTP request per step. Keep each documented method and endpoint in the action. Preserve expected HTTP status, meaningful response checks and deliberate negative expectations. When a later request uses a value returned earlier, explicitly name the earlier response JSONPath and an @r output in its expected result, then reference that exact output in the consuming action. Keep service-owned IDs and credentials as configured inputs. Keep unknown endpoints as an explicit required input.'}}:{}),
+        ...(applicationEvidence?{application_evidence:applicationEvidence}:{}),...(boundedEvidence?{supporting_evidence:resolver.projectPrivateText(boundedEvidence)}:{})},
+      requiredParameterNames:resolver.referencedParameterNames(dataReferenceSteps),referencedParameterNames:resolver.referencedParameterNames,
+      complete:async (prompt,timeoutMs)=>{await assertAccess();return ports.requestChatCompletion({integration,featureKey,prompt,signal,
+        timeoutMs:Math.min(ports.LLM_TIMEOUT_MS,timeoutMs),browserReview:Boolean(browser),beforeDispatch:assertAccess});},parse:ports.extractJsonPayload});
+    steps=ports.resolveAutomationDraftSteps(draft,proposed,{appTypeKind:app_type_kind}).steps;
+    resolver.registerStepReferences(steps);
+    await onProgress({phase:'automation.agent.flow.planned',message:`Prepared ${steps.length} sections for the unsaved ${planningApi?'API':'Web'} draft.`,
+      details:{flow_source:'agent_brief',steps:steps.map(step=>({step_id:step.id,step_order:step.step_order,step_type:step.step_type,action:step.action,expected_result:step.expected_result})),verification_status:'unverified'}});
+    return entry;
   };
   if (inspect_browser && hasWeb) {
-    require('../../lib/build/automationBuildInputPreflight').assertBuildInputs(steps, resolver, { environment, requireInteractiveSetup: allow_browser_actions });
+    const assertPreviewInputs=()=>require('../../lib/build/automationBuildInputPreflight').assertBuildInputs(steps,resolver,{environment,requireInteractiveSetup:allow_browser_actions});
+    if(!planFromBrief)assertPreviewInputs();
     const engine = await ports.resolveTestEngineIntegration({ project_id, app_type_id });
     const browser = await require('../../lib/upstream/automationPreviewBrowser').connectPreviewBrowser({
       integration: engine, startUrl, secrets: resolver.upstreamBindings().secrets, signal,
@@ -374,14 +430,19 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     }, { retryStartup: retry_browser_startup === true, onProgress, beforeConnect: assertAccess, requireInspectionTools: true });
     let build;
     try {
+    let initialNavigation;
+    if(planFromBrief){
+      try{initialNavigation=await planDraftFromBrief(browser);assertPreviewInputs();}
+      catch(error){await browser.close().catch(()=>{});throw error;}
+    }
     const complete = browserModelCompletion({
-      integration, featureKey, resolver, assertAccess, signal,
+      integration, featureKey, resolver, assertAccess, signal, onProgress,
       trace: { project_id, app_type_id, actor_id: user_id, automation_case_type: automationCaseType, mcp_context: 'supplied_native_evidence' }
     });
     build = await generateWebProgram({
       steps, automationCaseType, resolver, engine, nativeContext, complete, startUrl, brief: additional_context,
       promptContext: { case: projectedCase, build_context: buildContext, ...(boundedEvidence ? { supporting_evidence: resolver.projectText(boundedEvidence) } : {}) },
-      interactive: allow_browser_actions, browser, signal, assertAccess, onProgress
+      interactive: allow_browser_actions, browser, initialNavigation, signal, assertAccess, onProgress
     });
     const validateBuild = async candidate => {
       await assertAccess();
@@ -419,6 +480,7 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     const nativeDraft = previewDraft(draft, nativeSteps, automationCaseType, resolver);
     const executable = await ports.createArtifactContent({ testCase: nativeDraft, updates: build.updates, values: resolver.exportParameterValues, baseURL: startUrl });
     return {draft:nativeDraft,steps:nativeSteps,parameter_values:nativeDraft.parameter_values,automation_start_url:startUrl,test_environment_id:executionContext.test_environment_id,execution_context:executionContext,summary:build.summary,instructions:previewInstructions(nativeSteps),executable:{filename:'automation.spec.ts',language:'typescript',framework:'playwright',code:executable},verification_status:verification?.status==='passed'?'verified':'unverified',...(verification?{verification}:{}),live_validation:build.browser_evidence?.live_validation,...(Array.isArray(build.browser_evidence?.sections)?{browser_checks:build.browser_evidence.sections}:{}),validation:{status:'passed',checks:['upstream_playwright_source','source_parameter_binding','expected_result_assertions','source_preserving_instruction_mapping',...(nativeSteps.some(step=>step.step_type==='api')?['native_api_contract']:[])]},generation_mode:'llm',build_engine:'upstream-playwright-v1',warnings:build.warnings||[],...(detailed ? { browser_evidence: build.browser_evidence } : {}),
+      ...(resolver.syntheticTestData?.length?{synthetic_test_data:resolver.syntheticTestData}:{}),...(planFromBrief?{flow_source:'agent_brief'}:{}),
       side_effects:{cases_saved:0,target_requests:1,browser_actions:build.side_effects?.browser_actions||0,browser_effect_dispatched:build.side_effects?.browser_effect_dispatched===true},
       completion_attempts:1,integration:{id:integration.id,name:integration.name,model:integration.model},parameter_bindings:{private_parameter_references:resolver.privateParameterNames,required_external_parameters:resolver.referencedParameterNames(nativeSteps).filter(name=>resolver.privateParameterNames.includes(name)&&!Object.hasOwn(nativeDraft.parameter_values,name))}};
     }catch(error){
@@ -429,6 +491,7 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
       throw error;
     }
   }
+  if(planFromBrief)await planDraftFromBrief();
   const promptSteps=resolver.projectSteps(steps).map((step,index)=>({
     ...JSON.parse(resolver.projectPrivateText(JSON.stringify(step),{preserveReferences:true})),
     ...ports.automationExpectedResultTemplate(steps[index],resolver),
@@ -452,7 +515,7 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
       validateMetadata, onProgress,
       generate: ({ feedback, feedbackInstruction }) => complete([prompt, feedbackInstruction, JSON.stringify(feedback)].join('\n\n'))
     };
-    const canPartition = steps.length > 1 && steps.every(step => step.step_type === 'web');
+    const canPartition = steps.length > 1 && steps.every(step => ['web','api'].includes(step.step_type));
     let build;
     try { build = await generateContractProgram({ ...contract, retryTruncatedOutput: !canPartition }); }
     catch (error) {
@@ -463,11 +526,13 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
         message: 'The provider reached its output limit. Generating and validating one authored section at a time.',
         details: { total_sections: steps.length, verification_status: 'unverified' } });
       build = await generateContractProgram({ ...contract, sequential: true, maxAttempts: 2,
-        generate: ({ activeStepId, completionOnly, feedback, feedbackInstruction }) => {
+        generate: ({ activeStepId, completionOnly, feedback, feedbackInstruction, completedUpdates }) => {
           const remaining = deadline - Date.now();
           if (remaining <= 0) throw Object.assign(new Error('The time budget for section-by-section drafting elapsed.'), { code: 'AUTOMATION_BUILD_DEADLINE', statusCode: 504 });
+          const scopedSteps = promptSteps.filter(step => step.id === activeStepId).map(step => step.step_type === 'api'
+            ? { ...step, prior_api_captures: apiCaptureContext(step, priorApiCaptureNames(step, completedUpdates)) } : step);
           const scopedPrompt = buildPrompt({ ...nativeContext.prompt,
-            steps: promptSteps.filter(step => step.id === activeStepId),
+            steps: scopedSteps,
             buildContext: { ...nativeContext.prompt.buildContext, browser_policy: { transport: 'not_requested', interaction_mode: 'not_configured' } }
           });
           const instruction = completionOnly
@@ -494,6 +559,7 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     const hasMobile=nativeSteps.some(step=>['android','ios'].includes(step.step_type));
     const executable = hasMobile ? null : await ports.createArtifactContent({testCase:nativeDraft,updates:build.updates,values:nativeDraft.parameter_values,baseURL:startUrl||''});
     return {draft:nativeDraft,steps:nativeSteps,parameter_values:nativeDraft.parameter_values,
+      ...(resolver.syntheticTestData?.length?{synthetic_test_data:resolver.syntheticTestData}:{}),...(planFromBrief?{flow_source:'agent_brief'}:{}),
       parameter_bindings:{private_parameter_references:resolver.privateParameterNames,required_external_parameters:resolver.referencedParameterNames(nativeSteps).filter(name=>(resolver.privateParameterNames.includes(name)||/^[ts]\./.test(name))&&!Object.hasOwn(nativeDraft.parameter_values,name))},
       automation_start_url:startUrl || null,test_environment_id:executionContext.test_environment_id,execution_context:executionContext,summary:resolver.projectPrivateText(build.summary),
       instructions:previewInstructions(nativeSteps),
@@ -509,12 +575,17 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
   }
 }
 
+// Trusted only inside the authoring process. A nested provider error can say
+// its own request was never dispatched without speaking for the whole case.
+const preDispatchPreviewFailures = new WeakSet();
+exports.isPreviewFailureBeforeBrowserEffect = error => preDispatchPreviewFailures.has(error);
 exports.previewAutomationDraft = async input => {
   try { return await previewAutomationDraft(input); }
   catch (error) {
     if (Object.isExtensible(error)) {
       error.effect_dispatched ??= false;
       error.outcome_unknown ??= false;
+      if (error.effect_dispatched === false && error.outcome_unknown === false && !error.transactionOutcomeUnknown) preDispatchPreviewFailures.add(error);
     }
     throw error;
   }
@@ -591,6 +662,7 @@ const buildCaseCore = async ({
     testCase = await ports.selectCaseWithScope.get(test_case_id);
     steps = await ports.selectStepsForCase.all(test_case_id);
   }
+  await require(".././automationBuildTargets.service").registerTarget(transaction_id,test_case_id);
   const preparedPlatform = ports.resolveAutomationCaseSteps(testCase, steps, { appTypeKind: testCase.app_type_kind });
   if (preparedPlatform.automation_case_type !== automationCaseType) throw Object.assign(new Error('The linked automation case uses a different platform than the reviewed source. Open the automation case, review its steps and build using its selected type.'), { code: 'AUTOMATION_CASE_TYPE_CHANGED', statusCode: 409, nonRetryable: true });
   const reviewedPlatformKey = ports.storedAutomationCaseType(testCase);
@@ -616,9 +688,15 @@ const buildCaseCore = async ({
     new Error('Build browser and API sections together. Build native device sections separately using supplied selector evidence.'),
     {code:'AUTOMATION_UPSTREAM_RUNTIME_UNSUPPORTED',statusCode:422,nonRetryable:true});
   const { requireGroundedManualCoverage } = require('../../lib/build/automationBuildCompletion');
-  if (flowSource.steps) requireGroundedManualCoverage(flowSource.steps.map((step, index) => ({ ...step, id: `planned-${index + 1}` })), linkedManualCases);
-  let manualLineage = browserBuild && steps.length ? requireGroundedManualCoverage(steps, linkedManualCases) : undefined;
-  await require(".././automationBuildTargets.service").registerTarget(transaction_id,test_case_id);
+  let manualLineage;
+  try {
+    if (flowSource.steps) requireGroundedManualCoverage(flowSource.steps.map((step, index) => ({ ...step, id: `planned-${index + 1}` })), linkedManualCases);
+    if (browserBuild && steps.length) manualLineage = requireGroundedManualCoverage(steps, linkedManualCases);
+  } catch (error) {
+    Object.assign(error, { automation_test_case_id: test_case_id, source_test_case_id: preparedTarget.source_test_case_id,
+      failure_stage: 'context', generation_provider_requests: 0, browser_actions: 0, recovery_action: 'review_manual_coverage' });
+    throw error;
+  }
   const progress=async event=>{await execution_guard?.ensureOwnership();return require(".././automationAgentActivity.service").recordProgress(transaction_id,{...event,details:{test_case_id,...event.details},metadata:{current_phase:event.phase,phase_message:event.message}});};
   const progressionPolicy=allow_browser_actions===true&&browserBuild?'performed_generated_saved':'generated_saved';
   const planMessage = { linked_manual: 'Preparing the Plan from the linked manual steps.', agent_brief: 'Preparing a manual flow from the agent brief.', saved_sections: `Queued ${steps.length} saved sections for generation.` }[flowSource.kind];
@@ -675,7 +753,9 @@ const buildCaseCore = async ({
     projectId: testCase.project_id,
     usageKey: ports.buildFeature(ai_feature)
   });
-  if (!integration) throw new Error("No active LLM integration is configured. Select a model and retry the automation build.");
+  if (!integration) throw Object.assign(new Error('Select an active LLM connection before building automation.'), {
+    code: 'AUTOMATION_MODEL_UNAVAILABLE', statusCode: 422, nonRetryable: true, failure_stage: 'context', automation_stage: 'context'
+  });
   const parameterContext=await ports.loadAutomationParameterContext({testCase,projectId:testCase.project_id,userId:created_by});
   const savePlannedFlow = proposed => require('.././automationFlowPlan.service').saveFlowPlan({
     testCase, steps: proposed, userId: created_by, executionGuard: execution_guard, flowSource: flowSource.kind,
@@ -703,7 +783,11 @@ const buildCaseCore = async ({
       if(!linkedSource||goals(linkedSource.steps)!==goals(reviewedParameterState.sourceSteps))throw Object.assign(new Error('The reviewed manual steps changed before their automation target was prepared. Review the current inputs before rebuilding.'),{statusCode:409,code:'AUTOMATION_PARAMETER_PLAN_CHANGED',nonRetryable:true,failure_stage:'context',generation_provider_requests:0,browser_actions:0});
     }
   }
-  let dataSnapshot=await require("../../lib/build/automationBuildDataSnapshot").prepareBuildDataSnapshot({testCase,projectId:testCase.project_id,userId:created_by,generatedValues:browserParameters.generatedCaseValues,authoredValues:browserParameters.reviewedCaseValues,authoredTemplates:buildParameterValues,defaultedValues:browserParameters.defaultedCaseValues,parameterOverrides:parameterContext.parameter_overrides,privateNames:browserParameters.privateParameterNames});
+  const interactiveBrowser = browserBuild && allow_browser_actions === true;
+  // An authored blank can be a deliberate negative test. A synthesized blank
+  // must remain missing when live authoring asks the user for its real value.
+  const buildDefaultValues = () => interactiveBrowser ? {} : browserParameters.defaultedCaseValues;
+  let dataSnapshot=await require("../../lib/build/automationBuildDataSnapshot").prepareBuildDataSnapshot({testCase,projectId:testCase.project_id,userId:created_by,generatedValues:browserParameters.generatedCaseValues,authoredValues:browserParameters.reviewedCaseValues,authoredTemplates:buildParameterValues,defaultedValues:buildDefaultValues(),parameterOverrides:parameterContext.parameter_overrides,privateNames:browserParameters.privateParameterNames});
   const inputContext={selection:{test_environment_id,test_configuration_id,test_data_set_id,test_suite_id},source_key:browserParameters.inputSourceKey};
   const progressiveState={steps:structuredClone(steps),parameter_context_key:parameterContext.source_key,input_context:inputContext,data_snapshot:dataSnapshot};
   const buildIdentity={manual_context:buildContext.linked_manual_cases,manual_link_ids:manualLinkIds,parameter_context_key:parameterContext.source_key,input_context:inputContext,data_snapshot:dataSnapshot,project_id:testCase.project_id,app_type_id:testCase.app_type_id,case_start_url:reviewedNavigation.savedStartUrl,case_platform_key:ports.storedAutomationCaseType(testCase)};
@@ -788,7 +872,7 @@ const buildCaseCore = async ({
       try{steps=await savePlannedFlow(proposed);}catch(error){error.automation_stage='save';throw error;}
       browserParameters.registerStepReferences(steps);
       assertInputs();
-      dataSnapshot=await require("../../lib/build/automationBuildDataSnapshot").prepareBuildDataSnapshot({testCase,projectId:testCase.project_id,userId:created_by,generatedValues:browserParameters.generatedCaseValues,authoredValues:browserParameters.reviewedCaseValues,authoredTemplates:buildParameterValues,defaultedValues:browserParameters.defaultedCaseValues,parameterOverrides:parameterContext.parameter_overrides,privateNames:browserParameters.privateParameterNames});
+      dataSnapshot=await require("../../lib/build/automationBuildDataSnapshot").prepareBuildDataSnapshot({testCase,projectId:testCase.project_id,userId:created_by,generatedValues:browserParameters.generatedCaseValues,authoredValues:browserParameters.reviewedCaseValues,authoredTemplates:buildParameterValues,defaultedValues:buildDefaultValues(),parameterOverrides:parameterContext.parameter_overrides,privateNames:browserParameters.privateParameterNames});
       Object.assign(progressiveState,{steps:structuredClone(steps),data_snapshot:dataSnapshot});buildIdentity.data_snapshot=dataSnapshot;
       await progress({phase:'automation.agent.flow.planned',message:`Prepared ${steps.length} authored sections for Playwright.`,details:{flow_source:flowSource.kind,steps:steps.map(step=>({step_id:step.id,step_order:step.step_order,action:step.action,expected_result:step.expected_result,step_type:step.step_type})),verification_status:'unverified'}});
     }
@@ -796,7 +880,7 @@ const buildCaseCore = async ({
     await progress({phase:'automation.agent.plan',message:`Queued ${steps.length} sections with grounded linked manual-step coverage.`,details:{generation_mode:'sequential',progression_policy:progressionPolicy,steps:steps.map(step=>({step_id:step.id,step_order:step.step_order,step_type:step.step_type,action:step.action,expected_result:step.expected_result})),manual_steps:manualLineage.manualSteps.map(step=>({manual_step_id:step.id,manual_test_case_id:step.test_case_id,step_order:step.step_order,action:step.action,expected_result:step.expected_result})),manual_coverage:manualLineage.manualCoverage,unmapped_manual_step_ids:manualLineage.unmappedManualStepIds,verification_status:'unverified'}});
     const featureKey = ports.buildFeature(ai_feature);
     const complete = browserModelCompletion({
-      integration, featureKey, resolver: browserParameters, assertAccess, signal: execution_guard?.signal,
+      integration, featureKey, resolver: browserParameters, assertAccess, signal: execution_guard?.signal, onProgress: progress,
       trace: { project_id: testCase.project_id, actor_id: created_by, session_id: transaction_id, test_case_id,
         automation_case_type: automationCaseType,
         mcp_context: knowledgeRows.knowledge.length ? 'retrieved' : knowledgeRows.context_transport === 'not_required' ? 'not_required' : 'unavailable',
@@ -805,6 +889,7 @@ const buildCaseCore = async ({
       }
     });
     let result;
+    const savedWebSectionIds = new Set();
     try {
       result = await generateWebProgram({
         steps: manualLineage.steps, automationCaseType, resolver: browserParameters, engine, startUrl, brief: additional_context,
@@ -847,7 +932,8 @@ const buildCaseCore = async ({
           diagnostics.reportDiagnosticFailure({ activityId:transaction_id, operation:'upstream_section_preview', error });
         }
         await ports.applyBuild({build:{updates:[update],...buildIdentity},executionGuard:execution_guard,createdBy:created_by,progressiveState,partial:true});
-        await progress({phase:'automation.agent.section.saved',message:update.step_type==='api'?`Saved API section ${original.step_order} from its configured contract.`:`Saved section ${original.step_order} from upstream Playwright MCP.`,details:{...preview,...(!preview?{preview_status:'unavailable'}:{}),step_id:original.id,step_ids:[original.id],active_step_id:original.id,active_manual_step_ids:activeManualStepIds,instruction_status:'saved',development_status:'completed',saved_at:new Date().toISOString(),verification_status:'unverified',browser_driver:'playwright_mcp_upstream',runtime:update.step_type}});
+        savedWebSectionIds.add(original.id);
+        await progress({phase:'automation.agent.section.saved',message:update.live_validation?.status==='blocked'?`Saved section ${original.step_order} as a draft for review.`:update.step_type==='api'?`Saved API section ${original.step_order} from its configured contract.`:`Saved section ${original.step_order} from upstream Playwright MCP.`,details:{...preview,...(!preview?{preview_status:'unavailable'}:{}),step_id:original.id,step_ids:[original.id],active_step_id:original.id,active_manual_step_ids:activeManualStepIds,instruction_status:'saved',development_status:'completed',saved_at:new Date().toISOString(),verification_status:'unverified',live_validation:update.live_validation,browser_driver:'playwright_mcp_upstream',runtime:update.step_type}});
       }});
       let stepUpdates=await ports.applyBuild({build:{...result,...buildIdentity},executionGuard:execution_guard,createdBy:created_by,progressiveState});
       const verification = await verifyGeneratedBuild({
@@ -863,9 +949,12 @@ const buildCaseCore = async ({
         }
       });
       let artifact;const warnings=[...(result.warnings||[])];
-      if(transaction_id)try{artifact=await ports.workspaceTransactionService.createTransactionArtifact(transaction_id,{file_name:`${testCase.display_id||testCase.id}-automation.spec.ts`,mime_type:'text/typescript; charset=utf-8',content:await ports.createArtifactContent({testCase,updates:result.updates,values:browserParameters.exportParameterValues,sensitiveNames:browserParameters.privateParameterNames,baseURL:startUrl})});}catch(error){if(execution_guard?.signal?.aborted||[401,403].includes(error.statusCode))throw error;warnings.push('Instructions were saved. The optional downloadable source artifact could not be stored.');}
-      return {test_case_id,source_test_case_id:preparedTarget.source_test_case_id,title:testCase.title,automated:'yes',automation_status:'ready',generated_step_count:stepUpdates.length,completion_attempts:1,verification_status:verification.status==='passed'?'verified':'unverified',verification,warnings,learned_locator_count:0,cache_hits:0,fallback_used:false,integration:{id:integration.id,name:integration.name,model:integration.model},summary:result.summary,artifact_id:artifact?.id||null,step_updates:stepUpdates,manual_coverage:manualLineage.manualCoverage,build_engine:'upstream-playwright-v1',browser_evidence:result.browser_evidence,live_validation:result.browser_evidence?.live_validation};
+      const exportValues = Object.fromEntries(Object.entries(browserParameters.exportParameterValues)
+        .filter(([name]) => !interactiveBrowser || !Object.hasOwn(browserParameters.defaultedCaseValues,name)));
+      if(transaction_id)try{artifact=await ports.workspaceTransactionService.createTransactionArtifact(transaction_id,{file_name:`${testCase.display_id||testCase.id}-automation.spec.ts`,mime_type:'text/typescript; charset=utf-8',content:await ports.createArtifactContent({testCase,updates:result.updates,values:exportValues,sensitiveNames:browserParameters.privateParameterNames,baseURL:startUrl})});}catch(error){if(execution_guard?.signal?.aborted||[401,403].includes(error.statusCode))throw error;warnings.push('Instructions were saved. The optional downloadable source artifact could not be stored.');}
+      return {test_case_id,source_test_case_id:preparedTarget.source_test_case_id,title:testCase.title,automated:'yes',automation_status:'ready',generated_step_count:stepUpdates.length,completion_attempts:1,verification_status:verification.status==='passed'?'verified':'unverified',verification,warnings,learned_locator_count:0,cache_hits:0,fallback_used:false,integration:{id:integration.id,name:integration.name,model:integration.model},summary:result.summary,artifact_id:artifact?.id||null,step_updates:stepUpdates,manual_coverage:manualLineage.manualCoverage,build_engine:'upstream-playwright-v1',browser_evidence:result.browser_evidence,live_validation:result.browser_evidence?.live_validation,side_effects:result.side_effects};
     }catch(error){
+      require('../../lib/build/automationBuildOutcome').preserveCommittedBuild(error,{savedStepIds:[...savedWebSectionIds],allStepIds:steps.map(step=>step.id),result});
       await require("../../lib/browser/automationBrowserDiagnosticArtifact").retainBrowserDiagnostic({
         error, transactionId:transaction_id, assertAccess,
         createArtifact:(id,input)=>ports.workspaceTransactionService.createTransactionArtifact(id,input), appendEvent: ports.appendEvent
@@ -966,7 +1055,7 @@ const buildCaseCore = async ({
         await execution_guard?.ensureOwnership();
         return require(".././automationAgentActivity.service").createSectionPreview(transaction_id,{testCaseId:test_case_id,step,update:normalized.updates.find(item=>item.step.id===step.id),attempt,manualCoverage,repositoryRows:cacheRows,modelCallIds:generationModelCalls.get(attempt)||[],modelCallScope:completionActiveStepId?'section_attempt':'case_attempt',generationProvenance:{source_origin:'model_generated',compiler:'normalized_runtime_v1',review_status:'not_performed'},manualSpecification:buildContext.linked_manual_cases.flatMap(item=>item.steps.map(source=>({...source,manual_test_case_id:item.id,manual_step_id:source.id})))});
       },
-      generate:async({attempt,sectionAttempt,activeStepId,activeManualStepIds=[],completionOnly=false,feedback,feedbackInstruction})=>{
+      generate:async({attempt,sectionAttempt,activeStepId,activeManualStepIds=[],completionOnly=false,feedback,feedbackInstruction,completedUpdates})=>{
         completionAttempt=attempt;completionActiveStepId=activeStepId||null;completionActiveManualStepIds=activeManualStepIds;completionSectionAttempt=sectionAttempt||null;completionSectionIds=(feedback.required_sections||[]).map(step=>step.step_id);
         if(Date.now()>=completionDeadline)throw Object.assign(new Error('Automation agent reached its completion deadline. Existing instructions were retained.'),{code:'AUTOMATION_BUILD_DEADLINE',statusCode:422});
         if(completionOnly||!(feedback.required_sections||[]).length){
@@ -974,7 +1063,9 @@ const buildCaseCore = async ({
           return completeBuild(metadataPrompt,completionDeadline-Date.now(),{generationScope:'case_metadata'});
         }
         const requestedSectionIds=new Set((feedback.required_sections||[]).map(step=>step.step_id));
-        const requestPrompt=feedback.generation_mode==='sequential'?buildPrompt({featureKey:ports.buildFeature(ai_feature),testCase:promptCase,steps:promptSteps.filter(step=>requestedSectionIds.has(step.id)),cacheRows,knowledgeRows,capturedActions,capturedNetwork,buildContext:{...promptBuildContext,generation_scope:{mode:'sequential',active_step_id:activeStepId,active_manual_step_ids:activeManualStepIds}},startUrl,additionalContext:browserParameters.projectText(ports.normalizeRichText(additional_context))}):prompt;
+        const requestedSteps=promptSteps.filter(step=>requestedSectionIds.has(step.id)).map(step => step.step_type === 'api'
+          ? { ...step, prior_api_captures:apiCaptureContext(step,priorApiCaptureNames(step,completedUpdates)) } : step);
+        const requestPrompt=feedback.generation_mode==='sequential'?buildPrompt({featureKey:ports.buildFeature(ai_feature),testCase:promptCase,steps:requestedSteps,cacheRows,knowledgeRows,capturedActions,capturedNetwork,buildContext:{...promptBuildContext,generation_scope:{mode:'sequential',active_step_id:activeStepId,active_manual_step_ids:activeManualStepIds}},startUrl,additionalContext:browserParameters.projectText(ports.normalizeRichText(additional_context))}):prompt;
         return completeBuild([requestPrompt,feedbackInstruction,JSON.stringify(feedback)].filter(Boolean).join('\n\n'),completionDeadline-Date.now());
       }});
     Object.assign(build,buildIdentity);

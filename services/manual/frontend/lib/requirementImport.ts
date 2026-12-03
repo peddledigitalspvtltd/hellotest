@@ -1,4 +1,5 @@
 import { parseCsvGrid } from "@hellotest/platform/frontend/src/shared/lib/csvGrid";
+import type { ImportPreviewData } from "@hellotest/platform/frontend/src/shared/lib/editableImport";
 import type { RequirementIteration, RequirementRelease } from "@hellotest/platform/frontend/src/types";
 
 export type ImportedRequirementRow = {
@@ -30,6 +31,7 @@ export type ImportedRequirementRow = {
 type ParsedCsv = {
   headers: string[];
   rows: ImportedRequirementRow[];
+  rowNumbers: number[];
   warnings: string[];
   errors: string[];
 };
@@ -60,28 +62,42 @@ const HEADER_ALIASES: Record<keyof ImportedRequirementRow, string[]> = {
   status: ["status", "state"]
 };
 
-export function resolveImportedRequirementPlanning(rows: ImportedRequirementRow[], iterations: RequirementIteration[], releases: RequirementRelease[]) {
+export function resolveImportedRequirementPlanning(rows: ImportedRequirementRow[], iterations: RequirementIteration[], releases: RequirementRelease[], rowNumbers?: number[]) {
   const normalize = (value?: string | null) => String(value || "").trim().toLowerCase();
-  return rows.map(row => {
+  const byAlias = <T,>(items: T[], aliases: (item: T) => (string | null | undefined)[]) => {
+    const matches = new Map<string, T[]>();
+    for (const item of items) {
+      for (const alias of new Set(aliases(item).map(normalize).filter(Boolean))) {
+        const group = matches.get(alias);
+        if (group) group.push(item);
+        else matches.set(alias, [item]);
+      }
+    }
+    return matches;
+  };
+  const sprintsByAlias = byAlias(iterations, item => [item.id, item.display_id, item.name]);
+  const releasesByAlias = byAlias(releases, item => [item.id, item.display_id, item.name, item.fix_version]);
+  return rows.map((row, index) => {
+    const issue = (message: string) => new Error(rowNumbers ? `Row ${rowNumbers[index]}: ${message}` : message);
     const next = { ...row };
     const sprintValue = normalize(row.iteration_id || row.sprint);
     if (sprintValue) {
-      const matches = iterations.filter(iteration => [iteration.id, iteration.display_id, iteration.name].some(value => normalize(value) === sprintValue));
-      if (matches.length > 1) throw new Error(`Sprint "${row.iteration_id || row.sprint}" is ambiguous. Use its Sprint ID in the CSV.`);
-      if (!matches.length && row.iteration_id) throw new Error(`Sprint "${row.iteration_id}" is not available in this project.`);
+      const matches = sprintsByAlias.get(sprintValue) || [];
+      if (matches.length > 1) throw issue(`Sprint "${row.iteration_id || row.sprint}" is ambiguous. Use its Sprint ID.`);
+      if (!matches.length && row.iteration_id) throw issue(`Sprint "${row.iteration_id}" is not available in this project.`);
       if (matches[0]) {
-        if (matches[0].state === "closed" && !row.story_id) throw new Error(`Completed Sprint "${matches[0].name}" cannot accept imported Stories.`);
+        if (matches[0].state === "closed" && !row.story_id) throw issue(`Completed Sprint "${matches[0].name}" cannot accept imported Stories.`);
         next.iteration_id = matches[0].id;
         next.sprint = matches[0].name;
       }
     }
     const releaseValue = normalize(row.release_id || row.release || row.fix_version);
     if (releaseValue) {
-      const matches = releases.filter(release => [release.id, release.display_id, release.name, release.fix_version].some(value => normalize(value) === releaseValue));
-      if (matches.length > 1) throw new Error(`Release "${row.release_id || row.release || row.fix_version}" is ambiguous. Use its Release ID in the CSV.`);
-      if (!matches.length && row.release_id) throw new Error(`Release "${row.release_id}" is not available in this project.`);
+      const matches = releasesByAlias.get(releaseValue) || [];
+      if (matches.length > 1) throw issue(`Release "${row.release_id || row.release || row.fix_version}" is ambiguous. Use its Release ID.`);
+      if (!matches.length && row.release_id) throw issue(`Release "${row.release_id}" is not available in this project.`);
       if (matches[0]) {
-        if ((matches[0].persisted_state || matches[0].state) === "released" && !row.story_id) throw new Error(`Completed Release "${matches[0].name}" cannot accept imported Stories.`);
+        if ((matches[0].persisted_state || matches[0].state) === "released" && !row.story_id) throw issue(`Completed Release "${matches[0].name}" cannot accept imported Stories.`);
         next.release_id = matches[0].id;
         next.release = matches[0].name;
         next.fix_version = matches[0].fix_version;
@@ -104,43 +120,46 @@ const parseList = (value: string, criteria = false) => {
   return criteria ? [...new Set(value.split(/\r?\n/).map(item => item.trim()).filter(Boolean))] : parseReferenceList(value);
 };
 
-const findCanonicalKey = (header: string) => {
-  const normalized = normalizeHeader(header);
+const keysByAlias = new Map(Object.entries(HEADER_ALIASES).flatMap(([key, aliases]) =>
+  aliases.map(alias => [alias, key as keyof ImportedRequirementRow] as const)));
+export const storyImportColumnKey = (header: string) => keysByAlias.get(normalizeHeader(header));
 
-  return (Object.entries(HEADER_ALIASES) as Array<[keyof ImportedRequirementRow, string[]]>).find(([, aliases]) =>
-    aliases.includes(normalized)
-  )?.[0];
-};
-
-export function parseRequirementCsv(text: string): ParsedCsv {
+export function readRequirementImportPreview(text: string): ImportPreviewData {
   const grid = parseCsvGrid(text.replace(/^\uFEFF/, ''), {strict:true, preserveWhitespace:true});
+  const [headers = [], ...rows] = grid;
+  return { headers, rows: rows.map((cells, index) => ({ sourceRow: index + 2, cells })) };
+}
 
-  if (!grid.length) {
+export function validateRequirementImportPreview({ headers, rows }: ImportPreviewData): ParsedCsv {
+  if (!headers.length && !rows.length) {
     return {
       headers: [],
       rows: [],
+      rowNumbers: [],
       warnings: ["The CSV file is empty."], errors: ['The CSV file is empty.']
     };
   }
 
-  const headers = grid[0];
-  const headerMap = headers.map((header) => findCanonicalKey(header));
-  const rows = grid.slice(1);
+  const headerMap = headers.map(storyImportColumnKey);
   const warnings: string[] = [];
   const errors: string[] = [];
-  if (rows.length > 10000) errors.push('A Story import supports up to 10,000 rows. Split the CSV into smaller imports.');
+  if (rows.length > 10000) {
+    return { headers, rows: [], rowNumbers: [], warnings, errors: ["A Story import supports up to 10,000 rows. Remove rows or split the CSV into smaller imports."] };
+  }
 
   if (!headerMap.includes("title")) {
     errors.push("A title column is required. Supported aliases include Title, Story, or Summary.");
   }
+  const seenKeys = new Set<keyof ImportedRequirementRow>();
   headerMap.forEach((key, index) => {
     if (!key) errors.push(`Unsupported column "${headers[index]}". Use the downloaded Story template.`);
-    else if (headerMap.indexOf(key) !== index) errors.push(`Column "${headers[index]}" duplicates another ${key} column.`);
+    else if (seenKeys.has(key)) errors.push(`Column "${headers[index]}" duplicates another ${key} column.`);
+    else seenKeys.add(key);
   });
 
-  const normalizedRows = rows
-    .map((row, rowIndex) => {
-      if (row.length !== headers.length) errors.push(`Row ${rowIndex + 2}: expected ${headers.length} columns, received ${row.length}.`);
+  const rowNumbers: number[] = [];
+  const normalizedRows = rows.flatMap(({ sourceRow, cells: row }) => {
+      if (row.length !== headers.length) errors.push(`Row ${sourceRow}: expected ${headers.length} columns, received ${row.length}.`);
       const normalized = row.reduce<Partial<ImportedRequirementRow>>((accumulator, value, index) => {
         const key = headerMap[index];
 
@@ -178,17 +197,18 @@ export function parseRequirementCsv(text: string): ParsedCsv {
           if (!/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(value.trim()) || !Number.isFinite(date.getTime()) || (!value.includes('T') && date.toISOString().slice(0,10) !== value.trim())) throw new Error('Use a valid ISO date such as 2026-10-15.');
         }
         accumulator[key] = value.trim() as never;
-        } catch (error) { errors.push(`Row ${rowIndex + 2}, ${headers[index]}: ${error instanceof Error ? error.message : 'Invalid value.'}`); }
+        } catch (error) { errors.push(`Row ${sourceRow}, ${headers[index]}: ${error instanceof Error ? error.message : 'Invalid value.'}`); }
         return accumulator;
       }, {});
-      if (!normalized.title || normalized.title.trim().length < 2) errors.push(`Row ${rowIndex + 2}: Title must contain at least two characters.`);
-      if (normalized.story_id && !normalized.expected_revision) errors.push(`Row ${rowIndex + 2}: Expected Revision is required when updating a Story ID.`);
-      if (normalized.acceptance_criteria && (normalized.acceptance_criteria.length > 100 || normalized.acceptance_criteria.some(value => value.length > 2000))) errors.push(`Row ${rowIndex + 2}: Acceptance Criteria allows up to 100 entries of 2,000 characters each.`);
-      if (normalized.gherkin_scenarios && (normalized.gherkin_scenarios.length > 20 || normalized.gherkin_scenarios.some(value => value.length > 4000))) errors.push(`Row ${rowIndex + 2}: Gherkin allows up to 20 scenarios of 4,000 characters each.`);
-      if (normalized.dev_completion_target_date && normalized.qa_completion_target_date && new Date(normalized.qa_completion_target_date) < new Date(normalized.dev_completion_target_date)) errors.push(`Row ${rowIndex + 2}: QA target must be on or after the development target.`);
-      return normalized;
-    })
-    .filter((row): row is ImportedRequirementRow => Boolean(row.title?.trim()));
+      if (!normalized.title || normalized.title.trim().length < 2) errors.push(`Row ${sourceRow}: Title must contain at least two characters.`);
+      if (normalized.story_id && !normalized.expected_revision) errors.push(`Row ${sourceRow}: Expected Revision is required when updating a Story ID.`);
+      if (normalized.acceptance_criteria && (normalized.acceptance_criteria.length > 100 || normalized.acceptance_criteria.some(value => value.length > 2000))) errors.push(`Row ${sourceRow}: Acceptance Criteria allows up to 100 entries of 2,000 characters each.`);
+      if (normalized.gherkin_scenarios && (normalized.gherkin_scenarios.length > 20 || normalized.gherkin_scenarios.some(value => value.length > 4000))) errors.push(`Row ${sourceRow}: Gherkin allows up to 20 scenarios of 4,000 characters each.`);
+      if (normalized.dev_completion_target_date && normalized.qa_completion_target_date && new Date(normalized.qa_completion_target_date) < new Date(normalized.dev_completion_target_date)) errors.push(`Row ${sourceRow}: QA target must be on or after the development target.`);
+      if (!normalized.title?.trim()) return [];
+      rowNumbers.push(sourceRow);
+      return [{ ...normalized, title: normalized.title }];
+    });
 
   if (!normalizedRows.length && rows.length) {
     warnings.push("No valid rows were found. Every imported row must include a story title.");
@@ -197,8 +217,13 @@ export function parseRequirementCsv(text: string): ParsedCsv {
   return {
     headers,
     rows: normalizedRows,
+    rowNumbers,
     warnings, errors
   };
+}
+
+export function parseRequirementCsv(text: string): ParsedCsv {
+  return validateRequirementImportPreview(readRequirementImportPreview(text));
 }
 
 type ImportMetadata = {
@@ -223,12 +248,12 @@ export function createStoryImportTemplate(metadata: ImportMetadata, iterations: 
   };
 }
 
-export function validateStoryImportMetadata(rows: ImportedRequirementRow[], metadata: ImportMetadata): ImportedRequirementRow[] {
+export function validateStoryImportMetadata(rows: ImportedRequirementRow[], metadata: ImportMetadata, rowNumbers?: number[]): ImportedRequirementRow[] {
   const statuses = metadata.workflow_statuses?.statuses || [];
   return rows.map((row, index) => {
     if (!row.status || !statuses.length) return row;
     const status = statuses.find(option => [option.value, option.label].some(value => value?.toLowerCase() === row.status?.toLowerCase()));
-    if (!status) throw new Error(`Row ${index + 2}: Status "${row.status}" is not available in the Story creation form.`);
+    if (!status) throw new Error(`Row ${rowNumbers?.[index] ?? index + 2}: Status "${row.status}" is not available in the Story creation form.`);
     return {...row, status:status.value};
   });
 }

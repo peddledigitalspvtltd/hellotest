@@ -62,6 +62,69 @@ test('same-parent owner replacement invalidates a held locator instead of retarg
  assert.equal(f.local(),0);assert.equal(await f.page.frameLocator('#work').locator('#name').inputValue(),'');
 });
 
+test('guarded frame playback waits for an attaching element and performs one action',{timeout:10000},async t=>{
+ const f=await fixture(t,{assertionTimeout:2000});
+ const nativeFrame=f.page.frameLocator('#work');
+ await nativeFrame.locator('output').evaluate(output=>{
+  setTimeout(()=>{
+   const input=document.createElement('input');
+   input.setAttribute('aria-label','Late name');
+   input.addEventListener('input',()=>{ output.textContent=input.value; void fetch('/write',{method:'POST'}); });
+   output.before(input);
+  },450);
+ });
+ assert.equal(await nativeFrame.getByLabel('Late name',{exact:true}).count(),0);
+ const target=f.bindings.page.frameLocator('#work').getByLabel('Late name',{exact:true});
+ await target.fill('Attached during playback');
+ await f.bindings.expect(target).toHaveValue('Attached during playback');
+ await nativeExpect(nativeFrame.locator('output')).toHaveText('Attached during playback');
+ await nativeExpect.poll(f.local).toBe(1);
+});
+
+test('the authored iframe wait budget covers both owner attachment and the target condition',{timeout:15000},async t=>{
+ const f=await fixture(t,{assertionTimeout:3000});await f.page.goto(f.base+'/waiting-shell');
+ const target=f.bindings.page.frameLocator('#delayed-frame').getByLabel('New field',{exact:true});
+ await f.page.evaluate(()=>setTimeout(()=>{
+  const frame=document.createElement('iframe');frame.id='delayed-frame';frame.src='/one';
+  frame.addEventListener('load',()=>setTimeout(()=>{
+   const input=frame.contentDocument.createElement('input');input.setAttribute('aria-label','New field');frame.contentDocument.body.append(input);
+  },600),{once:true});
+  document.querySelector('main').append(frame);
+ },400));
+ // A second full timeout for the target would turn this required wait into a pass.
+ await assert.rejects(target.waitFor({state:'visible',timeout:800}),/Timeout|timeout/);
+ await target.waitFor({state:'visible',timeout:1600});
+ assert.equal(f.local(),0);
+});
+
+test('guarded same-origin iframe actions can scroll to and select text in a pinned control',{timeout:10000},async t=>{
+ const f=await fixture(t),native=f.page.frameLocator('#work').locator('#name');
+ const target=f.bindings.page.frameLocator('#work').getByLabel('Name',{exact:true});
+ await native.evaluate(node=>{node.value='Select this';node.style.marginTop='900px';});
+ await target.scrollIntoViewIfNeeded({timeout:1500});
+ await target.selectText({timeout:1500});
+ assert.deepEqual(await native.evaluate(node=>[node.selectionStart,node.selectionEnd]),[0,11]);
+ assert.equal(f.local(),0);
+});
+
+test('native frame replay resolves a late control in a specific open shadow root',{timeout:10000},async t=>{
+ const f=await fixture(t,{assertionTimeout:2200}),native=f.page.frameLocator('#work');
+ await native.locator('output').evaluate(output=>{
+  for (const id of ['before','selected']) {
+   const host=document.createElement('fixture-panel');host.id=id;output.before(host);
+   const root=host.attachShadow({mode:'open'});
+   setTimeout(()=>{
+    const button=document.createElement('button');button.textContent='Choose';
+    button.onclick=()=>{output.textContent=id;void fetch('/write',{method:'POST'});};root.append(button);
+   },id==='selected'?500:0);
+  }
+ });
+ const frame=f.bindings.page.locator('#work').contentFrame();
+ await frame.locator('#selected').getByRole('button',{name:'Choose',exact:true}).click();
+ await f.bindings.expect(frame.locator('output')).toHaveText('selected');
+ await nativeExpect.poll(f.local).toBe(1);
+});
+
 test('replacement after guard validation cannot race a pinned input into a foreign document or trigger replay',{timeout:30000},async t=>{
  const f=await fixture(t),target=f.bindings.page.frameLocator('#work').getByLabel('Name',{exact:true});
  assert.equal(await target.inputValue(),'');

@@ -75,7 +75,7 @@ test('retained source proposals preserve the bounded iframe snapshot and pinned 
 });
 
 function blockedLaterSectionFixture(){
- const f=fixture();
+ const f=fixture({source:candidate.replace('getByRole("button", { name: "Search" })','getByRole("button", { name: "Search", exact: true })')});
  f.packet.authoring_only=true;
  f.packet.live_validation={status:'blocked',reason:'The application stopped at the previous section.',stopped_at_step_id:'previous-step',stopped_at_step_order:13};
  f.packet.native_emitted_code='';
@@ -99,6 +99,19 @@ test('a later blocked-authoring section reuses its retained live snapshot only a
  assert.deepEqual(result.side_effects,{browser_actions:0,cases_saved:0});
  assert.match(result.automation_code,/params\["r.first_name"\]/);
  assert.equal(f.calls.filter(call=>call.phase==='upstream_source').length,1);
+});
+
+test('a blocked partially executed section preserves its host-confirmed native prefix without replay',async()=>{
+ const f=fixture();
+ f.packet.authoring_only=true;
+ f.packet.live_validation={status:'blocked',reason:'The outcome still needs review.',stopped_at_step_id:'step',stopped_at_step_order:14};
+ f.packet.confirmed_authored_actions=1;
+ f.syncPacket();
+ const result=await previewRetainedSource(f.request,f.ports);
+ assert.equal(JSON.parse(f.calls[0].prompt).confirmed_authored_actions,1);
+ assert.equal(result.automation_code.match(/\.click\(/g).length,1);
+ assert.match(result.automation_code,/name: "Search" \}\)\.click\(\)/,'already-observed native locator stays unchanged');
+ assert.equal(result.verification_status,'unverified');
 });
 
 for(const change of ['observed_packet','unblocked_packet','missing_snapshot','failed_snapshot','truncated_snapshot','empty_snapshot','failed_final',

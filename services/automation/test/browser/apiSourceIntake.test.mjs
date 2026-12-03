@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {writeFile,rm,mkdir} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
+import archiveFixture from '../helpers/harArchiveFixture.cjs';
 const require=createRequire(new URL('../../../../testengine/backend/package.json',import.meta.url));
 const {chromium}=require('playwright');
 const expect=require('playwright/test').expect.configure({timeout:15000});
@@ -62,6 +63,19 @@ test('API source intake previews ordered requests, protects credentials, applies
   await page.getByRole('button',{name:'Review requests',exact:true}).click();
   await expect(page.locator('.api-source-intake-review')).not.toContainText('private-file-password');
   await expect(page.locator('.api-source-intake-review')).toContainText('1 request prepared');
+  const archivedHar={log:{entries:[{request:{method:'POST',url:'https://api.example.test/check',
+    postData:{mimeType:'application/json',_file:'request.txt'}},response:{status:202}}]}};
+  await page.getByLabel('API source file',{exact:true}).setInputFiles({name:'journey.zip',mimeType:'application/zip',
+    buffer:archiveFixture.makeHarZip({'record.har':JSON.stringify(archivedHar),'request.txt':'{"password":"private-archive-value"}'})});
+  await expect(source).toContainText('private-archive-value');
+  await page.getByRole('button',{name:'Review requests',exact:true}).click();
+  await expect(page.locator('.api-source-intake-review')).toContainText('https://api.example.test/check');
+  await expect(page.locator('.api-source-intake-review')).not.toContainText('private-archive-value');
+  await page.getByRole('button',{name:'Use 1 API request step',exact:true}).click();
+  const archived=await page.evaluate(()=>window.intakeReceipts.at(-1).result);
+  assert.equal(archived.source_format,'har');
+  assert.equal(archived.steps[0].api_request.validations[0].expected,'202');
+  assert.doesNotMatch(JSON.stringify(archived),/private-archive-value/);
   await page.getByLabel('API source file',{exact:true}).setInputFiles({name:'too-large.json',mimeType:'application/json',buffer:Buffer.alloc(2*1024*1024+1,32)});
   await expect(page.getByRole('alert')).toContainText('2 MB');await expect(source).toHaveValue('');
   assert.equal(await page.locator('.api-source-intake-review').count(),0);

@@ -13,7 +13,7 @@ const {browserEvidence}=localRequire("../../backend/lib/build/automationWorkspac
 const component=readFileSync(new URL('../../frontend/components/AutomationEngineerWorkspace.tsx',import.meta.url),'utf8');
 const compiled=ts.transpileModule(component,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText;
 
-function render({evidence,screenshot,allowed=true,steps,manualSteps=[],preview,application,stepErrors=[],working=true,incomplete=false,stopped=false,verificationByCase}={}){
+function render({evidence,screenshot,allowed=true,steps,manualSteps=[],preview,application,stepErrors=[],working=true,incomplete=false,stopped=false,verificationByCase,liveBlockersByCase}={}){
   const exports={};
   const icon=props=>createElement('svg',{'aria-hidden':props['aria-hidden']});
   const dependencies={
@@ -35,7 +35,7 @@ function render({evidence,screenshot,allowed=true,steps,manualSteps=[],preview,a
   return renderToStaticMarkup(createElement(exports.AutomationEngineerWorkspace,{
     projectId:'project',appTypeId:'app',activityId:'activity',caseId:'case',caseTitle:'Account',
     steps:steps||[{test_case_id:'case',step_id:'login',step_order:1,action:'Sign in',status:'in_progress',instruction_status:'requested'}],
-    manualSteps,cases:[],working,incomplete,stopped,stepErrors,verificationByCase,
+    manualSteps,cases:[],working,incomplete,stopped,stepErrors,verificationByCase,liveBlockersByCase,
     application:application||{test_case_id:'case',active_step_id:'login',snapshot_artifact_id:'native-snapshot',url:evidence?.url,observed_at:'2026-11-06T10:01:00.000Z'}
   }));
 }
@@ -96,6 +96,38 @@ test('saved sections display a passed replay only with evidence for their own bu
   for(const verificationByCase of [{ other:receipt },{ case:{status:'passed'} }]) {
     assert.match(render({steps,working:false,verificationByCase}),/Saved · Not run/);
   }
+});
+
+test('saved sections from a live-validation stop are identified as drafts',()=>{
+  const steps=[['first','Open account'],['second','Save shipping preference'],['third','Confirm status']].map(([step_id,action],index)=>({
+    test_case_id:'case',step_id,step_order:index+1,action,status:'completed',instruction_status:'saved'
+  }));
+  const liveBlockersByCase={case:{caseId:'case',stepId:'second',stepOrder:2,requiredParameters:['t.shipping']}};
+  const html=render({steps,working:false,liveBlockersByCase});
+  assert.equal((html.match(/data-status="draft"/g)||[]).length,2);
+  assert.match(html,/Saved draft · Needs review/);
+  assert.match(html,/Saved · Not run/);
+});
+
+test('an isolated replay failure is reported on its saved section without claiming other sections passed',()=>{
+  const steps=[['first','Open account'],['second','Save shipping preference']].map(([step_id,action],index)=>({
+    test_case_id:'case',step_id,step_order:index+1,action,status:'completed',instruction_status:'saved'
+  }));
+  const verificationByCase={case:{status:'failed',failure:{step_id:'second'}}};
+  const html=render({steps,working:false,verificationByCase});
+  assert.match(html,/Saved · Replay failed/);
+  assert.match(html,/Saved · Unverified/);
+  assert.doesNotMatch(html,/Saved · Replay passed|Saved · Not run/);
+});
+
+test('an unfinished plan exposes steps the agent never reached without implying live progress',()=>{
+  const steps=[{test_case_id:'case',step_id:'login',step_order:1,action:'Sign in',status:'in_progress',instruction_status:'requested'},
+    {test_case_id:'case',step_id:'checkout',step_order:2,action:'Verify shipping',status:'queued',instruction_status:'pending'}];
+  const html=render({steps,working:false,incomplete:true});
+  assert.match(html,/Needs attention/);
+  assert.match(html,/Verify shipping/);
+  assert.match(html,/Not reached/);
+  assert.doesNotMatch(html,/Developing|aria-busy="true"|data-agent-queued="true"/);
 });
 
 test('linked manual rows select their native section preview and observation after a durable saved event',()=>{

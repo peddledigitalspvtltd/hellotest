@@ -26,6 +26,13 @@ test('automation evidence keeps mismatched receipts unverified and presents reco
   assert.deepEqual(automationBuildProgress(progress),{message:'Validating browser steps',detail:'Case 2 of 4 · 0 of 5 sections finished'});
 });
 
+test('automation progress describes the active runtime and exposes recent build activity', () => {
+  const row=automationBuildProgress({automation_progress:{active_message:'Retrying the provider request.',active_step_order:2,total_sections:4,
+    active_runtime:'api',stage:'retrying',recent_activity:[{stage:'building',message:'Drafting the request.',step_order:2}]}});
+  assert.equal(row.detail,'Retrying generation · Section 2 of 4 (API)');
+  assert.deepEqual(row.activity,[{message:'Drafting the request.',detail:'Generating · Section 2'}]);
+});
+
 test('connected foreach results retain every Story, publication receipt and exact historical acceptance target', () => {
   const row = (id, task) => ({...story(id), ...(task === 'generate' ? {cases:[draft(id)]} : task === 'assess' ? {case_assurance:[assessment(id)]} : {automation:[{client_id:'case-'+id,case_index:0}]})});
   const run = {node_results:['generate','assess','build'].map(task => ({...stage(task,[row('b',task)]), iterations:['a','b'].map((id,index) => ({

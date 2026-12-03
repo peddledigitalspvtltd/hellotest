@@ -1,3 +1,4 @@
+const { readImportRowNumbers } = require("@hellotest/platform/backend/src/utils/importRowNumbers");
 const normalizeText = value => typeof value === "string" ? value.trim() || null : null;
 const normalizeComparableText = value => String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
 const normalizeTextList = values => [...new Set(values.map(normalizeText).filter(Boolean))];
@@ -106,4 +107,4 @@ const resolveImportRow = async (row, lookups, { rowSuiteLookup, rowSharedLookup,
   return { linkedStories, linkedModules, dataSets, author, reviewer, resolvedSuites, importedSteps };
 };
 
-module.exports = { splitImportSequence, buildNameLookup, resolveImportRow };
+module.exports = { splitImportSequence, buildNameLookup, resolveImportRow, readImportRowNumbers };

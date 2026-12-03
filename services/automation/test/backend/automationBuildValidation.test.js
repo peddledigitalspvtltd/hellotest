@@ -18,6 +18,7 @@ function builderFunctions({markers=false}={}) {
     if (name.endsWith("/automationCaseType")) return require("../../../platform/backend/src/utils/automationCaseType");
     if (name.endsWith("/automationRuntimeSpecialist")) return require("../../backend/lib/build/automationRuntimeSpecialist");
     if (name.endsWith("/automationApiParameterContract")) return require("../../backend/lib/build/automationApiParameterContract");
+    if (name.endsWith("/automationApiIntent")) return require("../../backend/lib/build/automationApiIntent");
     if (name.endsWith("/automationGeneratedProgram")) return require("../../backend/lib/build/automationGeneratedProgram");
     if (name.endsWith("/automationKnowledgeContext")) return require("../../backend/lib/build/automationKnowledgeContext");
     if (name.endsWith("/automationGenerationGrounding")) return require("../../backend/lib/build/automationGenerationGrounding");

@@ -11,7 +11,9 @@ export type AutomationArtifactSection = {
 };
 export type AutomationInputRequired = { message?: string; required_context?: string[]; required_parameters?: string[];
   blocked_steps?: Array<{ reason?: string; required_context?: string[]; required_parameters?: string[] }>; review_prior_actions?: boolean };
-export type SprintAutomation = { client_id?: string; case_index?: number; title?: string; steps?: AutomationArtifactSection[]; instructions?: AutomationArtifactSection[]; executable?: {filename: string; language: string; framework: string; code: string} | null; validation?: {status: string}; verification_status?: string; verification?: {
+export type SprintAutomation = { client_id?: string; case_index?: number; title?: string; steps?: AutomationArtifactSection[]; instructions?: AutomationArtifactSection[];
+  parameter_values?: Record<string, string>; synthetic_test_data?: Array<{parameter:string;source:'safe_synthetic_alias'}>;
+  executable?: {filename: string; language: string; framework: string; code: string} | null; validation?: {status: string}; verification_status?: string; verification?: {
   status?: string; verification_id?: string; message?: string; repair_count?: number;
   outcome_unknown?: boolean; execution_status?: string; execution_driver?: string; assertion_count?: number; completed_operations?: number;
   failure?: { step_id?: string; operation_index?: number; action_outcome?: string };
@@ -47,7 +49,14 @@ export function automationExecutionIssue(draft?: SprintAutomation | null) {
   }
 }
 
-type AutomationProgress = { active_message?: string; active_step_order?: number; completed_sections?: number; total_sections?: number };
+const buildStages = {
+  planning: 'Preparing build', building: 'Generating', retrying: 'Retrying generation',
+  verification: 'Checking execution', needs_attention: 'Needs attention'
+};
+type BuildStage = keyof typeof buildStages;
+type BuildActivity = { stage: BuildStage; message: string; step_order?: number };
+type AutomationProgress = { active_message?: string; active_step_order?: number; completed_sections?: number; total_sections?: number;
+  stage?: BuildStage; active_runtime?: 'web' | 'api'; recent_activity?: BuildActivity[] };
 type StepProgress = {
   current_case?: number;
   total_cases?: number;
@@ -61,11 +70,15 @@ export function automationBuildProgress(value: unknown) {
   const build = progress?.automation_progress ?? lastItem?.automation_progress;
   const caseLabel = progress?.current_case && progress.total_cases ? `Case ${progress.current_case} of ${progress.total_cases}` : undefined;
   const sectionLabel = build?.active_step_order
-    ? `Section ${build.active_step_order}${build.total_sections ? ` of ${build.total_sections}` : ''}` : undefined;
+    ? `Section ${build.active_step_order}${build.total_sections ? ` of ${build.total_sections}` : ''}${build.active_runtime ? ` (${build.active_runtime === 'api' ? 'API' : 'browser'})` : ''}` : undefined;
   const completedLabel = build?.completed_sections != null
     ? sectionLabel || !build.total_sections ? `${build.completed_sections} completed` : `${build.completed_sections} of ${build.total_sections} sections finished`
     : undefined;
-  return { message: build?.active_message, detail: [caseLabel, sectionLabel, completedLabel].filter(Boolean).join(' · ') };
+  const stageLabel = build?.stage ? buildStages[build.stage] : undefined;
+  const activity = Array.isArray(build?.recent_activity) ? build.recent_activity.slice(-6).filter(item => item && typeof item.message === 'string').map(item => ({
+    message: item.message, detail: [buildStages[item.stage], item.step_order ? `Section ${item.step_order}` : undefined].filter(Boolean).join(' · ')
+  })) : undefined;
+  return { message: build?.active_message, detail: [stageLabel, caseLabel, sectionLabel, completedLabel].filter(Boolean).join(' · '), ...(activity?.length ? { activity } : {}) };
 }
 export type SprintTestData = { status: string; source: "synthetic" | "dataset" | "manual_case"; test_data_set_id?: string; test_data_set_name?: string; parameter_values?: Record<string, string>; parameter_sources?: Record<string, {source: string; test_data_set_id?: string}>; private_parameter_names?: string[]; existing_parameter_count?: number; model_calls_attempted?: number; missing_parameters?: string[]; deterministic_fallbacks?: Array<{parameter: string; reason: string}>; message?: string;
   dataset_selection?: 'manual_case' | 'workflow_node'; dataset_row_count?: number; referenced_parameter_count?: number; parameter_step_orders?: Record<string, number[]>;

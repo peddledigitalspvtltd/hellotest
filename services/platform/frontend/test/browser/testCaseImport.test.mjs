@@ -24,8 +24,11 @@ test('Test Case import template downloads, parses, preserves structured metadata
     const download=await downloadEvent;assert.equal(download.suggestedFilename(),'hellotest-test-case-import-template.csv');
     const path=await download.path();const csv=await readFile(path,'utf8');
     assert.match(csv,/Shared Step Groups/);assert.match(csv,/Parameter Values/);assert.match(csv,/Authoring Mode/);
-    await dialog.locator('input[type=file]').setInputFiles({name:download.suggestedFilename(),mimeType:'text/csv',buffer:Buffer.from(csv)});
-    const queue=dialog.getByRole('button',{name:/Queue 1 Test Case/});await queue.waitFor();assert.equal(await queue.isEnabled(),true);
+    const [chooser]=await Promise.all([page.waitForEvent('filechooser'),dialog.getByText('Choose files',{exact:true}).click()]);
+    await chooser.setFiles({name:download.suggestedFilename(),mimeType:'text/csv',buffer:Buffer.from(csv)});
+    await dialog.locator('.import-file-picker__name').filter({hasText:download.suggestedFilename()}).waitFor();
+    const queue=dialog.getByRole('button',{name:'Queue Test Cases',exact:true});
+    await page.waitForFunction(()=>[...document.querySelectorAll('[role="dialog"] button')].some(button=>button.textContent.trim()==='Queue Test Cases'&&!button.disabled));
     await page.screenshot({path:'/tmp/qaira-case-import-dialog.png'});
     await page.setViewportSize({width:390,height:844});
     const mobileBounds=await dialog.boundingBox();assert.ok(mobileBounds.x>=0&&mobileBounds.width<=390,'Import dialog remains within the mobile viewport');

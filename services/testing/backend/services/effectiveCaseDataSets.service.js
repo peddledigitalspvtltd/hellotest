@@ -5,7 +5,7 @@ const db = require('@hellotest/platform/backend/src/db');
  * Choose the mapping before validating its resource so an invalid explicit
  * choice cannot silently select a different source. Callers retain their
  * existing case/data permission boundary; this helper grants no access. */
-async function loadEffectiveCaseDataSets({ testCaseIds = [], projectId = null, appTypeId = null, includeLinkedManual = true, lock = false, database = db } = {}) {
+async function loadEffectiveCaseDataSets({ testCaseIds = [], projectId = null, appTypeId = null, includeLinkedManual = true, includeOwnMapping = true, lock = false, database = db } = {}) {
   const ids = [...new Set(testCaseIds.filter(id => typeof id === 'string' && id.length))];
   if (!ids.length) return [];
   const rows = await database.prepare(`
@@ -19,7 +19,7 @@ async function loadEffectiveCaseDataSets({ testCaseIds = [], projectId = null, a
     JOIN app_types target_app ON target_app.id = COALESCE(target.app_type_id, legacy_suite.app_type_id)
     LEFT JOIN LATERAL (
       SELECT mapping.test_data_set_id FROM test_case_data_sets mapping
-      WHERE mapping.test_case_id = target.id
+      WHERE mapping.test_case_id = target.id${includeOwnMapping ? '' : ' AND FALSE'}
       ORDER BY mapping.sort_order, mapping.test_data_set_id LIMIT 1${lock ? ' FOR SHARE OF mapping' : ''}
     ) own_mapping ON true
     LEFT JOIN LATERAL (

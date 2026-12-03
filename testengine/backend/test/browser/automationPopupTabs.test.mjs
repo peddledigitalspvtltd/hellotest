@@ -61,6 +61,74 @@ test('native MCP retains an opened popup and selects its actual page without rep
   assert.equal(f.count(), 1, 'the native product opening was not replayed as a direct navigation');
 });
 
+test('selected popups and verified iframes wait for their own document, and recorded closure restores the opener', { timeout: 30000 }, async t => {
+  const f = await fixture(t, app => {
+    app.get('/ready-opener', (_req, reply) => reply.type('text/html').send(`<!doctype html><title>Opener</title>
+      <a href="/ready-popup" target="_blank" rel="opener">Launch workspace</a><button class="duplicate" onclick="document.body.dataset.clicked='first'">One</button><button class="duplicate" onclick="document.body.dataset.clicked='second'">Two</button>`));
+    app.get('/ready-popup', (_req, reply) => reply.type('text/html').send(`<!doctype html><title>Workspace</title>
+      <script>document.addEventListener('DOMContentLoaded', () => document.body.dataset.state = 'ready')</script>
+      <script src="/hold-parser/popup"></script><body><iframe id="work" src="/ready-frame"></iframe>
+      <button onclick="window.close()">Close workspace</button></body>`));
+    app.get('/ready-frame', (_req, reply) => reply.type('text/html').send(`<!doctype html><body>
+      <div id="panel"></div><script>
+        const root = document.querySelector('#panel').attachShadow({mode:'open'});
+        root.innerHTML = '<button disabled>Apply</button><output></output><div id="overlay" style="position:fixed;inset:0;background:transparent"></div>';
+        const button = root.querySelector('button');
+        button.onclick = () => root.querySelector('output').textContent = 'Applied ' + document.readyState;
+        document.addEventListener('DOMContentLoaded', () => {
+          button.disabled = false;
+          setTimeout(() => root.querySelector('#overlay').remove(), 180);
+        });
+      </script><script src="/hold-parser/frame"></script></body>`));
+    app.get('/hold-parser/:scope', async (_req, reply) => {
+      await new Promise(resolve => setTimeout(resolve, 350));
+      return reply.type('text/javascript').send('void 0');
+    });
+  });
+  const run = createWebRunSession({ engine_run_id: randomUUID(), browser: 'chromium', headless: true, web_engine: { active: 'playwright' },
+    environment: { base_url: f.base + '/ready-opener' }, timeouts: { action_timeout_ms: 4000, navigation_timeout_ms: 4000, domcontentloaded_wait_ms: 1500 },
+    run_timeout_seconds: 20, max_repair_attempts: 0, artifact_policy: { trace_mode: 'off', video_mode: 'off', screenshot_on_success: false, screenshot_on_failure: false }, steps: [] });
+  t.after(() => run.stop('failed'));
+  await run.start();
+  let order = 0;
+  const execute = automation_code => run.runStep({ id: `readiness-${++order}`, order, action: 'Exercise browser readiness', step_type: 'web', automation_code });
+  const ambiguous = await execute('await page.click(".duplicate");');
+  assert.equal(ambiguous.status, 'failed');
+  assert.match(ambiguous.note, /strict mode violation/i);
+  const explicitChoice = await execute('expect(await page.evaluate(() => document.body.dataset.clicked)).toBeUndefined(); await page.click(".duplicate", {strict:false}); expect(await page.evaluate(() => document.body.dataset.clicked)).toBe("first");');
+  assert.equal(explicitChoice.status, 'passed', explicitChoice.note);
+  const popup = { identity: { schema: TAB_IDENTITY_SCHEMA, url: f.base + '/ready-popup' }, opener: 'current' };
+  const opened = await execute(`await page.getByRole('link',{name:'Launch workspace',exact:true}).click(); await web.switchTab(${JSON.stringify(popup)});
+    expect(await page.evaluate(() => document.body.dataset.state)).toBe('ready');`);
+  assert.equal(opened.status, 'passed', opened.note);
+  assert.ok(opened.web_detail.readiness_waits.some(wait => wait.state === 'domcontentloaded' && wait.status === 'ready'));
+  const framed = await execute(`const panel = page.frameLocator('#work').locator('#panel');
+    await panel.getByRole('button',{name:'Apply',exact:true}).click();
+    await expect(panel.locator('output')).toHaveText(/Applied (?:interactive|complete)/);`);
+  assert.equal(framed.status, 'passed', framed.note);
+  assert.ok(framed.web_detail.readiness_waits.some(wait => wait.scope === 'iframe' && wait.state === 'domcontentloaded' && wait.status === 'ready'));
+  const closing = await execute('await page.getByRole("button", {name:"Close workspace",exact:true}).click();');
+  assert.equal(closing.status, 'passed', closing.note);
+  const returned = await execute(`await web.waitForCurrentTabClosed(); await web.switchTab(${JSON.stringify({ identity: { schema: TAB_IDENTITY_SCHEMA, url: f.base + '/ready-opener' } })}); await expect(page).toHaveTitle('Opener');`);
+  assert.equal(returned.status, 'passed', returned.note);
+  const notPopup = await execute('await web.waitForCurrentTabClosed();');
+  assert.equal(notPopup.status, 'failed');
+  assert.match(notPopup.note, /current owned popup/);
+  const alias = await execute(`const [popup] = await Promise.all([page.waitForEvent('popup'), page.getByRole('link',{name:'Launch workspace',exact:true}).click()]);
+    const panel = popup.frameLocator('#work').locator('#panel');
+    await panel.getByRole('button',{name:'Apply',exact:true}).click();
+    await expect(panel.locator('output')).toHaveText(/Applied (?:interactive|complete)/);
+    await expect(page).toHaveTitle('Opener');
+    await popup.close();`);
+  assert.equal(alias.status, 'passed', alias.note);
+  assert.ok(alias.web_detail.readiness_waits.some(wait => wait.scope === 'iframe' && wait.state === 'domcontentloaded' && wait.status === 'ready'));
+  const otherUrl = f.base + '/ready-opener?copy=1';
+  assert.equal((await execute(`await web.openTab(${JSON.stringify(otherUrl)});`)).status, 'passed');
+  assert.match((await execute('await web.switchTab("Opener");')).note, /More than one browser tab matches/);
+  const directed = await execute(`await web.switchTab({url:${JSON.stringify(otherUrl)},title:'Opener'}); await expect(page).toHaveURL(${JSON.stringify(otherUrl)});`);
+  assert.equal(directed.status, 'passed', directed.note);
+});
+
 test('saved native sections and standalone export follow a delayed popup and reject mismatched tab identity', { timeout: 60000 }, async t => {
   const f = await fixture(t), directory = await mkdtemp(path.join(tmpdir(), 'qaira-popup-runtime-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -190,4 +258,51 @@ await expect(page).toHaveTitle("Alice");`;
   await writeFile(path.join(directory, 'playwright.config.cjs'), 'module.exports=' + JSON.stringify({ testDir: directory, testMatch: '*.spec.ts', workers: 1, reporter: 'json', outputDir: path.join(directory, 'results'), use: { headless: true } }));
   const output = await new Promise((resolve, reject) => { let text = ''; const child = spawn(process.execPath, [fileURLToPath(new URL('../../node_modules/playwright/cli.js', import.meta.url)), 'test', '--config', path.join(directory, 'playwright.config.cjs')], { cwd: directory }); child.on('error', reject); child.stdout.on('data', data => text += data); child.stderr.on('data', data => text += data); child.on('close', code => resolve({ code, text })); });
   assert.equal(output.code, 0, output.text);
+});
+
+test('recorded popup selection uses its native opener and waits for a reviewed title in Run and portable playback', { timeout: 45000 }, async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'qaira-recorded-opener-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const f = await fixture(t, app => {
+    for (const key of ['primary', 'decoy']) app.get(`/opener/${key}`, (_request, reply) => reply.type('text/html').send(
+      `<title>${key} opener</title><button onclick="window.open('/shared-popup?utm_source=${key}', '${key}')">Open popup</button>`
+    ));
+    app.get('/shared-popup', (_request, reply) => reply.type('text/html').send(`
+      <!doctype html><title>Popup loading</title><output id="owner"></output><script>
+      document.querySelector('#owner').textContent = window.name;
+      setTimeout(() => { document.title = window.name === 'primary' ? 'Recorded popup' : 'Decoy popup'; }, 800);
+      </script>`));
+  });
+  const baseURL = f.base + '/opener/primary';
+  const identity = url => ({ schema: TAB_IDENTITY_SCHEMA, url });
+  const popupTarget = { identity: identity(f.base + '/shared-popup'), opener: 'current', title: 'Recorded popup' };
+  const source = `await web.openTab(${JSON.stringify(f.base + '/opener/decoy')});
+await page.getByRole('button',{name:'Open popup',exact:true}).click();
+await expect.poll(async () => (await web.tabs()).filter(tab => tab.url.includes('/shared-popup')).length).toBe(1);
+await web.switchTab(${JSON.stringify({ identity: identity(baseURL) })});
+await page.getByRole('button',{name:'Open popup',exact:true}).click();
+await web.switchTab(${JSON.stringify(popupTarget)});
+await expect(page).toHaveTitle('Recorded popup');
+await expect(page.locator('#owner')).toHaveText('primary');
+await web.closeTab();
+await expect.poll(async () => (await web.tabs()).filter(tab => tab.url.includes('/shared-popup')).length).toBe(1);
+await web.switchTab(${JSON.stringify({ identity: identity(baseURL) })});
+await expect(page).toHaveTitle('primary opener');`;
+  const steps = [{ id: 'opener', order: 1, step_order: 1, step_type: 'web', action: 'Open popup from its recorded owner', expected_result: 'Use primary popup and leave decoy open', automation_code: source }];
+  const run = createWebRunSession({ engine_run_id: randomUUID(), browser: 'chromium', headless: true, web_engine: { active: 'playwright' },
+    environment: { base_url: baseURL }, timeouts: { navigation_timeout_ms: 3500, assertion_timeout_ms: 2000 }, run_timeout_seconds: 15, max_repair_attempts: 0,
+    artifact_policy: { trace_mode: 'off', video_mode: 'off', screenshot_on_success: false, screenshot_on_failure: false, capture_console: false, capture_network: false }, steps });
+  try { await run.start(); const result = await run.runStep(steps[0]); assert.equal(result.status, 'passed', result.note); }
+  finally { await run.stop('passed'); }
+
+  const code = buildPlaywrightArtifact({ testCase: { id: 'opener', title: 'Recorded popup' }, steps, rows: [{}], baseURL });
+  await writeFile(path.join(directory, 'opener.spec.ts'), code.replace("'@playwright/test'", JSON.stringify(fileURLToPath(new URL('../../node_modules/playwright/test.mjs', import.meta.url)))));
+  await writeFile(path.join(directory, 'playwright.config.cjs'), 'module.exports=' + JSON.stringify({ testDir: directory, testMatch: '*.spec.ts', workers: 1, reporter: 'json', outputDir: path.join(directory, 'results'), use: { headless: true } }));
+  const output = await new Promise((resolve, reject) => {
+    let text='';
+    const child=spawn(process.execPath,[fileURLToPath(new URL('../../node_modules/playwright/cli.js',import.meta.url)),'test','--config',path.join(directory,'playwright.config.cjs')],{cwd:directory});
+    child.on('error',reject);child.stdout.on('data',data=>text+=data);child.stderr.on('data',data=>text+=data);
+    child.on('close',code=>resolve({code,text}));
+  });
+  assert.equal(output.code,0,output.text);
 });

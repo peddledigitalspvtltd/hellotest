@@ -77,6 +77,10 @@ test('one source agent receipt supplies each Story only its relevant source and 
   t.mock.method(flags, 'areEnabled', async () => true);
   const evidenceAccess = require('@hellotest/platform/backend/services/optionalEvidenceAccess.service');
   t.mock.method(evidenceAccess, 'getOptionalEvidenceAccess', async (_user, _project, codes) => Object.fromEntries(codes.map(code => [code, true])));
+  t.mock.method(require('@hellotest/platform/backend/src/db'), 'prepare', sql => {
+    assert.match(sql, /FROM attachments/);
+    return { all: async () => [] };
+  });
   const sources = require('../../backend/agents/repositoryAgents.service');
   const create = t.mock.method(sources, 'createRun', async () => ({ id: 'durable-api-source' }));
   t.mock.method(sources, 'getRun', async () => ({ status: 'completed', result: { findings: { test_cases: [
@@ -130,6 +134,48 @@ test('one source agent receipt supplies each Story only its relevant source and 
     ['durable-api-source', ['/orders'], 'orders-attachment'],
     ['durable-api-source', ['/preferences'], 'profile-attachment']
   ]);
+});
+
+test('default Sprint design receives only scoped, structured API attachment evidence', async t => {
+  t.mock.method(permissions, 'hasPermission', async () => true);
+  t.mock.method(flags, 'areEnabled', async () => true);
+  const story = { ...sprintStory('invoice', 'Read the saved invoice'), description: 'Use the documented invoice endpoint.' };
+  t.mock.method(requirements, 'getRequirement', async () => story);
+  t.mock.method(require('@hellotest/platform/backend/public/applicationAccess'), 'getAppType', async () => ({ id: 'app', project_id: 'project' }));
+  let canView = true;
+  t.mock.method(require('@hellotest/platform/backend/services/optionalEvidenceAccess.service'), 'getOptionalEvidenceAccess', async () => ({
+    'requirement.view': true, 'attachment.view': canView
+  }));
+  const listed = t.mock.method(require('@hellotest/platform/backend/src/db'), 'prepare', sql => {
+    assert.match(sql, /project_id=\?.*entity_type='requirement'.*entity_id=\?/s);
+    return { all: async (projectId, storyId) => {
+      assert.equal(projectId, 'project'); assert.equal(storyId, story.id);
+      return [{id:'trace',file_name:'invoice.har',size_bytes:100},{id:'unscoped',file_name:'extra.har',size_bytes:100}];
+    } };
+  });
+  const { Readable } = require('node:stream');
+  const download=t.mock.method(require('@hellotest/platform/backend/services/attachment.service'), 'download', async ({ user: actor, id }) => {
+    assert.equal(actor.id, user.id);
+    const raw = JSON.stringify({log:{entries:[{request:{method:'POST',url:'https://billing.example/invoices?tenant=PRIVATE_TENANT',headers:[{name:'Authorization',value:'Bearer PRIVATE_TOKEN'}],postData:{mimeType:'application/json',text:JSON.stringify({customer:'PRIVATE_NAME'})}},response:{status:201}}]}});
+    return { row:{project_id:id==='trace'?'project':'other',entity_type:'requirement',entity_id:story.id},stream:Readable.from([raw]) };
+  });
+  const design = t.mock.method(require('@hellotest/manual/backend/services/requirementDesign.service'), 'previewRequirementsTestCases', async () => ({ cases:[{
+    client_id:'case',requirement_ids:[story.id],title:'Read invoice',description:'Use the Story contract.',steps:[{action:'Read invoice',expected_result:'Invoice is visible'}]
+  }] }));
+  const args={run:{project_id:'project',app_type_id:'app',input_payload:{sprint_id:'sprint'},workflow_snapshot:{settings:{template_id:'sprint-automator'}}},
+    node:{id:'design',data:{artifactTask:'test-case-generation'}},user,signal:new AbortController().signal,onProgress:async()=>{},
+    context:{input:[{story_id:story.id,story_revision:native.revision(story),story_assurance:{verification:{status:'passed'},assurance_review:{summary:'Ready'}}}]}};
+  await native.execute(args);
+  const contract = design.mock.calls[0].arguments[0].supporting_evidence.story_api_contracts;
+  assert.deepEqual(contract.sources[0],{attachment_id:'trace',source_format:'har',status:'available',operations:[{
+    method:'POST',endpoint:'https://billing.example/invoices',query_names:['tenant'],header_names:['Authorization','Content-Type'],requires_authentication:true,body_format:'json',observed_status_codes:[201]
+  }]});
+  assert.equal(contract.sources[1].status,'source_unavailable');
+  assert.doesNotMatch(JSON.stringify(contract),/PRIVATE_|documented_status_examples_or_checks/);
+  canView=false;
+  await native.execute(args);
+  assert.equal(design.mock.calls[1].arguments[0].supporting_evidence,null);
+  assert.equal(listed.mock.callCount(),1);assert.equal(download.mock.callCount(),2);
 });
 
 test('optional repository workers and curator complete without a model or job when GitHub source was omitted', async t => {

@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { IconChevronDown, IconCloud, IconDeviceDesktop, IconPlugConnected } from "@tabler/icons-react";
+import { IconAlertCircle, IconCheck, IconChevronDown, IconCloud, IconDeviceDesktop, IconPlugConnected } from "@tabler/icons-react";
 import { CopyIcon, RefreshIcon } from "@hellotest/platform/frontend/src/platform/components/AppIcons";
 import { DialogCloseButton } from "@hellotest/platform/frontend/src/shared/components/DialogCloseButton";
 import { useDialogFocus } from "@hellotest/platform/frontend/src/shared/hooks/useDialogFocus";
@@ -10,37 +10,132 @@ import "./ObjectRepositoryInspector.css";
 
 export type InspectSessionMode = "local" | "remote";
 type AgentConnection = ReturnType<typeof useRepositoryInspectAgent>;
+type AgentSetupProps = { connection: AgentConnection; onUseRemote?: () => void };
+type AgentSetupPlatform = "shell" | "windows";
+const FEEDBACK_DURATION_MS = 2200;
 
 export function RepositoryAgentStatus({ connection }: { connection: AgentConnection }) {
-  const label = connection.state === "connected" ? "Connected" : connection.state === "checking" ? "Checking…" : connection.state === "unchecked" ? "Not checked" : "Not connected";
-  return <button className={`ghost-button repository-agent-status ${connection.state === "connected" ? "is-connected" : ""}`} onClick={connection.openSetup} type="button" title="Setup and connection status">
-    <IconPlugConnected size={16} /><span>Local agent</span><span className="repository-agent-status-dot" aria-hidden="true" /><small>{connection.state === "connected" ? connection.agent?.localExecution ? "Ready on this computer" : "Browser paired · update for runs" : label}</small>
-  </button>;
+  const connected = connection.state === "connected";
+  const label = connected ? "Agent connected" : connection.state === "checking" ? "Checking agent…" : "Connect local agent";
+  const title = connected ? connection.agent?.localExecution ? "Local agent ready on this computer" : "Browser paired. Update the agent to run tests locally." : connection.message;
+  return (
+    <button className={`ghost-button repository-agent-status${connected ? " is-connected" : ""}`} onClick={connection.openSetup} type="button" title={title} aria-haspopup="dialog">
+      {connected ? <span className="repository-agent-status-dot" aria-hidden="true" /> : <IconPlugConnected aria-hidden="true" size={16} />}
+      <span>{label}</span>
+    </button>
+  );
 }
 
-export function RepositoryAgentSetup({ connection, onUseRemote }: { connection: AgentConnection; onUseRemote?: () => void }) {
-  const [platform, setPlatform] = useState<"shell" | "windows">(() => /Win/i.test(navigator.platform) ? "windows" : "shell");
-  const [copyMessage, setCopyMessage] = useState("");
-  const dialogRef = useDialogFocus<HTMLDivElement>({ active: connection.setupOpen, onClose: () => connection.setSetupOpen(false) });
-  if (!connection.setupOpen) return null;
+export function RepositoryAgentSetup(props: AgentSetupProps) {
+  const [platform, setPlatform] = useState<AgentSetupPlatform>(() => /Win/i.test(navigator.platform) ? "windows" : "shell");
+  return props.connection.setupOpen ? <RepositoryAgentSetupDialog {...props} platform={platform} onPlatformChange={setPlatform} /> : null;
+}
+
+function RepositoryAgentSetupDialog({ connection, onUseRemote, platform, onPlatformChange }: AgentSetupProps & { platform: AgentSetupPlatform; onPlatformChange: (value: AgentSetupPlatform) => void }) {
+  const [checkFeedback, setCheckFeedback] = useState<{ state: "connected" | "disconnected" } | null>(null);
+  const close = () => connection.setSetupOpen(false);
+  const dialogRef = useDialogFocus<HTMLDivElement>({ onClose: close });
+  const titleId = useId();
   const command = platform === "windows" ? connection.windowsCommand : connection.command;
-  return createPortal(<div className="modal-backdrop repository-agent-setup-backdrop" role="presentation">
-    <div className="modal-card repository-agent-setup" ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="repository-agent-setup-title" tabIndex={-1}>
-      <header className="dialog-header"><div><h2 id="repository-agent-setup-title">Connect local agent</h2><p>Inspect and record private apps, and run saved automation on this computer.</p></div><DialogCloseButton label="Close local agent setup" onClick={() => connection.setSetupOpen(false)} /></header>
-      <div className="repository-agent-setup-body">
-        <div className={`repository-agent-connection ${connection.state === "connected" ? "is-connected" : ""}`} role="status"><IconPlugConnected size={20} /><div><strong>{connection.state === "connected" ? "Agent connected" : connection.state === "checking" ? "Checking agent…" : "Agent not connected"}</strong><p>{connection.message}</p></div></div>
-        <section className="repository-local-runner-status" aria-label="Local execution connection"><div><strong>Local Playwright execution</strong><p>{connection.agent?.localExecution ? "Ready. Run local sends saved cases and suites directly from this browser to the paired agent on this computer. Results and evidence are retained in Test Runs, even after you close this page." : connection.state === "connected" ? "Upgrade this inspection agent to run saved cases and suites. Stop the agent in its terminal, then run the updated command below. You do not need to pair again." : "Start the paired agent using the command below. Run local executes on this computer; HelloTest does not need an inbound connection to your machine."}</p></div><button className="ghost-button compact" disabled={connection.state === "checking"} type="button" onClick={()=>void connection.check()}>{connection.state === "checking" ? "Checking…" : "Check agent"}</button></section>
-        <ol><li>Open a terminal on this computer with Node.js 20 or newer and npm installed.</li><li>Run this command. It installs the browser and execution dependencies, then starts your paired local agent.</li></ol>
-        <div className="repository-agent-command-heading"><label>Terminal<select value={platform} onChange={event => { setPlatform(event.target.value as "shell" | "windows"); setCopyMessage(""); }}><option value="shell">macOS / Linux</option><option value="windows">Windows PowerShell</option></select></label><button className="ghost-button compact" disabled={!command || connection.preparingSetup || Boolean(connection.setupError)} onClick={async () => { try { await navigator.clipboard.writeText(command); setCopyMessage("Command copied"); } catch { setCopyMessage("Select and copy the command below."); } }} type="button"><CopyIcon size={14} />Copy command</button></div>
-        {connection.preparingSetup ? <p role="status">Preparing your paired setup command…</p> : connection.setupError ? <div role="alert"><p>{connection.setupError}</p><button className="ghost-button compact" onClick={() => void connection.prepareSetup()} type="button">Retry setup command</button></div> : <pre className="repository-agent-command" tabIndex={0}><code>{command}</code></pre>}
-        {copyMessage ? <span role="status">{copyMessage}</span> : null}
-        <p className="repository-agent-setup-note">Keep the terminal open. This command pairs the agent with this browser and allows this workspace’s address. Allow local network access if your browser asks. You can use a remote browser without installing an agent.</p>
-        {connection.state === "disconnected" ? <p className="repository-agent-setup-note">If another HelloTest agent is already running on port 4311, stop that agent before running this page’s command. An agent paired with localhost does not automatically allow a hosted workspace.</p> : null}
-        {connection.expiresAt ? <p>The download link expires {new Date(connection.expiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. Reopen this panel to get a fresh command.</p> : null}
+  const { state } = connection;
+  const feedback = checkFeedback?.state === state ? checkFeedback.state : null;
+  const statusLabel = state === "connected" ? "Agent connected" : state === "checking" ? "Checking agent…" : state === "disconnected" ? "Agent not connected" : "Connection not checked";
+
+  useEffect(() => {
+    if (!checkFeedback) return;
+    if (!feedback) {
+      setCheckFeedback(null);
+      return;
+    }
+    const timer = setTimeout(() => setCheckFeedback(null), FEEDBACK_DURATION_MS);
+    return () => clearTimeout(timer);
+  }, [checkFeedback, feedback]);
+
+  async function checkConnection() {
+    if (state === "checking") return;
+    setCheckFeedback(null);
+    const result = await connection.check();
+    if (result !== undefined) setCheckFeedback({ state: result ? "connected" : "disconnected" });
+  }
+
+  return createPortal(
+    <div className="modal-backdrop repository-agent-setup-backdrop" role="presentation">
+      <div className="modal-card repository-agent-setup" ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
+        <header className="dialog-header">
+          <div><h2 id={titleId}>Connect local agent</h2><p>Inspect and record private apps and run tests on this computer.</p></div>
+          <DialogCloseButton label="Close local agent setup" onClick={close} />
+        </header>
+        <div className="repository-agent-setup-body">
+          <div className={`repository-agent-connection${state === "connected" ? " is-connected" : ""}`} data-state={state} role="status">
+            {state === "connected" ? <IconCheck aria-hidden="true" size={20} /> : state === "disconnected" ? <IconAlertCircle aria-hidden="true" size={20} /> : <IconPlugConnected aria-hidden="true" size={20} />}
+            <div><strong>{statusLabel}</strong>{state === "checking" ? null : <p>{connection.message}</p>}</div>
+          </div>
+          <ol>
+            <li>Open a terminal with Node.js 20 or newer and npm installed.</li>
+            <li>Run the setup command and keep the terminal open. Allow local network access if your browser asks, then check the connection.</li>
+          </ol>
+          <div className="repository-agent-command-heading">
+            <label>Terminal
+              <select value={platform} onChange={event => onPlatformChange(event.target.value === "windows" ? "windows" : "shell")}>
+                <option value="shell">macOS / Linux</option>
+                <option value="windows">Windows PowerShell</option>
+              </select>
+            </label>
+            <RepositoryAgentCopyCommand key={`${platform}:${command}`} command={command} disabled={!command || connection.preparingSetup || Boolean(connection.setupError)} />
+          </div>
+          {connection.preparingSetup ? <p role="status">Preparing your paired setup command…</p> : connection.setupError ? (
+            <div role="alert"><p>{connection.setupError}</p><button className="ghost-button compact" onClick={() => void connection.prepareSetup()} type="button">Retry setup command</button></div>
+          ) : <pre className="repository-agent-command" tabIndex={0}><code>{command}</code></pre>}
+          {connection.expiresAt ? <p className="repository-agent-setup-note">Setup link expires at {new Date(connection.expiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. Reopen setup for a fresh command.</p> : null}
+        </div>
+        <footer className="dialog-actions">
+          {onUseRemote ? <button className="ghost-button repository-agent-remote-option" onClick={() => { connection.pauseChecks(); onUseRemote(); }} type="button"><IconCloud aria-hidden="true" size={15} />Use remote browser</button> : null}
+          <div className="repository-agent-footer-controls">
+            <button className="ghost-button" onClick={close} type="button">Done</button>
+            <button className={`${feedback ? "ghost-button" : "primary-button"} repository-agent-check-button`} data-feedback={feedback === "connected" ? "success" : feedback === "disconnected" ? "error" : undefined} aria-disabled={state === "checking"} onClick={() => void checkConnection()} type="button" title="Check local agent connection">
+              {feedback === "connected" ? <IconCheck aria-hidden="true" size={15} /> : feedback === "disconnected" ? <IconAlertCircle aria-hidden="true" size={15} /> : <RefreshIcon size={15} />}
+              {state === "checking" ? "Checking…" : feedback === "connected" ? "Connected" : feedback === "disconnected" ? "Not connected" : "Check connection"}
+            </button>
+          </div>
+        </footer>
       </div>
-      <footer className="dialog-actions">{onUseRemote ? <button className="ghost-button repository-agent-remote-option" onClick={() => { connection.pauseChecks(); onUseRemote(); }} type="button"><IconCloud size={15} />Use remote browser</button> : null}<button className="ghost-button" onClick={() => connection.setSetupOpen(false)} type="button">Done</button><button className="primary-button" disabled={connection.state === "checking"} onClick={() => void connection.check()} type="button"><RefreshIcon size={15} />{connection.state === "checking" ? "Checking…" : "Check connection"}</button></footer>
+    </div>, document.body
+  );
+}
+
+function RepositoryAgentCopyCommand({ command, disabled }: { command: string; disabled: boolean }) {
+  const [feedback, setFeedback] = useState<"success" | "error" | null>(null);
+  const requestRef = useRef(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => () => {
+    requestRef.current += 1;
+    clearTimeout(timerRef.current);
+  }, []);
+
+  async function copyCommand() {
+    const request = ++requestRef.current;
+    clearTimeout(timerRef.current);
+    setFeedback(null);
+    try {
+      await navigator.clipboard.writeText(command);
+      if (request !== requestRef.current) return;
+      setFeedback("success");
+      timerRef.current = setTimeout(() => setFeedback(null), FEEDBACK_DURATION_MS);
+    } catch {
+      if (request === requestRef.current) setFeedback("error");
+    }
+  }
+
+  return (
+    <div className="repository-agent-command-copy">
+      <button className="ghost-button compact repository-agent-copy-button" data-feedback={feedback === "success" ? "success" : undefined} disabled={disabled} onClick={() => void copyCommand()} type="button">
+        {feedback === "success" ? <IconCheck aria-hidden="true" size={14} /> : <CopyIcon size={14} />}
+        <span aria-live="polite">{feedback === "success" ? "Copied" : "Copy command"}</span>
+      </button>
+      {feedback === "error" ? <p className="repository-agent-copy-feedback" role="status">Select and copy the command below.</p> : null}
     </div>
-  </div>, document.body);
+  );
 }
 
 export function RepositoryInspectSessionControls({ mode, recommendedMode, remoteAvailable, remoteReason, localConnected, busy, disabled = false, running, onStart, onStartBlank, onClose, onSetup }: {

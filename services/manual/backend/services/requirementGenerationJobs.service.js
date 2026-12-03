@@ -220,9 +220,12 @@ const runClaimedGenerationJob = async ({ job, workerId, leaseSeconds }) => {
       if (result.case) result.case = withAttachments(result.case);
       if (Array.isArray(result.cases)) result.cases = result.cases.map(withAttachments);
     } else if (profile === "grooming") {
+      if (!await require("@hellotest/platform/backend/services/featureFlag.service").isEnabled("hellotest.ai.story_grooming")) {
+        throw Object.assign(new Error("AI Grooming is disabled."), { code: "FEATURE_DISABLED", statusCode: 403 });
+      }
       const requirement = await requirementService.getRequirement(storedInput.requirement_id, { includeLinkedRecords: false, projectId: job.project_id });
       result = await require("./requirementWorkspace.service").previewGrooming({ requirement, project, userId: job.created_by, user: { id: job.created_by },
-        integrationId: storedInput.integration_id, promptGuidance: storedInput.prompt_guidance, additionalContext: storedInput.additional_context,
+        additionalContext: storedInput.additional_context,
         proposedChange: storedInput.proposed_change, onProgress, signal: controller.signal, durable: true });
     } else if (profile === "case-design") {
       await onProgress("context", "Loading the scoped Story and application for case proposals.");

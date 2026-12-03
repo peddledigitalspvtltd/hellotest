@@ -26,8 +26,8 @@ test("AI Grooming resolves the configured usage-key model through a bounded rout
   assert.match(groomingRoute, /integration_id: \{ required: false, type: "string", maxLength: 255 \}/);
   assert.match(groomingRoute, /prompt_guidance: \{ required: false, type: "string", maxLength: 4000 \}/);
   assert.match(groomingRoute, /userId: req\.user\.id/);
-  assert.match(groomingRoute, /integrationId: req\.body\?\.integration_id/);
-  assert.match(groomingRoute, /promptGuidance: req\.body\?\.prompt_guidance/);
+  assert.doesNotMatch(groomingRoute, /integrationId: req\.body\?\.integration_id/);
+  assert.doesNotMatch(groomingRoute, /promptGuidance: req\.body\?\.prompt_guidance/);
 
   assert.match(serviceSource, /const GROOMING_USAGE_KEY = "ai\.requirement\.grooming"/);
   assert.match(serviceSource, /resolveLlmIntegrationForUsage\(\{/);

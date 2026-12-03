@@ -1,5 +1,6 @@
 const { tokenFor } = require('@hellotest/platform/backend/src/utils/parameterNames');
-const { apiParameterBindingContext } = require('./automationApiParameterContract');
+const { apiParameterBindingContext, apiCaptureContext } = require('./automationApiParameterContract');
+const { authoredApiIntent } = require('./automationApiIntent');
 
 const invalid = (message, code = 'AUTOMATION_UPSTREAM_API_INVALID') =>
   Object.assign(new Error(message), { code, statusCode: 422, nonRetryable: true });
@@ -22,12 +23,9 @@ async function generateApiSection({ step, startUrl, brief, context, authoredFlow
     try {
       proposal = parse(await complete({ phase: 'upstream_api_source', step, prompt: JSON.stringify({
         task: 'Generate only this authored API section using its documented request and response assertions. Return the native automation JSON contract: {summary:"...",steps:[{step_id:"exact current id",step_type:"api",api_request:{...}}]}. Preserve the authored method, endpoint, parameter references and expected results. API requests are run by Test Engine when the complete plan is executed.',
-        current_section: step, start_url: startUrl, brief, context, parameters: privateScope.parameterValues,
+        current_section: step, authored_api_intent: authoredApiIntent(step), start_url: startUrl, brief, context, parameters: privateScope.parameterValues,
         private_parameter_tokens: privateScope.references, private_parameter_availability: privateScope.availability,
-        ...(captureBindings.length ? { prior_api_captures: {
-          references: captureBindings.map(tokenFor), availability: 'test_run_only',
-          instruction: 'Preserve these exact references when consuming earlier API captures. The build has no response values.'
-        } } : {}),
+        prior_api_captures: apiCaptureContext(step, captureBindings),
         configured_contract: configuredContract, authored_flow: authoredFlow, feedback
       }) }));
     } catch (error) {

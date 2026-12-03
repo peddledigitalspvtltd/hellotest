@@ -18,8 +18,10 @@ function configuredNavigationTimeoutMs(value){
 }
 
 function browserTransportTimeoutMs(method,params,assertionTimeoutMs,navigationTimeoutMs){
- if(method==='tools/call'&&params?.name==='browser_navigate'&&navigationTimeoutMs!==undefined)return Math.max(30_000,navigationTimeoutMs+10_000);
- return method==='tools/call'&&params?.name==='browser_assert'&&!fixedNativePredicates.has(params.arguments?.assertion)&&assertionTimeoutMs!==undefined
+ const tool=method==='tools/call'?params?.name:undefined;
+ if(tool==='browser_navigate'&&navigationTimeoutMs!==undefined)return Math.max(30_000,navigationTimeoutMs+10_000);
+ const configurableWait=tool==='browser_wait_for'||tool==='browser_assert'&&!fixedNativePredicates.has(params.arguments?.assertion);
+ return configurableWait&&assertionTimeoutMs!==undefined
   ?Math.max(30_000,assertionTimeoutMs+10_000):30_000;
 }
 

@@ -252,14 +252,30 @@ async function tapPoint(driver, point) {
   await driver.action("pointer").move(point).down().up().perform();
 }
 
-async function resolveElementCenter(driver, selector, resolveSelector = (value) => value) {
-  const resolvedSelector = resolveSelector(selector);
+async function nativeElementForAction(driver, selector, actionTimeoutMs) {
+  const element = await driver.$(String(selector));
+  if (typeof element.waitForDisplayed !== "function") return element;
 
-  if (String(resolvedSelector).startsWith("point:")) {
-    return parsePoint(resolvedSelector);
+  const timeout = Math.min(750, actionTimeoutMs);
+  const deadline = performance.now() + timeout;
+  try {
+    await element.waitForDisplayed({ timeout, interval: 75 });
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining > 0 && typeof element.isEnabled === "function" && typeof driver.waitUntil === "function") {
+      await driver.waitUntil(() => element.isEnabled(), { timeout: remaining, interval: 75 });
+    }
+  } catch {
+    // The native action and authored assertions supply the execution outcome.
+  }
+  return element;
+}
+
+async function resolveElementCenter(driver, selector, actionTimeoutMs) {
+  if (String(selector).startsWith("point:")) {
+    return parsePoint(selector);
   }
 
-  const element = await driver.$(String(resolvedSelector));
+  const element = await nativeElementForAction(driver, selector, actionTimeoutMs);
   const location = await element.getLocation();
   const size = await element.getSize();
   return {
@@ -305,6 +321,7 @@ async function executeKeyword(driver, command, resolveSelector = (value) => valu
   if (platform === "ios" && ["pressBack", "pressKeyCode", "startActivity", "openDeepLink", "deepLink"].includes(command.keyword)) throw new Error(`${command.keyword} is Android-only. Use an iOS locator or driver command.`);
   const [selector, value, extra] = command.args;
   const resolvedSelector = selector !== undefined && selector !== null ? resolveSelector(selector) : selector;
+  const actionTarget = (target = resolvedSelector) => nativeElementForAction(driver, target, defaultTimeoutMs);
   switch (command.keyword) {
     case "step":
       if (typeof value === "function") {
@@ -317,7 +334,7 @@ async function executeKeyword(driver, command, resolveSelector = (value) => valu
       if (String(resolvedSelector).startsWith("point:")) {
         await tapPoint(driver, parsePoint(resolvedSelector));
       } else {
-        await driver.$(String(resolvedSelector)).click();
+        await (await actionTarget()).click();
       }
       return { status: "passed", note: `Tapped ${selector}` };
     case "tapByText": {
@@ -325,7 +342,7 @@ async function executeKeyword(driver, command, resolveSelector = (value) => valu
       const selectorText = platform === "ios"
         ? `-ios predicate string:label CONTAINS ${JSON.stringify(text)}`
         : `android=new UiSelector().textContains("${escapeUiSelectorText(text)}")`;
-      await driver.$(selectorText).click();
+      await (await actionTarget(selectorText)).click();
       return { status: "passed", note: `Tapped text ${text}` };
     }
     case "tapPoint":
@@ -338,14 +355,14 @@ async function executeKeyword(driver, command, resolveSelector = (value) => valu
         await driver.pause(80);
         await tapPoint(driver, point);
       } else {
-        const element = await driver.$(String(resolvedSelector));
+        const element = await actionTarget();
         await element.click();
         await driver.pause(80);
         await element.click();
       }
       return { status: "passed", note: `Double tapped ${selector}` };
     case "longPress": {
-      const resolved = await resolveElementCenter(driver, selector, resolveSelector);
+      const resolved = await resolveElementCenter(driver, resolvedSelector, defaultTimeoutMs);
       await driver.action("pointer").move({ x: resolved.x, y: resolved.y }).down().pause(numericArgument(value, 800)).up().perform();
       return { status: "passed", note: `Long pressed ${selector}` };
     }
@@ -353,11 +370,11 @@ async function executeKeyword(driver, command, resolveSelector = (value) => valu
       if (String(selector) === "focused") {
         await driver.keys(String(value || ""));
       } else {
-        await driver.$(String(resolvedSelector)).setValue(String(value || ""));
+        await (await actionTarget()).setValue(String(value ?? ""));
       }
       return { status: "passed", note: `Typed into ${selector}` };
     case "clear":
-      await driver.$(String(resolvedSelector)).clearValue();
+      await (await actionTarget()).clearValue();
       return { status: "passed", note: `Cleared ${selector}` };
     case "hideKeyboard":
       await driver.hideKeyboard().catch(() => undefined);

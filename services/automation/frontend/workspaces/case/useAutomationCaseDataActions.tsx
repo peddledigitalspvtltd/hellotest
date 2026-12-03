@@ -11,7 +11,7 @@ import type { AutomationCaseModel } from './useAutomationCaseModel';
 import type { AutomationCaseServices } from './useAutomationCaseServices';
 export function useAutomationCaseDataActions(input: AutomationCaseScope & AutomationCaseState & AutomationCaseModel & AutomationCaseServices) {
     const {canUpdateAutomationCase, isAutomationCaseDetailReady, activeCase, caseDraft, detailIncompatibleRuntimes, selectedParameterSuite, session, projectId, suiteParameterValues, canViewTestData, testCaseParameterValues, suiteLinkDraftIds, caseRequirementIds, caseDataSetId, visiblePrivateNames, caseParameterOverrideDraftRef, caseParameterPrivacyScope, privateCaseParameterDraft, overrideSharedSteps, automationManualLinkDraftIds, executionHookDraft, caseModuleIds, automationModules, queryClient, showError, showSuccess, canRemoveAutomationCase, setSelectedCaseId, setSearchParams, invalidateAutomationData, flushAutomationBuildParameters, setIsParameterDialogOpen, currentAutomationSelectionRef} = input;
-    const dataSettingsChanged = Boolean(activeCase && (
+    const dataSettingsChanged = Boolean(input.caseParameterDraftReady && activeCase && (
         caseDataSetId !== (activeCase.test_data_set_ids?.[0] || "") ||
         overrideSharedSteps !== ((activeCase.test_data_options?.override_shared_sections ?? activeCase.test_data_options?.override_shared_steps) !== false)
     ));

@@ -239,8 +239,8 @@ test("Story grooming retains the last successful brief when a refresh fails", as
   assert.match(page, /storyGroomingByRequirementId\[selectedRequirement\.id\] \|\| null/);
   assert.match(page, /storyGroomingContextChangedByRequirementId/);
   assert.match(page, /previewStoryGrooming\.error instanceof Error && storyGroomingMutationMatchesSelection/);
-  assert.match(page, /integration_id: storyGroomingIntegrationId \|\| storyGroomingDefaultIntegrationId/);
-  assert.match(page, /prompt_guidance: storyGroomingPromptGuidance \?\? getPrompt\("ai\.requirement\.grooming"\)/);
+  assert.doesNotMatch(page, /storyGroomingPromptGuidance|storyGroomingIntegrationId/);
+  assert.match(page, /<AiReviewContextControls[^>]+usageKey="ai\.requirement\.grooming"/);
   assert.match(page, /supportingContextChanged=\{storyGroomingReviewContextChanged \|\| Boolean\(storyGroomingContextChangedByRequirementId\[selectedRequirement\.id\]\)\}/);
 });
 
@@ -249,7 +249,7 @@ test("Story grooming prompt guidance stays within the managed backend contract",
   const profile = JSON.parse(await readSource("../../shared/aiFeatureCatalog.json")).find(item => item.id === "ai.requirement.grooming");
   assert.equal(defaults.find(item => item.key === profile.id).maxLength, profile.maxLength);
   assert.equal(profile.maxLength, 4000);
-  assert.match(profile.defaults.instruction_blocks["requirementWorkspace.contractCorrection"], /validation_errors/);
+  assert.match(profile.defaults.instruction_blocks["requirementWorkspace.contractCorrection"], /validation errors.*repair_fields/i);
 });
 
 test("Story grooming explains measured adjustments separately from preserved model readiness checks", async () => {

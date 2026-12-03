@@ -79,7 +79,7 @@ function validateGroundedClaims(rawClaims, evidence, { claimVerifier, trustDeter
       : { status: "unverified", method: text(detail?.method, 80) || "citation_binding_only" };
     const notes = ids(detail?.notes).map(note => note.slice(0, 300)).slice(0, 5);
     if (notes.length) verification.notes = notes;
-    const cleanStatement = statement.replace(/\[([A-Za-z0-9][A-Za-z0-9_.:-]*)\]/g, "").replace(/\s+/g, " ").trim();
+    const cleanStatement = statement.replace(/\[([A-Za-z0-9][A-Za-z0-9_.:-]*)\]/g, "").replace(/\r\n?/g, "\n").trim();
     if (!cleanStatement || accepted.some(item => normalize(item.statement) === normalize(cleanStatement)))
       continue;
     accepted.push({

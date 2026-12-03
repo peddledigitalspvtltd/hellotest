@@ -214,8 +214,9 @@ function recorderRepositoryAddress(value, recordedDigest) {
 }
 
 const recorderPageIdentity = (action) => {
-  return recorderRepositoryAddress(action?.url).identity
+  const identity = recorderRepositoryAddress(action?.url).identity
     || ports.normalizeText(action?.page_id) || ports.normalizeText(action?.page_title) || "unknown-page";
+  return action?.repository_page_scope === 'popup' ? `${identity}::popup` : identity;
 };
 
 
@@ -479,9 +480,10 @@ const buildExistingRepositoryNameIndex = (rows = [], platform = 'web') => {
 
     screenNames.add(normalizeRepositoryNameKey(screenName));
     const address = recorderRepositoryAddress(row.page_url, metadata.observed_route_sha256);
+    const popup = metadata.repository_page_scope === 'popup';
     if (address.identity) {
-      putUnique(screenByPageIdentity, address.identity, screenName);
-      if (!address.digest) putUnique(screenByPageIdentity, normalizeUrlKey(address.url), screenName);
+      putUnique(screenByPageIdentity, popup ? `${address.identity}::popup` : address.identity, screenName);
+      if (!popup && !address.digest) putUnique(screenByPageIdentity, normalizeUrlKey(address.url), screenName);
     } else if (metadata.page_identity && !metadata.observed_route_sha256) putUnique(screenByPageIdentity, metadata.page_identity, screenName);
 
     const fieldNames = fieldNamesByScreen.get(screenName) || new Set();
@@ -548,7 +550,7 @@ const buildRecorderRepositoryModel = async ({
     const pageKey = recorderPageIdentity(action);
     const address = recorderRepositoryAddress(action.url);
     const existingScreen = index.screenByPageIdentity.get(pageKey)
-      || (!index.screenByPageIdentity.has(pageKey) && address.url && !address.digest ? index.screenByPageIdentity.get(normalizeUrlKey(address.url)) : null);
+      || (!action.repository_page_scope && !index.screenByPageIdentity.has(pageKey) && address.url && !address.digest ? index.screenByPageIdentity.get(normalizeUrlKey(address.url)) : null);
 
     if (existingScreen) {
       screenByPageKey.set(pageKey, existingScreen);
@@ -564,7 +566,7 @@ const buildRecorderRepositoryModel = async ({
       || inferScreenNameFromTitle(action.page_title)
       || aiSuggestions.screens.get(pageKey)
       || `Screen ${fallbackScreenCount++}`;
-    const screenName = uniqueRepositoryName(baseName, index.screenNames, "Screen");
+    const screenName = uniqueRepositoryName(action.repository_page_scope === 'popup' ? `${baseName} Popup` : baseName, index.screenNames, "Screen");
 
     screenByPageKey.set(pageKey, screenName);
     return screenName;
@@ -586,6 +588,7 @@ const buildRecorderRepositoryModel = async ({
         page_identity: pageKey,
         page_url: address.url,
         observed_route_sha256: address.digest,
+        repository_page_scope: action.repository_page_scope,
         page_title: ports.normalizeText(action.page_title),
         platform,
         url_pattern_type: address.url ? "endsWith" : "contains",
@@ -603,6 +606,7 @@ const buildRecorderRepositoryModel = async ({
         parameter_hint: ['field','file'].includes(inferObjectRole(action)) ? ports.recorderParameterHint(action) : null,
         page_url: address.url,
         observed_route_sha256: address.digest,
+        repository_page_scope: action.repository_page_scope,
         page_key: screenName,
         page_identity: pageKey,
         page_title: ports.normalizeText(action.page_title),
@@ -645,6 +649,7 @@ const buildRecorderRepositoryModel = async ({
       parameter_hint: role === "field" || role === "file" ? ports.recorderParameterHint(action) : null,
       page_url: address.url,
       observed_route_sha256: address.digest,
+      repository_page_scope: action.repository_page_scope,
       page_key: screenName,
       page_identity: pageKey,
       page_title: ports.normalizeText(action.page_title),

@@ -1760,7 +1760,7 @@ export function IntegrationsPage({ embedded = false, additionalProviders = NO_AD
                 {integrationActions ? <div className="catalog-toolbar-actions" aria-label="Integration actions">{integrationActions}</div> : null}
               </div>
               {canTestConnection && selectedConnectionProfile && !additionalProviders.some(provider => provider.definition.value === selectedConnectionProfile.type) && !isRovoIntegrationId(selectedConnectionProfile.id) ? <IntegrationConnectionTest input={{ integration_id: selectedConnectionProfile.id, type: selectedConnectionProfile.type }} scopeKey={`${projectId}:catalog:${selectedConnectionProfile.id}`} name={selectedConnectionProfile.name} saved /> : null}
-              {isIntegrationCatalogLoading ? <TileCardSkeletonGrid /> : null}
+              {isIntegrationCatalogLoading ? <TileCardSkeletonGrid label="Loading integrations" /> : null}
               {!isIntegrationCatalogLoading && visibleIntegrationSections.length && integrationCatalogViewMode === "tile" ? (
                 <div className="integration-type-section-stack">
                   {visibleIntegrationSections.map((section) => (
@@ -2332,7 +2332,7 @@ export function IntegrationsPage({ embedded = false, additionalProviders = NO_AD
                         />
                       </FormField>
                       <div className="empty-state compact integration-helper">
-                        DOM and network readiness probes are best-effort. A timeout is included in the step trace and never fails the test by itself; executable assertions decide pass or fail.
+                        Automatic DOM and application request probes record readiness in the step trace. A probe timeout lets the action continue. Actions, explicit waits, and assertions use their own timeouts.
                       </div>
                     </div>
 
@@ -2341,11 +2341,11 @@ export function IntegrationsPage({ embedded = false, additionalProviders = NO_AD
                         <input inputMode="numeric" min="0" placeholder="5000" value={draft.engine_domcontentloaded_wait_ms}
                           onChange={(event) => setDraft((current) => ({ ...current, engine_domcontentloaded_wait_ms: event.target.value }))} />
                       </FormField>
-                      <FormField label="Network Quiet Probe (ms)">
+                      <FormField label="Application Request Probe (ms)">
                         <input inputMode="numeric" min="0" placeholder="1500" value={draft.engine_network_idle_wait_ms}
                           onChange={(event) => setDraft((current) => ({ ...current, engine_network_idle_wait_ms: event.target.value }))} />
                       </FormField>
-                      <div className="empty-state compact integration-helper">Set either value to 0 to disable that probe. Probes run after navigation without blocking later assertions.</div>
+                      <div className="empty-state compact integration-helper">Set either value to 0 to disable that probe. Playwright briefly checks fresh document, fetch, and XHR requests after navigation and before interactions.</div>
                     </div>
 
                     <div className="record-grid">

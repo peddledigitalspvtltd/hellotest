@@ -37,11 +37,11 @@ assurance_review:window.assuranceFallback?undefined:{summary:input.review_purpos
 `;
       if (kind === 'story') fixture = fixture.replace('const mode=new URLSearchParams', injected + `
 window.groomingRequests=[];window.groomingFailure=false;
-api.requirements.previewGrooming=async(id,input)=>{window.groomingRequests.push(structuredClone(input));if(window.groomingFailure)throw new Error('Provider refresh unavailable.');return {
+api.requirements.createGroomingJob=async(id,input)=>{window.groomingRequests.push(structuredClone(input));if(window.groomingFailure)throw new Error('Provider refresh unavailable.');return {id:'grooming-job',status:'completed',result_payload:{
 requirement:{id,title:story.title,status:'open',priority:2},generated_at:new Date().toISOString(),generation_mode:'llm',fallback_used:false,
 grooming:{layman:{explanation:'The saved brief explains checkout recovery.',analogy:'',evidence_refs:[]},business:{context:'Preserve customer work.',roles_and_flow:[],use_cases:[],evidence_refs:[]},technical:{overview:'Retry the failed checkout.',functional_requirements:[],data_and_integrations:[],non_functional_requirements:[],testability_notes:[],evidence_refs:[]},assumptions:[],open_questions:[],risks:[],review_evidence_refs:[]},
 context:{scope:{project_id:'project',project_key:'P'},bounded:true,limits:{},included:{comments:0,attachments:0,linked_tickets:0,related_project_records:0,external_references:0},omitted:{},sources:[],partial_sources:[],unavailable_sources:[]}
-}};
+}}};
 ` + 'const mode=new URLSearchParams');
       else fixture = fixture.replace('const client=new QueryClient', injected + 'const client=new QueryClient');
       if (kind === 'story') fixture = fixture.replace('client={new QueryClient({defaultOptions:{queries:{retry:false,refetchOnWindowFocus:false}}})}', 'client={window.assuranceClient = new QueryClient({defaultOptions:{queries:{retry:false,refetchOnWindowFocus:false}}})}');
@@ -90,16 +90,18 @@ context:{scope:{project_id:'project',project_key:'P'},bounded:true,limits:{},inc
       await workspace.waitFor();
       const baseline = await workspace.locator('.artifact-assurance-overall-score').getAttribute('aria-valuenow');
       const scores = await workspace.locator('.artifact-assurance-dimension-score').allTextContents();
-      await workspace.locator('.ai-llm-select select').selectOption('llm-b');
-      await workspace.getByText('Prompt and Smart Context', { exact: true }).click();
-      await workspace.getByLabel('AI review prompt', { exact: true }).fill('Review the current retry recovery behavior and cite supplied facts.');
+      assert.equal(await workspace.locator('.ai-llm-select').count(), 0);
+      assert.equal(await workspace.getByLabel('AI review prompt', { exact: true }).count(), 0);
+      assert.equal(await page.getByText('Acceptance coverage & quality graph', { exact: true }).count(), 0);
+      assert.equal(await page.getByText('Coverage, impact & traceability', { exact: true }).count(), 0);
+      await workspace.getByText('Review evidence and Smart Context', { exact: true }).click();
       await workspace.getByLabel('Additional AI review context', { exact: true }).fill('Reviewed support context: retry must preserve the address.');
       await workspace.getByRole('button', { name: 'Analyze with AI', exact: true }).click();
       await workspace.getByText('Review the unsaved checkout recovery path.', { exact: true }).waitFor();
       const input = await page.evaluate(() => window.assuranceRequests[0]);
-      assert.equal(input.integration_id, 'llm-b');
+      assert.equal(input.integration_id, undefined);
       assert.equal(input.review_purpose, 'assurance', 'Quality Analyze must select the actual assurance profile');
-      assert.match(input.prompt_guidance, /Review the current retry recovery/);
+      assert.equal(input.prompt_guidance, undefined);
       assert.equal(input.additional_context, 'Reviewed support context: retry must preserve the address.');
       assert.equal(input.assurance_baseline.overall_score, Number(baseline));
       if (kind === 'story') {
@@ -143,7 +145,7 @@ context:{scope:{project_id:'project',project_key:'P'},bounded:true,limits:{},inc
         await impact.getByRole('button', { name: 'Close Test Case change impact', exact: true }).click();
         await workspace.getByText('Review the unsaved checkout recovery path.', { exact: true }).waitFor();
       }
-      await workspace.getByLabel('AI review prompt', { exact: true }).fill('Review a changed focus on retry recovery.');
+      await workspace.getByLabel('Additional AI review context', { exact: true }).fill('Review a changed focus on retry recovery.');
       await workspace.getByText('Draft changed.', { exact: true }).waitFor();
       assert.equal(await workspace.getByText('Review the unsaved checkout recovery path.', { exact: true }).count(), 0);
       await page.evaluate(() => { window.assuranceFallback = true; });
@@ -153,29 +155,36 @@ context:{scope:{project_id:'project',project_key:'P'},bounded:true,limits:{},inc
       assert.equal(await workspace.locator('.artifact-assurance-overall-score').getAttribute('aria-valuenow'), baseline);
       if (kind === 'story') {
         await page.getByRole('button', { name: 'AI Groom Story', exact: true }).click();
-        assert.equal(await page.evaluate(() => window.groomingRequests.length), 0, 'Opening Groom Story lets the user review provider and context before generation');
+        assert.equal(await page.evaluate(() => window.groomingRequests.length), 0, 'Opening Groom Story lets the user review evidence before generation');
         let grooming = page.locator('.story-grooming-workspace');
-        await grooming.locator('.ai-llm-select select').selectOption('llm-b');
-        await grooming.getByText('Prompt and Smart Context', { exact: true }).click();
-        await grooming.getByLabel('AI review prompt', { exact: true }).fill('Review checkout planning decisions.');
+        assert.equal(await grooming.locator('.ai-llm-select').count(), 0);
+        assert.equal(await grooming.getByLabel('AI review prompt', { exact: true }).count(), 0);
+        await grooming.getByText('Review evidence and Smart Context', { exact: true }).click();
         await grooming.getByLabel('Additional AI review context', { exact: true }).fill('Reviewed delivery constraint: preserve customer data.');
         await grooming.getByRole('button', { name: 'Generate refinement', exact: true }).click();
         await grooming.getByText('The saved brief explains checkout recovery.', { exact: true }).waitFor();
         const groomingInput = await page.evaluate(() => window.groomingRequests[0]);
-        assert.equal(groomingInput.integration_id, 'llm-b');
-        assert.equal(groomingInput.prompt_guidance, 'Review checkout planning decisions.');
+        assert.equal(groomingInput.integration_id, undefined);
+        assert.equal(groomingInput.prompt_guidance, undefined);
         assert.equal(groomingInput.additional_context, 'Reviewed delivery constraint: preserve customer data.');
         await page.evaluate(() => { window.groomingFailure = true; });
         await grooming.getByRole('button', { name: 'Refresh brief', exact: true }).click();
-        await grooming.getByText(/latest refresh failed; the previous brief remains visible/).waitFor();
+        await grooming.getByText('Provider refresh unavailable.', { exact: true }).waitFor();
+        await grooming.getByRole('button', { name: 'Try again', exact: true }).waitFor();
         await grooming.getByText('The saved brief explains checkout recovery.', { exact: true }).waitFor();
-        await grooming.getByText('Prompt and Smart Context', { exact: true }).click();
+        await grooming.getByText('Review evidence and Smart Context', { exact: true }).click();
         await grooming.getByLabel('Additional AI review context', { exact: true }).fill('New delivery constraint awaiting review.');
         await grooming.getByText(/supporting evidence changed after the brief was generated/).waitFor();
+        await page.evaluate(() => {
+          const key = 'hellotest.ai.story_grooming';
+          window.assuranceClient.setQueryData(['feature-flags'], {flags:new Proxy({[key]:false},{get:(target,property)=>property===key?false:true})});
+        });
+        await page.getByRole('tab', { name: /AI Grooming/ }).waitFor({ state: 'detached' });
+        assert.equal(await assuranceTab.count(), 1, 'Disabling grooming leaves Story assurance available');
       }
       await page.evaluate((key) => {
         window.assuranceClient.setQueryData(['feature-flags'], {flags:new Proxy({[key]:false},{get:(target,property)=>property===key?false:true})});
-      }, kind === 'story' ? 'hellotest.ai.requirement_design' : 'hellotest.ai.test_authoring');
+      }, kind === 'story' ? 'hellotest.ai.story_assurance' : 'hellotest.ai.test_case_assurance');
       await assuranceTab.waitFor({state:'detached'});
       assert.equal(await page.getByRole('tab', {name:/Assurance/}).count(), 0);
       assert.equal(await page.locator('.artifact-assurance-workspace').count(), 0, 'Revoked feature must unmount its panel');

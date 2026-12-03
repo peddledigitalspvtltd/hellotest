@@ -50,17 +50,33 @@ module.exports = async function automationActivityRoutes(fastify) {
   });
   fastify.get('/test-cases/automation/jobs/:transactionId/events', async (req, reply) => {
     await fastify.authenticate(req);
+    const originalUser = req.user.id;
+    const notFound = () => Object.assign(new Error('Automation build not found.'), { statusCode: 404 });
     const query = req.query?.after, header = req.headers['last-event-id'];
     if (query != null && header != null && String(query) !== String(header)) throw Object.assign(new Error('Activity cursors must match.'), { statusCode: 400 });
     const cursor = activityCursor(query ?? header ?? 0);
-    const read = async offset => {
-      const transaction = await transactions.getTransaction(req.params.transactionId);
-      if (transaction.category !== 'automation_build' || !transaction.project_id) throw Object.assign(new Error('Automation build not found.'), { statusCode: 404 });
-      await projects.getProject(transaction.project_id, req.user.id);
+    const read = async (offset, refreshCredentials = true) => {
+      if (refreshCredentials) {
+        // A streaming request outlives the auth decorator's ordinary request cache.
+        req.user = null;
+        req.apiKey = null;
+        req.authMethod = null;
+        await fastify.authenticate(req);
+        if (req.user.id !== originalUser) throw Object.assign(new Error('Automation activity credentials changed.'), { statusCode: 401 });
+      }
+      const transaction = await transactions.getTransaction(req.params.transactionId).catch(error => {
+        if (error.message === 'Workspace transaction not found') throw notFound();
+        throw error;
+      });
+      if (transaction.category !== 'automation_build' || !transaction.project_id) throw notFound();
+      await projects.getProject(transaction.project_id, req.user.id).catch(error => {
+        if (['Project not found', 'Access denied: You are not a member of this project'].includes(error.message)) throw notFound();
+        throw error;
+      });
       for (const code of ['automation.build', 'automation.view', 'automation.code.view', 'automation.ai']) await fastify.requirePermission(code, { projectId: transaction.project_id })(req);
       return activity.activity(transaction, { events_offset: offset, events_limit: 200 });
     };
-    const initial = await read(cursor), controller = new AbortController();
+    const initial = await read(cursor, false), controller = new AbortController();
     const close = () => controller.abort();
     reply.raw.once('close', close);
     async function* events() {

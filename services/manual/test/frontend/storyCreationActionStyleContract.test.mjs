@@ -28,17 +28,16 @@ test("Story creation and submit actions reuse the Create Project action palette"
 });
 
 test("Bulk Story import keeps the secondary action before the project-blue submit action", async () => {
-  const [page, modalStyles] = await Promise.all([
-    readSource("../../frontend/pages/RequirementsPage.tsx"),
+  const [importDialog, modalStyles] = await Promise.all([
+    readSource("../../frontend/components/StoryBulkImportDialog.tsx"),
     readSource("../../../platform/frontend/src/modal-system.css")
   ]);
-  const importDialog = page.slice(page.indexOf("{isImportModalOpen ?"), page.indexOf("{isOptimizeModalOpen"));
   const clearIndex = importDialog.indexOf("Clear preview");
   const submitIndex = importDialog.indexOf("requirement-import-submit-button");
 
   assert.ok(clearIndex >= 0);
   assert.ok(submitIndex > clearIndex);
-  assert.match(importDialog, /requirement-import-submit-button[\s\S]*?Queue \$\{importRows\.length\}/);
+  assert.match(importDialog, /requirement-import-submit-button[\s\S]*?Queue Stories/);
   assert.match(modalStyles, /\.requirement-import-modal-card \.requirement-import-submit-button:not\(:disabled\)[\s\S]*?var\(--project-create-action, #0758c9\)/);
   assert.match(modalStyles, /\.requirement-import-modal-card \.requirement-import-submit-button:hover:not\(:disabled\)[\s\S]*?var\(--project-create-action-hover, #0649aa\)/);
 });

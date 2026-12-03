@@ -29,6 +29,7 @@ test('Story imports preserve existing data, round-trip authoring fields and prod
       assert.equal((await obsDb.prepare('SELECT status FROM batch_process_jobs WHERE transaction_id = ?').get(receipt.transaction_id)).status,'queued');
       first=await stories.bulkImportRequirements({project_id:'project',created_by:'author',rows:[row],transaction_id:receipt.transaction_id});
       assert.equal(first.imported,1,JSON.stringify(first.errors));assert.equal(first.failed,0);
+      assert.equal(first.created[0].row,1,'legacy imports keep submitted row positions');
       const item=await read(first.created[0].id);
       assert.deepEqual(item.acceptance_criteria,criteria);assert.equal(item.description,row.description);
       assert.deepEqual(item.labels,row.labels);assert.deepEqual(item.gherkin_scenarios,row.gherkin_scenarios);
@@ -62,12 +63,20 @@ test('Story imports preserve existing data, round-trip authoring fields and prod
       const stale=await stories.bulkImportRequirements({project_id:'project',created_by:'author',rows:[{...patch,description:'Lost update'}]});
       assert.equal(stale.failed,1);assert.deepEqual(await read(before.id),after);
     });
-    await t.test('cross-project links fail the row and roll back the created Story while healthy rows continue',async()=>{
-      const result=await stories.bulkImportRequirements({project_id:'project',created_by:'author',rows:[{title:'Foreign link rollback',iteration_id:'sprint',release_id:'release',linked_test_cases:['foreign-case']},{title:'Invalid metadata',priority:8},{title:'Healthy row',acceptance_criteria:criteria}]});
+    await t.test('reviewed rows retain their source numbers through queue, outcomes and retries',async()=>{
+      const input={project_id:'project',created_by:'author',row_numbers:[4,8,27],rows:[{title:'Foreign link rollback',iteration_id:'sprint',release_id:'release',linked_test_cases:['foreign-case']},{title:'Invalid metadata',priority:8},{title:'Healthy row',acceptance_criteria:criteria}]};
+      await assert.rejects(queue.queueRequirementImport({...input,row_numbers:[4,4,27]}),{statusCode:400});
+      const queued=await queue.queueRequirementImport(input);
+      const {payload}=await obsDb.prepare('SELECT payload FROM batch_process_jobs WHERE transaction_id = ?').get(queued.transaction_id);
+      assert.deepEqual(payload.row_numbers,input.row_numbers);
+      const run={...payload,transaction_id:queued.transaction_id};
+      const result=await stories.bulkImportRequirements(run);
       assert.equal(result.imported,1);assert.equal(result.failed,2);
       assert.equal((await db.prepare("SELECT COUNT(*)::int AS count FROM requirements WHERE title = 'Foreign link rollback'").get()).count,0);
       const trace=JSON.parse((await transactions.getTransactionArtifact(result.artifact_id)).content);
-      assert.deepEqual(trace.errors.map(item=>item.row),[1,2]);assert.equal(trace.created[0].row,3);
+      assert.deepEqual(trace.errors.map(item=>item.row),[4,8]);assert.equal(trace.created[0].row,27);
+      const replay=await stories.bulkImportRequirements(run);
+      assert.deepEqual(replay.created,result.created);
     });
     await t.test('failed queue insertion leaves no receipt, events or notification, then retry succeeds',async()=>{
       await obsDb.query(`CREATE FUNCTION reject_story_queue() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.payload->>'reject_queue'='yes' THEN RAISE EXCEPTION 'transient queue failure'; END IF; RETURN NEW; END $$;

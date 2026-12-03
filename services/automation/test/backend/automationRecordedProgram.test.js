@@ -114,6 +114,22 @@ test('locator rendering matches TestEngine exact defaults, native expressions, l
   }
 });
 
+test('captured ancestor and exact descendant round-trip through framed action lowering', () => {
+  const locator = 'locator("form[name=\\"billing\\"]").getByRole("textbox", {"exact":true,"name":"Email"})';
+  const request = op('browser_fill', { locator, frame: ['#contact-frame'], value: 'billing@example.test' });
+  const { source } = compile([request]);
+  assert.match(source, /frameLocator\("#contact-frame"\)\.locator\(.*\)\.getByRole\("textbox",/);
+  assert.deepEqual(derive(source), [request]);
+  for (const invalid of [
+    'locator("form").getByLabel("Email",{exact:true})',
+    'locator("#billing").getByRole("textbox",{name:"Email"})',
+    'locator("#billing").getByLabel(/Email/,{exact:true})',
+    'locator("#billing").getByLabel("Email",{exact:false})',
+    'locator("#billing").getByLabel("Email",{exact:true}).first()',
+    'locator("#billing").getByLabel("Email",{exact:true}); next()'
+  ]) assert.equal(recordedLocatorSource(invalid), null, invalid);
+});
+
 test('action compiler preserves empty strings, quotes, key combinations, selected values and optional check states', () => {
   const requests = [
     op('browser_hover', { locator: '#menu' }), op('browser_check', { locator: '#terms' }), op('browser_uncheck', { locator: '#newsletter' }),

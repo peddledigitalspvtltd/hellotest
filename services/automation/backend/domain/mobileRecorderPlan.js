@@ -27,7 +27,6 @@ function resolveMobileRecorderPlatform({ applicationPlatform, steps = [], target
 
 const quote = (value) => JSON.stringify(String(value ?? ""));
 const keywordComment = (keyword, args = []) => `// Keyword: ${keyword}(${args.map(quote).join(", ")})`;
-const elementBlock = (selector, lines) => ["{", `  const element = await driver.$(${quote(selector)});`, ...lines.map((line) => `  ${line}`), "}"].join("\n");
 
 function resolveTarget(action, repositoryReferences) {
   const member = repositoryReferences?.get(Number(action.index));
@@ -52,7 +51,7 @@ function compileAction(action, platform, repositoryReferences) {
       }
       code = `await driver.action("pointer").move({ x: ${x}, y: ${y} }).down().up().perform();`;
     } else {
-      code = `await ${platform}.waitForDisplayed(${quote(target)});\n` + elementBlock(target, ['await element.click();']);
+      code = `await ${keyword}(${quote(target)});`;
     }
     return { action: `Tap ${label} screen at ${action.locator || `${action.x},${action.y}`}`, expected_result: `The ${label} app accepts the tap and continues the flow.`, keyword,
       automation_code: `${keywordComment(keyword, [target])}\n${code}` };
@@ -62,7 +61,7 @@ function compileAction(action, platform, repositoryReferences) {
     const value = String(action.value ?? "");
     const keyword = `${platform}.type`;
     const code = target === "focused" ? `await driver.keys(${quote(value)});`
-      : `await ${platform}.waitForDisplayed(${quote(target)});\n` + elementBlock(target, ['await element.clearValue();', `await element.setValue(${quote(value)});`]);
+      : `await ${keyword}(${quote(target)}, ${quote(value)});`;
     return { action: `Type text into the focused ${label} field`, expected_result: `The value is entered in the ${label} app.`, keyword,
       automation_code: `${keywordComment(keyword, [target, value])}\n${code}` };
   }

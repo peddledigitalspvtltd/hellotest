@@ -348,7 +348,7 @@ test('native secret typing uses the upstream secret key while saved source and a
 test('private verification resolves only at native dispatch and redacted native assertion source retains its exact scoped reference',async()=>{
   const secret='private-wire-only-verification-value',env='HELLOTEST_T_PASSWORD';
   const fill=`await page.getByLabel("Password").fill(process.env[${JSON.stringify(env)}]);`;
-  const check=`await expect(page.getByLabel("Password")).toHaveValue(${JSON.stringify('<secret>'+env+'</secret>')});`;
+  const check=`await expect(page.getByLabel("Password", {exact:true})).toHaveValue(${JSON.stringify('<secret>'+env+'</secret>')});`;
   const observations=[];
   const state=fixture({
     parameterBindings:{secrets:{[env]:secret},secretBindings:{[env]:'t.password'},references:{'@t.password':env},parameterValues:{}},

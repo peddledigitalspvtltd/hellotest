@@ -1,9 +1,10 @@
-import { errors, type Page, type Frame, type Locator, type ElementHandle, type JSHandle, type Request } from "playwright";
+import { errors, type Page, type Frame, type FrameLocator, type Locator, type ElementHandle, type JSHandle, type Request } from "playwright";
 import { expect as playwrightExpect } from "playwright/test";
-import { resolveRepositoryLocator } from "./repositoryLocator.js";
+import { resolveRepositoryLocator, splitRepositoryFrameLocator } from "./repositoryLocator.js";
 
 export const PARAMETER_EXPRESSIONS_MARKER = "// @hellotest-parameter-bindings expressions-v1";
 const FRAME_SCOPE_VERIFICATION_TIMEOUT_MS = 2000;
+const FRAME_NAVIGATION_RECEIPT_MS = 75;
 
 export type PlaywrightNavigationWait = {
   state: "navigation";
@@ -31,39 +32,57 @@ function completedClickNavigationLog(message: string): boolean {
 /** Finish an accepted click's existing navigation without ever repeating the click. */
 export async function runPlaywrightClick<T>(page: Page, action: () => Promise<T>, options: {
   navigationTimeout: number;
+  navigationFrame?: Frame;
   actionOptions?: unknown;
-  afterNavigation?: () => Promise<void>;
+  afterNavigation?: (frame: Frame) => Promise<void>;
   onNavigationWait?: (wait: PlaywrightNavigationWait) => void;
 }): Promise<T> {
   const authored = options.actionOptions as { timeout?: number; noWaitAfter?: boolean; trial?: boolean } | undefined;
   if (!Number.isFinite(options.navigationTimeout) || options.navigationTimeout <= 0
     || authored?.timeout !== undefined || authored?.noWaitAfter !== undefined || authored?.trial) return action();
   const mainFrame = page.mainFrame();
+  const childFrame = options.navigationFrame;
+  const childOrigin = childFrame ? new URL(childFrame.url()).origin : undefined;
   const documentUrl = (value: string) => { const url = new URL(value); url.hash = ""; return url.href; };
   let pending: Request | undefined, navigationStarted = 0, committedAt = 0, closed = false;
-  let notify: (() => void) | undefined;
+  let observedFrame: Frame | undefined;
+  let notify: (() => void) | undefined, notifyRequest: (() => void) | undefined;
   const requested = (request: Request) => {
-    if (!request.isNavigationRequest() || request.frame() !== mainFrame) return;
+    if (!request.isNavigationRequest()) return;
+    let frame: Frame;
+    try { frame = request.frame(); } catch { return; }
+    if (frame !== mainFrame && frame !== childFrame || observedFrame === mainFrame && frame !== mainFrame) return;
+    if (frame === childFrame && new URL(request.url()).origin !== childOrigin) {
+      // An iframe redirect cannot turn an approved click into a confirmed navigation to another origin.
+      pending = undefined; committedAt = 0; notify?.();
+      return;
+    }
+    observedFrame = frame;
     navigationStarted ||= Date.now();
     pending = request;
     committedAt = 0;
+    notifyRequest?.();
   };
   const navigated = (frame: Frame) => {
     // An unrelated same-document hash change cannot commit a pending request.
-    if (frame !== mainFrame || !pending || documentUrl(frame.url()) !== documentUrl(pending.url())) return;
+    if (frame !== observedFrame || !pending || documentUrl(frame.url()) !== documentUrl(pending.url())) return;
     pending = undefined;
     committedAt = Date.now();
     notify?.();
   };
   const failed = (request: Request) => { if (request === pending) { pending = undefined; notify?.(); } };
-  const terminated = () => { closed = true; notify?.(); };
+  const terminated = () => { closed = true; notify?.(); notifyRequest?.(); };
+  const detached = (frame: Frame) => { if (frame === observedFrame && frame !== mainFrame) { pending = undefined; committedAt = 0; notify?.(); } };
   page.on("request", requested);
   page.on("framenavigated", navigated);
+  page.on("framedetached", detached);
   page.on("requestfailed", failed);
   page.on("close", terminated);
   page.on("crash", terminated);
   try {
     let result: T;
+    let nativeTimeout: Error | undefined;
+    let nativeTimeoutMessage = "";
     try { result = await action(); }
     catch (error) {
       // Playwright 1.59 uses the action timer for its post-click signal barrier.
@@ -73,29 +92,41 @@ export async function runPlaywrightClick<T>(page: Page, action: () => Promise<T>
       const message = error instanceof Error ? error.message.replace(/\u001b\[[0-9;]*m/g, "") : "";
       if (!(error instanceof errors.TimeoutError) || (!pending && !committedAt) || closed
         || !completedClickNavigationLog(message)) throw error;
+      nativeTimeout = error;
+      nativeTimeoutMessage = "\n" + message;
+      result = undefined as T;
+    }
+    // The native click can finish before a child document commits. If it
+    // actually started an iframe navigation, bind the following step to that
+    // observed commit rather than letting it pin the outgoing document.
+    if (childFrame && !observedFrame && !closed && !childFrame.isDetached()) await new Promise<void>(resolve => {
+      const timeout = setTimeout(resolve, Math.min(FRAME_NAVIGATION_RECEIPT_MS, options.navigationTimeout));
+      notifyRequest = () => { clearTimeout(timeout); resolve(); };
+    });
+    notifyRequest = undefined;
+    if (nativeTimeout || childFrame && observedFrame === childFrame && pending) {
       const remaining = options.navigationTimeout - ((committedAt || Date.now()) - navigationStarted);
       let timedOut = remaining <= 0;
       if (!committedAt && !timedOut) await new Promise<void>(resolve => {
         const timer = setTimeout(() => { timedOut = true; resolve(); }, remaining);
         notify = () => { clearTimeout(timer); resolve(); };
       });
-      if (closed || !timedOut && !committedAt) throw error;
+      if (closed || !timedOut && !committedAt) throw nativeTimeout || new Error("The observed iframe navigation was interrupted after the click completed. The click was not repeated.");
       timedOut ||= (committedAt || Date.now()) - navigationStarted >= options.navigationTimeout;
       const wait: PlaywrightNavigationWait = {
         state: "navigation", status: timedOut ? "timed_out" : "ready", timeout_ms: options.navigationTimeout,
         duration_ms: (committedAt || Date.now()) - navigationStarted, timestamp: new Date().toISOString(),
-        message: "Click completed; used its observed main-document navigation without repeating the action."
+        message: `Click completed; used its observed ${observedFrame === mainFrame ? "main-document" : "iframe"} navigation without repeating the action.`
       };
       options.onNavigationWait?.(wait);
-      if (timedOut) throw new errors.TimeoutError(`Main-document navigation: Timeout ${options.navigationTimeout}ms exceeded after the click completed. The click was not repeated.\n${message}`);
-      // Native click resolves void; authored assertions still decide readiness.
-      result = undefined as T;
+      if (timedOut) throw new errors.TimeoutError(`${observedFrame === mainFrame ? "Main-document" : "Iframe"} navigation: Timeout ${options.navigationTimeout}ms exceeded after the click completed. The click was not repeated.${nativeTimeoutMessage}`);
     }
-    if (committedAt) await options.afterNavigation?.();
+    if (committedAt && observedFrame) await options.afterNavigation?.(observedFrame);
     return result;
   } finally {
     page.off("request", requested);
     page.off("framenavigated", navigated);
+    page.off("framedetached", detached);
     page.off("requestfailed", failed);
     page.off("close", terminated);
     page.off("crash", terminated);
@@ -121,24 +152,50 @@ export function usesExpressionParameterBindings(source: unknown): boolean {
   return false;
 }
 
+export type PlaywrightLocatorBinding = { selector: string; verify: () => void };
+
 /** Keep the public Playwright API intact while resolving application data and repository references. */
 export function createPlaywrightCodeBindings(page: Page, options: {
   interpolate: (value: string) => string;
-  resolveLocator: (value: string) => string;
+  resolveLocator: (value: string) => string | PlaywrightLocatorBinding;
   resolveUrl: (value: string) => string;
   assertionTimeout: number;
+  actionTimeout?: number;
   navigationTimeout?: number;
+  bindPage?: (page: Page) => Page;
+  beforeAction?: (timeoutMs?: number) => Promise<void>;
+  beforeFrameAction?: (frame: Frame, timeoutMs: number) => Promise<void>;
   afterNavigation?: () => Promise<void>;
   onNavigationWait?: (wait: PlaywrightNavigationWait) => void;
   parameterExpressions?: boolean;
   literalRoleName?: boolean;
 }) {
-  const click = <T>(action: () => Promise<T>, actionOptions: unknown) => options.navigationTimeout === undefined ? action()
-    : runPlaywrightClick(page, action, { navigationTimeout: options.navigationTimeout, actionOptions,
-      afterNavigation: options.afterNavigation, onNavigationWait: options.onNavigationWait });
+  const click = <T>(action: () => Promise<T>, actionOptions: unknown, navigationFrame?: Frame) => options.navigationTimeout === undefined ? action()
+    : runPlaywrightClick(page, action, { navigationTimeout: options.navigationTimeout, actionOptions, navigationFrame,
+      afterNavigation: async frame => {
+        if (frame === page.mainFrame()) return options.afterNavigation?.();
+        if (options.beforeFrameAction && frameOrigin && httpOrigin(frame.url()) === frameOrigin
+          && await frame.locator(":root").evaluate(() => self.origin, undefined, { timeout: 100 }).catch(() => undefined) === frameOrigin) {
+          await options.beforeFrameAction(frame, options.actionTimeout ?? options.assertionTimeout);
+        }
+      },
+      onNavigationWait: options.onNavigationWait });
   const interpolate = (value: string) => options.parameterExpressions ? value : options.interpolate(value);
   const originals = new WeakMap<object, object>();
   const proxies = new WeakMap<object, object>();
+  type RepositoryGuard = () => void;
+  const repositoryGuards = new WeakMap<object, RepositoryGuard>();
+  const retainRepositoryGuard = <T>(value: T, guard?: RepositoryGuard): T => {
+    if (guard && value && typeof value === "object") {
+      const native = originals.get(value);
+      if (native) repositoryGuards.set(native, guard);
+    }
+    return value;
+  };
+  const combineRepositoryGuards = (guards: Array<RepositoryGuard | undefined>): RepositoryGuard | undefined => {
+    const checks = [...new Set(guards.filter((guard): guard is RepositoryGuard => Boolean(guard)))];
+    return checks.length < 2 ? checks[0] : () => checks.forEach(check => check());
+  };
   type LocatorStep = { name: string; args: unknown[] };
   type FrameOwnerRecipe = { key: string; steps: LocatorStep[] };
   type FrameRecipe = { path: FrameOwnerRecipe[]; steps: LocatorStep[] };
@@ -147,9 +204,19 @@ export function createPlaywrightCodeBindings(page: Page, options: {
   const httpOrigin = (value: unknown) => { try { const url = new URL(String(value)); return ["http:", "https:"].includes(url.protocol) ? url.origin : undefined; } catch { return undefined; } };
   let frameOrigin = typeof page.url === "function" ? httpOrigin(page.url()) : undefined;
   const frameFailure = () => Object.assign(new Error("The embedded document is no longer a unique visible same-origin frame. No further frame operation was performed; inspect the current application before continuing."), { code: "AUTOMATION_FRAME_SCOPE_INVALID" });
-  const frameBuilders = new Set(["locator", "getByRole", "getByText", "getByLabel", "getByPlaceholder", "getByTestId", "getByTitle", "getByAltText", "filter", "nth", "first", "last", "describe"]);
-  const frameActions = new Set(["click", "dblclick", "tap", "fill", "type", "press", "pressSequentially", "selectOption", "check", "uncheck", "setChecked", "hover", "focus", "blur", "clear", "setInputFiles", "dispatchEvent"]);
-  const frameReads = new Set(["count", "isVisible", "isHidden", "isEnabled", "isDisabled", "isEditable", "isChecked", "innerText", "textContent", "inputValue", "getAttribute", "allTextContents", "allInnerTexts", "waitFor", "boundingBox", "screenshot"]);
+  const frameBuilders = new Set(["locator", "getByRole", "getByText", "getByLabel", "getByPlaceholder", "getByTestId", "getByTitle", "getByAltText", "filter", "and", "nth", "first", "last", "describe"]);
+  const frameActions = new Set(["click", "dblclick", "tap", "fill", "type", "press", "pressSequentially", "selectOption", "check", "uncheck", "setChecked", "hover", "focus", "blur", "clear", "setInputFiles", "dispatchEvent", "scrollIntoViewIfNeeded", "selectText"]);
+  const frameActionsWithValue = new Set(["fill", "type", "press", "pressSequentially", "selectOption", "setChecked", "setInputFiles"]);
+  const frameActionsWithoutTimeout = new Set(["focus", "blur", "dispatchEvent"]);
+  const pageAndLocatorActions = new Set([...frameActions, "dragAndDrop", "dragTo"]);
+  const directInputActions = new Set(["press", "type", "insertText", "down", "up", "click", "dblclick", "move", "wheel", "tap"]);
+  const authoredTimeout = (args: unknown[]) => {
+    const timeout = (args.at(-1) as { timeout?: unknown } | undefined)?.timeout;
+    return typeof timeout === "number" && Number.isFinite(timeout) ? timeout : undefined;
+  };
+  const afterReadiness = <T>(args: unknown[], operation: () => T) => options.beforeAction
+    ? options.beforeAction(authoredTimeout(args)).then(operation) : operation();
+  const frameReads = new Set(["count", "isVisible", "isHidden", "isEnabled", "isDisabled", "isEditable", "isChecked", "innerText", "textContent", "inputValue", "getAttribute", "allTextContents", "allInnerTexts", "evaluateAll", "waitFor", "boundingBox", "screenshot"]);
   const framePathValid = (path: FrameOwnerRecipe[]) => path.length > 0 && path.length <= 3
     && path.every(owner => owner.steps.length > 0 && owner.steps.length <= 20 && typeof owner.key === "string" && owner.key.trim() && owner.key.length <= 2000 && !/[\u0000-\u001f\u007f]/.test(owner.key));
   const pathKey = (path: FrameOwnerRecipe[]) => JSON.stringify(path.map(owner => owner.key));
@@ -246,30 +313,57 @@ export function createPlaywrightCodeBindings(page: Page, options: {
     await context.current();
     return result;
   };
-  const runFramed = async (recipe: FrameRecipe, name: string, args: unknown[]) => {
-    const context = await frameContext(recipe);
+  const runFramed = async (recipe: FrameRecipe, name: string, args: unknown[], guard?: RepositoryGuard) => {
+    guard?.();
+    const action = frameActions.has(name);
+    const optionsIndex = name === "waitFor" ? 0 : action && !frameActionsWithoutTimeout.has(name) ? Number(frameActionsWithValue.has(name)) : undefined;
+    const rawSettings = optionsIndex === undefined ? undefined : args[optionsIndex];
+    const settings = rawSettings === undefined || rawSettings && Object.getPrototypeOf(rawSettings) === Object.prototype
+      ? rawSettings as { timeout?: unknown } | undefined : undefined;
+    const timeout = settings?.timeout;
+    const validTimeout = typeof timeout === "number" && Number.isFinite(timeout) && timeout >= 0;
+    const context = await frameContext(recipe, validTimeout ? timeout : action ? options.actionTimeout : undefined);
+    const operationArgs = () => {
+      // Frame admission and the condition or action share one budget. Explicit 0 retains Playwright's semantics.
+      if (optionsIndex === undefined || rawSettings !== undefined && !settings || timeout !== undefined && (!validTimeout || timeout === 0)) return args;
+      const callArgs = [...args];
+      callArgs[optionsIndex] = { ...settings, timeout: context.remaining() };
+      return callArgs;
+    };
     try {
-      if (frameActions.has(name) || ["evaluate", "evaluateHandle", "elementHandle"].includes(name)) {
+      if (action && options.beforeFrameAction) {
+        await options.beforeFrameAction(context.frame, context.remaining());
+        await context.current(context.remaining());
+      }
+      if (action || ["evaluate", "evaluateHandle", "elementHandle"].includes(name)) {
+        // Wait for a late-rendered target before pinning it to the verified frame.
+        // The locator stays strict and the owner/document identity is rechecked.
+        await context.locator.waitFor({ state: "attached", timeout: context.remaining() });
         if (await context.locator.count() !== 1) throw frameFailure();
         const handle: ElementHandle | null = await context.locator.elementHandle({ timeout: context.remaining() });
         if (!handle) throw frameFailure();
         try {
           await context.current(context.remaining());
           if (await handle.ownerFrame() !== context.frame || !await handle.evaluate((element, documentHandle) => element.ownerDocument === documentHandle, context.document)) throw frameFailure();
+          guard?.();
           if (name === "elementHandle") return handle;
           const method = (handle as any)[name === "pressSequentially" ? "type" : name === "clear" ? "fill" : name];
           if (typeof method !== "function") throw frameFailure();
-          return await (name === "click" ? click(() => method.apply(handle, args), args[0])
-            : method.apply(handle, name === "clear" ? ["", ...args] : args));
+          const callArgs = operationArgs();
+          return await (name === "click" ? click(() => method.apply(handle, callArgs), args[0], context.frame)
+            : method.apply(handle, name === "clear" ? ["", ...callArgs] : callArgs));
         } finally { if (name !== "elementHandle") await handle.dispose().catch(() => undefined); }
       }
       if (!frameReads.has(name)) throw frameFailure();
-      return await withVerifiedFrame(context, () => context.locator[name](...args));
+      guard?.();
+      return await withVerifiedFrame(context, () => context.locator[name](...operationArgs()));
     }
     finally { await context.close(); }
   };
   const interpolateMethods = new Set(["getByRole", "getByText", "getByLabel", "getByPlaceholder", "getByTestId", "getByTitle", "getByAltText", "fill", "type", "press", "pressSequentially", "insertText", "selectOption", "filter", "waitForURL"]);
-  const selectorMethods = new Set(["click", "dblclick", "fill", "type", "press", "check", "uncheck", "selectOption", "setInputFiles", "hover", "focus", "textContent", "innerText", "inputValue", "getAttribute", "waitForSelector"]);
+  const selectorMethods = new Set(["click", "dblclick", "fill", "type", "press", "check", "uncheck", "setChecked", "selectOption", "setInputFiles", "hover", "focus", "tap", "textContent", "innerText", "inputValue", "getAttribute", "waitForSelector"]);
+  const strictSelectorActions = new Set([...selectorMethods].filter(name => pageAndLocatorActions.has(name)).concat("dragAndDrop"));
+  const pageConditionWaits = new Set(["waitForSelector", "waitForLoadState", "waitForRequest", "waitForResponse"]);
   const semanticSelector = (value: string) => /^(?:page\.)?(?:getBy\w+|locator)\s*\(|^(?:role|label|placeholder|text|testid|data-testid|title|alt|alttext)=/.test(value);
   const withAssertionTimeout = (value: unknown) => {
     const settings = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -289,22 +383,23 @@ export function createPlaywrightCodeBindings(page: Page, options: {
     }
     return value;
   };
-  const keyboards = new WeakSet<object>();
+  const inputDevices = new WeakSet<object>();
   const wrap = (target: any, recipe?: FrameRecipe, locatorRecipe?: FrameRecipe): any => {
     if (!target || typeof target !== "object") return target;
+    if (target !== page && typeof target.mainFrame === "function" && options.bindPage) return options.bindPage(target);
     // Requests, responses, handles and arbitrary evaluate results keep their native values.
     const isLocator = typeof target.count === "function" && typeof target.click === "function";
     const isPageOrFrame = typeof target.goto === "function" && typeof target.locator === "function";
     const isFrameLocator = typeof target.frameLocator === "function" && typeof target.getByRole === "function";
-    if (!isLocator && !isPageOrFrame && !isFrameLocator && !keyboards.has(target)) return target;
+    if (!isLocator && !isPageOrFrame && !isFrameLocator && !inputDevices.has(target)) return target;
     if (recipe) frameRecipes.set(target, recipe);
     if (isLocator && (recipe || locatorRecipe)) locatorRecipes.set(target, (recipe || locatorRecipe)!);
     if (proxies.has(target)) return proxies.get(target);
     const proxy = new Proxy(target, {
       get(native, key) {
         const value = Reflect.get(native, key, native);
-        if (isPageOrFrame && key === "keyboard" && value && typeof value === "object") {
-          keyboards.add(value);
+        if (isPageOrFrame && ["keyboard", "mouse", "touchscreen"].includes(String(key)) && value && typeof value === "object") {
+          inputDevices.add(value);
           return wrap(value);
         }
         if (typeof value !== "function" || key === "constructor") return value;
@@ -318,16 +413,21 @@ export function createPlaywrightCodeBindings(page: Page, options: {
             if (name === "goto") args[1] = { ...(args[1] as object || {}), waitUntil: "commit" };
             else args[0] = { ...(args[0] as object || {}), waitUntil: "commit" };
           }
-          // Playwright otherwise gives locator.waitFor() the shorter action
-          // timeout. It is a read-only condition wait, so use the configured
-          // assertion budget; preserve any timeout authored in the source.
+          // Conditions use the configured assertion budget. waitForURL uses
+          // Playwright's navigation policy. Authored timeouts take precedence.
           if (isLocator && name === "waitFor") args[0] = withAssertionTimeout(args[0]);
-          if (isPageOrFrame && name === "waitForSelector") args[1] = withAssertionTimeout(args[1]);
+          if (isPageOrFrame && pageConditionWaits.has(name)) args[1] = withAssertionTimeout(args[1]);
+          if (isPageOrFrame && name === "waitForEvent") {
+            args[1] = withAssertionTimeout(typeof args[1] === "function" ? { predicate: args[1] } : args[1]);
+          }
           if (isPageOrFrame && name === "waitForFunction") {
             if (args.length < 2) args[1] = undefined;
             args[2] = withAssertionTimeout(args[2]);
           }
           const framed = frameRecipes.get(native);
+          const argumentGuards = args.flatMap(arg => arg && typeof arg === "object"
+            ? [repositoryGuards.get(arg), repositoryGuards.get(arg.has), repositoryGuards.get(arg.hasNot)] : []);
+          let repositoryGuard = combineRepositoryGuards([repositoryGuards.get(native), ...argumentGuards]);
           if (name === "toString") return value.apply(native, args);
           if (name === "contentFrame") {
             const owner = locatorRecipes.get(native);
@@ -336,7 +436,7 @@ export function createPlaywrightCodeBindings(page: Page, options: {
             // owner chain and subject it to the same pinned-frame checks.
             const path = [...owner.path, { key: String(native), steps: owner.steps }];
             if (!framePathValid(path)) throw frameFailure();
-            return wrap(value.apply(native, args), { path, steps: [] });
+            return retainRepositoryGuard(wrap(value.apply(native, args), { path, steps: [] }), repositoryGuard);
           }
           if (name === "frameLocator") {
             const parent = isLocator ? locatorRecipes.get(native) : framed;
@@ -344,7 +444,7 @@ export function createPlaywrightCodeBindings(page: Page, options: {
             const steps = [...(isLocator ? parent!.steps : []), { name: "locator", args }];
             const path = [...(parent?.path || []), { key: isLocator ? `${String(native)}.frameLocator(${JSON.stringify(args[0])})` : `frameLocator(${JSON.stringify(args[0])})`, steps }];
             if (!framePathValid(path)) throw frameFailure();
-            return wrap(value.apply(native, args), { path, steps: [] });
+            return retainRepositoryGuard(wrap(value.apply(native, args), { path, steps: [] }), repositoryGuard);
           }
           // File payload buffers are data, never parameterized source. Only
           // path inputs (including path arrays) use the same late binding as
@@ -354,14 +454,33 @@ export function createPlaywrightCodeBindings(page: Page, options: {
             if (typeof args[index] === "string" || Array.isArray(args[index]) && args[index].every((entry: unknown) => typeof entry === "string")) args[index] = transform(args[index], true);
           }
           if (name === "locator" && typeof args[0] === "string") {
-            args[0] = options.resolveLocator(interpolate(args[0]));
+            const reference = interpolate(args[0]);
+            const binding = framed ? reference : options.resolveLocator(reference);
+            args[0] = typeof binding === "string" ? binding : binding.selector;
+            if (typeof binding !== "string") repositoryGuard = combineRepositoryGuards([repositoryGuard, binding.verify]);
+            if (isPageOrFrame && splitRepositoryFrameLocator(args[0])) {
+              if (native !== page) throw frameFailure();
+              const locator = resolveScopedRepository(args[0]);
+              return retainRepositoryGuard(args[1] ? locator.filter(args[1]) : locator, repositoryGuard);
+            }
             if (isPageOrFrame && semanticSelector(args[0])) {
               const locator = resolveRepositoryLocator(native as Page, args[0]);
-              return wrap(args[1] ? locator.filter(args[1]) : locator);
+              return retainRepositoryGuard(wrap(args[1] ? locator.filter(args[1]) : locator), repositoryGuard);
             }
           }
           if (isPageOrFrame && selectorMethods.has(name) && typeof args[0] === "string") {
-            args[0] = options.resolveLocator(interpolate(args[0]));
+            const binding = options.resolveLocator(interpolate(args[0]));
+            args[0] = typeof binding === "string" ? binding : binding.selector;
+            if (typeof binding !== "string") repositoryGuard = combineRepositoryGuards([repositoryGuard, binding.verify]);
+            if (splitRepositoryFrameLocator(args[0])) {
+              if (native !== page) throw frameFailure();
+              const locator = retainRepositoryGuard(resolveScopedRepository(args[0]), repositoryGuard);
+              if (name === "waitForSelector") {
+                const settings = args[1] || {};
+                return locator.waitFor(settings).then(() => ["hidden", "detached"].includes(settings.state) ? null : locator.elementHandle());
+              }
+              return (locator as any)[name](...args.slice(1));
+            }
             if (semanticSelector(args[0])) {
               const locator = resolveRepositoryLocator(native as Page, args[0]);
               if (name === "waitForSelector") {
@@ -369,7 +488,11 @@ export function createPlaywrightCodeBindings(page: Page, options: {
                 return locator.waitFor(settings).then(() => ["hidden", "detached"].includes(settings.state) ? null : locator.elementHandle());
               }
               const method = (locator as any)[name];
-              const result = name === "click" ? click(() => method.apply(locator, args.slice(1)), args[1]) : method.apply(locator, args.slice(1));
+              const invoke = () => {
+                repositoryGuard?.();
+                return name === "click" ? click(() => method.apply(locator, args.slice(1)), args[1]) : method.apply(locator, args.slice(1));
+              };
+              const result = pageAndLocatorActions.has(name) ? afterReadiness(args, invoke) : invoke();
               return result && typeof result.then === "function" ? result.then(wrap) : wrap(result);
             }
           }
@@ -378,18 +501,31 @@ export function createPlaywrightCodeBindings(page: Page, options: {
             if (native === page) frameOrigin ||= httpOrigin(args[0]);
           }
           if (framed) {
-            if (frameBuilders.has(name)) return wrap(value.apply(native, args), { path: [...framed.path], steps: [...framed.steps, { name, args }] });
-            return runFramed(framed, name, args);
+            if (frameBuilders.has(name)) return retainRepositoryGuard(wrap(value.apply(native, args), { path: [...framed.path], steps: [...framed.steps, { name, args }] }), repositoryGuard);
+            const invoke = () => runFramed(framed, name, args, repositoryGuard);
+            return frameActions.has(name) ? afterReadiness(args, invoke) : invoke();
           }
-          const result = name === "click" && (isLocator || isPageOrFrame)
-            ? click(() => value.apply(native, args), args[isPageOrFrame ? 1 : 0]) : value.apply(native, args);
+          if (isPageOrFrame && strictSelectorActions.has(name) && typeof args[0] === "string") {
+            const index = frameActionsWithValue.has(name) || name === "dragAndDrop" ? 2 : 1;
+            const settings = args[index] as { strict?: boolean } | undefined;
+            if (settings === undefined || settings && Object.getPrototypeOf(settings) === Object.prototype && settings.strict === undefined) {
+              args[index] = { ...settings, strict: true };
+            }
+          }
+          const invoke = () => {
+            repositoryGuard?.();
+            return name === "click" && (isLocator || isPageOrFrame)
+              ? click(() => value.apply(native, args), args[isPageOrFrame ? 1 : 0]) : value.apply(native, args);
+          };
+          const action = (isLocator || isPageOrFrame) && pageAndLocatorActions.has(name) || inputDevices.has(native) && directInputActions.has(name);
+          const result = action ? afterReadiness(args, invoke) : invoke();
           const parent = locatorRecipes.get(native);
           const ownerRecipe = frameBuilders.has(name) && (isPageOrFrame || isLocator && parent)
             ? { path: parent?.path || [], steps: [...(parent?.steps || []), { name, args }] } : undefined;
           return result && typeof result.then === "function" ? result.then(async (resolved: any) => {
             if (defaultNavigationWait) await options.afterNavigation?.();
-            return wrap(resolved, undefined, ownerRecipe);
-          }) : wrap(result, undefined, ownerRecipe);
+            return retainRepositoryGuard(wrap(resolved, undefined, ownerRecipe), repositoryGuard);
+          }) : retainRepositoryGuard(wrap(result, undefined, ownerRecipe), repositoryGuard);
         };
       }
     });
@@ -407,11 +543,13 @@ export function createPlaywrightCodeBindings(page: Page, options: {
   };
   const expectation = (native: any, receiver: any, args: unknown[]): any => {
     const actual = transform(args[0]), recipe = actual && typeof actual === "object" ? frameRecipes.get(actual) : undefined;
-    if (!recipe) return wrapMatchers(Reflect.apply(native, receiver, args.map(arg => transform(arg))));
+    const guard = actual && typeof actual === "object" ? repositoryGuards.get(actual) : undefined;
+    if (!recipe) return wrapMatchers(Reflect.apply(native, receiver, args.map(arg => transform(arg))), guard);
     const template = Reflect.apply(native, receiver, args.map(arg => transform(arg)));
     const framedMatchers = (target: any, path: PropertyKey[] = []): any => new Proxy(target, { get(matchers, key) {
       const value = Reflect.get(matchers, key, matchers);
       if (typeof value === "function") return async (...expected: unknown[]) => {
+        guard?.();
         const expectedArgs = expected.map(arg => transform(arg, true)), candidate = matcherOptionsIndex(String(key), expectedArgs);
         const supplied = candidate === undefined ? undefined : expectedArgs[candidate];
         const validSettings = supplied === undefined || supplied && typeof supplied === "object" && Object.getPrototypeOf(supplied) === Object.prototype;
@@ -420,12 +558,15 @@ export function createPlaywrightCodeBindings(page: Page, options: {
         const settings = index === undefined ? undefined : supplied as { timeout?: number } | undefined;
         const context = await frameContext(recipe, settings?.timeout);
         try { return await withVerifiedFrame(context, async () => {
+          guard?.();
           let current: any = Reflect.apply(native, receiver, [context.locator, ...args.slice(1).map(arg => transform(arg))]);
           for (const property of path) current = Reflect.get(current, property, current);
           // Readiness and the native assertion share one allowance; waiting
           // for the iframe must not restart the full assertion timeout.
           if (index !== undefined) expectedArgs[index] = { ...settings, timeout: context.remaining() };
-          return await Reflect.apply(Reflect.get(current, key, current), current, expectedArgs);
+          const result = await Reflect.apply(Reflect.get(current, key, current), current, expectedArgs);
+          guard?.();
+          return result;
         }); }
         finally { await context.close(); }
       };
@@ -433,11 +574,18 @@ export function createPlaywrightCodeBindings(page: Page, options: {
     } });
     return framedMatchers(template);
   };
-  const wrapMatchers = (target: any): any => new Proxy(target, {
+  const wrapMatchers = (target: any, guard?: RepositoryGuard): any => new Proxy(target, {
     get(native, key) {
       const value = Reflect.get(native, key, native);
-      if (typeof value === "function") return (...args: unknown[]) => Reflect.apply(value, native, args.map(arg => transform(arg, true)));
-      return value && typeof value === "object" ? wrapMatchers(value) : value;
+      if (typeof value === "function") return (...args: unknown[]) => {
+        guard?.();
+        const result = Reflect.apply(value, native, args.map(arg => transform(arg, true)));
+        return guard && result && typeof (result as { then?: unknown }).then === "function" ? Promise.resolve(result).then(value => {
+          guard();
+          return value;
+        }) : result;
+      };
+      return value && typeof value === "object" ? wrapMatchers(value, guard) : value;
     }
   });
   const wrapExpect = (target: typeof nativeExpect): typeof nativeExpect => new Proxy(target, {
@@ -454,6 +602,25 @@ export function createPlaywrightCodeBindings(page: Page, options: {
     }
   });
   const expect = wrapExpect(nativeExpect);
-  return { page: wrap(page) as Page, expect,
+  const resolveScopedRepository = (expression: string) => {
+    const scoped = splitRepositoryFrameLocator(expression);
+    if (!scoped) return resolveRepositoryLocator(page, expression);
+    const owner = scoped.path.reduce<Page | FrameLocator>((scope, selector) => scope.frameLocator(selector), wrap(page) as Page);
+    return resolveRepositoryLocator(owner, scoped.locator);
+  };
+  const recordedLocatorScope = (locator: Locator): string | undefined => {
+    const native = originals.get(locator);
+    return native ? pathKey(locatorRecipes.get(native)?.path || []) : undefined;
+  };
+  const countRecordedLocator = async (locator: Locator, timeout: number): Promise<number> => {
+    const native = originals.get(locator) as Locator;
+    const recipe = frameRecipes.get(native);
+    if (!recipe) return native.count();
+    const context = await frameContext(recipe, timeout);
+    try { return await withVerifiedFrame(context, () => context.locator.count()); }
+    finally { await context.close(); }
+  };
+  return { page: wrap(page) as Page, expect, resolveScopedRepository,
+    recordedLocatorScope, countRecordedLocator,
     owns: (value: unknown) => Boolean(value && typeof value === "object" && originals.has(value)) };
 }

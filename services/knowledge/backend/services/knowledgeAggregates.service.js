@@ -10,7 +10,7 @@ const { fingerprint, sanitizeAiText } = require("@hellotest/platform/backend/src
 // A question can select a known operation and bound values, never a SQL fragment.
 const ENTITIES = Object.freeze({
   bug: { label: "defects", scope: "aggregate-bugs", liveScope: "bugs", permission: "feedback.view", noun: /\b(?:defects?|bugs?|issues?)\b/gi,
-    from: "feedback", where: "feedback.project_id = ?", appKind: "bug", alias: "feedback", status: "feedback.status", severity: "feedback.severity", created: "feedback.created_at" },
+    from: "feedback", where: "feedback.project_id = ?", appKind: "bug", alias: "feedback", status: "feedback.status", severity: "feedback.severity", priority: "feedback.priority", created: "feedback.created_at" },
   execution_result: { label: "test result attempts", scope: "aggregate-run-results", liveScope: "runs", permission: "result.view",
     noun: /\b(?:test (?:case )?(?:results?|attempts?|executions?)|result attempts?|(?:run |case )?results?)\b/gi,
     from: "execution_results JOIN executions ON executions.id = execution_results.execution_id", where: "executions.project_id = ?",
@@ -35,20 +35,25 @@ const COUNT_INTENT = /\b(?:how many|(?:total\s+)?(?:number|count) of|counts?|tot
 const AVERAGE_INTENT = /\b(?:average|mean|avg)\b/gi;
 const DURATION = /\b(?:duration|elapsed time|execution time|time)\b/gi;
 const COMPARISON = /\b(?:compare|comparison of|versus|vs\.?|difference between)\b/gi;
-const GROUP = /\b(?:(?:grouped\s+|broken down\s+)?by\s+(status|severity)|(status|severity)\s+(?:breakdown|distribution))\b/gi;
+const DIMENSIONS = ["status", "severity", "priority"];
+const GROUP = /\b(?:(?:grouped\s+|broken down\s+)?by\s+((?:status|severity|priority)(?:\s*(?:\/|,|&|\band\b)\s*(?:by\s+)?(?:status|severity|priority))?)|((?:status|severity|priority)(?:\s*-\s*wise|\s+(?:breakdown|distribution))))\b/gi;
 const DAILY = /\b(?:by day|per day|daily)\b/gi;
 const DAYS_WINDOW = /\b(?:(?:for|over|in)\s+)?(?:the\s+)?(?:last|past)\s+(\d{1,2})\s+(?:complete\s+)?(?:UTC\s+)?(?:calendar\s+)?days\b/gi;
 const QUALIFIER_WORDS = /\b(failed|failing|passed|passing|blocked|open|opened|closed|resolved|reopened|draft|ready|done|completed|complete|running|queued|pending|paused|aborted|skipped|cancelled|canceled|critical|blocker|major|minor|trivial|high|medium|low)\b/gi;
 const FOLLOW_UP = /^(?:and|also|what about|how about)\s+(?:the\s+)?([a-z]+)(?:\s+ones)?[?!\.\s]*$/i;
 const SYNONYMS = { failing: "failed", passing: "passed", opened: "open", complete: "completed", canceled: "cancelled" };
 const MAX_BUCKETS = 12;
+const MAX_COMBINED_BUCKETS = 30;
 const MAX_COMPARISON_BUCKETS = 6;
 const MAX_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const filler = /\b(?:what|is|are|there|do|we|have|can|could|you|please|show|tell|give|me|the|a|an|of|that|were|for|with|and|in|as|breakdown|distribution|group|bar|pie|line|chart|table|graph|plot|our|currently)\b/gi;
+const filler = /\b(?:what|is|are|there|do|we|have|can|could|you|please|show|tell|give|me|the|a|an|of|that|were|for|with|and|in|as|break\s+down|breakdown|distribution|group|summari[sz]e|bar|pie|line|chart|table|graph|plot|our|currently)\b/gi;
 
 const canonical = word => SYNONYMS[String(word).toLowerCase()] || String(word).toLowerCase();
 const matches = (value, pattern) => Array.from(value.matchAll(pattern));
+const groupDimensions = spec => Array.isArray(spec.groupBy) ? spec.groupBy : spec.groupBy === undefined ? [] : [spec.groupBy];
+const supportsGrouping = (entity, dimensions) => dimensions.length <= 2 && new Set(dimensions).size === dimensions.length
+  && dimensions.every(dimension => DIMENSIONS.includes(dimension) && entity[dimension]);
 
 // Every meaningful token must map to a supported operator, entity or filter.
 // For example, unknown labels, date windows and joins never become plain totals.
@@ -57,14 +62,14 @@ function detect(question) {
   const average = matches(text, AVERAGE_INTENT).length > 0;
   const count = matches(text, COUNT_INTENT).length > 0;
   const comparison = matches(text, COMPARISON).length > 0;
-  const dimensions = [...new Set(matches(text, GROUP).map(match => (match[1] || match[2]).toLowerCase()))];
+  const dimensions = [...new Set(matches(text, GROUP).flatMap(match => (match[1] || match[2]).toLowerCase().match(/\b(?:status|severity|priority)\b/g) || []))];
   const daily = matches(text, DAILY).length > 0;
   const windows = matches(text, DAYS_WINDOW);
   const days = daily && windows.length === 1 ? Number(windows[0][1]) : null;
   if ((!average && !count && !comparison && !dimensions.length && !daily) || (average && (count || !matches(text, DURATION).length))
-    || dimensions.length > 1 || (comparison && dimensions.length)
+    || dimensions.length > 2 || (comparison && dimensions.length)
     || (daily && (!days || days < 2 || days > MAX_DAYS || average || comparison || dimensions.length))) return null;
-  const groupBy = dimensions[0];
+  const groupBy = dimensions.length > 1 ? dimensions : dimensions[0];
   if (average) text = text.replace(DURATION, " ");
 
   // Remove nouns as phrases, with Test Result phrases ahead of shorter terms.
@@ -74,7 +79,7 @@ function detect(question) {
     entities.push(entity);
     text = text.replace(ENTITIES[entity].noun, " ");
   }
-  if (entities.length !== 1 || (average && !ENTITIES[entities[0]].duration)) return null;
+  if (entities.length !== 1 || (average && !ENTITIES[entities[0]].duration) || !supportsGrouping(ENTITIES[entities[0]], dimensions)) return null;
   const qualifiers = [...new Set(matches(text, QUALIFIER_WORDS).map(match => canonical(match[1])))];
   if (comparison && (qualifiers.length < 2 || qualifiers.length > MAX_COMPARISON_BUCKETS)) return null;
   if (daily && qualifiers.length && !/\bcreated\b/i.test(text)) return null;
@@ -129,10 +134,11 @@ function completedUtcDays(observedAt, days) {
 async function compute({ projectId, appTypeId, spec, store = db, signal, observedAt = new Date() }) {
   const entity = Object.hasOwn(ENTITIES, spec?.entity) ? ENTITIES[spec.entity] : null;
   if (!entity || !Array.isArray(spec.qualifiers) || spec.qualifiers.length > MAX_COMPARISON_BUCKETS
-    || (spec.metric !== undefined && spec.metric !== "average") || (spec.groupBy && !["status", "severity"].includes(spec.groupBy))) return null;
+    || (spec.metric !== undefined && spec.metric !== "average")) return null;
+  const dimensions = groupDimensions(spec);
   const average = spec.metric === "average";
-  if ((average && !entity.duration) || (spec.groupBy && !entity[spec.groupBy])) return null;
-  if (spec.days !== undefined && (!Number.isInteger(spec.days) || spec.days < 2 || spec.days > MAX_DAYS || average || spec.comparison || spec.groupBy)) return null;
+  if ((average && !entity.duration) || !supportsGrouping(entity, dimensions) || (spec.comparison && dimensions.length)) return null;
+  if (spec.days !== undefined && (!Number.isInteger(spec.days) || spec.days < 2 || spec.days > MAX_DAYS || average || spec.comparison || dimensions.length)) return null;
   const window = spec.days ? completedUtcDays(observedAt, spec.days) : null;
   const application = applicationPredicate(entity.appKind, entity.alias, appTypeId);
   const conditions = [`${entity.where}${application.sql}`];
@@ -145,12 +151,15 @@ async function compute({ projectId, appTypeId, spec, store = db, signal, observe
   if (spec.qualifiers.length) {
     const distinct = async column => (await store.prepare(`SELECT DISTINCT ${normalizedColumn(column)} AS value FROM ${entity.from} WHERE ${conditions[0]} LIMIT 101`).all(...params))
       .map(row => row.value).filter(Boolean);
-    const [statuses, severities] = await Promise.all([distinct(entity.status), entity.severity ? distinct(entity.severity) : []]);
+    // The unqualified vocabulary retains its existing meaning. Priority is
+    // available as an explicit grouping dimension.
+    const available = ["status", "severity"].filter(dimension => entity[dimension]);
+    const values = await Promise.all(available.map(dimension => distinct(entity[dimension])));
     signal?.throwIfAborted();
-    if (statuses.length > 100 || severities.length > 100) return null;
+    if (values.some(list => list.length > 100)) return null;
     const dimensionOf = word => {
-      const status = statuses.includes(word), severity = severities.includes(word);
-      return status === severity ? null : status ? "status" : "severity";
+      const matching = available.filter((_, index) => values[index].includes(word));
+      return matching.length === 1 ? matching[0] : null;
     };
     if (spec.previousQualifier && dimensionOf(spec.previousQualifier) !== dimensionOf(spec.qualifiers[0])) return null;
     if (spec.comparison) {
@@ -179,8 +188,8 @@ async function compute({ projectId, appTypeId, spec, store = db, signal, observe
   if (average) conditions.push(entity.durationPopulation);
   const selections = average ? `ROUND(AVG((${entity.duration})::NUMERIC), 2) AS value, COUNT(${entity.duration})::BIGINT AS sample_count` : "COUNT(*)::INTEGER AS count";
   const from = `FROM ${entity.from} WHERE ${conditions.join(" AND ")}`;
-  const groupBy = window ? "day" : spec.groupBy || comparisonDimension;
-  if (!groupBy) {
+  const groups = window ? ["day"] : comparisonDimension ? [comparisonDimension] : dimensions;
+  if (!groups.length) {
     const sql = `SELECT ${selections} ${from}`;
     const row = await store.prepare(sql).get(...params);
     signal?.throwIfAborted();
@@ -190,21 +199,25 @@ async function compute({ projectId, appTypeId, spec, store = db, signal, observe
     return { value, filters, query: provenance(sql, labels), ...(average ? { unit: "milliseconds", sample_count: sampleCount } : {}) };
   }
 
-  const column = window ? `TO_CHAR(${entity.created} AT TIME ZONE 'UTC', 'YYYY-MM-DD')` : normalizedColumn(entity[groupBy]);
-  const rowLimit = window?.labels.length ?? MAX_BUCKETS;
-  const sql = `SELECT ${column} AS label, ${selections} ${from} GROUP BY ${column} ORDER BY ${column} NULLS LAST LIMIT ${rowLimit + 1}`;
+  const columns = window ? [`TO_CHAR(${entity.created} AT TIME ZONE 'UTC', 'YYYY-MM-DD')`] : groups.map(group => normalizedColumn(entity[group]));
+  const aliases = groups.map((_, index) => index === 0 ? "label" : `label_${index + 1}`);
+  const rowLimit = window?.labels.length ?? (groups.length > 1 ? MAX_COMBINED_BUCKETS : MAX_BUCKETS);
+  const keys = columns.map((column, index) => `${column} AS ${aliases[index]}`).join(", ");
+  const orderBy = columns.map(column => `${column} NULLS LAST`).join(", ");
+  const sql = `SELECT ${keys}, ${selections} ${from} GROUP BY ${columns.join(", ")} ORDER BY ${orderBy} LIMIT ${rowLimit + 1}`;
   const rows = await store.prepare(sql).all(...params);
   signal?.throwIfAborted();
-  if (rows.length > rowLimit || rows.some(row => typeof row.label === "string" && row.label.length > 100)) return null;
+  if (rows.length > rowLimit) return null;
   const selectedLabels = window?.labels || (spec.comparison ? spec.qualifiers : null);
   const data = selectedLabels ? selectedLabels.map(label => rows.find(row => row.label === label) || { label, count: 0 }) : rows;
-  const series = data.map(row => ({ label: row.label == null || !row.label.trim() ? `No ${groupBy} set` : row.label,
+  const series = data.map(row => ({ label: groups.map((group, index) => row[aliases[index]]?.trim() || `No ${group} set`).join(" · "),
     value: average ? number(row.value) : number(row.count), ...(average ? { sample_count: number(row.sample_count) ?? 0 } : {}) }));
-  if (new Set(series.map(point => point.label.toLowerCase())).size !== series.length || (!average && series.some(point => !Number.isSafeInteger(point.value)))) return null;
+  if (series.some(point => point.label.length > 120)
+    || new Set(series.map(point => point.label.toLowerCase())).size !== series.length || (!average && series.some(point => !Number.isSafeInteger(point.value)))) return null;
   const difference = spec.comparison && series.length === 2 && series.every(point => Number.isFinite(point.value))
     ? { value: Number(Math.abs(series[0].value - series[1].value).toFixed(2)),
       higher_label: series[0].value === series[1].value ? null : (series[0].value > series[1].value ? series[0].label : series[1].label) } : null;
-  return { filters, query: provenance(sql, labels), series, group_by: groupBy, complete: true, partition: !average && !spec.comparison,
+  return { filters, query: provenance(sql, labels), series, group_by: groups.join(" and "), complete: true, partition: !average && !spec.comparison,
     ...(window ? { period: { start_date: window.labels[0], end_date_exclusive: window.end.toISOString().slice(0, 10), time_zone: "UTC", complete_calendar_days: spec.days } } : {}),
     ...(difference ? { difference } : {}),
     ...(average ? { unit: "milliseconds" } : { total: series.reduce((total, point) => total + point.value, 0) }) };
@@ -238,7 +251,6 @@ function matchRequest({ question, history, filters = {} } = {}) {
   const spec = detectWithHistory(question, history);
   if (!spec || filters.as_of || filters.collection_ids?.length || filters.source_ids?.length || Object.keys(filters.evidence_scope || {}).length) return null;
   const entity = ENTITIES[spec.entity];
-  if (spec.groupBy && !entity[spec.groupBy]) return null;
   if (Array.isArray(filters.requested_scopes) && !filters.requested_scopes.includes(entity.liveScope)) return null;
   if (filters.source_kinds?.length && !filters.source_kinds.includes(spec.entity)) return null;
   if (/\b(?:in|within)\s+(?:the\s+|this\s+|our\s+|the current\s+)?application\b/i.test(question) && !filters.app_type_id) return null;

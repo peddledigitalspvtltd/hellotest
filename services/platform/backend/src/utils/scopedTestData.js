@@ -12,6 +12,7 @@ function normalizeDataOptions(value = {}, sharedKind) {
   // Automation platform is part of the versioned case metadata. Preserve it
   // when data controls are normalized or edited independently of the Plan.
   if (value.automation_case_type != null) result.automation_case_type = require('./automationCaseType').normalizeAutomationCaseType(value.automation_case_type, { required: true });
+  if (value.linked_manual_parameter_policy === 'recorded_plan') result.linked_manual_parameter_policy = value.linked_manual_parameter_policy;
   for (const key of ['override_lower_scopes', 'override_shared_steps', 'override_shared_sections', 'override_test_case_data', 'override_suite_data']) {
     if (value[key] !== undefined && typeof value[key] !== 'boolean') throw Object.assign(new Error(`Test data option ${key} must be true or false.`), { statusCode: 400 });
     result[key] = value[key] === undefined && ['override_test_case_data', 'override_suite_data'].includes(key) ? value.override_lower_scopes !== false : value[key] !== false;

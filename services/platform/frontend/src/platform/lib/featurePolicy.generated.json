@@ -31,7 +31,10 @@
     "hellotest.automation.parallel_execution",
     "hellotest.mobile.appium",
     "hellotest.ai.requirement_design",
+    "hellotest.ai.story_grooming",
+    "hellotest.ai.story_assurance",
     "hellotest.ai.test_authoring",
+    "hellotest.ai.test_case_assurance",
     "hellotest.ai.test_data_generation",
     "hellotest.ai.content_rephrase",
     "hellotest.ai.bug_triage",
@@ -47,6 +50,15 @@
     "hellotest.ops.telemetry"
   ],
   "dependencies": {
+    "hellotest.ai.story_grooming": [
+      "hellotest.ai.requirement_design"
+    ],
+    "hellotest.ai.story_assurance": [
+      "hellotest.ai.requirement_design"
+    ],
+    "hellotest.ai.test_case_assurance": [
+      "hellotest.ai.test_authoring"
+    ],
     "hellotest.manual.run_gherkin": [
       "hellotest.manual.runs"
     ],

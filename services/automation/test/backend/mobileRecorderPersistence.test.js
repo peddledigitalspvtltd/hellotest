@@ -95,10 +95,10 @@ test("repository references are compiled as literal data and targeted actions ke
     { index: 1, type: "tap", locator: "~original" }, { index: 2, type: "type", value: expectedValue }
   ], repositoryReferences: new Map([[1, { reference: dangerousLocator, locator: "~recorded", persisted: true }]]) });
   const calls = [];
-  const driver = { $: async (selector) => { calls.push(selector); return { waitForDisplayed: async () => {}, click: async () => calls.push("click") }; }, keys: async (value) => calls.push(value) };
+  const driver = { keys: async (value) => calls.push(value) };
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  await new AsyncFunction("driver", "ios", plan[0].input.automation_code)(driver, { waitForDisplayed: async selector => calls.push(['configured-wait', selector]) });
-  assert.deepEqual(calls, [['configured-wait', dangerousLocator], dangerousLocator, "click", expectedValue]);
+  await new AsyncFunction("driver", "ios", plan[0].input.automation_code)(driver, { tap: async selector => calls.push(['tap', selector]) });
+  assert.deepEqual(calls, [['tap', dangerousLocator], expectedValue]);
   assert.doesNotMatch(plan[0].input.automation_code, /timeout:\s*10000/);
   assert.equal(plan.length, 1);
 });
@@ -107,7 +107,7 @@ test("a newly discovered repository object keeps the observed locator until the 
   const [step] = buildMobileRecorderPlan({ caseId: "case", applicationPlatform: "ios", capturedActions: [
     { index: 1, type: "tap", locator: "~continue" }
   ], repositoryReferences: new Map([[1, { reference: "Checkout.Continue", locator: "~continue" }]]) });
-  assert.match(step.input.automation_code, /driver\.\$\("~continue"\)/);
+  assert.match(step.input.automation_code, /await ios\.tap\("~continue"\)/);
   assert.doesNotMatch(step.input.automation_code, /Checkout\.Continue/);
 });
 

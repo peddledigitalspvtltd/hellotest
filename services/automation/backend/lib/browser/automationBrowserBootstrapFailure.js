@@ -78,4 +78,13 @@ function browserBootstrapFailure(result, { tool = 'browser_navigate', cause } = 
   return error;
 }
 
-module.exports = { browserBootstrapFailure, navigationHttpStatus, navigationHttpFailureMessage };
+function isRetryableSnapshotRead(result) {
+  if (result?.isError !== true) return false;
+  const fault = receipt(result);
+  return fault.source === 'playwright' && fault.code === 'BROWSER_PAGE_NOT_READY'
+    && ['page_readiness', 'frame_readiness'].includes(fault.tool_phase)
+    && fault.action_outcome === 'not_attempted' && fault.retry_safe === true
+    && !fault.session_disposition && !fault.http_status;
+}
+
+module.exports = { browserBootstrapFailure, navigationHttpStatus, navigationHttpFailureMessage, isRetryableSnapshotRead };

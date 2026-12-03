@@ -14,7 +14,7 @@ import { TestCaseExecutionModal } from "./../workspaces/test-cases/CaseExecution
 import { CaseLibraryView } from "./../workspaces/test-cases/CaseLibraryView";
 import { useCaseHealth } from "./../workspaces/test-cases/useCaseHealth";
 import { useCaseLibrary } from "./../workspaces/test-cases/useCaseLibrary";
-import { stepClipboardScopeKey, stepInsertionContextFromStep, TEST_CASE_RENDER_BATCH_SIZE, TEST_CASE_DETAIL_STALE_TIME_MS, TEST_CASE_COPY_HYDRATION_BATCH_SIZE, normalizeDeliveryScopeValue, testCaseDetailQueryKey, isLegacyInlineAutomationBuilderEnabled, TEST_CASE_REVIEW_STATUS_LABELS, TEST_CASE_WORKFLOW_STATUS_OPTIONS, TEST_CASE_TYPE_OPTIONS, TEST_CASE_WORKFLOW_STATUS_LABELS, getTestCaseWorkflowStatus, formatTestCaseWorkflowStatus, formatCompactDuration, getTestCaseExecutionTypeLabel, createEmptyCaseDraft, EMPTY_STEP_DRAFT, executionHistoryDateFormatter, createDefaultTestCaseSections, createCreateModeTestCaseSections, createDraftStepId, buildCaseStepsFromGherkin, buildGroupedCaseGherkin, createDraftGroupId, buildGherkinQualitySteps, calculateTestCaseAiQualityScore, buildTestCaseQualitySuggestions, TEST_CASE_PARAMETER_DRAFT_STORAGE_KEY, SUITE_PARAMETER_DRAFT_STORAGE_KEY, RUN_PARAMETER_PREVIEW_STORAGE_KEY, TEST_CASE_RUN_POLL_INTERVAL_MS, normalizeScopedParameterValues, normalizeTestCaseParameterValues, normalizeSuiteParameterValues, normalizeRunParameterValues, serializeScopedParameterValues, serializeTestCaseParameterValues, areTestCaseParameterValuesEqual, areSuiteParameterValuesEqual, readStoredParameterDrafts, writeStoredParameterDrafts, readStoredTestCaseParameterDrafts, readStoredSuiteParameterDrafts, readStoredRunParameterDrafts, readStoredParameterDraft, hasStoredParameterDraft, writeStoredParameterDraft, clearStoredParameterDraft, readStoredTestCaseParameterDraft, hasStoredTestCaseParameterDraft, writeStoredTestCaseParameterDraft, clearStoredTestCaseParameterDraft, readStoredSuiteParameterDraft, hasStoredSuiteParameterDraft, writeStoredSuiteParameterDraft, clearStoredSuiteParameterDraft, readStoredRunParameterDraft, writeStoredRunParameterDraft, clearStoredRunParameterDraft, buildTestCaseParameterDraftScopeKey, buildSuiteParameterDraftScopeKey, buildRunParameterDraftScopeKey, buildAuthoringLensCode, normalizeDraftSteps, stripAutomationStepFields, importedRowHasProtectedAutomation, buildDraftStepsFromAiAuthoringPreview, buildPersistedStepsFromAiAuthoringPreview, normalizeCopiedSteps, materializeCopiedSteps, formatBulkStepActionLabel, formatExecutionHistoryDate, resolveScopedIntegration, formatRecorderDisplayMode, formatModuleCaseUpdatedAt } from "./../workspaces/test-cases/testCaseWorkspaceUtils";
+import { stepClipboardScopeKey, stepInsertionContextFromStep, TEST_CASE_RENDER_BATCH_SIZE, TEST_CASE_DETAIL_STALE_TIME_MS, TEST_CASE_COPY_HYDRATION_BATCH_SIZE, normalizeDeliveryScopeValue, testCaseDetailQueryKey, isLegacyInlineAutomationBuilderEnabled, TEST_CASE_REVIEW_STATUS_LABELS, TEST_CASE_WORKFLOW_STATUS_OPTIONS, TEST_CASE_TYPE_OPTIONS, TEST_CASE_WORKFLOW_STATUS_LABELS, getTestCaseWorkflowStatus, formatTestCaseWorkflowStatus, formatCompactDuration, getTestCaseExecutionTypeLabel, createEmptyCaseDraft, EMPTY_STEP_DRAFT, executionHistoryDateFormatter, createDefaultTestCaseSections, createCreateModeTestCaseSections, createDraftStepId, buildCaseStepsFromGherkin, buildGroupedCaseGherkin, createDraftGroupId, buildGherkinQualitySteps, calculateTestCaseAiQualityScore, buildTestCaseQualitySuggestions, TEST_CASE_PARAMETER_DRAFT_STORAGE_KEY, SUITE_PARAMETER_DRAFT_STORAGE_KEY, RUN_PARAMETER_PREVIEW_STORAGE_KEY, TEST_CASE_RUN_POLL_INTERVAL_MS, normalizeScopedParameterValues, normalizeTestCaseParameterValues, normalizeSuiteParameterValues, normalizeRunParameterValues, serializeScopedParameterValues, serializeTestCaseParameterValues, areTestCaseParameterValuesEqual, areSuiteParameterValuesEqual, readStoredParameterDrafts, writeStoredParameterDrafts, readStoredTestCaseParameterDrafts, readStoredSuiteParameterDrafts, readStoredRunParameterDrafts, readStoredParameterDraft, hasStoredParameterDraft, writeStoredParameterDraft, clearStoredParameterDraft, readStoredTestCaseParameterDraft, hasStoredTestCaseParameterDraft, writeStoredTestCaseParameterDraft, clearStoredTestCaseParameterDraft, readStoredSuiteParameterDraft, hasStoredSuiteParameterDraft, writeStoredSuiteParameterDraft, clearStoredSuiteParameterDraft, readStoredRunParameterDraft, writeStoredRunParameterDraft, clearStoredRunParameterDraft, buildTestCaseParameterDraftScopeKey, buildSuiteParameterDraftScopeKey, buildRunParameterDraftScopeKey, buildAuthoringLensCode, normalizeDraftSteps, stripAutomationStepFields, buildDraftStepsFromAiAuthoringPreview, buildPersistedStepsFromAiAuthoringPreview, normalizeCopiedSteps, materializeCopiedSteps, formatBulkStepActionLabel, formatExecutionHistoryDate, resolveScopedIntegration, formatRecorderDisplayMode, formatModuleCaseUpdatedAt } from "./../workspaces/test-cases/testCaseWorkspaceUtils";
 import { TestCaseActionIcon, TestCaseImportIcon, TestCaseExportIcon, TestCaseSparkIcon, TestCaseCreateIcon, TestCaseDropdownIcon, type TestCaseSplitAction, TestCaseSplitActionButton, TestCaseDeleteIcon, TestCaseRunIcon, DeferredTestCaseCatalogValue, ModuleChevronIcon, ModulePencilIcon, TestCaseFlowMapIcon, TestCaseAcceptIcon, TestCaseRejectIcon, TestCaseTileActionButton } from "./../workspaces/test-cases/CaseLibraryActions";
 import { CaseLabelsField, AutomationScriptLens, AutomationLearningMemory, EditorAccordionSection, EditorAccordionChevronIcon } from "./../workspaces/test-cases/CaseWorkspacePrimitives";
 import { StepGroupIcon, StepSharedGroupIcon, StepGroupChevronIcon, StepUngroupIcon, StepGroupHeader, StepGroupModal, SharedGroupPickerModal } from "./../workspaces/test-cases/CaseStepGroups";
@@ -30,7 +30,6 @@ import { automationStartUrlError, reviewedAutomationStartUrl } from "@hellotest/
 import { useAutomationBuildParameters } from "@hellotest/automation/frontend/hooks/useAutomationBuildParameters";
 import { getAutomationRuntimeTypes } from "@hellotest/automation/frontend/lib/automationRuntime";
 import { capabilityView } from "@hellotest/platform/frontend/src/platform/capabilities/CapabilityView";
-const AiLifecycleReview = capabilityView<import("react").ComponentProps<typeof import("@hellotest/ai/frontend/components/AiLifecycleReview")["AiLifecycleReview"]>>("ai", "AiLifecycleReview", () => import("@hellotest/ai/frontend/components/AiLifecycleReview"), "AI review");
 const AiCaseAuthoringModal = capabilityView<import("react").ComponentProps<typeof import("@hellotest/ai/frontend/components/AiCaseAuthoringModal")["AiCaseAuthoringModal"]> & {}>("ai", "AiCaseAuthoringModal", () => import("@hellotest/ai/frontend/components/AiCaseAuthoringModal"), "ai");
 const AiDesignStudioModal = capabilityView<import("react").ComponentProps<typeof import("@hellotest/ai/frontend/components/AiDesignStudioModal")["AiDesignStudioModal"]> & {}>("ai", "AiDesignStudioModal", () => import("@hellotest/ai/frontend/components/AiDesignStudioModal"), "ai");
 const TestCaseChangeImpactDialog = capabilityView<import("react").ComponentProps<typeof import("@hellotest/ai/frontend/components/TestCaseChangeImpactDialog")["TestCaseChangeImpactDialog"]> & {}>("ai", "TestCaseChangeImpactDialog", () => import("@hellotest/ai/frontend/components/TestCaseChangeImpactDialog"), "ai");
@@ -38,15 +37,14 @@ import { TestCaseSuiteTransferModal, type SuiteTransferAction } from "../compone
 import { StepKindIconBadge } from "../components/StepKindIconBadge";
 import "../components/ScopedRunCreation.css";
 import "../components/AuthoringExperience.css";
-import { AiReviewControls } from "@hellotest/ai/frontend/components/AiReviewControls";
+import { AiReviewContextControls } from "@hellotest/ai/frontend/components/AiReviewControls";
 import { draftReadinessIssues, restoreAiPrivateParameterValues } from "@hellotest/ai/frontend/lib/draftReadiness";
-import { useAiLlmDefault } from "@hellotest/integration/frontend/hooks/useAiLlmDefault";
 import { AuthoringDataSetPanel } from "@hellotest/platform/frontend/src/platform/components/AuthoringDataSetPanel";
 import { TestDataSetPickerDialog } from "../components/TestDataSetPickerDialog";
 import { downloadParameterCsvTemplate } from "../lib/executionParameterContext";
 import type { TestDataOptions } from "@hellotest/platform/frontend/src/types";
 import { RunDataSetup } from "../components/RunDataSetup";
-import { ChangeEvent, FormEvent, Fragment, useDeferredValue, useEffect, useId, useMemo, useRef, useState, useTransition, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { FormEvent, Fragment, lazy, Suspense, useDeferredValue, useEffect, useId, useMemo, useRef, useState, useTransition, type DragEvent as ReactDragEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useSplitActionMenu } from "@hellotest/platform/frontend/src/shared/hooks/useSplitActionMenu";
 import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -54,10 +52,9 @@ import type { InfiniteData } from "@tanstack/react-query";
 import { isPendingCaseReview, ownsCaseReview } from "../lib/testCaseReview";
 import { parseWorkflowReviewScope } from "../lib/workflowReviewScope";
 import "../components/test-case-review.css";
-import "./TestCasesPage.import.css";
 import "./TestCasesPage.detail.css";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { IconChartBar, IconClipboardCheck, IconDownload, IconFilter, IconInfoCircle } from "@tabler/icons-react";
+import { IconChartBar, IconClipboardCheck, IconFilter, IconInfoCircle } from "@tabler/icons-react";
 import { useAuth } from "@hellotest/platform/frontend/src/auth/AuthContext";
 import { ArtifactAssuranceWorkspace } from "@hellotest/ai/frontend/components/ArtifactAssuranceWorkspace";
 
@@ -73,7 +70,6 @@ import { DetailSectionTabs } from "@hellotest/platform/frontend/src/shared/compo
 import { RelatedWorkItemsPanel } from "@hellotest/manual/frontend/components/RelatedWorkItemsPanel";
 import { DisplayIdBadge } from "@hellotest/platform/frontend/src/shared/components/DisplayIdBadge";
 import { ExternalReferencesField } from "@hellotest/manual/frontend/components/ExternalReferencesField";
-import { DialogCloseButton } from "@hellotest/platform/frontend/src/shared/components/DialogCloseButton";
 import { ExecutionContextSelector } from "../components/ExecutionContextSelector";
 import { FormField } from "@hellotest/platform/frontend/src/shared/components/FormField";
 import { ContextSelect } from "@hellotest/platform/frontend/src/shared/components/ContextSelect";
@@ -152,21 +148,6 @@ import { useFeatureFlags } from "@hellotest/platform/frontend/src/platform/hooks
 import { useCapabilityAccess } from "@hellotest/platform/frontend/src/platform/hooks/useCapabilityAccess";
 import { optionalQueryView } from "@hellotest/platform/frontend/src/shared/lib/optionalQueryView";
 import { formatAuditTimestamp, resolveAuditUserLabel } from "@hellotest/platform/frontend/src/shared/lib/auditDisplay";
-import { buildTestCaseImportTemplate,
-  countImportedGroups,
-  countImportedSuites,
-  countImportedSteps,
-  getImportedStepPreviewLabel,
-  type ImportedTestCaseRow
-} from "../lib/testCaseImport";
-import {
-  getTestCaseImportSourceLabel,
-  prepareTestCaseImportBatch,
-  TEST_CASE_IMPORT_SOURCE_OPTIONS,
-  type PreparedTestCaseImportBatch,
-  type TestCaseImportSource,
-  type TestCaseImportSourceSelection
-} from "../lib/testCaseSourceImport";
 import { api } from "@hellotest/platform/frontend/src/lib/api";
 import type { TestCaseCatalogRow } from "../lib/testCaseCatalog";
 import { hasAutomationCoverage } from "../lib/caseIdentity";
@@ -255,6 +236,8 @@ import type {
   User
 } from "@hellotest/platform/frontend/src/types";
 
+const TestCaseImportDialog = lazy(() => import("../components/TestCaseImportDialog").then(module => ({ default: module.TestCaseImportDialog })));
+
 export function TestCasesPage() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -287,6 +270,8 @@ export function TestCasesPage() {
 	  const canExportTestCases = can("testcase.export");
 	  const canUseTestCaseAi = can("testcase.ai")
 	    && areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.ai.test_authoring"]);
+  const canUseTestCaseAssurance = canUseTestCaseAi
+    && areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.ai.test_case_assurance"]);
 	  const canCreateSuites = can("suite.create")
 	    && areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.manual.suites"]);
 	  const canUpdateSuites = can("suite.update")
@@ -345,8 +330,8 @@ export function TestCasesPage() {
   currentCaseLinkScopeRef.current = `${projectId}:${selectedTestCaseId}`;
   const [activeTestCaseDetailTab, setActiveTestCaseDetailTab] = useState<TestCaseDetailTab>("details");
   useEffect(() => {
-    if (!canUseTestCaseAi && activeTestCaseDetailTab === "assurance") setActiveTestCaseDetailTab("details");
-  }, [canUseTestCaseAi, activeTestCaseDetailTab]);
+    if (!canUseTestCaseAssurance && activeTestCaseDetailTab === "assurance") setActiveTestCaseDetailTab("details");
+  }, [canUseTestCaseAssurance, activeTestCaseDetailTab]);
   const { searchTerm, setSearchTerm, catalogViewMode, setCatalogViewMode, isCatalogViewPending, startCatalogViewTransition, deferredSearchTerm, visibleTestCaseCount, setVisibleTestCaseCount, caseStatusFilter, setCaseStatusFilter, casePriorityFilter, setCasePriorityFilter, caseStepFilter, setCaseStepFilter, caseRunFilter, setCaseRunFilter, selectedActionTestCaseIds, setSelectedActionTestCaseIds, selectedActionCaseSnapshotsRef, expandedModuleIds, setExpandedModuleIds, isUnassignedModuleExpanded, setIsUnassignedModuleExpanded, setModulePageCursorsById, selectedModuleIds, setSelectedModuleIds, catalogFilterKey, isCatalogFiltered, collapsedFilteredModuleIds, isModuleExpanded, testCaseMetricsQuery, testCasesQuery, testCaseModulesQuery, modulePageRequests, moduleCaseQueries, modulePageStateById, retryModulePage, loadNextModulePage, toggleModuleExpansion, testCaseModules } = useCaseLibrary({ workflowReviewScope, projectId, appTypeId, can, canViewExecutionInsights, reviewUserId, isReviewQueueOpen });
   const [isCreating, setIsCreating] = useState(false);
   const [linkedPreviewCaseId, setLinkedPreviewCaseId] = useState("");
@@ -491,10 +476,6 @@ export function TestCasesPage() {
   const [createSuiteContextId, setCreateSuiteContextId] = useState("");
   const [activeBugConversion, setActiveBugConversion] = useState<BugToTestCaseDraft | null>(null);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
-  const [importBatches, setImportBatches] = useState<PreparedTestCaseImportBatch[]>([]);
-  const [importFileWarnings, setImportFileWarnings] = useState<string[]>([]);
-  const [importRequirementId, setImportRequirementId] = useState("");
-  const [importSourceSelection, setImportSourceSelection] = useState<TestCaseImportSourceSelection>("auto");
   const [isAiCaseAuthoringOpen, setIsAiCaseAuthoringOpen] = useState(false);
   const [isTestCaseImpactPreviewOpen, setIsTestCaseImpactPreviewOpen] = useState(false);
   const [aiCaseAuthoringRequirementId, setAiCaseAuthoringRequirementId] = useState("");
@@ -518,12 +499,10 @@ export function TestCasesPage() {
   const [isAiStudioOpen, setIsAiStudioOpen] = useState(false);
   const [aiRequirementIds, setAiRequirementIds] = useState<string[]>([]);
   const [integrationId, setIntegrationId] = useState("");
-  const [testCaseAssuranceIntegrationId, setTestCaseAssuranceIntegrationId] = useState("");
-  const [testCaseAssurancePromptGuidance, setTestCaseAssurancePromptGuidance] = useState<string | undefined>();
   const [testCaseAssuranceContext, setTestCaseAssuranceContext] = useState("");
   const [testCaseAssuranceContextBusy, setTestCaseAssuranceContextBusy] = useState(false);
   useEffect(() => {
-    setTestCaseAssuranceIntegrationId(""); setTestCaseAssurancePromptGuidance(undefined); setTestCaseAssuranceContext("");
+    setTestCaseAssuranceContext("");
   }, [projectId, selectedTestCaseId]);
   const [maxCases, setMaxCases] = useState(AI_DESIGN_DEFAULT_DRAFT_COUNT);
   const parallelRequirementLimit = 1;
@@ -817,7 +796,6 @@ export function TestCasesPage() {
       api.testCases.update(id, { parameter_values, ...(test_data_options ? { test_data_options } : {}), ...(test_data_set_ids ? { test_data_set_ids } : {}), expected_revision })
   });
   const deleteTestCase = useMutation({ mutationFn: api.testCases.delete });
-  const importTestCases = useMutation({ mutationFn: api.testCases.bulkImport });
   const aiCaseAuthoringControllerRef = useRef<AbortController | null>(null);
   const aiDesignControllerRef = useRef<AbortController | null>(null);
   const aiDesignIntent = useRef<{ key: string; signature: string; promptFiles: Awaited<ReturnType<typeof prepareAiPromptFiles>> } | null>(null);
@@ -1086,8 +1064,6 @@ export function TestCasesPage() {
     [integrationsQuery.data]
   );
 
-  const testCaseAssuranceDefaultIntegrationId = useAiLlmDefault({ usageKey: "ai.quality.test_case_assurance", projectId, integrations: can("integration.view") ? integrations : undefined });
-  const testCaseImpactDefaultIntegrationId = useAiLlmDefault({ usageKey: "ai.test_case.change_impact", projectId, integrations: can("integration.view") ? integrations : undefined });
   const supportsLocalDesktopExecution = Boolean(session && canRunLocalAutomation);
   const userById = useMemo(
     () =>
@@ -1347,9 +1323,6 @@ export function TestCasesPage() {
     setSelectedTestCaseId("");
     setIsCreating(false);
     setIsImportModalOpen(false);
-    setImportBatches([]);
-    setImportFileWarnings([]);
-    setImportSourceSelection("auto");
     setIsAiCaseAuthoringOpen(false);
     setAiCaseAuthoringRequirementId("");
     setAiCaseAuthoringAdditionalContext("");
@@ -1390,7 +1363,6 @@ export function TestCasesPage() {
     setSelectedSharedGroupIds([]);
     setSharedGroupSearchTerm("");
     setSelectedActionTestCaseIds([]);
-    setImportRequirementId("");
     setIsAiStudioOpen(false);
     setAiRequirementIds([]);
     setAiPreviewCases([]);
@@ -2078,21 +2050,6 @@ const { resolveScopedParameterInputState, handleScopedParameterValueChange, reso
     );
     lastExpandedStepSeedRef.current = selectedTestCaseId;
   }, [displaySteps, isCreating, mainSteps, selectedTestCaseId, stepsQuery.isFetching]);
-
-  useEffect(() => {
-    if (!isImportModalOpen) {
-      return;
-    }
-
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setIsImportModalOpen(false);
-      }
-    };
-
-    window.addEventListener("keydown", handleEscape);
-    return () => window.removeEventListener("keydown", handleEscape);
-  }, [isImportModalOpen]);
 
   useEffect(() => {
     if (!isAiCaseAuthoringOpen) {
@@ -3917,106 +3874,6 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
     }
   };
 
-  const handleImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(event.target.files || []);
-
-    if (!files.length) {
-      return;
-    }
-
-    const preparedBatches: PreparedTestCaseImportBatch[] = [];
-    const failedFiles: string[] = [];
-
-    try {
-      for (const file of files) {
-        try {
-          preparedBatches.push(await prepareTestCaseImportBatch(file, importSourceSelection));
-        } catch (error) {
-          failedFiles.push(`${file.name}: ${error instanceof Error ? error.message : "Unable to parse file"}`);
-        }
-      }
-
-      if (preparedBatches.length) {
-        setImportBatches((current) => [...current, ...preparedBatches]);
-      }
-
-      if (failedFiles.length) {
-        setImportFileWarnings((current) => [...current, ...failedFiles]);
-      }
-
-      const preparedCaseCount = preparedBatches.reduce((total, batch) => total + batch.rows.length, 0);
-
-      if (preparedCaseCount) {
-        setMessageTone("success");
-        setMessage(
-          `Prepared ${preparedCaseCount} test case${preparedCaseCount === 1 ? "" : "s"} from ${preparedBatches.length} file${preparedBatches.length === 1 ? "" : "s"}.`
-        );
-      } else if (failedFiles[0]) {
-        setMessageTone("error");
-        setMessage(failedFiles[0]);
-      } else {
-        setMessageTone("error");
-        setMessage("No importable test cases were found in the selected files.");
-      }
-    } finally {
-      event.target.value = "";
-    }
-  };
-
-	  const handleBulkImport = async () => {
-	    if (!canImportTestCases) {
-	      showError(new Error("Permission required: testcase.import"), "Unable to import test cases");
-	      return;
-	    }
-	    if (importContainsProtectedAutomation && !canEditAutomationCode) {
-	      showError(new Error("Automation build and code access are required to import automation code or API request definitions."), "Unable to import automated test cases");
-	      return;
-	    }
-
-	    if (!appTypeId || !importRows.length) {
-	      return;
-	    }
-
-    try {
-      setImportFileWarnings(current => current.filter(message => !message.startsWith("Validation · ")));
-      const response = await importTestCases.mutateAsync({
-        app_type_id: appTypeId,
-        requirement_id: importRequirementId || undefined,
-        batches: importBatches
-          .filter((batch) => batch.rows.length)
-          .map((batch) => ({
-            file_name: batch.fileName,
-            row_offset: batch.rowOffset || 0,
-            import_source: batch.source,
-            rows: batch.rows
-          }))
-      });
-
-      setMessageTone("success");
-      setMessage(
-        response.split_count && response.split_count > 1
-          ? `Test case import split into ${response.split_count} queued batch processes. Track progress in TestOps.`
-          : `Test case import queued. Track progress in TestOps batch process ${response.transaction_id.slice(0, 8)}.`
-      );
-      setImportBatches([]);
-      setImportFileWarnings([]);
-      setImportSourceSelection("auto");
-      setIsImportModalOpen(false);
-      await refreshCases();
-    } catch (error) {
-      const validationErrors = (error as { import_validation_errors?: Array<{file_name: string; row: number; message: string}> }).import_validation_errors;
-      if (validationErrors?.length) setImportFileWarnings(current => [...validationErrors.map(item => `Validation · ${item.file_name} · row ${item.row} · ${item.message}`), ...current]);
-      const remaining = (error as { remaining_payloads?: Array<{ batches?: Array<{ file_name?: string; import_source: TestCaseImportSourceSelection; row_offset?: number; rows: ImportedTestCaseRow[] }> }> }).remaining_payloads;
-      if (remaining?.length) {
-        setImportBatches(remaining.flatMap(payload => payload.batches || []).map((batch, index) => ({
-          id: `remaining-${Date.now()}-${index}`, fileName: batch.file_name || "Import", source: batch.import_source === "auto" ? "csv" : batch.import_source,
-          rowOffset: batch.row_offset || 0, rows: batch.rows, warnings: ["Only this unqueued portion remains. Previously accepted batches are tracked in Batch Process."]
-        })));
-      }
-      showError(error, "Unable to import test cases");
-    }
-  };
-
   const exportCasesToCsv = async (
 	    testCasesToExport: TestCase[],
     options?: {
@@ -4840,59 +4697,9 @@ const { handleCreateStep, handleUpdateStep, handleReorderStep, handleMoveStepGro
     total: 0, automationPercent: 0, blocked: 0, critical: 0, failed: 0, averageExecutionMs: null,
     executionDurationSampleCount: 0, finalizedResults: 0, passedResults: 0, recentPassRate: null
   };
-  const importRows = useMemo(
-    () => importBatches.flatMap((batch) => batch.rows),
-    [importBatches]
-  );
-  const importContainsProtectedAutomation = useMemo(
-    () => importRows.some(importedRowHasProtectedAutomation),
-    [importRows]
-  );
-  const importWarnings = useMemo(
-    () =>
-      [
-        ...importBatches.flatMap((batch) =>
-          batch.warnings.map((warning) => `${batch.fileName}: ${warning}`)
-        ),
-        ...importFileWarnings,
-        ...(importContainsProtectedAutomation && !canEditAutomationCode
-          ? ["Automation code or API requests were detected. Automation build and code access are required before this batch can be imported."]
-          : [])
-      ],
-    [canEditAutomationCode, importBatches, importContainsProtectedAutomation, importFileWarnings]
-  );
-  const importStepCount = useMemo(
-    () => importRows.reduce((total, row) => total + countImportedSteps(row), 0),
-    [importRows]
-  );
-  const importFileCount = importBatches.length;
-  const importFileName = useMemo(() => {
-    if (!importBatches.length) {
-      return "";
-    }
-
-    if (importBatches.length === 1) {
-      return importBatches[0]?.fileName || "";
-    }
-
-    return `${importBatches[0]?.fileName || "Import batch"} + ${importBatches.length - 1} more`;
-  }, [importBatches]);
-  const importSourceSummary = useMemo(() => {
-    if (!importBatches.length) {
-      return "";
-    }
-
-    const uniqueSources = Array.from(new Set(importBatches.map((batch) => batch.source)));
-
-    if (uniqueSources.length === 1) {
-      return getTestCaseImportSourceLabel(uniqueSources[0] as TestCaseImportSource);
-    }
-
-    return "Mixed sources";
-  }, [importBatches]);
   const isLibraryLoading = testCasesQuery.isLoading;
   const isTestCaseCatalogMetricLoading = !testCaseMetricsQuery.data;
-const { computedCaseAiQualityScore, caseQualitySuggestions, testCaseReviewReadiness, selectedTestCaseAssuranceProposedChange, testCaseAssuranceRequestMatchesDraft, testCaseAssurancePreviewMatchesDraft, isTestCaseAssuranceDraftChanged, testCaseImpactRequestMatchesDraft, selectedTestCaseImpactPreview, runTestCaseImpactAnalysis, runTestCaseAssuranceAnalysis, openTestCaseImpactPreview, selectedHistory, selectedCaseHealthMetrics, authoredBehaviorUnitCount, selectedTestCaseAssurance, selectedTestCaseAssuranceSource } = useCaseHealth({ projectId, canViewTestData, canUseTestCaseAi, canViewAutomationCode, getPrompt, isCreating, caseDraft, linkedDataSetDraftIds, overrideSharedGroupData, testCaseParameterValues, stepDrafts, createSuiteContextId, setIsTestCaseImpactPreviewOpen, testCaseAssuranceIntegrationId, testCaseAssurancePromptGuidance, testCaseAssuranceContext, testCaseAssuranceContextBusy, selectedTestCaseResultsQuery, previewTestCaseImpact, previewTestCaseChangeImpact, requirements, suites, testCaseAssuranceDefaultIntegrationId, testCaseImpactDefaultIntegrationId, displaySteps, historyByCaseId, selectedTestCase, linkedDataSetSensitiveParameterNames, selectedReviewStatus, visibleTestCaseParameterValues });
+const { computedCaseAiQualityScore, caseQualitySuggestions, testCaseReviewReadiness, selectedTestCaseAssuranceProposedChange, testCaseAssuranceRequestMatchesDraft, testCaseAssurancePreviewMatchesDraft, isTestCaseAssuranceDraftChanged, testCaseImpactRequestMatchesDraft, selectedTestCaseImpactPreview, runTestCaseImpactAnalysis, runTestCaseAssuranceAnalysis, openTestCaseImpactPreview, selectedHistory, selectedCaseHealthMetrics, authoredBehaviorUnitCount, selectedTestCaseAssurance, selectedTestCaseAssuranceSource } = useCaseHealth({ projectId, canViewTestData, canUseTestCaseAssurance, canViewAutomationCode, isCreating, caseDraft, linkedDataSetDraftIds, overrideSharedGroupData, testCaseParameterValues, stepDrafts, createSuiteContextId, setIsTestCaseImpactPreviewOpen, testCaseAssuranceContext, testCaseAssuranceContextBusy, selectedTestCaseResultsQuery, previewTestCaseImpact, previewTestCaseChangeImpact, requirements, suites, displaySteps, historyByCaseId, selectedTestCase, linkedDataSetSensitiveParameterNames, selectedReviewStatus, visibleTestCaseParameterValues });
 
   const selectedEditorSteps = useMemo(
     () => displaySteps.filter((step) => selectedStepIds.includes(step.id)),
@@ -5868,7 +5675,7 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
 
       <WorkspaceMasterDetail
         browseView={
-<CaseLibraryView setSearchParams={setSearchParams} workflowReviewScope={workflowReviewScope} session={session} projectId={projectId} appTypeId={appTypeId} canCreateTestCases={canCreateTestCases} canImportTestCases={canImportTestCases} canUpdateTestCases={canUpdateTestCases} canDeleteTestCases={canDeleteTestCases} canExportTestCases={canExportTestCases} canUseTestCaseAi={canUseTestCaseAi} canCreateSuites={canCreateSuites} canUpdateSuites={canUpdateSuites} canCreateRuns={canCreateRuns} canUseAutomationWorkspace={canUseAutomationWorkspace} reviewScopeKey={reviewScopeKey} setReviewQueueScope={setReviewQueueScope} isReviewQueueOpen={isReviewQueueOpen} reviewingCaseIds={reviewingCaseIds} isBulkReviewRunning={isBulkReviewRunning} setIsBulkReviewRejectOpen={setIsBulkReviewRejectOpen} setBulkReviewError={setBulkReviewError} selectedTestCaseId={selectedTestCaseId} searchTerm={searchTerm} setSearchTerm={setSearchTerm} catalogViewMode={catalogViewMode} setCatalogViewMode={setCatalogViewMode} isCatalogViewPending={isCatalogViewPending} startCatalogViewTransition={startCatalogViewTransition} visibleTestCaseCount={visibleTestCaseCount} setVisibleTestCaseCount={setVisibleTestCaseCount} caseStatusFilter={caseStatusFilter} setCaseStatusFilter={setCaseStatusFilter} casePriorityFilter={casePriorityFilter} setCasePriorityFilter={setCasePriorityFilter} caseStepFilter={caseStepFilter} setCaseStepFilter={setCaseStepFilter} caseRunFilter={caseRunFilter} setCaseRunFilter={setCaseRunFilter} selectedActionTestCaseIds={selectedActionTestCaseIds} setSelectedActionTestCaseIds={setSelectedActionTestCaseIds} setExpandedModuleIds={setExpandedModuleIds} isUnassignedModuleExpanded={isUnassignedModuleExpanded} setIsUnassignedModuleExpanded={setIsUnassignedModuleExpanded} setModulePageCursorsById={setModulePageCursorsById} selectedModuleIds={selectedModuleIds} setSelectedModuleIds={setSelectedModuleIds} catalogFilterKey={catalogFilterKey} isCatalogFiltered={isCatalogFiltered} isModuleExpanded={isModuleExpanded} testCaseMetricsQuery={testCaseMetricsQuery} testCasesQuery={testCasesQuery} modulePageStateById={modulePageStateById} retryModulePage={retryModulePage} toggleModuleExpansion={toggleModuleExpansion} testCaseModules={testCaseModules} isCreating={isCreating} isDeletingSelectedTestCases={isDeletingSelectedTestCases} setIsCreateSuiteModalOpen={setIsCreateSuiteModalOpen} setIsCreateModuleModalOpen={setIsCreateModuleModalOpen} setModuleDraftInitialCaseIds={setModuleDraftInitialCaseIds} setModuleAssignmentRetry={setModuleAssignmentRetry} setHealthModuleId={setHealthModuleId} deletingModuleId={deletingModuleId} renamingModuleId={renamingModuleId} setRenamingModuleId={setRenamingModuleId} renamingModuleName={renamingModuleName} setRenamingModuleName={setRenamingModuleName} draggingCaseIds={draggingCaseIds} setDraggingCaseIds={setDraggingCaseIds} defaultTestCaseStatus={defaultTestCaseStatus} setIsImportModalOpen={setIsImportModalOpen} setImportBatches={setImportBatches} setImportFileWarnings={setImportFileWarnings} setImportSourceSelection={setImportSourceSelection} schedulerActionCaseId={schedulerActionCaseId} schedulerActionKind={schedulerActionKind} reviewSummaryQuery={reviewSummaryQuery} pendingReviewCount={pendingReviewCount} createTestCase={createTestCase} assignCasesToModule={assignCasesToModule} deleteTestCase={deleteTestCase} testCases={testCases} beginCreateCase={beginCreateCase} historyByCaseId={historyByCaseId} stepCountByCaseId={stepCountByCaseId} requirementTitleById={requirementTitleById} requirementDisplayIdById={requirementDisplayIdById} caseStatusOptions={caseStatusOptions} casePriorityOptions={casePriorityOptions} caseModuleById={caseModuleById} filteredCases={filteredCases} hasActiveCaseCatalogFilter={hasActiveCaseCatalogFilter} moduleCaseGroups={moduleCaseGroups} visibleModuleCaseGroups={visibleModuleCaseGroups} moduleHealth={moduleHealth} renderModuleMetrics={renderModuleMetrics} renderDeferredModuleMetrics={renderDeferredModuleMetrics} hasCompleteModuleMetrics={hasCompleteModuleMetrics} renderModuleLoadMoreFooter={renderModuleLoadMoreFooter} moduleTileEntries={moduleTileEntries} visibleModuleTileEntries={visibleModuleTileEntries} isUnassignedModuleTileVisible={isUnassignedModuleTileVisible} visibleTileCaseCount={visibleTileCaseCount} totalTileCaseCount={totalTileCaseCount} hasMoreVisibleTestCases={hasMoreVisibleTestCases} activeCaseFilterCount={activeCaseFilterCount} hasIncompleteCaseFilterScope={hasIncompleteCaseFilterScope} selectableFilteredCases={selectableFilteredCases} selectableModuleIds={selectableModuleIds} unassignedCaseIds={unassignedCaseIds} areAllFilteredCasesSelected={areAllFilteredCasesSelected} areAllUnassignedCasesSelected={areAllUnassignedCasesSelected} setTestCaseIdsSelected={setTestCaseIdsSelected} setAllFilteredTestCaseItemsSelected={setAllFilteredTestCaseItemsSelected} setModuleSelected={setModuleSelected} setUnassignedTestCasesSelected={setUnassignedTestCasesSelected} testCaseApiOnlyState={testCaseApiOnlyState} openRunBuilder={openRunBuilder} startDraggingTestCases={startDraggingTestCases} moveTestCasesToModule={moveTestCasesToModule} handleDropCaseOnModule={handleDropCaseOnModule} getTestCaseDropState={getTestCaseDropState} handleRenameModule={handleRenameModule} handleDeleteModule={handleDeleteModule} handleDeleteSelectedTestCaseItems={handleDeleteSelectedTestCaseItems} selectedReviewCases={selectedReviewCases} handleBulkReview={handleBulkReview} openSuiteTransferModal={openSuiteTransferModal} exportCasesToCsv={exportCasesToCsv} handleCloneCase={handleCloneCase} handleDeleteCaseItem={handleDeleteCaseItem} openAiStudio={openAiStudio} isLibraryLoading={isLibraryLoading} closeCaseWorkspace={closeCaseWorkspace} openLibraryCase={openLibraryCase} openLatestFailureRun={openLatestFailureRun} renderReviewDecision={renderReviewDecision} testCaseListColumns={testCaseListColumns} renderTestCaseRowActions={renderTestCaseRowActions} testCaseListRowGroups={testCaseListRowGroups} />
+<CaseLibraryView setSearchParams={setSearchParams} workflowReviewScope={workflowReviewScope} session={session} projectId={projectId} appTypeId={appTypeId} canCreateTestCases={canCreateTestCases} canImportTestCases={canImportTestCases} canUpdateTestCases={canUpdateTestCases} canDeleteTestCases={canDeleteTestCases} canExportTestCases={canExportTestCases} canUseTestCaseAi={canUseTestCaseAi} canCreateSuites={canCreateSuites} canUpdateSuites={canUpdateSuites} canCreateRuns={canCreateRuns} canUseAutomationWorkspace={canUseAutomationWorkspace} reviewScopeKey={reviewScopeKey} setReviewQueueScope={setReviewQueueScope} isReviewQueueOpen={isReviewQueueOpen} reviewingCaseIds={reviewingCaseIds} isBulkReviewRunning={isBulkReviewRunning} setIsBulkReviewRejectOpen={setIsBulkReviewRejectOpen} setBulkReviewError={setBulkReviewError} selectedTestCaseId={selectedTestCaseId} searchTerm={searchTerm} setSearchTerm={setSearchTerm} catalogViewMode={catalogViewMode} setCatalogViewMode={setCatalogViewMode} isCatalogViewPending={isCatalogViewPending} startCatalogViewTransition={startCatalogViewTransition} visibleTestCaseCount={visibleTestCaseCount} setVisibleTestCaseCount={setVisibleTestCaseCount} caseStatusFilter={caseStatusFilter} setCaseStatusFilter={setCaseStatusFilter} casePriorityFilter={casePriorityFilter} setCasePriorityFilter={setCasePriorityFilter} caseStepFilter={caseStepFilter} setCaseStepFilter={setCaseStepFilter} caseRunFilter={caseRunFilter} setCaseRunFilter={setCaseRunFilter} selectedActionTestCaseIds={selectedActionTestCaseIds} setSelectedActionTestCaseIds={setSelectedActionTestCaseIds} setExpandedModuleIds={setExpandedModuleIds} isUnassignedModuleExpanded={isUnassignedModuleExpanded} setIsUnassignedModuleExpanded={setIsUnassignedModuleExpanded} setModulePageCursorsById={setModulePageCursorsById} selectedModuleIds={selectedModuleIds} setSelectedModuleIds={setSelectedModuleIds} catalogFilterKey={catalogFilterKey} isCatalogFiltered={isCatalogFiltered} isModuleExpanded={isModuleExpanded} testCaseMetricsQuery={testCaseMetricsQuery} testCasesQuery={testCasesQuery} modulePageStateById={modulePageStateById} retryModulePage={retryModulePage} toggleModuleExpansion={toggleModuleExpansion} testCaseModules={testCaseModules} isCreating={isCreating} isDeletingSelectedTestCases={isDeletingSelectedTestCases} setIsCreateSuiteModalOpen={setIsCreateSuiteModalOpen} setIsCreateModuleModalOpen={setIsCreateModuleModalOpen} setModuleDraftInitialCaseIds={setModuleDraftInitialCaseIds} setModuleAssignmentRetry={setModuleAssignmentRetry} setHealthModuleId={setHealthModuleId} deletingModuleId={deletingModuleId} renamingModuleId={renamingModuleId} setRenamingModuleId={setRenamingModuleId} renamingModuleName={renamingModuleName} setRenamingModuleName={setRenamingModuleName} draggingCaseIds={draggingCaseIds} setDraggingCaseIds={setDraggingCaseIds} defaultTestCaseStatus={defaultTestCaseStatus} setIsImportModalOpen={setIsImportModalOpen} schedulerActionCaseId={schedulerActionCaseId} schedulerActionKind={schedulerActionKind} reviewSummaryQuery={reviewSummaryQuery} pendingReviewCount={pendingReviewCount} createTestCase={createTestCase} assignCasesToModule={assignCasesToModule} deleteTestCase={deleteTestCase} testCases={testCases} beginCreateCase={beginCreateCase} historyByCaseId={historyByCaseId} stepCountByCaseId={stepCountByCaseId} requirementTitleById={requirementTitleById} requirementDisplayIdById={requirementDisplayIdById} caseStatusOptions={caseStatusOptions} casePriorityOptions={casePriorityOptions} caseModuleById={caseModuleById} filteredCases={filteredCases} hasActiveCaseCatalogFilter={hasActiveCaseCatalogFilter} moduleCaseGroups={moduleCaseGroups} visibleModuleCaseGroups={visibleModuleCaseGroups} moduleHealth={moduleHealth} renderModuleMetrics={renderModuleMetrics} renderDeferredModuleMetrics={renderDeferredModuleMetrics} hasCompleteModuleMetrics={hasCompleteModuleMetrics} renderModuleLoadMoreFooter={renderModuleLoadMoreFooter} moduleTileEntries={moduleTileEntries} visibleModuleTileEntries={visibleModuleTileEntries} isUnassignedModuleTileVisible={isUnassignedModuleTileVisible} visibleTileCaseCount={visibleTileCaseCount} totalTileCaseCount={totalTileCaseCount} hasMoreVisibleTestCases={hasMoreVisibleTestCases} activeCaseFilterCount={activeCaseFilterCount} hasIncompleteCaseFilterScope={hasIncompleteCaseFilterScope} selectableFilteredCases={selectableFilteredCases} selectableModuleIds={selectableModuleIds} unassignedCaseIds={unassignedCaseIds} areAllFilteredCasesSelected={areAllFilteredCasesSelected} areAllUnassignedCasesSelected={areAllUnassignedCasesSelected} setTestCaseIdsSelected={setTestCaseIdsSelected} setAllFilteredTestCaseItemsSelected={setAllFilteredTestCaseItemsSelected} setModuleSelected={setModuleSelected} setUnassignedTestCasesSelected={setUnassignedTestCasesSelected} testCaseApiOnlyState={testCaseApiOnlyState} openRunBuilder={openRunBuilder} startDraggingTestCases={startDraggingTestCases} moveTestCasesToModule={moveTestCasesToModule} handleDropCaseOnModule={handleDropCaseOnModule} getTestCaseDropState={getTestCaseDropState} handleRenameModule={handleRenameModule} handleDeleteModule={handleDeleteModule} handleDeleteSelectedTestCaseItems={handleDeleteSelectedTestCaseItems} selectedReviewCases={selectedReviewCases} handleBulkReview={handleBulkReview} openSuiteTransferModal={openSuiteTransferModal} exportCasesToCsv={exportCasesToCsv} handleCloneCase={handleCloneCase} handleDeleteCaseItem={handleDeleteCaseItem} openAiStudio={openAiStudio} isLibraryLoading={isLibraryLoading} closeCaseWorkspace={closeCaseWorkspace} openLibraryCase={openLibraryCase} openLatestFailureRun={openLatestFailureRun} renderReviewDecision={renderReviewDecision} testCaseListColumns={testCaseListColumns} renderTestCaseRowActions={renderTestCaseRowActions} testCaseListRowGroups={testCaseListRowGroups} />
 }
         detailView={(
           <Panel
@@ -5889,7 +5696,7 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
                       items={[
                         { value: "details", label: "Details", description: "Metadata, steps & data", icon: <PencilIcon /> },
                         { value: "automation" as const, label: "Automation Cases", description: "Executable coverage", icon: <AutomationCodeIcon />, count: linkedAutomationCases.length },
-                        ...(canUseTestCaseAi ? [{ value: "assurance" as const, label: "Assurance", description: "Quality & impact", icon: <TestCaseSparkIcon /> }] : []),
+                        ...(canUseTestCaseAssurance ? [{ value: "assurance" as const, label: "AI Quality Assurance", description: "Quality & impact", icon: <TestCaseSparkIcon /> }] : []),
                         { value: "suites", label: "Suites", description: "Collection links", icon: <TileCardSuiteIcon />, count: selectedCaseSuiteIds.length },
                         { value: "history", label: "History", description: "Trend, runs & versions", icon: <ActivityIcon /> },
                         { value: "defects", label: "Defects", description: "Failure traceability", icon: <BugIcon />, count: selectedTestCase.defect_ids?.length || 0 },
@@ -5910,7 +5717,7 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
 	                ) : null}
 	                {isCreating || (selectedTestCase && activeTestCaseDetailTab === "details") ? (
 
-<CaseAuthoringWorkspace queryClient={queryClient} session={session} projectId={projectId} appTypeId={appTypeId} canCreateTestCases={canCreateTestCases} canUpdateTestCases={canUpdateTestCases} canViewRequirements={canViewRequirements} canViewDeliveryScopes={canViewDeliveryScopes} canViewTestData={canViewTestData} canManageTestData={canManageTestData} canDeleteTestCases={canDeleteTestCases} canUseTestCaseAi={canUseTestCaseAi} canUseAutomationWorkspace={canUseAutomationWorkspace} canPreviewAutomationCode={canPreviewAutomationCode} canBuildAutomation={canBuildAutomation} canUseAutomationAi={canUseAutomationAi} canUseRecorder={canUseRecorder} canUseMobileAppium={canUseMobileAppium} selectedTestCaseId={selectedTestCaseId} setActiveTestCaseDetailTab={setActiveTestCaseDetailTab} testCaseModules={testCaseModules} isCreating={isCreating} setIsCreating={setIsCreating} reviewComment={reviewComment} setReviewComment={setReviewComment} setIsQualitySuggestionModalOpen={setIsQualitySuggestionModalOpen} selectedExecutionEnvironmentId={selectedExecutionEnvironmentId} setSelectedExecutionEnvironmentId={setSelectedExecutionEnvironmentId} selectedExecutionConfigurationId={selectedExecutionConfigurationId} setSelectedExecutionConfigurationId={setSelectedExecutionConfigurationId} selectedExecutionDataSetId={selectedExecutionDataSetId} setSelectedExecutionDataSetId={setSelectedExecutionDataSetId} caseDeliveryRelease={caseDeliveryRelease} setCaseDeliveryRelease={setCaseDeliveryRelease} caseDeliverySprint={caseDeliverySprint} setCaseDeliverySprint={setCaseDeliverySprint} automationStartUrl={automationStartUrl} setAutomationStartUrl={setAutomationStartUrl} automationContext={automationContext} setAutomationContext={setAutomationContext} automationFailureThreshold={automationFailureThreshold} setAutomationFailureThreshold={setAutomationFailureThreshold} recorderSession={recorderSession} recentRecorderCompletedCaseId={recentRecorderCompletedCaseId} expandedSections={expandedSections} setExpandedSections={setExpandedSections} defaultTestCaseStatus={defaultTestCaseStatus} testCaseStatusOptions={testCaseStatusOptions} emptyDataSetDraft={emptyDataSetDraft} caseDraft={caseDraft} setCaseDraft={setCaseDraft} testCaseTypeOptions={testCaseTypeOptions} setNewStepDraft={setNewStepDraft} stepInsertIndex={stepInsertIndex} setStepInsertIndex={setStepInsertIndex} setStepInsertGroupContext={setStepInsertGroupContext} setDraftSteps={setDraftSteps} selectedStepIds={selectedStepIds} setSelectedStepIds={setSelectedStepIds} setIsCaseParameterDialogOpen={setIsCaseParameterDialogOpen} linkedDataSetDraftIds={linkedDataSetDraftIds} setLinkedDataSetDraftIds={setLinkedDataSetDraftIds} overrideSharedGroupData={overrideSharedGroupData} setOverrideSharedGroupData={setOverrideSharedGroupData} setDataSetSearch={setDataSetSearch} setDataSetLinkDraftId={setDataSetLinkDraftId} setIsDataSetLinkerOpen={setIsDataSetLinkerOpen} setIsDataSetCreatorOpen={setIsDataSetCreatorOpen} setNewDataSetDraft={setNewDataSetDraft} copiedSteps={copiedSteps} expandedStepGroupIds={expandedStepGroupIds} setExpandedStepGroupIds={setExpandedStepGroupIds} stepDrafts={stepDrafts} setStepDrafts={setStepDrafts} setIsSharedGroupPickerOpen={setIsSharedGroupPickerOpen} isInsertingSharedGroups={isInsertingSharedGroups} setSelectedSharedGroupIds={setSelectedSharedGroupIds} caseSectionRef={caseSectionRef} createSuiteContextId={createSuiteContextId} setCreateSuiteContextId={setCreateSuiteContextId} activeBugConversion={activeBugConversion} setActiveBugConversion={setActiveBugConversion} testDataSetsQuery={testDataSetsQuery} stepsQuery={stepsQuery} createTestCase={createTestCase} assignCasesToModule={assignCasesToModule} removeCasesFromModule={removeCasesFromModule} reviewTestCase={reviewTestCase} updateSuite={updateSuite} createLocalRun={createLocalRun} updateTestCase={updateTestCase} deleteTestCase={deleteTestCase} buildSingleAutomation={buildSingleAutomation} buildBatchAutomation={buildBatchAutomation} startRecorder={startRecorder} finishRecorder={finishRecorder} updateStep={updateStep} requirements={requirements} deliveryReleaseOptions={deliveryReleaseOptions} deliverySprintOptions={deliverySprintOptions} creationRequirementOptions={creationRequirementOptions} visibleCreationRequirementOptions={visibleCreationRequirementOptions} linkedRequirementTitle={linkedRequirementTitle} caseGherkinFeatureTitle={caseGherkinFeatureTitle} suites={suites} testDataSets={testDataSets} supportsLocalDesktopExecution={supportsLocalDesktopExecution} userById={userById} assigneeOptions={assigneeOptions} isVisualBuilderActive={isVisualBuilderActive} displaySteps={displaySteps} preconditionSteps={preconditionSteps} mainSteps={mainSteps} showError={showError} updateCaseDeliveryScope={updateCaseDeliveryScope} updateCaseRequirement={updateCaseRequirement} existingCaseLabels={existingCaseLabels} testEngineIntegration={testEngineIntegration} mobileRemoteRecorderEnabled={mobileRemoteRecorderEnabled} automationLearningCache={automationLearningCache} recorderLiveUrl={recorderLiveUrl} openRunBuilder={openRunBuilder} selectedTestCase={selectedTestCase} selectedCaseDisplayId={selectedCaseDisplayId} canLinkTestDataToCurrentCase={canLinkTestDataToCurrentCase} canCreateAndLinkTestData={canCreateAndLinkTestData} linkedDataSetId={linkedDataSetId} linkedDataSet={linkedDataSet} linkedDataSetIterationCount={linkedDataSetIterationCount} linkedAutomationCases={linkedAutomationCases} isSelectedTestCaseDetailPending={isSelectedTestCaseDetailPending} canReviewSelectedTestCase={canReviewSelectedTestCase} isSelectedReviewPending={isSelectedReviewPending} selectedReviewStatus={selectedReviewStatus} automationTargetCaseIds={automationTargetCaseIds} resolvedScopedParameterValues={resolvedScopedParameterValues} handleConvertStepGroup={handleConvertStepGroup} activateStepInsert={activateStepInsert} handleSaveCase={handleSaveCase} handleSaveCaseAndSteps={handleSaveCaseAndSteps} handleDeleteCase={handleDeleteCase} handleSubmitReview={handleSubmitReview} openReviewSuggestionDialog={openReviewSuggestionDialog} handleBuildSelectedAutomation={handleBuildSelectedAutomation} handleStartRecorder={handleStartRecorder} handleFinishRecorder={handleFinishRecorder} handleMoveStepGroup={handleMoveStepGroup} handleUngroupStepGroup={handleUngroupStepGroup} handleRemoveStepGroup={handleRemoveStepGroup} computedCaseAiQualityScore={computedCaseAiQualityScore} caseQualitySuggestions={caseQualitySuggestions} testCaseReviewReadiness={testCaseReviewReadiness} selectedCaseHealthMetrics={selectedCaseHealthMetrics} authoredBehaviorUnitCount={authoredBehaviorUnitCount} stepBlocks={stepBlocks} detectedStepParameters={detectedStepParameters} stepCountLabel={stepCountLabel} allStepsSelected={allStepsSelected} testCaseSaveBlockedReason={testCaseSaveBlockedReason} isTestCaseWorkspaceMutationPending={isTestCaseWorkspaceMutationPending} isTestCaseSaveDisabled={isTestCaseSaveDisabled} editorStepActions={editorStepActions} readableCaseTitle={readableCaseTitle} readableCaseDescription={readableCaseDescription} hasReadableCasePreview={hasReadableCasePreview} caseSectionSummary={caseSectionSummary} stepSectionSummary={stepSectionSummary} preconditionGroupContext={preconditionGroupContext} automationSectionSummary={automationSectionSummary} caseSectionTitleContent={caseSectionTitleContent} closeCaseWorkspace={closeCaseWorkspace} handleWorkspaceBack={handleWorkspaceBack} isSelectedCaseLocalRunning={isSelectedCaseLocalRunning} canSelectedCaseRunLocally={canSelectedCaseRunLocally} selectedCaseLocalRunLabel={selectedCaseLocalRunLabel} renderStepInsertSlot={renderStepInsertSlot} renderStepCard={renderStepCard} openGroupAutomationPreview={openGroupAutomationPreview} />
+<CaseAuthoringWorkspace queryClient={queryClient} session={session} projectId={projectId} appTypeId={appTypeId} canCreateTestCases={canCreateTestCases} canUpdateTestCases={canUpdateTestCases} canViewRequirements={canViewRequirements} canViewDeliveryScopes={canViewDeliveryScopes} canViewTestData={canViewTestData} canManageTestData={canManageTestData} canDeleteTestCases={canDeleteTestCases} canUseTestCaseAssurance={canUseTestCaseAssurance} canUseAutomationWorkspace={canUseAutomationWorkspace} canPreviewAutomationCode={canPreviewAutomationCode} canBuildAutomation={canBuildAutomation} canUseAutomationAi={canUseAutomationAi} canUseRecorder={canUseRecorder} canUseMobileAppium={canUseMobileAppium} selectedTestCaseId={selectedTestCaseId} setActiveTestCaseDetailTab={setActiveTestCaseDetailTab} testCaseModules={testCaseModules} isCreating={isCreating} setIsCreating={setIsCreating} reviewComment={reviewComment} setReviewComment={setReviewComment} setIsQualitySuggestionModalOpen={setIsQualitySuggestionModalOpen} selectedExecutionEnvironmentId={selectedExecutionEnvironmentId} setSelectedExecutionEnvironmentId={setSelectedExecutionEnvironmentId} selectedExecutionConfigurationId={selectedExecutionConfigurationId} setSelectedExecutionConfigurationId={setSelectedExecutionConfigurationId} selectedExecutionDataSetId={selectedExecutionDataSetId} setSelectedExecutionDataSetId={setSelectedExecutionDataSetId} caseDeliveryRelease={caseDeliveryRelease} setCaseDeliveryRelease={setCaseDeliveryRelease} caseDeliverySprint={caseDeliverySprint} setCaseDeliverySprint={setCaseDeliverySprint} automationStartUrl={automationStartUrl} setAutomationStartUrl={setAutomationStartUrl} automationContext={automationContext} setAutomationContext={setAutomationContext} automationFailureThreshold={automationFailureThreshold} setAutomationFailureThreshold={setAutomationFailureThreshold} recorderSession={recorderSession} recentRecorderCompletedCaseId={recentRecorderCompletedCaseId} expandedSections={expandedSections} setExpandedSections={setExpandedSections} defaultTestCaseStatus={defaultTestCaseStatus} testCaseStatusOptions={testCaseStatusOptions} emptyDataSetDraft={emptyDataSetDraft} caseDraft={caseDraft} setCaseDraft={setCaseDraft} testCaseTypeOptions={testCaseTypeOptions} setNewStepDraft={setNewStepDraft} stepInsertIndex={stepInsertIndex} setStepInsertIndex={setStepInsertIndex} setStepInsertGroupContext={setStepInsertGroupContext} setDraftSteps={setDraftSteps} selectedStepIds={selectedStepIds} setSelectedStepIds={setSelectedStepIds} setIsCaseParameterDialogOpen={setIsCaseParameterDialogOpen} linkedDataSetDraftIds={linkedDataSetDraftIds} setLinkedDataSetDraftIds={setLinkedDataSetDraftIds} overrideSharedGroupData={overrideSharedGroupData} setOverrideSharedGroupData={setOverrideSharedGroupData} setDataSetSearch={setDataSetSearch} setDataSetLinkDraftId={setDataSetLinkDraftId} setIsDataSetLinkerOpen={setIsDataSetLinkerOpen} setIsDataSetCreatorOpen={setIsDataSetCreatorOpen} setNewDataSetDraft={setNewDataSetDraft} copiedSteps={copiedSteps} expandedStepGroupIds={expandedStepGroupIds} setExpandedStepGroupIds={setExpandedStepGroupIds} stepDrafts={stepDrafts} setStepDrafts={setStepDrafts} setIsSharedGroupPickerOpen={setIsSharedGroupPickerOpen} isInsertingSharedGroups={isInsertingSharedGroups} setSelectedSharedGroupIds={setSelectedSharedGroupIds} caseSectionRef={caseSectionRef} createSuiteContextId={createSuiteContextId} setCreateSuiteContextId={setCreateSuiteContextId} activeBugConversion={activeBugConversion} setActiveBugConversion={setActiveBugConversion} testDataSetsQuery={testDataSetsQuery} stepsQuery={stepsQuery} createTestCase={createTestCase} assignCasesToModule={assignCasesToModule} removeCasesFromModule={removeCasesFromModule} reviewTestCase={reviewTestCase} updateSuite={updateSuite} createLocalRun={createLocalRun} updateTestCase={updateTestCase} deleteTestCase={deleteTestCase} buildSingleAutomation={buildSingleAutomation} buildBatchAutomation={buildBatchAutomation} startRecorder={startRecorder} finishRecorder={finishRecorder} updateStep={updateStep} requirements={requirements} deliveryReleaseOptions={deliveryReleaseOptions} deliverySprintOptions={deliverySprintOptions} creationRequirementOptions={creationRequirementOptions} visibleCreationRequirementOptions={visibleCreationRequirementOptions} linkedRequirementTitle={linkedRequirementTitle} caseGherkinFeatureTitle={caseGherkinFeatureTitle} suites={suites} testDataSets={testDataSets} supportsLocalDesktopExecution={supportsLocalDesktopExecution} userById={userById} assigneeOptions={assigneeOptions} isVisualBuilderActive={isVisualBuilderActive} displaySteps={displaySteps} preconditionSteps={preconditionSteps} mainSteps={mainSteps} showError={showError} updateCaseDeliveryScope={updateCaseDeliveryScope} updateCaseRequirement={updateCaseRequirement} existingCaseLabels={existingCaseLabels} testEngineIntegration={testEngineIntegration} mobileRemoteRecorderEnabled={mobileRemoteRecorderEnabled} automationLearningCache={automationLearningCache} recorderLiveUrl={recorderLiveUrl} openRunBuilder={openRunBuilder} selectedTestCase={selectedTestCase} selectedCaseDisplayId={selectedCaseDisplayId} canLinkTestDataToCurrentCase={canLinkTestDataToCurrentCase} canCreateAndLinkTestData={canCreateAndLinkTestData} linkedDataSetId={linkedDataSetId} linkedDataSet={linkedDataSet} linkedDataSetIterationCount={linkedDataSetIterationCount} linkedAutomationCases={linkedAutomationCases} isSelectedTestCaseDetailPending={isSelectedTestCaseDetailPending} canReviewSelectedTestCase={canReviewSelectedTestCase} isSelectedReviewPending={isSelectedReviewPending} selectedReviewStatus={selectedReviewStatus} automationTargetCaseIds={automationTargetCaseIds} resolvedScopedParameterValues={resolvedScopedParameterValues} handleConvertStepGroup={handleConvertStepGroup} activateStepInsert={activateStepInsert} handleSaveCase={handleSaveCase} handleSaveCaseAndSteps={handleSaveCaseAndSteps} handleDeleteCase={handleDeleteCase} handleSubmitReview={handleSubmitReview} openReviewSuggestionDialog={openReviewSuggestionDialog} handleBuildSelectedAutomation={handleBuildSelectedAutomation} handleStartRecorder={handleStartRecorder} handleFinishRecorder={handleFinishRecorder} handleMoveStepGroup={handleMoveStepGroup} handleUngroupStepGroup={handleUngroupStepGroup} handleRemoveStepGroup={handleRemoveStepGroup} computedCaseAiQualityScore={computedCaseAiQualityScore} caseQualitySuggestions={caseQualitySuggestions} testCaseReviewReadiness={testCaseReviewReadiness} selectedCaseHealthMetrics={selectedCaseHealthMetrics} authoredBehaviorUnitCount={authoredBehaviorUnitCount} stepBlocks={stepBlocks} detectedStepParameters={detectedStepParameters} stepCountLabel={stepCountLabel} allStepsSelected={allStepsSelected} testCaseSaveBlockedReason={testCaseSaveBlockedReason} isTestCaseWorkspaceMutationPending={isTestCaseWorkspaceMutationPending} isTestCaseSaveDisabled={isTestCaseSaveDisabled} editorStepActions={editorStepActions} readableCaseTitle={readableCaseTitle} readableCaseDescription={readableCaseDescription} hasReadableCasePreview={hasReadableCasePreview} caseSectionSummary={caseSectionSummary} stepSectionSummary={stepSectionSummary} preconditionGroupContext={preconditionGroupContext} automationSectionSummary={automationSectionSummary} caseSectionTitleContent={caseSectionTitleContent} closeCaseWorkspace={closeCaseWorkspace} handleWorkspaceBack={handleWorkspaceBack} isSelectedCaseLocalRunning={isSelectedCaseLocalRunning} canSelectedCaseRunLocally={canSelectedCaseRunLocally} selectedCaseLocalRunLabel={selectedCaseLocalRunLabel} renderStepInsertSlot={renderStepInsertSlot} renderStepCard={renderStepCard} openGroupAutomationPreview={openGroupAutomationPreview} />
 
                 ) : null}
                 {!isCreating && activeTestCaseDetailTab === "automation" && selectedTestCase ? (
@@ -5939,7 +5746,7 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
                       </section>
                     ) : null}
                     {automationCaseLinksQuery.isError ? <div className="empty-state compact" role="alert">Linked automation cases could not be loaded. <button className="ghost-button compact" type="button" onClick={() => void automationCaseLinksQuery.refetch()}>Retry linked cases</button></div> : null}
-                    {automationCaseLinksQuery.isLoading ? <TileCardSkeletonGrid count={3} /> : null}
+                    {automationCaseLinksQuery.isLoading ? <TileCardSkeletonGrid label="Loading linked automation cases" /> : null}
                     {!automationCaseLinksQuery.isLoading && linkedAutomationCases.length ? (
                       <div className="tile-browser-grid test-case-linked-automation-grid">
                         {linkedAutomationCases.map((automationCase) => {
@@ -6001,12 +5808,12 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
                     ) : null}
                   </div>
                 ) : null}
-                {!isCreating && canUseTestCaseAi && activeTestCaseDetailTab === "assurance" && selectedTestCase ? (
+                {!isCreating && canUseTestCaseAssurance && activeTestCaseDetailTab === "assurance" && selectedTestCase ? (
                   <div className="detail-section-panel requirement-detail-wide-panel" role="tabpanel">
                     <ArtifactAssuranceWorkspace
-                      providerControl={<AiReviewControls key={`case-assurance-${projectId}-${selectedTestCase.id}`} usageKey="ai.quality.test_case_assurance" promptMaxLength={12_000} projectId={projectId} appTypeId={appTypeId} integrations={integrations} integrationId={testCaseAssuranceIntegrationId} onIntegrationIdChange={setTestCaseAssuranceIntegrationId} promptGuidance={testCaseAssurancePromptGuidance} onPromptGuidanceChange={setTestCaseAssurancePromptGuidance} additionalContext={testCaseAssuranceContext} onAdditionalContextChange={setTestCaseAssuranceContext} artifactIds={[selectedTestCase.id]} artifactContext={JSON.stringify(selectedTestCaseAssuranceProposedChange)} disabled={previewTestCaseImpact.isPending} onBusyChange={setTestCaseAssuranceContextBusy} />}
+                      providerControl={<AiReviewContextControls key={`case-assurance-${projectId}-${selectedTestCase.id}`} usageKey="ai.quality.test_case_assurance" projectId={projectId} appTypeId={appTypeId} additionalContext={testCaseAssuranceContext} onAdditionalContextChange={setTestCaseAssuranceContext} artifactIds={[selectedTestCase.id]} artifactContext={JSON.stringify(selectedTestCaseAssuranceProposedChange)} disabled={previewTestCaseImpact.isPending} onBusyChange={setTestCaseAssuranceContextBusy} />}
                       analysis={selectedTestCaseAssurance}
-                      analysisDisabled={!canUseTestCaseAi || !projectId || previewTestCaseImpact.isPending || testCaseAssuranceContextBusy}
+                      analysisDisabled={!canUseTestCaseAssurance || !projectId || previewTestCaseImpact.isPending || testCaseAssuranceContextBusy}
                       analysisNotice={testCaseAssurancePreviewMatchesDraft && previewTestCaseImpact.data?.fallback_used ? previewTestCaseImpact.data.fallback_reason : null}
                       analysisError={previewTestCaseImpact.error instanceof Error && testCaseAssuranceRequestMatchesDraft ? previewTestCaseImpact.error.message : null}
                       analysisSource={selectedTestCaseAssuranceSource}
@@ -6019,7 +5826,6 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
                       reviewState={selectedReviewStatus === "accepted" ? "human-reviewed" : selectedReviewStatus === "pending" ? "pending-review" : "review-required"}
                       title="Test design & evidence analysis"
                     />
-                    {can("agentic_workflow.run") && areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.ai.agentic_workflows"]) && <AiLifecycleReview projectId={projectId} appTypeId={appTypeId} inputs={{ test_case_id: selectedTestCase.id }} integrations={integrations} features={["coverage-assurance", "impact-analysis", "quality-graph"]} title="Coverage, impact & traceability" />}
                   </div>
                 ) : null}
                 {!isCreating && activeTestCaseDetailTab === "suites" && selectedTestCase ? (
@@ -6570,182 +6376,16 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
         />
       ) : null}
 
-      {isImportModalOpen ? (
-        <div
-          className="modal-backdrop"
-          onClick={() => {
-            if (importTestCases.isPending) {
-              return;
-            }
-
-            setImportBatches([]);
-            setImportFileWarnings([]);
-            setImportSourceSelection("auto");
+      {isImportModalOpen ? <Suspense fallback={<LoadingState label="Loading test case import…"/>}>
+        <TestCaseImportDialog key={`${projectId}:${appTypeId}`} appTypeId={appTypeId} requirements={requirements} canImport={canImportTestCases}
+          canEditAutomationCode={canEditAutomationCode} onClose={() => setIsImportModalOpen(false)} onQueued={response => {
             setIsImportModalOpen(false);
-          }}
-        >
-          <div
-            aria-labelledby="bulk-import-title"
-            aria-modal="true"
-            className="modal-card import-modal-card test-case-import-modal-card"
-            onClick={(event) => event.stopPropagation()}
-            role="dialog"
-          >
-            <div className="import-modal-header">
-              <div className="import-modal-title">
-                <div className="modal-title-info-row">
-                  <h2 className="dialog-title" id="bulk-import-title">Import test cases from external sources</h2>
-                  <InfoTooltip
-                    content={(
-                      <>
-                        <p>Queue CSV, JUnit XML, TestNG XML, or Postman collections. Large files are queued in smaller batches. Track progress and download row outcomes in TestOps → Batch Process.</p>
-                        <p>The CSV template includes metadata, local and Shared Step Groups, Steps and Parameter Values. Structured fields use JSON. Use Story/Suite short IDs or exact names, one primary Module, existing dataset IDs or names, and project member emails or IDs for Author/Reviewer. Leave optional links blank. Shared group definitions create missing groups and preserve existing ones.</p>
-                      </>
-                    )}
-                    label="Test case import information"
-                  />
-                </div>
-              </div>
-              <button className="ghost-button compact template-download-action" type="button" onClick={() => downloadCsvRecords("hellotest-test-case-import-template.csv", buildTestCaseImportTemplate())}><IconDownload aria-hidden="true" size={16} /><span>Download Template</span></button>
-              <DialogCloseButton disabled={importTestCases.isPending} label="Close bulk import" onClick={() => {
-                setImportBatches([]);
-                setImportFileWarnings([]);
-                setImportSourceSelection("auto");
-                setIsImportModalOpen(false);
-              }} />
-            </div>
-
-            <div className="import-modal-body">
-              <div className="record-grid">
-                <FormField label="Source type">
-                  <select value={importSourceSelection} onChange={(event) => setImportSourceSelection(event.target.value as TestCaseImportSourceSelection)}>
-                    {TEST_CASE_IMPORT_SOURCE_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>{option.label}</option>
-                    ))}
-                  </select>
-                </FormField>
-
-                <FormField label="Import file">
-                  <input accept=".csv,.xml,.json,text/csv,text/xml,application/xml,application/json" multiple onChange={(event) => void handleImportFile(event)} type="file" />
-                </FormField>
-
-                <FormField label="Default story">
-                  <select value={importRequirementId} onChange={(event) => setImportRequirementId(event.target.value)}>
-                    <option value="">No story</option>
-                    {requirements.map((requirement) => (
-                      <option key={requirement.id} value={requirement.id}>{requirement.title}</option>
-                    ))}
-                  </select>
-                </FormField>
-              </div>
-
-              <div className="metric-strip compact">
-                <div className="mini-card">
-                  <strong>{importRows.length}</strong>
-                  <span>Rows parsed</span>
-                </div>
-                <div className="mini-card">
-                  <strong>{importStepCount}</strong>
-                  <span>Steps detected</span>
-                </div>
-                <div className="mini-card">
-                  <strong>{importFileCount}</strong>
-                  <span>Files staged</span>
-                </div>
-              </div>
-
-              <div className="detail-summary">
-                <strong>{importFileName || "No import file loaded yet"}</strong>
-                <span>
-                  {importSourceSummary
-                    ? `${importSourceSummary} batch prepared. Missing suites are created automatically during import when a source references them.`
-                    : "Use auto-detect or choose a source type before adding files to the batch queue."}
-                </span>
-              </div>
-
-              {importBatches.length ? (
-                <div className="table-wrap import-preview-table">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>File</th>
-                        <th>Source</th>
-                        <th>Cases</th>
-                        <th>Warnings</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {importBatches.map((batch) => (
-                        <tr key={batch.id}>
-                          <td>{batch.fileName}</td>
-                          <td>{getTestCaseImportSourceLabel(batch.source)}</td>
-                          <td>{batch.rows.length}</td>
-                          <td>{batch.warnings.length}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : null}
-
-              {importWarnings.length ? (
-                <div className="empty-state compact">
-                  {importWarnings.slice(0, importWarnings.some(warning => warning.startsWith("Validation · ")) ? 100 : 4).map((warning) => (
-                    <div key={warning}>{warning}</div>
-                  ))}
-                </div>
-              ) : null}
-
-              {importRows.length ? (
-                <div className="table-wrap import-preview-table">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Title</th>
-                        <th>References</th>
-                        <th>Step count</th>
-                        <th>Groups</th>
-                        <th>Suites</th>
-                        <th>Preview</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {importRows.slice(0, 5).map((row, index) => (
-                        <tr key={`${row.title}-${index}`}>
-                          <td>{row.title}</td>
-                          <td>{formatReferenceList(row.external_references) || "—"}</td>
-                          <td>{countImportedSteps(row)}</td>
-                          <td>{countImportedGroups(row)}</td>
-                          <td>{countImportedSuites(row)}</td>
-                          <td>{getImportedStepPreviewLabel(row)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : null}
-            </div>
-
-            <div className="action-row import-modal-actions">
-              <button
-                className="ghost-button"
-                disabled={(!importBatches.length && !importWarnings.length) || importTestCases.isPending}
-                onClick={() => {
-                  setImportBatches([]);
-                  setImportFileWarnings([]);
-                  setImportSourceSelection("auto");
-                }}
-                type="button"
-              >
-                Clear
-              </button>
-	              {canImportTestCases ? (<button className="primary-button" disabled={!canImportTestCases || !appTypeId || !importRows.length || (importContainsProtectedAutomation && !canEditAutomationCode) || importTestCases.isPending} onClick={() => void handleBulkImport()} type="button">
-                {importTestCases.isPending ? "Queuing…" : `Queue ${importRows.length || ""} Test Cases`}
-              </button>) : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
+            showSuccess(response.split_count && response.split_count > 1
+              ? `Test case import split into ${response.split_count} queued batch processes. Track progress in TestOps.`
+              : `Test case import queued. Track progress in TestOps batch process ${response.transaction_id.slice(0, 8)}.`);
+            void refreshCases().catch(error => showError(error, "The import was queued, but the test case list could not refresh."));
+          }}/>
+      </Suspense> : null}
 
       {automationCloneSource ? createPortal(<ResourceModalShell title="Review cloned automation Start URL" closeDisabled={automationCloneSubmitting} onClose={() => { if (!automationCloneSubmitting) { setAutomationCloneSource(null); setAutomationCloneStartUrl(""); } }}>
         <form className="resource-form" onSubmit={event => { event.preventDefault(); void handleCloneCase(automationCloneSource, automationCloneStartUrl); }}>
@@ -6942,7 +6582,7 @@ const { testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups } =
         loading={previewTestCaseChangeImpact.isPending && testCaseImpactRequestMatchesDraft}
         onClose={() => setIsTestCaseImpactPreviewOpen(false)}
         onRetry={() => runTestCaseImpactAnalysis(true)}
-        open={canUseTestCaseAi && isTestCaseImpactPreviewOpen}
+        open={canUseTestCaseAssurance && isTestCaseImpactPreviewOpen}
         response={selectedTestCaseImpactPreview}
         showAutomation={canUseAutomationWorkspace}
         testCaseTitle={caseDraft.title || selectedTestCase?.title || "Selected Test Case"}

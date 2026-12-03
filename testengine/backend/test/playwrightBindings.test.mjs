@@ -180,7 +180,7 @@ test('keyboard, wait URL and upload paths share late binding while file payload 
   await page.locator('#file').setInputFiles('@t.file');
   const payload={name:'@t.file',mimeType:'text/plain',buffer:Buffer.from('@t.file')};
   await page.locator('#file').setInputFiles(payload);
-  assert.deepEqual(calls.slice(0,7),[['key','Tab'],['url','https://fixture.test/next'],['locator.files',['/tmp/first.txt']],['page.files','#file','/tmp/first.txt'],['key','Enter'],['text','Enter'],['locator.files','/tmp/second.txt']]);
+  assert.deepEqual(calls.slice(0,7),[['key','Tab'],['url','https://fixture.test/next'],['locator.files',['/tmp/first.txt']],['page.files','#file','/tmp/first.txt',{strict:true}],['key','Enter'],['text','Enter'],['locator.files','/tmp/second.txt']]);
   assert.equal(calls[7][1],payload);assert.equal(payload.buffer.toString(),'@t.file');
 });
 

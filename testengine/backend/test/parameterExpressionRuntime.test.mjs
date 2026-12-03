@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
+import {EventEmitter} from 'node:events';
 import {chromium} from 'playwright';
 import {createWebRunSession} from '../dist/lib/webEngine.js';
 import {runAutomationVerification,validateAutomationVerificationRequest} from '../dist/lib/automationVerification.js';
@@ -11,15 +12,17 @@ import {PARAMETER_EXPRESSIONS_MARKER} from '../dist/lib/playwrightBindings.js';
 function fakeBrowser() {
  const calls=[],fields=new Map();
  let currentUrl='https://fixture.test/form',closed=false;
- const page={
-  url:()=>currentUrl,isClosed:()=>closed,video:()=>null,on(){},setDefaultTimeout(){},setDefaultNavigationTimeout(){},
-  async goto(url){calls.push(['goto',url]);currentUrl=url;},async close(){closed=true;},
+ const mainFrame={};
+ const page=Object.assign(new EventEmitter(),{
+  url:()=>currentUrl,isClosed:()=>closed,video:()=>null,mainFrame:()=>mainFrame,setDefaultTimeout(){},setDefaultNavigationTimeout(){},
+  async goto(url){calls.push(['goto',url]);currentUrl=url;this.emit('framenavigated',mainFrame);},
+  async waitForLoadState(){},async close(){closed=true;this.emit('close');},
   locator(selector){
-   if(!fields.has(selector))fields.set(selector,{count:async()=>1,waitFor:async()=>{},click:async()=>{calls.push(['click',selector]);},
+   if(!fields.has(selector))fields.set(selector,{count:async()=>1,first(){return this;},waitFor:async()=>{},click:async()=>{calls.push(['click',selector]);},
     value:'',async fill(value){calls.push(['fill',selector,value]);this.value=value;},async inputValue(){return this.value;}});
    return fields.get(selector);
   }
- };
+ });
  const context={pages:()=>[page],newPage:async()=>page,on(){},off(){},setDefaultTimeout(){},setDefaultNavigationTimeout(){},
   route:async()=>{calls.push(['route']);},tracing:{start:async()=>{},stop:async()=>{}},close:async()=>{closed=true;}};
  const browser={newContext:async()=>context,close:async()=>{closed=true;}};

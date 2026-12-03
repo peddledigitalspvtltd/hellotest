@@ -1,3 +1,5 @@
+import { parseStepParameterName } from "@hellotest/platform/frontend/src/shared/lib/stepParameters";
+
 type MonitoredActivity = { status: string; metadata: Record<string, unknown> } | null | undefined;
 
 /** A pending request has no new activity receipt yet. Keep the previous build
@@ -90,6 +92,43 @@ function outcomeStepId(row: ErrorRecord, metadata: ErrorRecord): string {
 function matchesCase(row: ErrorRecord, caseId: string | undefined, metadata: ErrorRecord): boolean {
   return !caseId || row.test_case_id === caseId || row.source_test_case_id === caseId
     || records(metadata.manual_step_progress).some(step => step.manual_test_case_id === caseId && step.test_case_id === row.test_case_id);
+}
+
+export type AutomationLiveValidationBlocker = {
+  caseId: string;
+  stepId?: string;
+  stepOrder?: number;
+  kind?: "runtime_dependency" | "missing_input" | "outcome_mismatch" | "application_blocker" | "observation_unavailable";
+  reason?: string;
+  requiredParameters: string[];
+};
+
+/** Use the case receipt when present. Older builds recorded the blocker only
+ * in a scoped progress event, before saving the remainder as draft source. */
+export function automationActivityLiveValidation(metadata: ErrorRecord, events: unknown[] = [], caseId?: string): AutomationLiveValidationBlocker[] {
+  const blockers = new Map<string, AutomationLiveValidationBlocker>();
+  const add = (scope: ErrorRecord, value: unknown) => {
+    const validation = record(value), targetId = text(scope.test_case_id);
+    if (!targetId || validation.status !== "blocked" || blockers.has(targetId) || !matchesCase(scope, caseId, metadata)) return;
+    const stepId = text(validation.stopped_at_step_id) || text(scope.active_step_id);
+    const step = records(metadata.step_progress).find(row => row.test_case_id === targetId && row.step_id === stepId);
+    const stepOrder = positiveAttempt(validation.stopped_at_step_order) ?? positiveAttempt(step?.step_order);
+    const requiredParameters = [...new Set(strings(validation.required_parameters)
+      .filter(name => name.length <= 200 && /^@?[tsr]\.[^\u0000-\u001f\u007f]+$/i.test(name))
+      .map(name => parseStepParameterName(name)?.token).filter((token): token is string => Boolean(token)))];
+    const reason = summary(text(validation.reason));
+    const kind = validation.kind === "runtime_dependency" || validation.kind === "missing_input" || validation.kind === "outcome_mismatch" || validation.kind === "application_blocker" || validation.kind === "observation_unavailable"
+      ? validation.kind : reason === "This section uses response data captured by an earlier API step in the complete test run." ? "runtime_dependency" : undefined;
+    blockers.set(targetId, { caseId: targetId, ...(stepId ? { stepId } : {}), ...(stepOrder ? { stepOrder } : {}), ...(kind ? { kind } : {}), ...(reason ? { reason } : {}), requiredParameters });
+  };
+  for (const outcome of records(metadata.case_outcomes)) add(outcome, outcome.live_validation);
+  add(metadata, metadata.live_validation);
+  for (const event of records(events)) {
+    if (event.phase !== "automation.agent.validation.blocked") continue;
+    const details = record(event.details);
+    add(details, details.live_validation);
+  }
+  return [...blockers.values()];
 }
 
 /** Older progress reducers treated a native satisfied assertion as a failed
@@ -260,6 +299,11 @@ export function automationActivityStepErrors(metadata: ErrorRecord, events: unkn
   for (const outcome of records(metadata.case_outcomes)) {
     for (const blocker of records(outcome.blocked_steps)) add({...outcome,...blocker},{code:"AUTOMATION_DEPENDENCY_MISSING",phase:"automation.agent.dependencies",...blocker});
     const stepId = outcomeStepId(outcome,metadata);
+    if (stepId && outcome.code === "AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE") {
+      for (const issue of records(outcome.validation_errors)) if (issue.keyword === "authored_outcome") {
+        add({...outcome,step_id:stepId},{message:issue.message,phase:"automation.agent.source.outcome_required"});
+      }
+    }
     if (stepId && outcome.code !== "AUTOMATION_DEPENDENCY_MISSING") add({...outcome,step_id:stepId},{...outcome,message:outcome.message || outcome.error},"","outcome");
   }
   for (const section of sections) for (const action of records(section.browser_actions)) {

@@ -33,6 +33,19 @@ test('framed source, independent renderer and verification preserve exact path i
  for(const assertion of ['url','url_contains','title','title_normalized'])assert.equal(compile([op('browser_assert',{assertion,frame:['#frame'],value:'https://fixture.test/'})]),null);
 });
 
+test('scoped accessible locators preserve the exact captured ancestor in both compilers', () => {
+ const locator = 'page.locator("form[name=\\"billing\\"]").getByLabel("Email", {exact:true});';
+ const rows = [op('browser_fill', { locator, frame: ['#profile'], value: '@r.name' }),
+  op('browser_assert', { locator, frame: ['#profile'], assertion: 'value', value: '@r.name' })];
+ const { source } = compile(rows);
+ assert.equal(source, hostCompile(rows).source);
+ const request = input();
+ request.sections[0] = { step_id: 'one', automation_code: source, operations: rows };
+ assert.doesNotThrow(() => validateAutomationVerificationRequest(request));
+ request.sections[0].automation_code = source.replace('billing', 'shipping');
+ assert.throws(() => validateAutomationVerificationRequest(request), { code: 'AUTOMATION_VERIFICATION_CONTRACT_INVALID' });
+});
+
 test('frozen navigation references validate their current URL and origin before any browser is opened',()=>{
  const request=input();request.parameters['t.base_url']='https://fixture.test/changed';request.sections[0].operations.unshift(op('browser_navigate',{url:'@t.base_url'}));request.sections[0].automation_code=compile(request.sections[0].operations).source;
  assert.equal(validateAutomationVerificationRequest(request).sections[0].operations[0].arguments.url,'@t.base_url');

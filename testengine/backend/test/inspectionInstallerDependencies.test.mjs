@@ -44,6 +44,9 @@ test("the downloaded runtime imports and serves pairing status with only install
   assert.equal(status.json().service, "hellotest-inspection-agent");
   assert.equal(status.json().capabilities.local_execution, true);
   assert.equal(status.json().capabilities.parameter_expressions_v1, true);
+  assert.equal(status.json().capabilities.recorded_waits_v1, true);
+  assert.equal(status.json().capabilities.recorded_locators_v1, true);
+  assert.equal(status.json().capabilities.recorded_browser_contexts_v1, true);
   assert.equal(status.json().execution_protocol_version, 1);
   assert.equal(status.json().capabilities.playwright_mcp_runtime.provider, "@playwright/mcp");
   assert.equal(status.json().capabilities.playwright_mcp_runtime.version, "0.0.84");

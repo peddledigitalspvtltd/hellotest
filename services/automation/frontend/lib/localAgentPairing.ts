@@ -1,5 +1,5 @@
 /** Browser-to-machine pairing. Never forward this token to the HelloTest API. */
-export type PairedLocalAgent = { publicBaseUrl: string; token: string; localExecution?: boolean; parameterExpressions?: boolean; agentId?: string };
+export type PairedLocalAgent = { publicBaseUrl: string; token: string; localExecution?: boolean; parameterExpressions?: boolean; recordedWaits?: boolean; recordedLocators?: boolean; recordedBrowserContexts?: boolean; apiResponseBindings?: boolean; agentId?: string };
 export const PAIRED_AGENT_BASE_URL = "http://127.0.0.1:4311";
 export const PAIRED_AGENT_TOKEN_KEY = "hellotest.repository-inspection.agent-token.v1";
 let memoryToken = "";
@@ -31,10 +31,27 @@ export async function probePairedLocalAgent(signal?: AbortSignal): Promise<Paire
       ? "The agent is not paired with this workspace. Restart it using Local agent setup."
       : "The paired browser is not ready. Restart the agent using Local agent setup.");
   }
-  return { publicBaseUrl: PAIRED_AGENT_BASE_URL, token, agentId: status.agent_id, localExecution: status.capabilities?.local_execution === true && status.execution_protocol_version === 1, parameterExpressions: status.capabilities?.parameter_expressions_v1 === true };
+  return { publicBaseUrl: PAIRED_AGENT_BASE_URL, token, agentId: status.agent_id, localExecution: status.capabilities?.local_execution === true && status.execution_protocol_version === 1,
+    parameterExpressions: status.capabilities?.parameter_expressions_v1 === true, recordedWaits: status.capabilities?.recorded_waits_v1 === true,
+    recordedLocators: status.capabilities?.recorded_locators_v1 === true, recordedBrowserContexts: status.capabilities?.recorded_browser_contexts_v1 === true,
+    apiResponseBindings: status.capabilities?.api_response_bindings_v1 === true };
 }
 
-export type PairedLocalDispatch = { protocol_version: 1; execution_id: string; claim_url: string; grant_token: string; expires_at: string };
+export async function probePairedRecordingAgent() {
+  const agent = await probePairedLocalAgent();
+  if (!agent.recordedWaits || !agent.recordedLocators || !agent.recordedBrowserContexts) {
+    throw Object.assign(new Error("Update the paired agent before recording. Open Local agent setup, stop its terminal, and run the updated setup command."), { code: "PAIRED_LOCAL_AGENT_UPGRADE_REQUIRED" });
+  }
+  return agent;
+}
+
+const agentCapabilityFields = {
+  recorded_waits_v1: "recordedWaits",
+  recorded_locators_v1: "recordedLocators",
+  recorded_browser_contexts_v1: "recordedBrowserContexts",
+  api_response_bindings_v1: "apiResponseBindings"
+} as const;
+export type PairedLocalDispatch = { protocol_version: 1; execution_id: string; claim_url: string; grant_token: string; expires_at: string; required_agent_capabilities?: (keyof typeof agentCapabilityFields)[] };
 export async function submitPairedLocalRun(agent: PairedLocalAgent, dispatch: PairedLocalDispatch, trustedApiBase?: string) {
   if (dispatch.protocol_version !== 1 || !dispatch.execution_id || !dispatch.grant_token) throw new Error("This local run uses an unsupported dispatch protocol. Refresh HelloTest and try again.");
   const claim = new URL(dispatch.claim_url);
@@ -46,6 +63,9 @@ export async function submitPairedLocalRun(agent: PairedLocalAgent, dispatch: Pa
     return claim.origin === base.origin && claim.pathname === `${prefix}/executions/${encodeURIComponent(dispatch.execution_id)}/local-dispatch/claim` && !claim.username && !claim.password && !claim.search && !claim.hash;
   });
   if (!allowed) throw new Error("The local run authorization address does not belong to this workspace.");
+  if (dispatch.required_agent_capabilities?.some(capability => !agent[agentCapabilityFields[capability]])) {
+    throw Object.assign(new Error("Update the paired agent before starting this Run. Open Local agent setup, stop its terminal, and run the updated setup command to enable its saved browser contexts, locator resolution and readiness waits."), { code: "PAIRED_LOCAL_AGENT_UPGRADE_REQUIRED" });
+  }
   let response: Response;
   try {
     response = await fetch(`${agent.publicBaseUrl}/api/v1/local-executions`, {

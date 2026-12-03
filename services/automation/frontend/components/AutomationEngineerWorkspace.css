@@ -30,6 +30,7 @@
 .automation-engineer-command-state { font-weight: 600; }
 .automation-engineer-command-list [data-status="working"] .automation-engineer-command-state { color: var(--app-accent, var(--ui-teal-text)); }
 .automation-engineer-command-list [data-status="attention"] .automation-engineer-command-state { color: var(--app-danger, var(--ui-red-text)); }
+.automation-engineer-command-list [data-status="draft"] .automation-engineer-command-state { color: var(--ui-amber-text); }
 .automation-engineer-command-arrow { margin-top: 5px; color: var(--app-text-muted); }
 .automation-engineer-queued-placeholder { display:grid; gap:10px; align-content:center; min-height:91px; padding:4px 0; }
 .automation-engineer-wave { display:block; height:10px; border-radius:5px; background:linear-gradient(90deg,var(--app-border) 0%,var(--app-surface-muted) 48%,var(--app-border) 100%); background-size:220% 100%; animation:automation-engineer-wave 1.8s ease-in-out infinite; opacity:.7; }

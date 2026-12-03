@@ -81,7 +81,7 @@ test('automation workspace shows the appropriate authoring, build and recording 
     await expect(page.getByRole('button',{name:'Build plan',exact:true})).toBeEnabled();
     await expect(page.getByLabel('Build instructions (optional)')).toHaveValue('');
     if(runtime==='api'){
-      await expect(page.getByRole('heading',{name:'Build automation',exact:true})).toBeVisible();
+      await expect(page.getByRole('heading',{name:'Automation Build Agent',exact:true})).toBeVisible();
       await expect(page.getByText('API · HTTP requests and assertions',{exact:true})).toBeVisible();
       await expect(page.getByLabel('API base URL',{exact:true})).toHaveValue('');
       assert.equal(await page.getByLabel('Browser build mode',{exact:true}).count(),0);
@@ -89,6 +89,7 @@ test('automation workspace shows the appropriate authoring, build and recording 
       assert.equal(await page.getByRole('button',{name:/Record & playback/}).count(),0);
     }
     else {
+      await expect(page.getByRole('heading',{name:'Build automation',exact:true})).toHaveCount(0);
       if(runtime==='unified'){
         await expect(page.getByLabel('Browser build mode',{exact:true})).toBeVisible();
         await expect(page.getByLabel('After generating',{exact:true})).toHaveCount(0);
@@ -96,8 +97,8 @@ test('automation workspace shows the appropriate authoring, build and recording 
       await page.getByRole('button',{name:/Record & playback/}).click();
       if(runtime==='ios'||runtime==='android'){
         await page.getByRole('button',{name:runtime==='ios'?'Record on iOS device':'Record on Android device',exact:true}).waitFor();
-        assert.equal(await page.getByRole('button',{name:'Local Playwright',exact:true}).count(),0);
-      }else await page.getByRole('button',{name:'Local Playwright',exact:true}).waitFor();
+        assert.equal(await page.getByRole('button',{name:'Local Browser',exact:true}).count(),0);
+      }else await page.getByRole('button',{name:'Local Browser',exact:true}).waitFor();
     }
     await mkdir('/tmp/hellotest-automation-screenshots',{recursive:true});await page.screenshot({animations:'disabled',path:`/tmp/hellotest-automation-screenshots/runtime-${runtime}.png`,fullPage:true});
     await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await page.waitForFunction(()=>{const active=document.querySelector('.automation-detail-navigation [aria-selected="true"]');const box=active.getBoundingClientRect(),parent=active.parentElement.getBoundingClientRect();return box.left>=parent.left-1&&box.right<=parent.right+1;});await page.screenshot({animations:'disabled',path:`/tmp/hellotest-automation-screenshots/runtime-${runtime}-mobile.png`,fullPage:true});await page.setViewportSize({width:1440,height:1000});

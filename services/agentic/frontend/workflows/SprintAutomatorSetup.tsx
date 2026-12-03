@@ -45,6 +45,7 @@ function SprintRunPlan({ plan, input }: { plan: NonNullable<Props["runPlan"]>; i
       <dl>
         {generation && <div><dt>Test Cases</dt><dd>{Number.isInteger(limit) && limit >= 1 && limit <= 10
           ? `Up to ${limit} per Story` : "Set a limit of 1–10 per Story in the Test Case Generator"}</dd></div>}
+        {generation && <div><dt>API evidence</dt><dd>Attach an OpenAPI or Postman export, HAR capture, or cURL file to a Story to ground its API cases.</dd></div>}
         {automation && <>
           <div><dt>Browser during build</dt><dd>{apiOnly ? "API-only build" : browserMode === "perform_steps" ? "Perform authored actions in the test application" : browserMode === "offline" ? "Generate without opening the application" : "Inspect the starting page"}</dd></div>
           <div><dt>Execution evidence</dt><dd>{verificationRequested && !apiOnly

@@ -13,9 +13,8 @@ import type { ExecutionResult, Requirement, TestCase, TestStep, TestSuite } from
 export interface useCaseHealthInputs {
   projectId: string;
   canViewTestData: boolean;
-  canUseTestCaseAi: boolean;
+  canUseTestCaseAssurance: boolean;
   canViewAutomationCode: boolean;
-  getPrompt: (key: string) => string;
   isCreating: boolean;
   caseDraft: TestCaseDraft;
   linkedDataSetDraftIds: string[];
@@ -24,8 +23,6 @@ export interface useCaseHealthInputs {
   stepDrafts: Record<string, StepDraft>;
   createSuiteContextId: string;
   setIsTestCaseImpactPreviewOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  testCaseAssuranceIntegrationId: string;
-  testCaseAssurancePromptGuidance: string | undefined;
   testCaseAssuranceContext: string;
   testCaseAssuranceContextBusy: boolean;
   selectedTestCaseResultsQuery: UseQueryResult<ExecutionResult[], Error>;
@@ -33,8 +30,6 @@ export interface useCaseHealthInputs {
   previewTestCaseChangeImpact: UseMutationResult<TestCaseImpactPreviewResponse, Error, { testCaseId: string; input: Parameters<typeof api.testCases.previewImpact>[1]; }, unknown>;
   requirements: Requirement[];
   suites: TestSuite[];
-  testCaseAssuranceDefaultIntegrationId: string;
-  testCaseImpactDefaultIntegrationId: string;
   displaySteps: TestStep[];
   historyByCaseId: Record<string, ExecutionResult[]>;
   selectedTestCase: TestCase | null;
@@ -43,7 +38,7 @@ export interface useCaseHealthInputs {
   visibleTestCaseParameterValues: Record<string, string>;
 }
 
-export function useCaseHealth({ projectId, canViewTestData, canUseTestCaseAi, canViewAutomationCode, getPrompt, isCreating, caseDraft, linkedDataSetDraftIds, overrideSharedGroupData, testCaseParameterValues, stepDrafts, createSuiteContextId, setIsTestCaseImpactPreviewOpen, testCaseAssuranceIntegrationId, testCaseAssurancePromptGuidance, testCaseAssuranceContext, testCaseAssuranceContextBusy, selectedTestCaseResultsQuery, previewTestCaseImpact, previewTestCaseChangeImpact, requirements, suites, testCaseAssuranceDefaultIntegrationId, testCaseImpactDefaultIntegrationId, displaySteps, historyByCaseId, selectedTestCase, linkedDataSetSensitiveParameterNames, selectedReviewStatus, visibleTestCaseParameterValues }: useCaseHealthInputs) {
+export function useCaseHealth({ projectId, canViewTestData, canUseTestCaseAssurance, canViewAutomationCode, isCreating, caseDraft, linkedDataSetDraftIds, overrideSharedGroupData, testCaseParameterValues, stepDrafts, createSuiteContextId, setIsTestCaseImpactPreviewOpen, testCaseAssuranceContext, testCaseAssuranceContextBusy, selectedTestCaseResultsQuery, previewTestCaseImpact, previewTestCaseChangeImpact, requirements, suites, displaySteps, historyByCaseId, selectedTestCase, linkedDataSetSensitiveParameterNames, selectedReviewStatus, visibleTestCaseParameterValues }: useCaseHealthInputs) {
 const selectedRequirement = requirements.find((item) => item.id === caseDraft.requirement_id) || null;
 
 const caseDraftLabels = useMemo(() => parseReferenceList(caseDraft.labelsText), [caseDraft.labelsText]);
@@ -156,8 +151,6 @@ const testCaseAssuranceRequestMatchesDraft = Boolean(
     && previewTestCaseImpact.variables.input.review_purpose === "assurance"
     && JSON.stringify(previewTestCaseImpact.variables.input.proposed_change) === selectedTestCaseAssuranceFingerprint
     && (previewTestCaseImpact.variables.input.additional_context || "") === testCaseAssuranceContext
-    && previewTestCaseImpact.variables.input.prompt_guidance === (testCaseAssurancePromptGuidance ?? getPrompt("ai.quality.test_case_assurance"))
-    && (previewTestCaseImpact.variables.input.integration_id || "") === (testCaseAssuranceIntegrationId || testCaseAssuranceDefaultIntegrationId)
   );
 
 const testCaseAssurancePreviewMatchesDraft = Boolean(
@@ -179,8 +172,6 @@ const testCaseImpactRequestMatchesDraft = Boolean(
     && previewTestCaseChangeImpact.variables?.testCaseId === selectedTestCase.id
     && JSON.stringify(previewTestCaseChangeImpact.variables.input.proposed_change) === selectedTestCaseAssuranceFingerprint
     && (previewTestCaseChangeImpact.variables.input.additional_context || "") === testCaseAssuranceContext
-    && previewTestCaseChangeImpact.variables.input.prompt_guidance === (testCaseAssurancePromptGuidance ?? getPrompt("ai.test_case.change_impact"))
-    && (previewTestCaseChangeImpact.variables.input.integration_id || "") === (testCaseAssuranceIntegrationId || testCaseImpactDefaultIntegrationId)
   );
 
 const selectedTestCaseImpactPreview = testCaseImpactRequestMatchesDraft
@@ -188,7 +179,7 @@ const selectedTestCaseImpactPreview = testCaseImpactRequestMatchesDraft
     : null;
 
 const runTestCaseImpactAnalysis = (force = false) => {
-    if (!selectedTestCase || !projectId || !canUseTestCaseAi || previewTestCaseChangeImpact.isPending || testCaseAssuranceContextBusy) return;
+    if (!selectedTestCase || !projectId || !canUseTestCaseAssurance || previewTestCaseChangeImpact.isPending || testCaseAssuranceContextBusy) return;
     if (!force && testCaseImpactRequestMatchesDraft && previewTestCaseChangeImpact.data) return;
     previewTestCaseChangeImpact.reset();
     previewTestCaseChangeImpact.mutate({
@@ -197,8 +188,6 @@ const runTestCaseImpactAnalysis = (force = false) => {
         project_id: projectId,
         review_purpose: "change-impact",
         proposed_change: selectedTestCaseAssuranceProposedChange,
-        integration_id: testCaseAssuranceIntegrationId || testCaseImpactDefaultIntegrationId || undefined,
-        prompt_guidance: testCaseAssurancePromptGuidance ?? getPrompt("ai.test_case.change_impact"),
         additional_context: testCaseAssuranceContext,
         assurance_baseline: selectedTestCaseLocalAssurance
       }
@@ -206,7 +195,7 @@ const runTestCaseImpactAnalysis = (force = false) => {
   };
 
 const runTestCaseAssuranceAnalysis = (openImpactPreview = false) => {
-    if (!selectedTestCase || !projectId || !canUseTestCaseAi || previewTestCaseImpact.isPending || testCaseAssuranceContextBusy) return;
+    if (!selectedTestCase || !projectId || !canUseTestCaseAssurance || previewTestCaseImpact.isPending || testCaseAssuranceContextBusy) return;
     setIsTestCaseImpactPreviewOpen(openImpactPreview);
     previewTestCaseImpact.reset();
     previewTestCaseImpact.mutate({
@@ -215,8 +204,6 @@ const runTestCaseAssuranceAnalysis = (openImpactPreview = false) => {
         project_id: projectId,
         review_purpose: "assurance",
         proposed_change: selectedTestCaseAssuranceProposedChange,
-        integration_id: testCaseAssuranceIntegrationId || testCaseAssuranceDefaultIntegrationId || undefined,
-        prompt_guidance: (testCaseAssurancePromptGuidance ?? getPrompt("ai.quality.test_case_assurance")),
         additional_context: testCaseAssuranceContext,
         assurance_baseline: selectedTestCaseLocalAssurance
       }

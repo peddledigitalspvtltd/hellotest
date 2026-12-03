@@ -324,10 +324,10 @@ test("a chat turn is idempotent, grounded, degrades gracefully and rechecks acce
   });
 
   await t.test("an exact count is answered without model synthesis and retains its query provenance after the final access check", async () => {
-    await db.query(`INSERT INTO feedback(id,project_id,user_id,title,message,status,severity) VALUES
-      ('agg-1','turn-project','turn-user','Card retry broken','x','open','high'),
-      ('agg-2','turn-project','turn-user','Refund email late','x','open','low'),
-      ('agg-3','turn-project','turn-user','Typo on receipt','x','closed','low')`);
+    await db.query(`INSERT INTO feedback(id,project_id,user_id,title,message,status,severity,priority) VALUES
+      ('agg-1','turn-project','turn-user','Card retry broken','x','open','high','high'),
+      ('agg-2','turn-project','turn-user','Refund email late','x','open','low','medium'),
+      ('agg-3','turn-project','turn-user','Typo on receipt','x','closed','low',NULL)`);
     fx.reset();
     const response = await assistant.respond({ sessionId: await fx.newSession(), message: "How many open defects are there?", user, clientTurnId: "turn-aggregate" });
     assert.equal(calls.length, 0, "the server computes exact catalog requests without model calls");
@@ -342,6 +342,22 @@ test("a chat turn is idempotent, grounded, degrades gracefully and rechecks acce
     assert.equal(response.answer_contract.grounding.verification.status, "deterministic");
     assert.ok(response.citations.some((citation) => /Computed count of defects/.test(citation.label)), "the answer cites the computed fact");
     assert.match(response.assistant_message.content, /2 open defects/);
+  });
+
+  await t.test("a defect breakdown by status and priority is a cited table of complete counts", async () => {
+    fx.reset();
+    const response = await assistant.respond({ sessionId: await fx.newSession(), message: "Defect breakdown by status/priority in a table",
+      user, clientTurnId: "turn-aggregate-status-priority" });
+    assert.deepEqual(calls, []);
+    assert.equal(response.assistant_message.status, "answered");
+    const presentation = response.answer_contract.presentation;
+    assert.equal(presentation.recommended_type, "TABLE");
+    assert.deepEqual(presentation.structured_payload.rows.map(row => row.cells), [
+      { group: "closed · No priority set", value: "1" },
+      { group: "open · high", value: "1" },
+      { group: "open · medium", value: "1" }
+    ]);
+    assert.ok(response.citations.some(citation => citation.label === "Computed count of defects by status and priority"));
   });
 
   await t.test("a count question the typed filters cannot express exactly is not answered with a misleading total", async () => {

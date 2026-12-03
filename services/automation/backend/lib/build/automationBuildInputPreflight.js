@@ -1,4 +1,5 @@
 const { normalizeParameterKey } = require('@hellotest/platform/backend/src/utils/stepParameterResolution');
+const { tokenFor } = require('@hellotest/platform/backend/src/utils/parameterNames');
 const { normalizeApiRequest, apiCaptureNames } = require('@hellotest/platform/backend/src/utils/testStepAutomation');
 
 function protectedEnvironmentParameters(environment) {
@@ -30,13 +31,33 @@ function missingBuildInputs(steps,resolver,{environment,configuration,requireInt
     earlierSignIn ||= signsIn;
     const missing=[...new Set([
       ...(data.missing_parameter_references||[]).filter(key=>/^[ts]\./i.test(key) || protectedRuntime.has(key) || requireInteractiveSetup && isPrecondition),
-      ...referenced.filter(key=>defaulted.has(key)&&privateNames.has(key) || protectedRuntime.has(key)&&empty.has(key))
+      ...referenced.filter(key=>defaulted.has(key)&&(privateNames.has(key)||requireInteractiveSetup&&(/^[ts]\./i.test(key)||isPrecondition))
+        || protectedRuntime.has(key)&&empty.has(key))
     ])].filter(key => !earlierCaptures.has(key));
     if (requiresExistingSession) return {step_id:step.id,dependency_type:'runtime_fixture',
       reason:'This precondition requires an existing signed-in session. The build starts with a fresh browser.',
       required_context:['Add an explicit sign-in precondition with an approved account and its scoped test inputs.'],required_parameters:missing};
     return missing.length?{step_id:step.id,dependency_type:'parameter',reason:'Configure the referenced test inputs before starting browser interaction.',required_context:[],required_parameters:missing}:null;
   }).filter(Boolean);
+}
+
+function liveBuildInputBlocker({ references, choiceReferences, deferredNames, defaultedNames, values, privateAvailability }) {
+  const keys = new Set([...references, ...choiceReferences].map(key => normalizeParameterKey(key, 't')).filter(Boolean));
+  const required = [...keys].filter(key => {
+    if (deferredNames.has(key) || defaultedNames.has(key)) return true;
+    const availability = privateAvailability[tokenFor(key)];
+    if (availability) return availability === 'unavailable';
+    const value = values[key];
+    return !Object.hasOwn(values, key) || (typeof value === 'string' && /^\[\s*(?:missing|required)\s*:[^\]\r\n]*\]$/i.test(value.trim()));
+  });
+  if (!required.length) return null;
+  const runtimeDependency = required.some(key => deferredNames.has(key));
+  return {
+    kind: runtimeDependency ? 'runtime_dependency' : 'missing_input',
+    reason: runtimeDependency ? 'This section uses data captured by an earlier API step in the complete test run.'
+      : 'Configure the named test inputs before this section interacts with the application.',
+    required_parameters: required
+  };
 }
 function assertBuildInputs(steps,resolver,context){
   const blocked=missingBuildInputs(steps,resolver,context);
@@ -68,4 +89,4 @@ function assertCurrentBuildInputs({stepId,parameterReferences=[]},resolver){
     failure_stage:'context',automation_stage:'context',current_step_generation_provider_requests:0,current_step_browser_actions:0
   });
 }
-module.exports={missingBuildInputs,assertBuildInputs,assertCurrentBuildInputs,protectedEnvironmentParameters};
+module.exports={missingBuildInputs,assertBuildInputs,assertCurrentBuildInputs,liveBuildInputBlocker,protectedEnvironmentParameters};

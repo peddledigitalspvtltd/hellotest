@@ -56,8 +56,9 @@ export function useRepositoryInspectAgent(enabled: boolean, projectId: string) {
     return tokenRef.current;
   }, []);
 
-  const check = useCallback(async (silent = false): Promise<RepositoryLocalAgent | null> => {
-    if (!isCurrentScope()) return null;
+  const check = useCallback(async (silent = false): Promise<RepositoryLocalAgent | null | undefined> => {
+    if (!isCurrentScope()) return;
+    if (silent && controllerRef.current && !controllerRef.current.signal.aborted) return;
     const pairingToken = ensureToken();
     setOptedIn(true);
     controllerRef.current?.abort();
@@ -76,22 +77,24 @@ export function useRepositoryInspectAgent(enabled: boolean, projectId: string) {
           ? "The agent is not paired with this workspace. Restart it with the command below."
           : status?.message || "The agent responded but its inspection browser is not ready. Restart it with the command below.");
       }
-      if (controller.signal.aborted || !isCurrentScope()) return null;
+      if (controller.signal.aborted || !isCurrentScope()) return;
       const connected = { publicBaseUrl: AGENT_BASE_URL, token: pairingToken, agentId: status.agent_id, localExecution: Boolean(status.agent_id) && status.capabilities?.local_execution === true && status.execution_protocol_version === 1 };
       setAgent(connected);
       setState("connected");
       setMessage(connected.localExecution
-        ? "This computer is paired for browser inspection, recording and local case or suite execution. Local runs stay on this computer and send results to HelloTest."
-        : "Browser inspection is paired. This older agent cannot execute saved cases. Stop its terminal and run the updated setup command below; your existing pairing is preserved.");
+        ? "Ready for browser inspection, recording, and local case or suite execution. Local run results appear in Test Runs."
+        : "Ready for browser inspection. This older agent cannot execute saved cases. Stop it and run the updated setup command below to enable local runs.");
       return connected;
     } catch (error) {
-      if (controller.signal.aborted || !isCurrentScope()) return null;
+      if (controller.signal.aborted || !isCurrentScope()) return;
       setAgent(null);
       setState("disconnected");
       setMessage(error instanceof Error && !["TypeError", "TimeoutError"].includes(error.name)
         ? error.message
-        : "The local agent is unavailable or this browser blocked the connection. If an agent was started for another HelloTest address, stop it and run the setup command from this page. Allow local network access if prompted, then check again. You can continue with a remote browser without a local agent.");
+        : "The local agent is unavailable or this browser blocked the connection. If an agent was started for another HelloTest address, stop it and run this command again. Allow local network access if prompted. You can use a remote browser without a local agent.");
       return null;
+    } finally {
+      if (controllerRef.current === controller) controllerRef.current = null;
     }
   }, [isCurrentScope, ensureToken]);
 

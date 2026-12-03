@@ -28,7 +28,7 @@ async function fixture(t, options = {}) {
   api.post("/api/local-browser-bridges/:id/result", async (req, reply) => bridge.result ? bridge.result(req, reply) : { accepted: true });
   api.post(`/api/executions/${executionId}/local-dispatch/claim`, async req => {
     claims++; assert.equal(req.headers.authorization, `Bearer ${grant}`); assert.equal(typeof req.body.agent_id, "string");
-    assert.equal(req.headers["x-hellotest-local-agent-capabilities"], "parameter_expressions_v1");
+    assert.equal(req.headers["x-hellotest-local-agent-capabilities"], "parameter_expressions_v1,recorded_waits_v1,recorded_locators_v1,recorded_browser_contexts_v1,api_response_bindings_v1");
     return { execution_id: executionId, dispatch_id: dispatchId, expires_at: new Date(Date.now() + 60000).toISOString(), envelopes: options.change ? options.change(envelopes) : envelopes };
   });
   api.get(`/api/executions/${executionId}/local-dispatch/control`, async () => ({ execution_id: executionId, cancelled: false }));
@@ -53,6 +53,10 @@ async function fixture(t, options = {}) {
 test("paired dispatch executes immutable native envelopes once and signs its real result", async t => {
   const f = await fixture(t);
   assert.equal(f.capabilities.capabilities.parameter_expressions_v1, true);
+  assert.equal(f.capabilities.capabilities.recorded_waits_v1, true);
+  assert.equal(f.capabilities.capabilities.recorded_locators_v1, true);
+  assert.equal(f.capabilities.capabilities.recorded_browser_contexts_v1, true);
+  assert.equal(f.capabilities.capabilities.api_response_bindings_v1, true);
   const requests = await Promise.all(Array.from({ length: 3 }, () => f.local.inject({ method: "POST", url: "/api/v1/local-executions", headers: f.headers, payload: f.payload })));
   for (const response of requests) { assert.equal(response.statusCode, 202, response.body); assert.equal(response.json().execution_id, f.executionId); assert.doesNotMatch(response.body, /grant_token|signing_secret|captured-on-user-machine/); }
   const result = await waitFor(async () => { const result = await f.local.inject({ url: `/api/v1/local-executions/${f.executionId}`, headers: f.headers }); return result.json().status === "completed" ? result.json() : null; });

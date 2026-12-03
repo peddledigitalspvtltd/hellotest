@@ -5,7 +5,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
 const {createBrowserParameterResolver}=require("../../backend/lib/parameters/automationBrowserParameters");
-const {bindRecorderParameterCandidates:bind,recorderPromptProjector}=require("../../backend/lib/recording/automationRecorderParameters");
+const {bindRecorderParameterCandidates:bind,recorderPromptProjector,projectRecorderActions,safeRecorderStartUrl}=require("../../backend/lib/recording/automationRecorderParameters");
 
 function recorder(){
   const file=path.resolve(__dirname,'../../backend/services/aiAutomationBuilder.service.js');
@@ -66,12 +66,38 @@ test('matching original private names are preserved without guessing password or
   assert.equal(host.recorderParameterHint({value:secret}),null,'repository metadata never stores recorded values as parameter hints');
 });
 
-test('unrelated equal values cannot supply recording provenance and ambiguous private data stops before plan writes',()=>{
+test('unrelated equal values cannot supply provenance and ambiguous private inputs receive distinct runtime names',()=>{
   const resolver=createBrowserParameterResolver({caseValues:{'t.unrelated':'Same','t.secret_a':'Private','t.secret_b':'Private'}});
   const publicResult=prepare([action(1,'fill','Same')],source('plain','Enter a literal label'),resolver);
   assert.doesNotMatch(publicResult.candidates[0].automation_code,/@t\.unrelated/);
-  assert.throws(()=>prepare([action(1,'fill','Private','#password')],source('ambiguous','Fill @t.secret_a and @t.secret_b'),resolver),error=>error.code==='AUTOMATION_RECORDER_PRIVATE_INPUT_REQUIRED'&&!JSON.stringify(error).includes('Private'));
-  assert.throws(()=>prepare([action(1,'fill','Unknown-private-fixture','#password')],null,resolver),{code:'AUTOMATION_RECORDER_PRIVATE_INPUT_REQUIRED'});
+  const ambiguous = prepare([action(1,'fill','Private','#password')],source('ambiguous','Fill @t.secret_a and @t.secret_b'),resolver);
+  assert.deepEqual(ambiguous.requiredPrivateParameterNames, ['r.recorded_secret_1']);
+  assert.doesNotMatch(ambiguous.candidates[0].automation_code, /"Private"|t\.secret_[ab]/);
+  const newInput = prepare([action(1,'fill','Unknown-private-fixture','#password')],null,resolver);
+  assert.match(newInput.candidates[0].automation_code, /fill\("@r\.recorded_secret_1"\)/);
+  assert.doesNotMatch(JSON.stringify(newInput), /Unknown-private-fixture/);
+});
+
+test('password DOM metadata works under a generic locator and subsequent keyboard input preserves the actual key', async () => {
+  const resolver = createBrowserParameterResolver({caseValues:{'r.recorded_secret_7':'Unrelated existing reference'}});
+  const captured = host.normalizeCapturedActions([
+    { ...action(7,'fill','Credential typed by user','#field'), private_input: true },
+    { index:8, type:'press', locator:'#field', text:'Enter' }
+  ]);
+  assert.equal(captured[0].private_input, true);
+  const result = prepare(captured, null, resolver);
+  assert.deepEqual(result.requiredPrivateParameterNames, ['r.recorded_secret_7_2']);
+  assert.match(result.candidates[1].automation_code, /press\("Enter"\)/);
+  assert.doesNotMatch(JSON.stringify(result), /Credential typed by user|Unrelated existing reference/);
+  const run = new (Object.getPrototypeOf(async function(){}).constructor)('params','page','web',result.candidates[0].automation_code);
+  const values = [], page = { locator: () => ({ fill: async value => values.push(value) }) };
+  const states = [], web = { waitForRecordedTarget: async (_target, state) => states.push(state) };
+  await assert.rejects(run({},page,web), /Set the private Run Param @r\.recorded_secret_7_2/);
+  assert.deepEqual(values, []);
+  assert.deepEqual(states, []);
+  await run({'r.recorded_secret_7_2':'supplied'},page,web);
+  assert.deepEqual(states, ['editable']);
+  assert.deepEqual(values, ['@r.recorded_secret_7_2']);
 });
 
 test('recording preserves whitespace and explicit blanks instead of inventing missing parameter names',()=>{
@@ -83,6 +109,9 @@ test('recording preserves whitespace and explicit blanks instead of inventing mi
   assert.match(result.candidates[0].automation_code,/@t\.password/);
   const literal=prepare([action(1,'fill','')],null,createBrowserParameterResolver());
   assert.match(literal.candidates[0].automation_code,/fill\(""\)/);assert.doesNotMatch(literal.candidates[0].automation_code,/@t\.value/);
+  const emptyCredential = prepare([{ ...action(1,'fill',''), private_input: true }],null,createBrowserParameterResolver());
+  assert.deepEqual(emptyCredential.requiredPrivateParameterNames, []);
+  assert.match(emptyCredential.candidates[0].automation_code,/fill\(""\)/);
 });
 
 test('recorder model prompts redact configured and unbound private input values without expanding references',()=>{
@@ -93,6 +122,19 @@ test('recorder model prompts redact configured and unbound private input values 
   assert.doesNotMatch(result,/Configured-private-fixture|Unbound-private-fixture|"XY"/);
   assert.match(result,/@r\.login_secret/);assert.match(result,/private recorded input/);
   assert.equal(actions[0].value,'Unbound-private-fixture');
+});
+
+test('private recorder alternatives are dropped and safe alternatives stay in executable evidence', () => {
+  const resolver = createBrowserParameterResolver({ caseValues: { 'r.login_secret': 'Configured-private-fixture' } });
+  const actions = [action(1, 'fill', 'Unbound-private-fixture', '#password'), {
+    ...action(2, 'click', '', '#confirm'), locator_alternatives: [
+      'getByText("Configured-private-fixture")', 'getByLabel("Unbound-private-fixture")', 'getByTestId("confirmation")'
+    ]
+  }];
+  const projected = projectRecorderActions({ actions, resolver });
+  assert.deepEqual(projected.forCompilation[1].locator_alternatives, ['getByTestId("confirmation")']);
+  assert.equal(Object.hasOwn(projected.forLearning[1], 'locator_alternatives'), false);
+  assert.doesNotMatch(JSON.stringify(projected.forLearning), /Configured-private-fixture|Unbound-private-fixture/);
 });
 
 test('explicit saved scoped inputs bind fresh recordings without a copied manual reference',()=>{
@@ -114,13 +156,59 @@ test('explicit bindings reject invalid source actions and unknown parameters bef
   }
 });
 
-test('a navigation URL containing a private query value requires an explicit scoped binding before saving source',()=>{
+test('a navigation URL containing credentials becomes a symbolic input and its Start URL excludes private values',()=>{
   const actions=[{index:1,type:'navigation',url:'https://fixture.test/login?access_token=recorded-private-token'}];
   const resolver=createBrowserParameterResolver({caseValues:{'r.entry':'https://fixture.test/login?access_token=configured-private-token'}});
   const input={actions,candidates:host.buildRecorderStepCandidates(actions),resolver,rebuildCandidate:(action,order)=>host.buildRecorderStepCandidate(action,order,null)};
-  assert.throws(()=>bind(input),{code:'AUTOMATION_RECORDER_PRIVATE_INPUT_REQUIRED'});
+  const generated = bind(input);
+  assert.match(generated.candidates[0].automation_code, /goto\("@r\.recorded_secret_1"\)/);
+  assert.doesNotMatch(JSON.stringify(generated), /recorded-private-token|configured-private-token/);
+  assert.equal(safeRecorderStartUrl('https://user:private@fixture.test/login?next=shop&access_token=recorded-private-token#/?token=private'), 'https://fixture.test/login?next=shop');
   const result=bind({...input,parameterBindings:[{source_action_index:1,parameter_reference:'@r.entry'}]});
   assert.match(result.candidates[0].automation_code,/@r.entry/);assert.doesNotMatch(result.candidates[0].automation_code,/recorded-private-token|configured-private-token/);
+});
+
+test('private evidence strips captured values and rejects selectors derived from private data', () => {
+  const actionValue = 'Synthetic-recorded-credential';
+  const resolver = createBrowserParameterResolver();
+  const action = { index: 2, type: 'fill', locator: '#safe', value: actionValue, text: actionValue,
+    url: 'https://fixture.test/checkout?access_token=' + actionValue, page_title: 'Page ' + actionValue, private_input: true };
+  const projected = projectRecorderActions({ actions: [action], resolver });
+  assert.doesNotMatch(JSON.stringify(projected.forLearning), /Synthetic-recorded-credential/);
+  assert.equal(projected.forCompilation[0].value, actionValue);
+  assert.doesNotMatch(projected.forCompilation[0].text, /Synthetic-recorded-credential/);
+  assert.throws(() => projectRecorderActions({ actions: [{ ...action, locator: '#'+actionValue }], resolver }), { code: 'AUTOMATION_RECORDER_PRIVATE_LOCATOR' });
+});
+
+test('iframe owners and popup identities cannot publish captured private values', () => {
+  const resolver = createBrowserParameterResolver();
+  const frame = { ...action(2, 'click', '', '#continue'), frame_scope: 'child',
+    frame_url: 'https://fixture.test/form/body', frame_path: ['iframe[data-testid="working-frame"]'] };
+  const [learned] = projectRecorderActions({ actions: [frame], resolver }).forLearning;
+  assert.equal(learned.locator, 'page.frameLocator("iframe[data-testid=\\"working-frame\\"]").locator("#continue")');
+  const credential = { ...action(1, 'fill', 'Record-local-fragment', '#password'), private_input: true };
+  assert.throws(() => projectRecorderActions({ actions: [
+    credential, { ...frame, frame_path: ['iframe[data-testid="Record-local-fragment"]'] }
+  ], resolver }), { code: 'AUTOMATION_RECORDER_PRIVATE_LOCATOR' });
+  const tab = { ...action(2, 'click', '', '#continue'), replay_tab: { identity: {
+    schema: 'hellotest.tab-identity.v1', url: 'https://fixture.test/detail?token=fixture-sensitive-address'
+  } } };
+  assert.throws(() => projectRecorderActions({ actions: [tab], resolver }), { code: 'AUTOMATION_RECORDER_PRIVATE_TAB' });
+  assert.throws(() => projectRecorderActions({ actions: [
+    credential, { ...tab, replay_tab: { identity: { url: 'https://fixture.test/detail?q=Record-local-fragment' } } }
+  ], resolver }), { code: 'AUTOMATION_RECORDER_PRIVATE_TAB' });
+});
+
+test('neutral fields and redirected URLs cannot reintroduce a captured credential', () => {
+  const value = 'Synthetic secret with @ marker';
+  const actions = [
+    { ...action(1, 'fill', value, '#input-one'), private_input: true },
+    action(2, 'fill', value, '#repeat'),
+    { index: 3, type: 'navigation', url: 'https://fixture.test/confirmation?query=' + encodeURIComponent(value) }
+  ];
+  const result = prepare(actions, null, createBrowserParameterResolver());
+  assert.deepEqual(result.requiredPrivateParameterNames, ['r.recorded_secret_1', 'r.recorded_secret_2', 'r.recorded_secret_3']);
+  assert.doesNotMatch(JSON.stringify(result), /Synthetic(?:%20| )secret/);
 });
 
 test('browser-selected filenames require an explicit or unique original configured file parameter', () => {
@@ -152,12 +240,13 @@ test('real recorder finalization resolves selected inputs before mapping and pub
   const original=structuredClone(testCase),step=source('sign-in','Fill @t.email and @r.login_secret');
   const actions=[action(1,'fill','public@example.test','#email'),action(2,'fill','Private-current-fixture','#password')];
   let artifact,selection,applied,automationStatus='ready',persistedRows=[step];
-  const resolver=createBrowserParameterResolver({caseValues:testCase.parameter_values,privateParameterNames:['r.login_secret']});
+  const availableValues={...testCase.parameter_values,'t.manual_only':'stale manual default'};
+  const resolver=createBrowserParameterResolver({caseValues:availableValues,privateParameterNames:['r.login_secret']});
   const dependencies={
     selectStepsForCase:{all:async()=>persistedRows},selectCaseWithScope:{get:async()=>({...testCase,automation_status:automationStatus})},
     normalizeGeneratedProgram:require("../../backend/lib/build/automationGeneratedProgram").normalizeGeneratedProgram,
     inferAutomationStepType:require('../../../platform/backend/src/utils/testStepAutomation').inferAutomationStepType,
-    loadAutomationParameterContext:async()=>({runtime_parameter_values:testCase.parameter_values,private_parameter_names:['r.login_secret']}),
+    loadAutomationParameterContext:async()=>({runtime_parameter_values:availableValues,private_parameter_names:['r.login_secret']}),
     require:id=>id.endsWith('automationBrowserParameters')?{loadBrowserParameterResolver:async input=>{selection=input;return resolver;}}:id.endsWith('automationRecorderReadiness')?require("../../backend/lib/recording/automationRecorderReadiness"):id.endsWith('automationRecorderReplayPlan')?require("../../backend/lib/recording/automationRecorderReplayPlan"):require("../../backend/lib/recording/automationRecorderParameters"),
     buildRecorderRepositoryModel:async input=>{assert.equal(input.allowAiNaming,false);assert.doesNotMatch(input.projectPrompt(JSON.stringify({actions:input.capturedActions})),/Private-current-fixture/);return {};},
     buildRecorderStepCandidates:items=>items.map((action,index)=>host.buildRecorderStepCandidate(action,index+1,null)),
@@ -176,7 +265,7 @@ test('real recorder finalization resolves selected inputs before mapping and pub
   const result=await finalize({testCase,session:{id:'recorder'},createdBy:'author',transactionId:'transaction',capturedActions:actions,capturedNetwork:[],targetStepId:'sign-in',parameterSelection:{test_suite_id:'selected-suite'}});
   assert.equal(selection.test_suite_id,'selected-suite');assert.equal(selection.materialize,false);
   assert.match(applied.recorderMappings[0].candidates[0].automation_code,/@t.email/);assert.match(applied.recorderMappings[0].candidates[1].automation_code,/@r.login_secret/);
-  assert.doesNotMatch(artifact,/Private-current-fixture/);assert.match(artifact,/public@example.test/);assert.match(artifact,/@r.login_secret/);
+  assert.doesNotMatch(artifact,/Private-current-fixture|stale manual default/);assert.match(artifact,/public@example.test/);assert.match(artifact,/@r.login_secret/);
   assert.equal(result.generated_step_count,1);assert.deepEqual(testCase,original,'finishing a recording cannot reset own parameters or their privacy settings');
   assert.equal(result.automation_status,'ready','linked recorded actions can run without an assertion in every section');
   assert.deepEqual(Array.from(result.warnings),[]);

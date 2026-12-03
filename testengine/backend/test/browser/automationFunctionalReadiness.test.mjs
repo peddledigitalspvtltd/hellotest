@@ -34,3 +34,48 @@ for(const status of[200,401])test(`functional${status} login readiness does not 
   const checked=read(await browser.call('browser_assert',{assertion:'text',locator:'#load-state',value:'Load pending'}));
   assert.equal(checked.assertion_outcome,'satisfied','The outcome check remains independent of readiness and verifies load is still pending');
 });
+
+test('continuous application traffic permits observing usable read-only content', { timeout: 20_000 }, async t => {
+  const previous = process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
+  process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = '127.0.0.1';
+  const app = Fastify(), streams = new Set();
+  let browser;
+  app.get('/summary', async (_request, reply) => reply.type('text/html').send(`<!doctype html>
+    <h1 id="summary">Account summary</h1><p class="status">Open</p><p class="status">Closed</p>
+    <script>fetch('/activity').then(response=>response.text());</script>`));
+  app.get('/activity', async (_request, reply) => {
+    reply.hijack();
+    reply.raw.writeHead(200, { 'content-type': 'text/plain' });
+    reply.raw.write('pending');
+    streams.add(reply.raw);
+    reply.raw.on('close', () => streams.delete(reply.raw));
+  });
+  await registerAutomationMcp(app, createPrivilegedRunGuard(resolveTestEngineSharedSecret()), { toolTimeoutMs: 6500 });
+  const base = await app.listen({ host: '127.0.0.1', port: 0 });
+  t.after(async () => {
+    for (const stream of streams) stream.end();
+    await browser?.close();
+    await app.close();
+    if (previous === undefined) delete process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
+    else process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = previous;
+  });
+  browser = await connectAutomationBrowser({ integration: { base_url: base, config: { assertion_timeout_ms: 500 } }, startUrl: base + '/summary', allowBrowserActions: false });
+  const result = await browser.call('browser_navigate', { url: base + '/summary' });
+  const navigation = read(result);
+  assert.equal(result.isError, undefined, JSON.stringify(navigation));
+  assert.equal(navigation.readiness.state, 'ready');
+  assert.equal(navigation.readiness.application_requests, 'background_active');
+  const snapshot = await browser.call('browser_snapshot', {});
+  assert.equal(snapshot.isError, undefined, JSON.stringify(read(snapshot)));
+  assert.match(read(snapshot).accessibility, /Account summary/);
+  assert.equal(streams.size, 1);
+  for (const [locator, code] of [['#absent', 'BROWSER_ASSERTION_NOT_SATISFIED'], ['.status', 'BROWSER_ASSERTION_AMBIGUOUS']]) {
+    const wait = await browser.call('browser_wait_for', { locator });
+    assert.equal(wait.isError, true);
+    assert.equal(read(wait).code, code);
+    assert.equal(read(wait).action_outcome, 'not_attempted');
+  }
+  const attached = await browser.call('browser_wait_for', { locator: '#summary' });
+  assert.equal(attached.isError, undefined, JSON.stringify(read(attached)));
+  assert.equal(read(attached).match_count, 1);
+});

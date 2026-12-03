@@ -50,6 +50,34 @@ test('the deterministic path retains cancellation and access guards before retur
  assert.equal(calls,0);
 });
 
+test('keyboard, navigation and recorded waits retain their exact operations without display model calls', async () => {
+ const source=['await page.keyboard.press("Tab");','await page.keyboard.insertText(params["r.search"]);','await page.goBack({waitUntil:"commit"});',
+  'await web.waitForRecordedReadiness();','await web.waitForRecordedTarget(page.getByRole("button",{name:"Open",exact:true}),"visible-enabled");',
+  'await web.waitForCurrentTabClosed();'].join('\n');
+ const result=await mapGeneratedSectionInstructions({step,source,complete:async()=>assert.fail('Native actions should not need a display mapper')});
+ const mapping=result.automation_instructions;
+ assert.ok(validSavedInstructionMapping(mapping,{source,stepId:step.id}));
+ assert.deepEqual(mapping.instructions.map(item=>item.label),['Press key','Insert text using keyboard','Go back','Wait for recorded page readiness','Wait for recorded target readiness','Wait for popup to close']);
+ assert.deepEqual(mapping.instructions[1].args,['params["r.search"]']);
+});
+
+test('preview source cannot reorder or replace explicit named and scoped manual actions', async () => {
+ const source='await page.getByRole("button",{name:"Open",exact:true}).click();\nawait page.getByRole("dialog",{name:"Shipping",exact:true}).getByRole("button",{name:"Confirm",exact:true}).dblclick();';
+ const authored={...step,action:'Click the "Open" button. Double click "Confirm" button in "Shipping" dialog.',expected_result:''};
+ let attempts=0;
+ const update=await generateUpstreamSectionSource({step:authored,emitted:'',interactive:false,sourceContext:{},
+  sourceBindings:{parameterValues:{},secretBindings:{}},privateScope:{assertSource(){},references:{},availability:{}},validate:inspectExecutablePlan,
+  complete:async request=>{
+   assert.equal(request.phase,'upstream_source');
+   const packet=JSON.parse(request.prompt);
+   if(++attempts===1){assert.deepEqual(packet.authored_actions.map(action=>action.target),['Open','Confirm']);return {automation_code:source.split('\n').reverse().join('\n')};}
+   assert.match(packet.feedback,/action-2.*Confirm.*Shipping/);
+   return {automation_code:source};
+  }});
+ assert.equal(attempts,2);
+ assert.match(update.automation_code,/\.dblclick\(/);
+});
+
 test('an unavailable display mapper preserves each validated source operation as custom code without another generation',async()=>{
  const source='if (params["r.enabled"]) { await page.locator("button").click(); }';
  for(const code of ['LLM_QUOTA_EXCEEDED','AI_OUTPUT_TRUNCATED']){

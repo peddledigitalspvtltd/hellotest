@@ -54,6 +54,9 @@ export function playwrightRepositoryLocatorExpression(target, receiver = 'page')
   if (!['page', 'playwrightPage'].includes(receiver)) throw new Error('Unsupported Playwright page binding.');
   const source = String(target || '').trim();
   if (!source) throw new Error('A recorded target locator is required.');
+  // Let the Test Engine validate the entire declarative iframe selector and
+  // route it through its verified frame scope.
+  if (/^(?:page\.)?frameLocator\s*\(/.test(source)) return `${receiver}.locator(${JSON.stringify(source)})`;
   if (/^(?:(?:page|playwrightPage)\.)?(?:getBy\w+|locator)\s*\(/i.test(source)) {
     const expression = semanticExpression(source, receiver);
     if (!expression) throw new Error('Unsupported semantic locator. Preserve its literal options and explicit index; dynamic or ambiguous locator expressions require review.');

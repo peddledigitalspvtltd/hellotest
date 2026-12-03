@@ -5,7 +5,7 @@ import { MoreHorizontalIcon, MousePointerIcon, PlugIcon, RecordIcon } from "@hel
 import { DialogCloseButton } from "@hellotest/platform/frontend/src/shared/components/DialogCloseButton";
 import { InfoTooltip } from "@hellotest/platform/frontend/src/shared/components/InfoTooltip";
 import { useDialogFocus } from "@hellotest/platform/frontend/src/shared/hooks/useDialogFocus";
-import { probePairedLocalAgent } from "../lib/localAgentPairing";
+import { probePairedRecordingAgent } from "../lib/localAgentPairing";
 
 export type RecorderStartMode = "local" | "remote";
 
@@ -34,8 +34,8 @@ export function RecorderStartControls({
   isStarting,
   hasSession,
   onStart,
-  localLabel = "Local Playwright",
-  remoteLabel = "Remote browser",
+  localLabel = "Local Browser",
+  remoteLabel = "Remote Browser",
   mobileRemoteEnabled = false,
   mobileAppiumEnabled = false,
   primaryAction,
@@ -95,7 +95,7 @@ export function RecorderStartControls({
     setCheckState("checking");
     setCheckMessage("Checking the paired browser on this computer…");
     try {
-      await probePairedLocalAgent();
+      await probePairedRecordingAgent();
       if (generation !== checkGeneration.current) return false;
       setCheckState("ready"); setCheckMessage("The paired browser is ready to record on this computer."); return true;
     } catch (error) {

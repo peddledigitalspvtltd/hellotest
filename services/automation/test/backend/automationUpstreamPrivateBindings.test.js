@@ -71,8 +71,8 @@ test('private password input, native env and marker attempts cannot reach Employ
 });
 
 test('an explicit empty reference list denies global private values rather than inheriting every binding',async()=>{
- const state=fixture({actor:(_request,count)=>count===1?{tool:{name:'browser_type',arguments:{ref:'e1',text:'@r.password'}}}:{done:true},source:()=>({automation_code:goto+'\nawait expect(page.getByRole("textbox",{name:"Employee Name"})).toBeVisible();'})});
- const result=await state.run({steps:[{...step,action:'Inspect Employee Name',parameter_references:[]}]});
+ const state=fixture({actor:(_request,count)=>count===1?{tool:{name:'browser_type',arguments:{ref:'e1',text:'@r.password'}}}:{done:true},source:()=>({automation_code:goto+'\nawait expect(page.getByRole("textbox",{name:"Employee Name",exact:true})).toBeVisible();'})});
+ const result=await state.run({steps:[{...step,action:'Inspect Employee Name',expected_result:'The Employee Name field is visible',parameter_references:[]}]});
  assert.deepEqual(state.dispatched.map(item=>item.name),['browser_navigate']);assert.equal(result.updates.length,1);
  assert.deepEqual(JSON.parse(state.requests[0].prompt).private_parameter_tokens,{});
 });

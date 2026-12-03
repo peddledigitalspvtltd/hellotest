@@ -90,7 +90,9 @@ export function RecorderSessionInsights({ session, parameters = [], parameterBin
                   <label className="form-field">
                     <span>Step {action.index} input parameter</span>
                     <select aria-label={`Step ${action.index} input parameter`} disabled={disabled} value={parameterBindings[action.index] || ""} onChange={event => onParameterBindingChange(action.index, event.target.value)}>
-                      <option value="">Use captured input or existing step binding</option>
+                      <option value="">{action.type === "upload" && action.source === "page-recorder" ? "Choose a file parameter"
+                        : privacy.isPrivateInput(action) ? "Use existing binding or require a Run Param"
+                        : "Use captured input or existing step binding"}</option>
                       {parameters.map(parameter => <option key={parameter.name} value={parameter.token}>{parameter.token}{parameter.sensitive ? " · Private" : ""}</option>)}
                     </select>
                   </label>

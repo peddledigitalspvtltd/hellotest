@@ -20,6 +20,13 @@ const draft={client_id:'draft-1',title:'Preserve the remaining order when refund
 const packet={story_id:'layout-story',story:{id:'layout-story',title:'Partial refunds with clear receipts'},cases:[draft],case_assurance:[{verification:{status:'passed'},assurance_review:{automation_readiness:{status:'needs_input',summary:'The Story does not supply its executable contract.',evidence_refs:['requirement:layout-story'],missing_context:[{kind:'api_contract',reason:'Provide reviewed API method, path and response schema.',evidence_refs:['requirement:layout-story'],step_refs:['step:1']}]}}}],automation:[null],automation_input_required:[{case_index:0,message:'Provide the reviewed refund API contract and concrete test data.',required_parameters:['customer'],required_context:['Reviewed refund API method, path and response schema']}]};
 const publication={mode:'automatic',status:'saved',manual_cases_saved:1,automation_cases_saved:0,approved:false,requires_review:true,receipts:[{id:'layout-library-case',story_id:'layout-story',case_index:0,kind:'manual',saved:true,requires_review:true}]};
 window.layoutRun={id:'execution-layout-fixture',workflow_id:'layout-workflow',workflow_name:'Sprint Automator · Recovery improvements',project_id:'project',app_type_id:'app',execution_mode:'review',status:'needs_review',trigger_kind:'manual',created_at:'2026-10-27T10:00:00Z',started_at:'2026-10-27T10:00:00Z',completed_at:'2026-10-27T10:01:00Z',input_payload:{sprint_id:'layout-sprint',max_cases_per_story:1},workflow_snapshot:{settings:{template_id:'sprint-automator',library_publication_mode:'automatic'},nodes,edges:nodes.slice(1).map((node,index)=>({id:'layout-edge-'+index,source:nodes[index].id,target:node.id})),runtime_contract:{automatic_library_publication:true}},node_results:nodes.map((node,index)=>({node_id:node.id,node_name:node.data.label,node_type:node.data.kind,status:'completed',attempts:1,started_at:'2026-10-27T10:00:00Z',completed_at:'2026-10-27T10:01:00Z',input:{input:{selected_story_id:'layout-story',records:longRecords},request:{sprint_id:'layout-sprint'},prompt:'Recorded exact instruction for '+node.data.label},output:index>=3&&index<=6?{artifact_task:tasks[index],generation_mode:'native',data:[packet],...(index===4?{library_publication:publication}:{})}:{records:longRecords,summary:'Recorded output for '+node.data.label,end:'FINAL_OUTPUT_REACHABLE'},logs:Array.from({length:8},(_,logIndex)=>({at:'2026-10-27T10:00:00Z',level:'info',message:'Recorded event '+(logIndex+1)+' for '+node.data.label}))})),output_payload:{summary:'Saved 1 manual Test Case pending review. Additional automation inputs are still needed.',project_changes_applied:true}};
+if(new URLSearchParams(location.search).has('workflow-progress')){
+  window.layoutRun.status='running';
+  const build=window.layoutRun.node_results.find(node=>node.node_id==='automation-engineer');
+  build.status='running';delete build.output;
+  build.progress={percent:36,automation_progress:{active_step_order:2,active_runtime:'api',stage:'retrying',total_sections:4,
+    active_message:'Retrying the provider request.',recent_activity:[{stage:'building',step_order:2,message:'Drafting the reviewed API request.'}]}};
+}
 window.previewRecord=window.layoutRun;
 api.agenticWorkflows.getRun=async()=>structuredClone(window.layoutRun);
 api.agenticWorkflows.listRuns=async()=>[structuredClone(window.layoutRun)];
@@ -180,10 +187,24 @@ test('execution layout baseline and interaction regression use the real eight-st
   page=await browser.newPage({viewport:{width:1440,height:900},reducedMotion:'reduce'});page.setDefaultTimeout(15000);page.setDefaultNavigationTimeout(45000);
   const errors=[];page.on('pageerror',error=>errors.push(error.message));
   await page.route('**/api/**',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({message:'No live requests in isolated execution layout fixture'})}));
-  await page.goto(`${process.env.VITE_TEST_URL||'http://127.0.0.1:5197'}/${name}.html?route=${encodeURIComponent('/agentic-workflows?view=runs&workflow_run=execution-layout-fixture')}`);
+  const fixtureUrl=`${process.env.VITE_TEST_URL||'http://127.0.0.1:5197'}/${name}.html?route=${encodeURIComponent('/agentic-workflows?view=runs&workflow_run=execution-layout-fixture')}`;
+  await page.goto(fixtureUrl);
   const dialog=page.getByRole('dialog',{name:'Workflow execution details',exact:true});await dialog.waitFor();
   await page.getByRole('textbox',{name:'Node output JSON',exact:true}).waitFor();
-  if(phase!=='before'){await verifyInteractions(page,dialog);assert.deepEqual(errors,[]);return;}
+  if(phase!=='before'){
+   await verifyInteractions(page,dialog);
+   await page.setViewportSize({width:1440,height:900});
+   await page.goto(fixtureUrl+'&workflow-progress=1');
+   await dialog.waitFor();
+   await dialog.locator('.studio-execution-steps button').filter({hasText:'AI Automation Engineer'}).click();
+   const progress=dialog.getByRole('region',{name:'Automation progress'});
+   await progress.getByText('Retrying the provider request.',{exact:true}).waitFor();
+   await progress.getByText('Retrying generation · Section 2 of 4 (API)',{exact:true}).waitFor();
+   await progress.getByText('Recent build activity',{exact:true}).click();
+   await progress.getByText('Drafting the reviewed API request.',{exact:false}).waitFor();
+   assert.equal(await progress.getByRole('progressbar',{name:'Automation generation progress'}).getAttribute('value'),'36');
+   assert.deepEqual(errors,[]);return;
+  }
   const measurements={phase,desktopInitial:await capture(page,phase+'-desktop-initial')};
   assert.equal(await dialog.locator('.studio-execution-steps ol > li').count(),8);
   await dialog.locator('.studio-execution-steps button').filter({hasText:'AI Test Case Generator'}).click();

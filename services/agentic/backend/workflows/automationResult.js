@@ -12,9 +12,41 @@ function preservesSections(authored, generated) {
   const text = value => String(value ?? '');
   return authored.every((step, index) => {
     const section = generated[index];
-    return section && section.id === step.id && section.step_order === step.step_order && section.step_type === step.step_type
-      && text(section.action) === text(step.action) && text(section.expected_result) === text(step.expected_result);
+    if (!section || section.id !== step.id || section.step_order !== step.step_order || section.step_type !== step.step_type
+      || text(section.action) !== text(step.action) || text(section.expected_result) !== text(step.expected_result)) return false;
+    if (step.step_type !== 'api' || !step.api_request) return true;
+    const { validateGeneratedApiRequest } = require('@hellotest/platform/backend/src/utils/testStepAutomation');
+    try {
+      return Boolean(validateGeneratedApiRequest(section.api_request, {
+        stepOrder:step.step_order, existingRequest:step.api_request, action:step.action, expectedResult:step.expected_result
+      }));
+    } catch { return false; }
   });
+}
+
+function mergeSyntheticInputs(draft, supplied) {
+  const parameterValues = { ...supplied.publicInputs.parameter_values };
+  const provenance = [];
+  if (!Array.isArray(draft.synthetic_test_data) || !draft.synthetic_test_data.length) return { parameterValues, provenance };
+  const { normalizeParameterLayer } = require('@hellotest/platform/backend/src/utils/stepParameterResolution');
+  const { apiCaptureNames, normalizeApiRequest } = require('@hellotest/platform/backend/src/utils/testStepAutomation');
+  const { isSafeSyntheticAlias } = require('@hellotest/automation/parameters');
+  const reserved = new Set([
+    ...Object.keys(normalizeParameterLayer(supplied.draft.parameter_values || {}, 't')),
+    ...Object.keys(normalizeParameterLayer(supplied.runtimeValues || {}, 't')),
+    ...supplied.availableParameterNames,
+    ...supplied.publicInputs.private_parameter_references,
+    ...(draft.parameter_bindings?.private_parameter_references || []),
+    ...draft.steps.flatMap(step => step.step_type === 'api' ? apiCaptureNames(normalizeApiRequest(step.api_request)) : [])
+  ]);
+  for (const entry of draft.synthetic_test_data) {
+    const key = entry?.parameter;
+    if (entry?.source !== 'safe_synthetic_alias' || reserved.has(key) || Object.hasOwn(parameterValues, key)
+      || !Object.hasOwn(draft.parameter_values || {}, key) || !isSafeSyntheticAlias(key, draft.parameter_values[key])) continue;
+    parameterValues[key] = draft.parameter_values[key];
+    provenance.push({ parameter: key, source: 'safe_synthetic_alias' });
+  }
+  return { parameterValues, provenance };
 }
 
 function executionEvidence(draft, { inspect_browser, allow_browser_actions, verification_mode, verification_driver,
@@ -47,4 +79,4 @@ function needsExecutionReview(draft) {
     || ['failed', 'blocked', 'running'].includes(draft.verification?.status);
 }
 
-module.exports = { verificationId, preservesSections, executionEvidence, needsExecutionReview };
+module.exports = { verificationId, preservesSections, mergeSyntheticInputs, executionEvidence, needsExecutionReview };

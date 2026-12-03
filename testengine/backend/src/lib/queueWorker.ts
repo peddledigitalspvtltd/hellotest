@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { automationStepOptions, optionalStepFailureNote } from "./automationStepOptions.js";
 import { buildAcceptedRun } from "./pipeline.js";
 import {
@@ -1052,7 +1053,9 @@ export function startQueueWorker(
       try {
         let checkedQueue = false;
         while (!stopping && activeJobs.size < pollConcurrency) {
-          const workerId = `${process.env.ENGINE_NAME || "hellotest-testengine"}:${workerEngineClass || "any"}:${process.pid}:${activeJobs.size + 1}`;
+          // The worker ID fences a single lease. Slot counts and container PIDs
+          // can be reused while other executions still have valid leases.
+          const workerId = `${process.env.ENGINE_NAME || "hellotest-testengine"}:${workerEngineClass || "any"}:${randomUUID()}`;
           const job = await leaseJob(workerId, workerEngineClass);
           checkedQueue = true;
 

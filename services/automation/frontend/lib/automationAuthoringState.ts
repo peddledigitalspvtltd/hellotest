@@ -1,12 +1,14 @@
 import type { RecorderSessionResponse } from "@hellotest/platform/frontend/src/types";
+import type { api } from "@hellotest/platform/frontend/src/lib/api";
 import type { AutomationAuthoringState as ServerAuthoringState } from "../api.client";
 import type { RecorderStartOptions } from "../components/RecorderStartControls";
 
 export type AuthoringBuildStatus = "submitting" | "queued" | "running" | "completed" | "failed" | "paused" | "cancelled";
 export type AuthoringBuild = { operationId: string; activityId?: string; caseIds: string[]; status: AuthoringBuildStatus; scheduledAt: string | null; startedAt: number };
 export type RecordingOrigin = { caseId: string; projectId: string; appTypeId: string; targetStepId: string; environmentId: string; configurationId: string; dataSetId: string; suiteId: string };
-export type RecordingParameterDraft = { caseValues: Record<string, string>; suiteValues: Record<string, string>; privateNames: string[]; overrideNames: string[] };
-export type AuthoringRecording = { operationId: string; origin: RecordingOrigin; options: RecorderStartOptions; session: RecorderSessionResponse | null; parameterBindings: Record<number, string>; excludedActionIndices?: number[]; privateValues: string[]; parameterDraft?: RecordingParameterDraft };
+export type RecordingParameterDraft = { caseValues: Record<string, string>; suiteValues: Record<string, string>; privateNames: string[]; overrideNames: string[]; caseDataSettings: { dataSetId: string; overrideSharedSections: boolean } };
+export type RecordingSaveRequest = { discarded: boolean; input: NonNullable<Parameters<typeof api.testCases.finishRecorderSession>[2]> };
+export type AuthoringRecording = { operationId: string; origin: RecordingOrigin; options: RecorderStartOptions; session: RecorderSessionResponse | null; parameterBindings: Record<number, string>; excludedActionIndices?: number[]; privateValues: string[]; parameterDraft?: RecordingParameterDraft; pendingSave?: RecordingSaveRequest };
 export type AuthoringCaseState =
   | { phase: "idle"; lastBuild?: AuthoringBuild }
   | { phase: "building"; build: AuthoringBuild }
@@ -26,8 +28,8 @@ export type AutomationAuthoringAction =
   | { type: "record.parameters_changed"; caseId: string; operationId: string; parameterBindings: Record<number, string>; privateValues?: string[] }
   | { type: "record.parameter_draft_changed"; caseId: string; operationId: string; draft: RecordingParameterDraft }
   | { type: "record.action_inclusion_changed"; caseId: string; operationId: string; index: number; included: boolean }
-  | { type: "record.save_requested"; caseId: string; sessionId: string }
-  | { type: "record.save_rejected"; caseId: string; sessionId: string }
+  | { type: "record.save_requested"; caseId: string; sessionId: string; request?: RecordingSaveRequest }
+  | { type: "record.save_rejected"; caseId: string; sessionId: string; retainRequest?: boolean }
   | { type: "record.saved"; caseId: string; sessionId: string }
   | { type: "server.synced"; caseId: string; server: ServerAuthoringState; observedAt?: number };
 
@@ -86,7 +88,8 @@ export function automationAuthoringReducer(state: AutomationAuthoringSnapshot, a
       : "recording" in before && before.recording ? { kind: "recording" as const, recording: before.recording } : undefined;
     if (remote.state === "idle") {
       // A read taken before an admitted POST cannot release that in-flight request.
-      if (before.phase === "record_starting" || before.phase === "record_saving" || before.phase === "building" && before.build.status === "submitting") return state;
+      if (before.phase === "record_starting" || before.phase === "record_saving" || before.phase === "recording" && before.recording?.pendingSave
+        || before.phase === "building" && before.build.status === "submitting") return state;
       cases[action.caseId] = idle;
     } else if (remote.state === "building" && remote.build) {
       if (before.phase === "building" && (!before.build.activityId || before.build.activityId === remote.build.activity_id)) cases[action.caseId] = { phase: "building", build: { ...before.build, activityId: remote.build.activity_id, status: remote.build.status === "queued" ? "queued" : "running" } };
@@ -122,12 +125,15 @@ export function automationAuthoringReducer(state: AutomationAuthoringSnapshot, a
     else if (action.type === "record.parameter_draft_changed") {
       // Keep only parameter state, with a finite bound; never silently truncate a value.
       if (Object.keys(action.draft.caseValues).length + Object.keys(action.draft.suiteValues).length > 2000 || JSON.stringify(action.draft).length > 4 * 1024 * 1024) throw new Error("Recording parameter context is too large. Save the data set before continuing.");
-      cases[action.caseId] = { ...before, recording: { ...recording, parameterDraft: { caseValues: { ...action.draft.caseValues }, suiteValues: { ...action.draft.suiteValues }, privateNames: [...action.draft.privateNames], overrideNames: [...action.draft.overrideNames] } } };
+      const { caseValues, suiteValues, privateNames, overrideNames, caseDataSettings } = action.draft;
+      cases[action.caseId] = { ...before, recording: { ...recording, parameterDraft: {
+        caseValues: { ...caseValues }, suiteValues: { ...suiteValues }, privateNames: [...privateNames], overrideNames: [...overrideNames], caseDataSettings: { ...caseDataSettings }
+      } } };
     }
     else if (action.type === "record.save_requested") {
       if (before.phase !== "recording") throw authoringBusy(action.caseId, before);
-      cases[action.caseId] = { phase: "record_saving", recording };
-    } else if (action.type === "record.save_rejected") cases[action.caseId] = { phase: "recording", recording };
+      cases[action.caseId] = { phase: "record_saving", recording: { ...recording, pendingSave: action.request } };
+    } else if (action.type === "record.save_rejected") cases[action.caseId] = { phase: "recording", recording: { ...recording, pendingSave: action.retainRequest ? recording.pendingSave : undefined } };
     else if (action.type === "record.saved" && recording.session?.id === action.sessionId) cases[action.caseId] = idle;
   }
   return { ...state, cases };

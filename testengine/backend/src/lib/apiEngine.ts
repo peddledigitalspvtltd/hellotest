@@ -110,6 +110,23 @@ const normalizeApiRequest = (request: EngineApiRequest | null | undefined): Engi
   };
 };
 
+// Same closed path-reference contract as the web service and portable export.
+const expandApiPathParameters = (template: string, resolve: (reference: string) => string) => {
+  if (!/\{@[tsr]\./i.test(template)) return template;
+  const end = template.search(/[?#]/);
+  const route = end < 0 ? template : template.slice(0, end);
+  const suffix = end < 0 ? '' : template.slice(end);
+  const start = /^(?:[A-Za-z][\w+.-]*:)?\/\/[^/]*/.exec(route)?.[0].length || 0;
+  const path = route.slice(start).replace(/\/\{(@[tsr]\.[a-z][\w-]*)\}(?=\/|$)/gi, (_slot, reference) => {
+    const value = resolve(reference);
+    if (!value || value === reference || value === '.' || value === '..') throw new Error(`API URL path requires a valid value for ${reference}.`);
+    return '/' + encodeURIComponent(value);
+  });
+  const expanded = route.slice(0, start) + path + suffix;
+  if (/\{@[tsr]\./i.test(expanded)) throw new Error('An encoded API parameter must occupy one complete URL path segment.');
+  return expanded;
+};
+
 const resolveApiRequest = (
   request: EngineApiRequest | null | undefined,
   envelope: EngineRunEnvelope,
@@ -118,10 +135,11 @@ const resolveApiRequest = (
 ) => {
   const context = buildInitialContext(envelope, capturedValues, step);
   const normalizedRequest = normalizeApiRequest(request);
+  const resolveUrlParameter = (value: string) => interpolateText(value, context);
 
   const resolved=normalizeApiRequest({
     ...normalizedRequest,
-    url: interpolateText(normalizedRequest.url, context),
+    url: resolveUrlParameter(expandApiPathParameters(normalizedRequest.url || '', resolveUrlParameter)),
     body: interpolateText(normalizedRequest.body, context),
     headers: Object.entries(interpolateHeaders(normalizedRequest.headers, context)).map(([key, value]) => ({ key, value })),
     query_params: (normalizedRequest.query_params || []).map(row=>({key:interpolateText(row.key,context),value:interpolateText(row.value,context)})),
@@ -355,6 +373,17 @@ const evaluateApiAssertions = (preview: ApiResponsePreview, validations: EngineA
   });
 };
 
+const readResponseCapture = (response: ApiResponsePreview['response'], path?: string | null) => {
+  const header = /^header:([a-z][a-z0-9_-]*)$/i.exec(path || '');
+  if (header) {
+    const key = header[1].toLowerCase();
+    const sensitive = /(?:^|[-_])(?:cookie|authorization|token|secret|credential|password|api[-_]?key|csrf)(?:$|[-_])/.test(key);
+    const value = !sensitive && Object.hasOwn(response.headers,key) ? response.headers[key] : undefined;
+    return { found: value !== undefined, value };
+  }
+  return readJsonPathValue(response.body_json ?? response.body_text, path || '$');
+};
+
 const extractCaptures = (request: EngineApiRequest, preview: ApiResponsePreview) => {
   const captures: Record<string, string> = {};
 
@@ -365,10 +394,7 @@ const extractCaptures = (request: EngineApiRequest, preview: ApiResponsePreview)
       continue;
     }
 
-    const source = preview.response.body_json !== null && preview.response.body_json !== undefined
-      ? preview.response.body_json
-      : preview.response.body_text;
-    const resolved = readJsonPathValue(source, capture.path || "$");
+    const resolved = readResponseCapture(preview.response, capture.path);
     captures[parameter] = resolved.found ? stringifyValue(resolved.value) : "";
   }
 
@@ -520,53 +546,58 @@ export async function executeApiStepInEngine(
   const assertions: ReturnType<typeof evaluateApiAssertions> = preview.response.body_error
     ? [{kind:"response_body",passed:false,target:null,expected:"Complete response body",actual:null,summary:preview.response.body_error}]
     : evaluateApiAssertions(preview, request.validations || []);
-  const captures = preview.response.body_error ? {} : extractCaptures(request, preview);
-  const captureSource=preview.response.body_json ?? preview.response.body_text;
-  if(!preview.response.body_error)for(const capture of request.captures || [])if(!readJsonPathValue(captureSource,capture.path||'$').found)assertions.push({kind:'json_path',passed:false,target:capture.path||'$',expected:`Capture ${capture.parameter}`,actual:null,summary:`Required response capture ${capture.parameter} was not found at ${capture.path}.`});
+  const observedCaptures = preview.response.body_error ? {} : extractCaptures(request, preview);
+  if(!preview.response.body_error)for(const capture of request.captures || [])if(!readResponseCapture(preview.response,capture.path).found)assertions.push({kind:/^header:/i.test(capture.path||'')?'header_present':'json_path',passed:false,target:capture.path||'$',expected:`Capture ${capture.parameter}`,actual:null,summary:`Required response capture ${capture.parameter} was not found at ${capture.path}.`});
   const firstFailure = assertions.find((assertion) => !assertion.passed);
   const passed = assertions.every((assertion) => assertion.passed);
+  const captures = passed ? observedCaptures : {};
   const captureLines = Object.entries(captures).map(([key, value]) => `Captured ${key} = ${stringifyValue(value)}`);
   const diagnosticResponse = preview.response.body_error
     ? {body:"",body_truncated:true,body_retained_bytes:0}
     : apiResponsePreview(preview.response.body_text);
   // Generated SVG diagnostics are text encoded as an image, so sanitize before
   // encoding. The public output redactor intentionally leaves binary images intact.
-  const evidence = createExecutionOutputRedactor(envelope, () => [{values:{ ...request.runtime_values, ...captures }}])({
+  const redact = createExecutionOutputRedactor(envelope, () => [{values:{ ...request.runtime_values, ...observedCaptures }}]);
+  const evidence = redact({
     status: passed ? "passed" as const : "failed" as const,
     title: request.url || "API step", url: preview.request.url, method: preview.request.method,
     responseStatus: `${preview.response.status} ${preview.response.status_text}`.trim(), captureLines
   });
 
+  const detail = redact({
+    request: {
+      method: preview.request.method,
+      url: preview.request.url,
+      headers: preview.request.headers,
+      body: preview.request.body
+    },
+    response: {
+      status: preview.response.status,
+      status_text: preview.response.status_text,
+      headers: preview.response.headers,
+      ...diagnosticResponse,
+      json: diagnosticResponse.body_truncated ? null : preview.response.body_json
+    },
+    captures,
+    assertions: assertions.map<HelloTestExecutionApiAssertion>((assertion) => ({
+      kind: assertion.kind,
+      passed: assertion.passed,
+      target: assertion.target,
+      expected: assertion.expected,
+      actual: typeof assertion.actual === "string" && Buffer.byteLength(assertion.actual, "utf8") > 8192
+        ? `${apiResponsePreview(assertion.actual, 8192).body}\n[Assertion diagnostic truncated; evaluation used the complete response.]` : assertion.actual
+    }))
+  });
+  for (const [name, value] of Object.entries(preview.request.headers)) {
+    if (value === '[credential reference]') detail.request.headers[name] = value;
+  }
   return {
     status: passed ? "passed" : "failed",
     duration_ms: preview.response.duration_ms,
-    note: passed
+    note: redact(passed
       ? `${preview.request.method} ${preview.request.url} passed with ${preview.response.status}.`
-      : firstFailure?.summary || `${preview.request.method} ${preview.request.url} failed with ${preview.response.status}.`,
-    detail: {
-      request: {
-        method: preview.request.method,
-        url: preview.request.url,
-        headers: preview.request.headers,
-        body: preview.request.body
-      },
-      response: {
-        status: preview.response.status,
-        status_text: preview.response.status_text,
-        headers: preview.response.headers,
-        ...diagnosticResponse,
-        json: diagnosticResponse.body_truncated ? null : preview.response.body_json
-      },
-      captures,
-      assertions: assertions.map<HelloTestExecutionApiAssertion>((assertion) => ({
-        kind: assertion.kind,
-        passed: assertion.passed,
-        target: assertion.target,
-        expected: assertion.expected,
-        actual: typeof assertion.actual === "string" && Buffer.byteLength(assertion.actual, "utf8") > 8192
-          ? `${apiResponsePreview(assertion.actual, 8192).body}\n[Assertion diagnostic truncated; evaluation used the complete response.]` : assertion.actual
-      }))
-    },
+      : firstFailure?.summary || `${preview.request.method} ${preview.request.url} failed with ${preview.response.status}.`),
+    detail,
     captures,
     evidence: {
       dataUrl: buildApiEvidenceDataUrl(evidence),

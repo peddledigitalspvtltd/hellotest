@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useAiLlmDefault } from "@hellotest/integration/frontend/hooks/useAiLlmDefault";
 import { useAiPromptRegistry } from "@hellotest/integration/frontend/hooks/useAiPromptRegistry";
 import { replaceSmartContextPack, stripSmartContextPack } from "../lib/aiDesignStudio";
@@ -8,17 +8,11 @@ import { AiLlmSelect } from "./AiLlmSelect";
 import { SmartContextWorkbench } from "./SmartContextWorkbench";
 import "./AiReviewControls.css";
 
-export type AiReviewControlsProps = {
+type ReviewContextProps = {
   usageKey: string;
   projectId?: string;
   appTypeId?: string;
-  integrations: readonly AiLlmOption[];
-  integrationId: string;
-  onIntegrationIdChange: (value: string) => void;
-  promptGuidance?: string;
-  promptMaxLength?: number;
   contextMaxLength?: number;
-  onPromptGuidanceChange: (value: string) => void;
   additionalContext: string;
   onAdditionalContextChange: (value: string) => void;
   artifactContext: string;
@@ -28,37 +22,68 @@ export type AiReviewControlsProps = {
   onBusyChange?: (busy: boolean) => void;
 };
 
-export function AiReviewControls({ usageKey, projectId, appTypeId, integrations, integrationId, onIntegrationIdChange,
-  promptGuidance, promptMaxLength, contextMaxLength, onPromptGuidanceChange, additionalContext, onAdditionalContextChange, artifactContext,
-  artifactIds, sourceKinds, disabled = false, onBusyChange
+export type AiReviewControlsProps = ReviewContextProps & {
+  integrations: readonly AiLlmOption[];
+  integrationId: string;
+  onIntegrationIdChange: (value: string) => void;
+  promptGuidance?: string;
+  promptMaxLength?: number;
+  onPromptGuidanceChange: (value: string) => void;
+};
+
+export function AiReviewControls({
+  integrations, integrationId, onIntegrationIdChange, promptGuidance, promptMaxLength, onPromptGuidanceChange, ...context
 }: AiReviewControlsProps) {
+  const { usageKey, projectId, onBusyChange } = context;
   const { getPrompt, query } = useAiPromptRegistry();
   const defaultPrompt = getPrompt(usageKey);
   const defaultIntegrationId = useAiLlmDefault({ usageKey, projectId, integrations });
   const [contextBusy, setContextBusy] = useState(false);
+  const updateContextBusy = useCallback((value: boolean) => {
+    setContextBusy(value);
+    onBusyChange?.(value);
+  }, [onBusyChange]);
   useEffect(() => {
     if (promptGuidance === undefined && !query.isFetching) onPromptGuidanceChange(defaultPrompt);
   }, [defaultPrompt, onPromptGuidanceChange, promptGuidance, query.isFetching]);
+  const busy = context.disabled || contextBusy;
+  const promptLimit = Math.max(0, Math.min(4_000, promptMaxLength ?? Infinity));
+
+  return (
+    <AiReviewContextControls
+      {...context}
+      onBusyChange={updateContextBusy}
+      providerControl={<AiLlmSelect defaultIntegrationId={defaultIntegrationId} disabled={busy} integrations={integrations} onChange={onIntegrationIdChange} scopeKey={`${projectId}:${usageKey}`} value={integrationId} />}
+      promptControl={<>
+        <label>
+          <span>Review guidance</span>
+          <textarea aria-label="AI review prompt" disabled={busy} maxLength={promptLimit} onChange={(event) => onPromptGuidanceChange(event.target.value)} rows={5} value={promptGuidance ?? defaultPrompt} />
+        </label>
+        <button className="ghost-button compact" disabled={busy} onClick={() => onPromptGuidanceChange(defaultPrompt)} type="button">Reset feature prompt</button>
+      </>}
+    />
+  );
+}
+
+export function AiReviewContextControls({ usageKey, projectId, appTypeId, contextMaxLength, additionalContext, onAdditionalContextChange,
+  artifactContext, artifactIds, sourceKinds, disabled = false, onBusyChange, providerControl, promptControl
+}: ReviewContextProps & { providerControl?: ReactNode; promptControl?: ReactNode }) {
+  const [contextBusy, setContextBusy] = useState(false);
   useEffect(() => {
     onBusyChange?.(contextBusy);
     return () => onBusyChange?.(false);
   }, [contextBusy, onBusyChange]);
   const busy = disabled || contextBusy;
   const contextLimit = Math.max(0, Math.min(12_000, contextMaxLength ?? 12_000));
-  const promptLimit = Math.max(0, Math.min(4_000, promptMaxLength ?? Infinity));
   const profile = AI_REVIEW_CONTEXT_PROFILES[usageKey];
 
   return (
     <div className="ai-review-controls">
-      <AiLlmSelect defaultIntegrationId={defaultIntegrationId} disabled={busy} integrations={integrations} onChange={onIntegrationIdChange} scopeKey={`${projectId}:${usageKey}`} value={integrationId} />
+      {providerControl}
       <details className="ai-review-controls__details">
-        <summary>Prompt and Smart Context</summary>
+        <summary>{promptControl ? "Prompt and Smart Context" : "Review evidence and Smart Context"}</summary>
         <div className="ai-review-controls__body">
-          <label>
-            <span>Review guidance</span>
-            <textarea aria-label="AI review prompt" disabled={busy} maxLength={promptLimit} onChange={(event) => onPromptGuidanceChange(event.target.value)} rows={5} value={promptGuidance ?? defaultPrompt} />
-          </label>
-          <button className="ghost-button compact" disabled={busy} onClick={() => onPromptGuidanceChange(defaultPrompt)} type="button">Reset feature prompt</button>
+          {promptControl}
           <SmartContextWorkbench
             appTypeId={appTypeId}
             contextLimit={Math.max(0, contextLimit - stripSmartContextPack(additionalContext).length - 7)}

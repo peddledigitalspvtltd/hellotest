@@ -1,17 +1,18 @@
 import { parseJUnitXmlTestCases } from "@hellotest/automation/frontend/lib/junitImport";
 import { parsePostmanCollectionTestCases } from "@hellotest/automation/frontend/lib/postmanImport";
-import { parseTestCaseCsv, type ImportedTestCaseRow } from "./testCaseImport";
+import { parseTestCaseCsv, stageNormalizedTestCases, stageTestCaseCsv } from "./testCaseImport";
 import { parseTestNgXmlTestCases } from "@hellotest/automation/frontend/lib/testNgImport";
+import type { ImportPreviewData } from "@hellotest/platform/frontend/src/shared/components/EditableImportPreview";
 
 export type TestCaseImportSource = "csv" | "junit_xml" | "testng_xml" | "postman_collection";
 export type TestCaseImportSourceSelection = TestCaseImportSource | "auto";
 
 export type PreparedTestCaseImportBatch = {
   id: string;
-  rowOffset?: number;
   fileName: string;
   source: TestCaseImportSource;
-  rows: ImportedTestCaseRow[];
+  preview: ImportPreviewData;
+  normalized: boolean;
   warnings: string[];
 };
 
@@ -22,22 +23,6 @@ export const TEST_CASE_IMPORT_SOURCE_OPTIONS: Array<{ value: TestCaseImportSourc
   { value: "testng_xml", label: "TestNG XML" },
   { value: "postman_collection", label: "Postman collection" }
 ];
-
-export const getTestCaseImportSourceLabel = (source: TestCaseImportSource) => {
-  if (source === "junit_xml") {
-    return "JUnit XML";
-  }
-
-  if (source === "testng_xml") {
-    return "TestNG XML";
-  }
-
-  if (source === "postman_collection") {
-    return "Postman collection";
-  }
-
-  return "CSV";
-};
 
 const detectXmlImportSource = (text: string): TestCaseImportSource => {
   const parser = new DOMParser();
@@ -131,13 +116,13 @@ export async function prepareTestCaseImportBatch(
     sourceSelection === "auto"
       ? detectTestCaseImportSource(file.name, text)
       : sourceSelection;
-  const parsed = parseImportedTestCaseSource(resolvedSource, text);
-
+  const source = resolvedSource === "csv" ? null : parseImportedTestCaseSource(resolvedSource, text);
+  const staged = source ? { preview: stageNormalizedTestCases(source.rows), warnings: source.warnings } : stageTestCaseCsv(text);
   return {
     id: globalThis.crypto?.randomUUID?.() || `import-batch-${Date.now()}-${Math.random().toString(16).slice(2)}`,
     fileName: file.name,
     source: resolvedSource,
-    rows: parsed.rows,
-    warnings: parsed.warnings
+    normalized: Boolean(source),
+    ...staged
   };
 }

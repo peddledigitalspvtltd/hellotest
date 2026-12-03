@@ -32,8 +32,9 @@ test('full web recording commits through real nested step transactions without c
     new Function('require', 'exports', 'module', `${fs.readFileSync(filename, 'utf8')}\nmodule.exports._applyRecorderSteps=applyRecorderSteps;`)(createRequire(filename), loaded.exports, loaded);
     const apply = loaded.exports._applyRecorderSteps;
     const read = id => db.prepare('SELECT * FROM test_steps WHERE test_case_id=? ORDER BY step_order,id').all(id);
-    const source = await cases.createTestCase({ app_type_id: app, title: 'Manual account journey', automated: 'no', created_by: author, steps: [
-      { action: 'Prepare account', step_type: 'api', api_request: { method: 'POST', url: 'https://fixture.test/account' } },
+    const source = await cases.createTestCase({ app_type_id: app, title: 'Manual account journey', automated: 'no', created_by: author,
+      parameter_values: {'t.account':'manual-account','t.stale':'manual-only','t.login':'configured-login'}, steps: [
+      { action: 'Prepare account', step_type: 'api', api_request: { method: 'POST', url: 'https://fixture.test/account', headers: [{key:'X-Account',value:'@t.account'}] } },
       { action: 'Remove account', step_type: 'api', api_request: { method: 'DELETE', url: 'https://fixture.test/account' } }
     ] });
     const shared = await groups.createSharedStepGroup({ app_type_id: app, name: 'Reusable manual sign-in', created_by: author, steps: [
@@ -55,16 +56,36 @@ test('full web recording commits through real nested step transactions without c
     };
     assert.equal(initial.filter(row => row.reusable_group_id === shared.id).length, 3);
     const candidate = index => ({ source_action_index: index, action: `Recorded action ${index}`, expected_result: '', step_type: 'web', keyword: 'web.click', automation_code: `await page.locator("#recorded-${index}").click();` });
-    const save = async (candidates, expectedSteps) => apply({ testCase: automation, stepCandidates: candidates, expectedSteps: expectedSteps || await read(automation.id), createdBy: author });
+    const save = async (candidates, expectedSteps, privateParameterNames) => apply({ testCase: automation, stepCandidates: candidates, expectedSteps: expectedSteps || await read(automation.id), createdBy: author, privateParameterNames });
 
     await t.test('replacement removes surplus web rows, detaches reused groups and retains API order and manual source', async () => {
-      const result = await save([candidate(1), candidate(2)], initial), saved = await read(automation.id);
+      await cases.updateTestCase(automation.id,{parameter_values:{'t.own':'case-owned'}});
+      const section = initial.find(row => row.step_type === 'web');
+      const savedSection = await apply({testCase:automation,stepCandidates:[candidate(0)],targetStepId:section.id,expectedSteps:initial,createdBy:author});
+      assert.equal(savedSection[0].step_id,section.id);
+      const linkedBefore=await cases.withParameterDefaults(await cases.getTestCase(automation.id),{projectId:project});
+      assert.equal(linkedBefore.test_data_options.linked_manual_parameter_policy,undefined);
+      assert.equal(linkedBefore.inherited_parameter_values['t.stale'],'manual-only');
+      const binding={...candidate(2),automation_code:'await page.locator("#login").fill("@t.login");'};
+      const result = await save([candidate(1), binding]), saved = await read(automation.id);
       assert.equal(result.length, 2);
       assert.deepEqual(saved.map(row => row.action), ['Prepare account', 'Recorded action 1', 'Recorded action 2', 'Remove account']);
       assert.deepEqual(saved.map(row => row.step_order), [1, 2, 3, 4]);
       assert.deepEqual(saved.filter(row => row.step_type === 'api').map(row => row.api_request), initial.filter(row => row.step_type === 'api').map(row => row.api_request));
       assert.ok(saved.filter(row => row.step_type === 'web').every(row => !row.group_id && !row.reusable_group_id && !row.expected_result));
-      assert.equal((await cases.getTestCase(automation.id)).automation_status, 'ready');
+      const stored=await cases.getTestCase(automation.id);
+      assert.equal(stored.automation_status,'ready');
+      assert.equal(stored.test_data_options.linked_manual_parameter_policy,'recorded_plan');
+      assert.deepEqual(stored.manual_test_case_ids,[source.id]);
+      const projected=await cases.withParameterDefaults(stored,{projectId:project});
+      assert.deepEqual(projected.inherited_parameter_values,{'t.account':'manual-account','t.login':'configured-login'});
+      assert.deepEqual(projected.effective_parameter_values,{'t.account':'manual-account','t.login':'configured-login','t.own':'case-owned'});
+      const plan=await require('../../../testing/backend/services/runParameterPlan.service').buildRunParameterPlan({
+        project_id:project,app_type_id:app,test_case_ids:[automation.id]
+      });
+      assert.deepEqual(plan.parameters.map(item=>item.name).sort(),['t.account','t.login','t.own']);
+      await cases.updateTestCase(automation.id,{test_data_options:{override_shared_sections:false}});
+      assert.equal((await cases.getTestCase(automation.id)).test_data_options.linked_manual_parameter_policy,'recorded_plan');
       assert.deepEqual(await read(source.id), manualBefore);await assertSharedDefinition();
     });
 
@@ -82,9 +103,10 @@ test('full web recording commits through real nested step transactions without c
       await db.query(`CREATE FUNCTION fixture_reject_recorder_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.test_case_id='${automation.id}' THEN RAISE EXCEPTION 'Fixture rejects recorder commit' USING ERRCODE='23514'; END IF; RETURN NULL; END $$`);
       await db.query('CREATE CONSTRAINT TRIGGER fixture_recorder_commit AFTER INSERT OR UPDATE ON test_steps DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fixture_reject_recorder_commit()');
       try {
-        await assert.rejects(save([candidate(91), candidate(92), candidate(93), candidate(94), candidate(95)]), /Fixture rejects recorder commit/);
+        await assert.rejects(save([candidate(91), candidate(92), candidate(93), candidate(94), candidate(95)], before, ['r.recorded_secret_91']), /Fixture rejects recorder commit/);
         assert.deepEqual(await read(automation.id), before);
         assert.equal(String((await cases.getTestCase(automation.id)).updated_at), String(caseBefore.updated_at));
+        assert.deepEqual((await cases.getTestCase(automation.id)).test_data_options, caseBefore.test_data_options);
       } finally { await db.query('DROP TRIGGER fixture_recorder_commit ON test_steps');await db.query('DROP FUNCTION fixture_reject_recorder_commit()'); }
       assert.deepEqual(await read(source.id), manualBefore);await assertSharedDefinition();
     });
@@ -98,11 +120,66 @@ test('full web recording commits through real nested step transactions without c
       assert.deepEqual(await save([]), []);assert.deepEqual(await read(automation.id), latest);
     });
 
+    await t.test('a recording commits private input names without adding values to case data', async () => {
+      const privateKey = 'r.recorded_secret_2';
+      const entry = { ...candidate(2), action: 'Fill private input using @r.recorded_secret_2',
+        automation_code: 'await page.locator("#private").fill("@r.recorded_secret_2");' };
+      const original = await cases.getTestCase(automation.id);
+      await save([entry], undefined, [privateKey]);
+      const stored = await cases.getTestCase(automation.id);
+      assert.deepEqual(stored.parameter_values, original.parameter_values);
+      assert.deepEqual(stored.test_data_options.private_parameter_names, [privateKey]);
+      assert.match((await read(automation.id)).find(row => row.step_type === 'web').automation_code, /@r\.recorded_secret_2/);
+    });
+
     const imports = require('../../backend/services/recordingImport.service').createRecordingImportService({ db });
     const identity = sessionId => ({ projectId: project, sourceCaseId: automation.id, userId: author, sessionId,
       transactionId: randomUUID(), parameterBindings: [], capture: { id: sessionId, status: 'stopped', actions: [{ index: 1, value: 'Private input only hashed in receipt identity' }] } });
     const importPlan = (input, candidates) => imports.commit(input, automation.id, async () => ({ test_case_id: automation.id,
       generated_step_count: candidates.length, step_updates: (await save(candidates)).map(({ automation_code, ...step }) => step) }));
+
+    await t.test('the recording commits pending Test Params and data settings with the plan and replays that result safely', async () => {
+      const data = require('@hellotest/testing/backend/services/testDataSet.service');
+      const dataset = await data.createTestDataSet({ project_id: project, app_type_id: app, name: 'Recorded inputs', mode: 'table',
+        columns: ['t.account'], rows: [{ 't.account': 'dataset account' }] });
+      const before = await cases.getTestCase(automation.id), plan = await read(automation.id);
+      const { recorderCaseDataPatch } = require('../../backend/lib/recording/automationRecorderCaseData');
+      const caseData = { expected_revision: before.revision, parameter_values: { 't.account': 'fixture recorded value' }, test_data_set_ids: [dataset.id],
+        test_data_options: { override_shared_sections: false, parameter_overrides: ['t.account'] } };
+      const input = { ...identity('case-data-save'), caseData };
+      const update = id => cases.updateTestCase(id, recorderCaseDataPatch(before, caseData), { syncSharedGroups: false });
+      const applyData = options => apply({ testCase: before, stepCandidates: [candidate(88)], expectedSteps: plan, createdBy: author,
+        saveCaseData: update, privateParameterNames: ['r.recorded_secret_88'], ...options });
+
+      await assert.rejects(imports.commit(input, automation.id, async () => {
+        await applyData();
+        throw new Error('Fixture rejects combined recording commit');
+      }), /Fixture rejects combined recording commit/);
+      assert.deepEqual(await read(automation.id), plan);
+      assert.equal(await imports.load(input), null);
+      assert.deepEqual((await cases.getTestCase(automation.id)).parameter_values, before.parameter_values);
+      assert.deepEqual((await cases.getTestCase(automation.id)).test_data_set_ids, before.test_data_set_ids);
+      assert.deepEqual(await applyData({ stepCandidates: [], saveCaseData: () => assert.fail('Empty capture must not save test data') }), []);
+
+      const saved = await imports.commit(input, automation.id, async () => {
+        const applied = await applyData();
+        return { test_case_id: automation.id, generated_step_count: applied.length, case_data_saved: true };
+      });
+      const updated = await cases.getTestCase(automation.id);
+      assert.equal(saved.case_data_saved, true);
+      assert.deepEqual(updated.test_data_set_ids, [dataset.id]);
+      const effective = require('@hellotest/testing/backend/services/effectiveCaseDataSets.service');
+      assert.equal((await effective.loadEffectiveCaseDataSets({ testCaseIds: [automation.id], projectId: project }))[0].id, dataset.id);
+      assert.deepEqual(await effective.loadEffectiveCaseDataSets({ testCaseIds: [automation.id], projectId: project, includeOwnMapping: false }), []);
+      assert.deepEqual(updated.parameter_values, caseData.parameter_values);
+      assert.equal(updated.test_data_options.override_shared_sections, false);
+      assert.deepEqual(updated.test_data_options.parameter_overrides, ['t.account']);
+      assert.equal(updated.test_data_options.linked_manual_parameter_policy, 'recorded_plan');
+      assert.deepEqual(updated.test_data_options.private_parameter_names, [...before.test_data_options.private_parameter_names, 'r.recorded_secret_88'].sort());
+      assert.deepEqual(await imports.commit(input, automation.id, () => assert.fail('Retry must only reuse receipt')), { ...saved, idempotent_replay: true });
+      await assert.rejects(imports.load({ ...input, caseData: { ...caseData, parameter_values: { 't.account': 'other value' } } }), { code: 'AUTOMATION_RECORDER_IMPORT_CONFLICT' });
+      assert.ok(!JSON.stringify(await imports.load(input)).includes('fixture recorded value'));
+    });
 
     await t.test('a lost response replays the committed full-plan receipt after later edits without replacing those edits', async () => {
       const input = identity('full-save'), result = await importPlan(input, [candidate(101), candidate(102)]);
@@ -130,12 +207,14 @@ test('full web recording commits through real nested step transactions without c
     await t.test('a selected-section import and its receipt are atomic, preserve its prose, reject stale snapshots, and replay safely', async () => {
       const initial = await read(automation.id), target = initial.find(row => row.step_type === 'web'), input = { ...identity('section-save'), targetStepId: target.id };
       const run = () => imports.commit(input, automation.id, async () => ({ step_updates: await apply({ testCase: automation,
-        stepCandidates: [candidate(301), candidate(302)], expectedSteps: initial, targetStepId: target.id, createdBy: author }) }));
+        stepCandidates: [candidate(301), candidate(302)], expectedSteps: initial, targetStepId: target.id, createdBy: author,
+        privateParameterNames: ['r.recorded_secret_302'] }) }));
       const saved = await run(), after = await read(automation.id);
       assert.equal(saved.step_updates.length, 1);
       assert.equal(after.find(row => row.id === target.id).action, target.action);
       assert.match(after.find(row => row.id === target.id).automation_code, /recorded-301/);
       assert.match(after.find(row => row.id === target.id).automation_code, /recorded-302/);
+      assert.ok((await cases.getTestCase(automation.id)).test_data_options.private_parameter_names.includes('r.recorded_secret_302'));
       assert.deepEqual(await run(), { ...saved, idempotent_replay: true });
       await assert.rejects(apply({ testCase: automation, stepCandidates: [candidate(999)], expectedSteps: initial, targetStepId: target.id, createdBy: author }), { code: 'AUTOMATION_RECORDER_CASE_CHANGED' });
       assert.deepEqual(await read(automation.id), after);

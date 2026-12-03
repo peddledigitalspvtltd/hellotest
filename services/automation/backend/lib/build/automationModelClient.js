@@ -33,8 +33,8 @@ const extractJsonPayload = (content) => {
   }
 };
 
-const fetchWithTimeout = async (url, init = {}, timeoutMs = LLM_TIMEOUT_MS, integration, featureKey, maxAttempts, {beforeDispatch, idempotent = false} = {}) => {
-  return fetchLlmWithRetry(url, init, { integration, featureKey, timeoutMs, maxAttempts, beforeDispatch, idempotent, bufferedProposal: idempotent === true, operation: "automation.generate" });
+const fetchWithTimeout = async (url, init = {}, timeoutMs = LLM_TIMEOUT_MS, integration, featureKey, maxAttempts, {beforeDispatch, idempotent = false, onTransportEvent} = {}) => {
+  return fetchLlmWithRetry(url, init, { integration, featureKey, timeoutMs, maxAttempts, beforeDispatch, idempotent, bufferedProposal: idempotent === true, onTransportEvent, operation: "automation.generate" });
 };
 
 const resolveLlmIntegration = async (integrationId, { allowFallback = true, userId, usageKey, projectId } = {}) => {
@@ -66,7 +66,7 @@ const resolveLlmIntegration = async (integrationId, { allowFallback = true, user
   return integration;
 };
 
-const requestChatCompletion = async ({ integration, prompt, content, featureKey, signal, timeoutMs = LLM_TIMEOUT_MS, maxAttempts, onCapacityWait, onJsonRetry, activeGoal, browserActor = false, browserReview = false, nativeTools, beforeDispatch, upstreamPhase }) => {
+const requestChatCompletion = async ({ integration, prompt, content, featureKey, signal, timeoutMs = LLM_TIMEOUT_MS, maxAttempts, onCapacityWait, onJsonRetry, onTransportEvent, activeGoal, browserActor = false, browserReview = false, nativeTools, beforeDispatch, upstreamPhase }) => {
   // Only these host-selected phases return buffered proposals/source. They do
   // not execute MCP or accept a browser action until one response is validated.
   const bufferedUpstream = maxAttempts !== 1 && ['upstream_browser_actor','upstream_source','upstream_instruction_mapping','upstream_api_source'].includes(upstreamPhase);
@@ -109,7 +109,7 @@ const requestChatCompletion = async ({ integration, prompt, content, featureKey,
         }
       ]
     })
-  }, remainingMs, integration, featureKey, bufferedUpstream ? bufferedAttempts : maxAttempts, {beforeDispatch, idempotent: bufferedUpstream});
+  }, remainingMs, integration, featureKey, bufferedUpstream ? bufferedAttempts : maxAttempts, {beforeDispatch, idempotent: bufferedUpstream, onTransportEvent});
 
   if (!response.ok) {
     const raw = await response.text();

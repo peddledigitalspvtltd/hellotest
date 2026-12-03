@@ -1,4 +1,5 @@
 const { aiInstructionBlock } = require('@hellotest/platform/backend/src/utils/aiInstructionBlocks');
+const { aiBulletItems } = require('@hellotest/platform/backend/src/utils/aiBulletText');
 const { requireAiAssessment } = require("@hellotest/platform/backend/src/utils/requireAiAssessment");
 const crypto = require("crypto");
 const aiLlmSelectionService = require("@hellotest/integration/backend/services/aiLlmSelection.service");
@@ -86,14 +87,8 @@ const ensureBulletListHtml = (value, fallbackText = "") => {
     return safeHtml.replace(/<ol>/gi, "<ul>").replace(/<\/ol>/gi, "</ul>");
   }
 
-  const plainText = safeHtml
-    .replace(/<br>/gi, "\n")
-    .replace(/<\/(?:p|blockquote)>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .split(/\n+/)
-    .map((item) => item.replace(/\s+/g, " ").trim())
-    .filter(Boolean);
-  const items = plainText.length ? plainText : [normalizeText(fallbackText, 20_000)].filter(Boolean);
+  const plainText = aiBulletItems(safeHtml);
+  const items = plainText.length ? plainText : aiBulletItems(normalizeText(fallbackText, 20_000));
 
   return `<ul>${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`;
 };
@@ -125,10 +120,9 @@ const requestRephrase = async ({ integration, input }) => {
           {
             role: "system",
             content: [
-              aiInstructionBlock("ai.content.rephrase", "richTextAi.response.1"),
-              input.entityType.toLowerCase() === "project"
-                ? aiInstructionBlock("ai.content.rephrase", "richTextAi.response.7")
-                : aiInstructionBlock("ai.content.rephrase", "richTextAi.response.8")
+              aiInstructionBlock(input.featureKey, "richTextAi.response.1"),
+              aiInstructionBlock(input.featureKey, "richTextAi.response.8"),
+              ...(input.requiresStructuredBullets ? [aiInstructionBlock(input.featureKey, "richTextAi.response.7")] : [])
             ].join(" ")
           },
           {
@@ -191,6 +185,9 @@ exports.rephrase = async ({ user, projectId, content, contentHtml, entityType, e
   };
   input.featureKey = ['requirement', 'story'].includes(input.entityType.toLowerCase()) && /description/i.test(`${input.fieldLabel} ${input.ariaLabel}`)
     ? 'ai.requirement.description_rephrase' : 'ai.content.rephrase';
+  const normalizedFieldLabel = `${input.fieldLabel} ${input.ariaLabel}`.replace(/[_-]+/g, " ");
+  input.requiresStructuredBullets = input.entityType.toLowerCase() === "project"
+    || /\b(?:description|acceptance criteria|root cause|expected result|actual result)\b/i.test(normalizedFieldLabel);
   const safeOriginal = sanitizeAllowedHtml(input.contentHtml || plainTextHtml(input.content));
   let integration = null;
   let generated = safeOriginal;
@@ -216,7 +213,7 @@ exports.rephrase = async ({ user, projectId, content, contentHtml, entityType, e
   }
 
   requireAiAssessment({ integration, failed: Boolean(fallbackReason) });
-  const requiresStructuredBullets = input.entityType.toLowerCase() === "project";
+  const { requiresStructuredBullets } = input;
   if (requiresStructuredBullets) {
     generated = ensureBulletListHtml(generated, input.content);
   }

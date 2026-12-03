@@ -213,8 +213,11 @@ const FEATURE_GROUPS = [
     label: "AI assistance",
     description: "Story and test-case authoring, assurance, grooming, defect drafting, Smart Run and quality analysis.",
     features: [
-      {"key":"hellotest.ai.requirement_design","label":"AI Story creation, completion, grooming & assurance","routes":["/requirements","/design"]},
-      {"key":"hellotest.ai.test_authoring","label":"AI test-case generation, improvement & assurance","routes":["/test-cases"]},
+      {"key":"hellotest.ai.requirement_design","label":"AI Story creation and completion","routes":["/requirements","/design"]},
+      {"key":"hellotest.ai.story_grooming","label":"AI Grooming","routes":["/stories","/backlog"],"permissions":["requirement.ai"]},
+      {"key":"hellotest.ai.story_assurance","label":"AI Story Assurance","routes":["/stories","/backlog"],"permissions":["requirement.ai"]},
+      {"key":"hellotest.ai.test_authoring","label":"AI Test Case generation and improvement","routes":["/test-cases"]},
+      {"key":"hellotest.ai.test_case_assurance","label":"AI Quality Assurance","routes":["/test-cases"],"permissions":["testcase.ai"]},
       {"key":"hellotest.ai.test_data_generation","label":"Synthetic test data generation","routes":["/test-data"]},
       {"key":"hellotest.ai.content_rephrase","label":"Rich-text AI rephrase","routes":["/projects","/requirements","/test-cases","/design","/issues","/automation","/shared-steps","/test-environments","/test-data"]},
       {"key":"hellotest.ai.bug_triage","label":"AI-assisted Defect drafting and triage","routes":["/issues","/feedback"],"permissions":["feedback.create","feedback.manage"]},
@@ -291,6 +294,9 @@ const DEFAULT_FEATURE_FLAGS = Object.fromEntries(FEATURE_DEFINITIONS.map((featur
 // Preview and step-code are intentionally independent: manual editors use them
 // without requiring the Automation workspace.
 const FEATURE_DEPENDENCIES = {
+  "hellotest.ai.story_grooming": ["hellotest.ai.requirement_design"],
+  "hellotest.ai.story_assurance": ["hellotest.ai.requirement_design"],
+  "hellotest.ai.test_case_assurance": ["hellotest.ai.test_authoring"],
   "hellotest.manual.run_gherkin": ["hellotest.manual.runs"],
   "hellotest.automation.assets": ["hellotest.automation.workspace"],
   "hellotest.automation.object_repository": ["hellotest.automation.workspace"],
@@ -319,6 +325,10 @@ const OPTIONAL_FEATURE_DEPENDENCIES = {
 const PERMISSION_FEATURE_MAP = Object.fromEntries(PERMISSIONS.map(permission => [permission.code, PERMISSION_FEATURES[permission.code] || []]));
 
 const ROUTE_FEATURES = new Map([
+  ["POST /requirements/:id/ai-groom-preview", ["hellotest.ai.story_grooming"]],
+  ["POST /requirements/:id/ai-groom-jobs", ["hellotest.ai.story_grooming"]],
+  ["POST /requirements/:id/ai-impact-preview", ["hellotest.ai.story_assurance"]],
+  ["POST /test-cases/:id/ai-impact-preview", ["hellotest.ai.test_case_assurance"]],
   ["GET /test-cases/automation/agent-activities", ["hellotest.automation.builder"]],
   ["GET /test-cases/automation/jobs/:transactionId/screenshots/:artifactId", ["hellotest.automation.builder"]],
   ["GET /test-cases/automation/jobs/:transactionId/previews/:artifactId", ["hellotest.automation.builder"]],

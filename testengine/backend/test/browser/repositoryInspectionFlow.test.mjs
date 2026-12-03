@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { chromium } from "playwright";
 import Fastify from "fastify";
 import { registerRecorderRoutes } from "../../dist/lib/recorder.js";
+import { resolveTestEngineSharedSecret } from "../../dist/lib/testEngineSecurity.js";
 const require = createRequire(import.meta.url);
 const integrations = require("../../../../services/integration/backend/services/integration.service.js");
 const projects = require("../../../../services/platform/backend/services/project.service.js");
@@ -103,4 +104,57 @@ test("remote browser proxy blocks redirect and WebSocket access to non-allowlist
     request.on("error", reject); request.end();
   });
   assert.equal(connectStatus, 403, "TLS/WebSocket CONNECT tunnels must also enforce private-network policy");
+});
+
+test("inspector captures and validates an open-shadow target inside the captured iframe, with a top-page decoy", { timeout: 30_000 }, async t => {
+  const previous = process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
+  process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = "127.0.0.1";
+  t.after(() => { if (previous === undefined) delete process.env.RECORDER_ALLOWED_PRIVATE_HOSTS; else process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = previous; });
+  const engine = Fastify();
+  let ready;
+  const fixtureReady = new Promise(resolve => { ready = resolve; });
+  engine.get("/fixture", async (_req, reply) => reply.type("text/html").send(`<!doctype html>
+    <button data-testid="approve">Approve</button>
+    <iframe id="workspace" src="/widget" style="position:absolute;left:80px;top:70px;width:250px;height:180px;border:0"></iframe>`));
+  engine.get("/widget", async (_req, reply) => reply.type("text/html").send(`<!doctype html>
+    <div id="target" role="button" style="position:absolute;left:0;top:0"></div>
+    <script>const shadow = document.querySelector('#target').attachShadow({mode:'open'});
+    shadow.innerHTML='<button data-testid="approve">Approve</button>';
+    fetch('/ready',{method:'POST'});</script>`));
+  engine.post("/ready", async () => { ready(); return { ready: true }; });
+  await registerRecorderRoutes(engine);
+  const origin = await engine.listen({ host: "127.0.0.1", port: 0 });
+  const fixtureUrl = origin + "/fixture";
+  t.after(() => engine.close());
+  const created = await engine.inject({ method: "POST", url: "/api/v1/recorder/sessions", headers: {
+    "x-hellotest-testengine-secret": resolveTestEngineSharedSecret().secret
+  }, payload: {
+    start_url: fixtureUrl, purpose: "repository-inspect", recorder_mode: "remote"
+  } });
+  assert.equal(created.statusCode, 202, created.body);
+  const session = created.json();
+  const route = "/api/v1/recorder/sessions/" + session.id;
+  const headers = { "x-hellotest-recorder-token": new URL(session.live_view_path, origin).searchParams.get("token") };
+  const operation = (path, payload) => engine.inject({ method: payload ? "POST" : "GET", url: route + path, headers, payload });
+  await fixtureReady;
+  const started = await operation("/inspect/start", {});
+  assert.equal(started.statusCode, 200, started.body);
+  const pageId = started.json().page.id;
+  const clicked = await operation("/input", { type: "click", x: 100, y: 80, page_id: pageId });
+  assert.equal(clicked.statusCode, 200, clicked.body);
+  const inspected = await operation("/inspect/result?page_id=" + encodeURIComponent(pageId));
+  assert.equal(inspected.statusCode, 200, inspected.body);
+  const result = inspected.json();
+  assert.equal(result.element.locator, 'frameLocator("#workspace").getByTestId("approve")');
+  assert.ok(result.element.locator_candidates.every(candidate => candidate.locator.startsWith('frameLocator("#workspace").')));
+  const validated = await operation("/inspect/validate", { page_id: pageId, expected_page_url: fixtureUrl, fields: [{ locator: result.element.locator }] });
+  assert.equal(validated.statusCode, 200, validated.body);
+  assert.equal(validated.json().fields[0].validation_status, "unique");
+  const highlighted = await operation("/highlight", { page_id: pageId, expected_page_url: fixtureUrl, locator: result.element.locator });
+  assert.equal(highlighted.statusCode, 200, highlighted.body);
+  assert.equal(highlighted.json().found, true);
+  const stale = await operation("/inspect/validate", { page_id: pageId, expected_page_url: fixtureUrl + "?old", fields: [{ locator: result.element.locator }] });
+  assert.equal(stale.statusCode, 409);
+  assert.match(stale.json().message, /has navigated/);
+  await operation("/stop", {});
 });

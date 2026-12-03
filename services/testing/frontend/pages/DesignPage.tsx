@@ -2573,7 +2573,7 @@ function SuiteSidebar({
         </div>
 
         <TileBrowserPane className="test-case-library-scroll suite-tile-browser">
-          {isLoading ? <TileCardSkeletonGrid /> : null}
+          {isLoading ? <TileCardSkeletonGrid label="Loading test suites" /> : null}
           {!isLoading && !hasAnySuites ? (
             <div className="empty-state compact">
               <div>No suites yet. Create your first suite to start organizing reusable cases.</div>
@@ -3238,7 +3238,7 @@ function TestCaseList({
         </div>
 
         <TileBrowserPane className="test-case-library-scroll">
-          {isLoading ? <TileCardSkeletonGrid /> : null}
+          {isLoading ? <TileCardSkeletonGrid label="Loading cases" /> : null}
           {!isLoading && !cases.length ? (
             searchTerm || activeFilterCount ? (
               <div className="empty-state compact">No test cases match this scope yet.</div>

@@ -8,6 +8,7 @@ import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { randomUUID } from "node:crypto";
 import { buildAcceptedRun, buildCapabilities } from "./lib/pipeline.js";
 import { queueRunExecution, saveAcceptedRun } from "./lib/executor.js";
+import { PAIRED_SOURCE_CAPABILITIES } from "./lib/pairedLocalExecution.js";
 import { createOpsTelemetry } from "./lib/opsTelemetry.js";
 import { startQueueWorker, type QueueWorkerController } from "./lib/queueWorker.js";
 import { getRun, getRunEnvelope, listRuns, saveRun } from "./lib/runStore.js";
@@ -150,7 +151,7 @@ registerTestEngineReadiness(app, {
 app.get("/health", async () => ({
   ...buildLiveHealth(),
   ready: !shuttingDown && sharedSecretConfig.ready && Boolean(opsTelemetry) && Boolean(queueWorker?.getHealthSnapshot().ready),
-  capabilities: { repository_inspection: true, local_execution: true, parameter_expressions_v1: true, playwright_mcp_runtime: PLAYWRIGHT_MCP_RUNTIME },
+  capabilities: { repository_inspection: true, local_execution: true, ...PAIRED_SOURCE_CAPABILITIES, playwright_mcp_runtime: PLAYWRIGHT_MCP_RUNTIME },
   supported_web_engines: ["playwright", "selenium"],
   queue_worker: queueWorker?.getHealthSnapshot() || null,
   ops_telemetry: getOpsTelemetry().getHealthSnapshot()

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { getAutomationActivity, mergeAutomationActivity, streamAutomationBuildActivity, type AutomationActivity } from '../lib/automationActivityStream';
+import { automationActivityCursor, automationActivityIsActive, getAutomationActivity, mergeAutomationActivity, streamAutomationBuildActivity, type AutomationActivity } from '../lib/automationActivityStream';
 
 export function useAutomationActivityStream({ activityId, enabled = true, onActivity, onUnavailable }: { activityId?: string | null; enabled?: boolean; onActivity: (activity: AutomationActivity) => void; onUnavailable?: (error: Error) => void }) {
   const callback = useRef(onActivity); callback.current = onActivity;
@@ -8,7 +8,7 @@ export function useAutomationActivityStream({ activityId, enabled = true, onActi
   const [error, setError] = useState<Error | null>(null);
   const [resumed, setResumed] = useState(false);
   useEffect(() => {
-    if (!enabled || !activityId) { setState('idle'); return; }
+    if (!enabled || !activityId) { setState('idle'); setError(null); setResumed(false); return; }
     setError(null);
     setResumed(false);
     const controller = new AbortController(); let snapshot: AutomationActivity | null = null, cursor = 0, failures = 0, reconnecting = false;
@@ -20,7 +20,7 @@ export function useAutomationActivityStream({ activityId, enabled = true, onActi
     const denied = (failure: unknown) => [401, 403, 404].includes(Number((failure as {statusCode?: number; status?: number})?.statusCode || (failure as {status?: number})?.status));
     const publish = (next: AutomationActivity) => {
       if (controller.signal.aborted) return;
-      cursor = Math.max(cursor, next.events_next_offset || 0);
+      cursor = automationActivityCursor(next, activityId, cursor);
       snapshot = mergeAutomationActivity(snapshot, next); callback.current(snapshot);
     };
     const wait = (ms: number) => new Promise<void>(resolve => {
@@ -32,7 +32,6 @@ export function useAutomationActivityStream({ activityId, enabled = true, onActi
         setState(failures ? 'polling' : 'connecting');
         try {
           const result = await streamAutomationBuildActivity(activityId, next => { if (reconnecting) setResumed(true); failures = 0; setState('streaming'); publish(next); }, controller.signal, cursor);
-          cursor = result.cursor; failures = 0;
           if (result.complete) { setState('idle'); return; }
           reconnecting = true;
           throw new Error('The activity connection ended; refreshing its authorized snapshot.');
@@ -41,15 +40,21 @@ export function useAutomationActivityStream({ activityId, enabled = true, onActi
           if (denied(error) || error instanceof Error && error.name === 'AbortError') { unavailable(error); return; }
           reconnecting = true; failures++; setState('polling');
           try {
-            const current = await getAutomationActivity(activityId, controller.signal); publish(current);
-            if (!['queued', 'running'].includes(current.status)) { setState('idle'); return; }
+            for (let pages = 0; pages < 10 && !controller.signal.aborted; pages++) {
+              const current = await getAutomationActivity(activityId, controller.signal, cursor);
+              if (controller.signal.aborted) return;
+              publish(current);
+              if (current.events_has_more) continue;
+              if (!automationActivityIsActive(current)) { setState('idle'); return; }
+              break;
+            }
           } catch (failure) {
             if (controller.signal.aborted) return;
             if (denied(failure) || failure instanceof Error && failure.name === 'AbortError') { unavailable(failure); return; }
             // A transient dependency failure retains the last authorized view.
           }
         }
-        await wait(Math.min(15000, 1000 * 2 ** Math.min(failures, 4)));
+        if (!controller.signal.aborted) await wait(Math.min(15000, 1000 * 2 ** Math.min(failures, 4)));
       }
     })();
     return () => controller.abort();

@@ -247,7 +247,7 @@ const renderRepositoryConfiguration = () => selectedRepositoryEntry && isReposit
 	                    <div className="locator-improvement-diff">
 	                      <div>
 	                        <span>Current</span>
-	                        <b>{selectedRepositoryEntry.locator_kind || "css"}</b>
+	                        <b>{selectedRepositoryEntry.metadata?.repository_page_scope === "popup" ? "Popup · " : ""}{selectedRepositoryEntry.locator_kind || "css"}</b>
 	                        <code>{selectedRepositoryEntry.locator}</code>
 	                      </div>
 	                      <div>
@@ -375,7 +375,16 @@ return (<div className={`page-content page-content--automation${""}`}>
             setIsInspectOpen(true);
             void launchInspectBrowser("remote").catch(error => setInspectMessage(error instanceof Error ? error.message : "Unable to start remote inspection browser."));
         } : undefined}/> : null}
-      {!caseBindings?<PageHeader className={"object-repository-page-header"} eyebrow={automationPageHeader.eyebrow} title={automationPageHeader.title} description={automationPageHeader.description} actions={canInspectRepository ? <RepositoryAgentStatus connection={inspectAgent}/> : undefined} meta={[{ label: "Repository objects", value: learningCacheQuery.data ? learningCache.length : "—" }]}/>:null}
+      {!caseBindings && (
+        <PageHeader
+          className="object-repository-page-header"
+          eyebrow={automationPageHeader.eyebrow}
+          title={automationPageHeader.title}
+          description={automationPageHeader.description}
+          titleActions={canInspectRepository ? <RepositoryAgentStatus connection={inspectAgent} /> : undefined}
+          meta={[{ label: "Repository objects", value: learningCacheQuery.data ? learningCache.length : "—" }]}
+        />
+      )}
       <ToastMessage message={message} onDismiss={() => setMessage("")} tone={messageTone}/>
 
 	      {(<div className={[
@@ -407,7 +416,7 @@ return (<div className={`page-content page-content--automation${""}`}>
                   <span>{deleteRepositoryScreen.isPending ? "Checking..." : "Delete screen"}</span>
                 </button>}
               </div>)}>
-            {learningCacheQuery.isLoading ? <TileCardSkeletonGrid /> : null}
+            {learningCacheQuery.isLoading ? <TileCardSkeletonGrid label="Loading objects" /> : null}
             {learningCacheQuery.isError ? (<div className="empty-state compact" role="alert">
                 <span>Unable to load repository screens. Your saved screens have not been removed.</span>
                 <button className="ghost-button compact" disabled={learningCacheQuery.isFetching} onClick={() => void learningCacheQuery.refetch()} type="button">Retry loading</button>
@@ -774,7 +783,7 @@ return (<div className={`page-content page-content--automation${""}`}>
                             <button className="object-repository-candidate-main" onClick={() => focusInspectField(field)} type="button">
                               <span className="object-repository-candidate-title">
                                 <strong>{field.name}</strong>
-                                <span className={`object-repository-source-pill is-${field.source || "dom_candidate"}`}>{sourceLabel}</span>
+                                <span className={`object-repository-source-pill is-${field.source || "dom_candidate"}`}>{field.repositoryPageScope === "popup" ? `${sourceLabel} in popup` : sourceLabel}</span>
                                 <span className={`object-repository-validation-pill is-${validationStatus}`} title={field.validationWarning || locatorHealth?.warning || "Use Validate to check this locator on the current page"}>{validationLabel}</span>
                               </span>
                               <small>{field.tag} · {field.locator}</small>

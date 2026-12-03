@@ -47,12 +47,15 @@ export function caseParameterSaveOptions(
   const saved = normalizeStepParameterValues(savedValues, "t");
   const changed = Object.keys(own).filter(name => !Object.prototype.hasOwnProperty.call(saved, name) || own[name] !== saved[name]);
   const overrides = new Set([...(options?.parameter_overrides || []).map(name => normalizeStepParameterName(name, "t")), ...Array.from(explicitOverrideNames, name => normalizeStepParameterName(name, "t")), ...changed]);
-  const hidden = collectPrivateParameterNames([own, saved], [...(options?.private_parameter_names || []), ...privateNames]);
+  const savedPrivateNames = (options?.private_parameter_names || []).map(name => normalizeStepParameterName(name, "t")).filter(Boolean);
+  const hidden = collectPrivateParameterNames([own, saved], [...savedPrivateNames, ...privateNames]);
   return {
     ...options,
     parameter_overrides: [...overrides].filter(name => Object.prototype.hasOwnProperty.call(own, name)).sort(),
     private_parameter_names: [...new Set([
       ...[...hidden].filter(name => Object.prototype.hasOwnProperty.call(own, name)),
+      // Recorded private inputs can intentionally have a name and require a value at run time.
+      ...savedPrivateNames.filter(name => !Object.prototype.hasOwnProperty.call(saved, name)),
       ...Array.from(explicitPrivateNames, name => normalizeStepParameterName(name, "t")).filter(Boolean)
     ])].sort()
   };

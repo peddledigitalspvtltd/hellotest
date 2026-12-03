@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, ty
 import { useAuth } from "@hellotest/platform/frontend/src/auth/AuthContext";
 import { readRequestSession } from "@hellotest/platform/frontend/src/lib/httpClient";
 import { automationApi } from "../api.client";
-import { activeAuthoringRecording, automationAuthoringInitial, caseAuthoringState, createAutomationAuthoringStore, type AuthoringBuildStatus, type AuthoringRecording, type RecordingOrigin, type RecordingParameterDraft } from "../lib/automationAuthoringState";
+import { activeAuthoringRecording, automationAuthoringInitial, caseAuthoringState, createAutomationAuthoringStore, type AuthoringBuildStatus, type AuthoringRecording, type RecordingOrigin, type RecordingParameterDraft, type RecordingSaveRequest } from "../lib/automationAuthoringState";
 import { createAutomationSelectionStore, type AutomationCatalogFilters } from "../lib/automationSelectionState";
 import type { RecorderStartOptions } from "../components/RecorderStartControls";
 import type { RecorderSessionResponse } from "@hellotest/platform/frontend/src/types";
@@ -39,13 +39,13 @@ function createController(projectId: string, appTypeId: string, actorId: string,
     recordingParametersChanged(caseId: string, operationId: string, parameterBindings: Record<number, string>, privateValues?: string[]) { currentSession(); store.dispatch({ type: "record.parameters_changed", caseId, operationId, parameterBindings, privateValues }); },
     recordingDraftChanged(caseId: string, operationId: string, draft: RecordingParameterDraft) { currentSession(); store.dispatch({ type: "record.parameter_draft_changed", caseId, operationId, draft }); },
     recordingActionInclusionChanged(caseId: string, operationId: string, index: number, included: boolean) { currentSession(); store.dispatch({ type: "record.action_inclusion_changed", caseId, operationId, index, included }); },
-    beginRecordingSave(caseId: string) {
+    beginRecordingSave(caseId: string, request: RecordingSaveRequest) {
       currentSession(); const value = caseAuthoringState(store.snapshot(), caseId);
       if (!(value.phase === "recording" && value.recording?.session)) throw new Error("Return to the original recording before saving it.");
       const sessionId = value.recording.session.id;
-      store.dispatch({ type: "record.save_requested", caseId, sessionId }); return sessionId;
+      store.dispatch({ type: "record.save_requested", caseId, sessionId, request }); return sessionId;
     },
-    recordingSaveRejected(caseId: string, sessionId: string) { currentSession(); store.dispatch({ type: "record.save_rejected", caseId, sessionId }); },
+    recordingSaveRejected(caseId: string, sessionId: string, retainRequest: boolean) { currentSession(); store.dispatch({ type: "record.save_rejected", caseId, sessionId, retainRequest }); },
     recordingSaved(caseId: string, sessionId: string) { currentSession(); store.dispatch({ type: "record.saved", caseId, sessionId }); },
     async syncAuthoringState(caseId: string, signal?: AbortSignal) {
       currentSession(); reads.get(caseId)?.abort();

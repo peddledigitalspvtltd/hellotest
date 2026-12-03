@@ -3,7 +3,7 @@ const { sanitizeAiText } = require('@hellotest/platform/backend/src/security/aiT
 const codes = new Set(['locator_missing', 'locator_ambiguous', 'assertion_mismatch', 'navigation_timeout', 'environment_unavailable', 'operation_timeout', 'unclassified']);
 const documentStates = new Set(['loading', 'interactive', 'complete']);
 const controls = new Set(['a', 'button', 'input', 'select', 'textarea', 'summary', 'h1', 'h2', 'output']);
-const waitStates = new Set(['navigation', 'domcontentloaded', 'networkidle']);
+const waitStates = new Set(['navigation', 'domcontentloaded', 'application_busy', 'application_requests', 'networkidle']);
 const diagnostic = (value, limit) => typeof value === 'string' ? sanitizeAiText(value.slice(0, limit)).text : '';
 const validDuration = value => Number.isSafeInteger(value) && value >= 0 && value <= 3_600_000;
 

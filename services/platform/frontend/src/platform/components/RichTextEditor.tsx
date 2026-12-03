@@ -682,12 +682,15 @@ export function RichTextEditor({
       return;
     }
 
+    const fieldLabel = aiRephraseContext?.fieldLabel || ariaLabel
+      || ariaLabelledBy?.split(/\s+/).map(id => document.getElementById(id)?.textContent?.trim()).filter(Boolean).join(" ")
+      || aiRephraseTitle.replace(/^Rephrase\s+/i, "").replace(/\s+with AI$/i, "");
     const evidenceBase: AiRephraseEvidence = {
       status: "running",
       entityType: aiRephraseContext?.entityType || "rich-text authoring field",
       entityId: aiRephraseContext?.entityId || "",
       entityTitle: aiRephraseContext?.entityTitle || "",
-      fieldLabel: aiRephraseContext?.fieldLabel || aiRephraseTitle.replace(/^Rephrase\s+/i, "").replace(/\s+with AI$/i, ""),
+      fieldLabel,
       sourceText: plainText,
       projectId: projectId || "",
       provider: onAiRephrase ? "Feature-provided rephrase handler" : "Resolving configured provider",
@@ -753,7 +756,7 @@ export function RichTextEditor({
     } finally {
       setIsRephrasing(false);
     }
-  }, [aiRephraseContext?.appTypeId, aiRephraseContext?.entityId, aiRephraseContext?.entityTitle, aiRephraseContext?.entityType, aiRephraseContext?.fieldLabel, aiRephraseContext?.moduleId, aiRephraseContext?.requirementId, aiRephraseTitle, ariaLabel, disabled, isRephrasing, onAiRephrase, onChange, projectId, value]);
+  }, [aiRephraseContext?.appTypeId, aiRephraseContext?.entityId, aiRephraseContext?.entityTitle, aiRephraseContext?.entityType, aiRephraseContext?.fieldLabel, aiRephraseContext?.moduleId, aiRephraseContext?.requirementId, aiRephraseTitle, ariaLabel, ariaLabelledBy, disabled, isRephrasing, onAiRephrase, onChange, projectId, value]);
 
   const acceptAiProposal = useCallback(() => {
     if (!aiProposal?.trim()) return;

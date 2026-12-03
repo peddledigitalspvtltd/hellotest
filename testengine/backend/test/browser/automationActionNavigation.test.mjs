@@ -17,13 +17,16 @@ test('accepted clicks finish slow navigation once within the navigation budget, 
   app.get('/connection-lost', async (_req, reply) => { reply.hijack(); reply.raw.destroy(); });
   app.get('/form/:key/:mode', async (req, reply) => reply.type('text/html').send(`<!doctype html><h1>Form</h1>
     <form method="post" action="/submitted/${req.params.key}/${req.params.mode}"><button id="save">Save</button></form>`));
+  app.get('/frame/:key', async (req, reply) => reply.type('text/html').send(`<!doctype html><h1>Host</h1>
+    <iframe id="work" src="/form/${req.params.key}/slow"></iframe>`));
   app.get('/spa/:key', async (req, reply) => reply.type('text/html').send(`<!doctype html><h1>Wizard</h1>
     <button id="save" onclick="this.disabled=true;fetch('/spa-save/${req.params.key}',{method:'POST'}).then(()=>{
       history.pushState({},'',location.pathname+'#/profile/${req.params.key}');document.querySelector('h1').textContent='Profile ${req.params.key}';
     })">Save</button>`));
   app.post('/spa-save/:key', async req => {
     submissions.set(req.params.key, (submissions.get(req.params.key) || 0) + 1);
-    await new Promise(resolve => setTimeout(resolve, 950));
+    const delay = req.params.key === 'spa-ready' ? 1650 : 950;
+    await new Promise(resolve => setTimeout(resolve, delay));
     return { saved: true };
   });
   app.post('/submitted/:key/:mode', async (req, reply) => {
@@ -81,6 +84,15 @@ test('accepted clicks finish slow navigation once within the navigation budget, 
   assert.equal(wait.status, 'ready'); assert.equal(wait.timeout_ms, 2000);
   assert.ok(wait.duration_ms >= 500 && wait.duration_ms < 2000);
 
+  const withinFrame = await run({ automation_code: `await page.goto("${base}/frame/iframe");
+    const frame = page.locator('#work').contentFrame();
+    await frame.getByRole('button', { name: 'Save' }).click();
+    await expect(frame.locator('h1')).toHaveText('Saved iframe');
+    await expect(page.locator('h1')).toHaveText('Host');` });
+  assert.equal(withinFrame.status, 'passed', `${withinFrame.note}\n${JSON.stringify(withinFrame.web_detail.readiness_waits)}`);
+  assert.equal(submissions.get('iframe'), 1);
+  assert.ok(withinFrame.web_detail.readiness_waits.some(row => row.state === 'navigation' && row.status === 'ready' && /iframe/.test(row.message)));
+
   await run({ automation_code: `await page.goto("${base}/form/instruction/slow");` });
   const instruction = await run({ action: 'Click #save' });
   assert.equal(instruction.status, 'passed', instruction.note);
@@ -126,7 +138,8 @@ test('accepted clicks finish slow navigation once within the navigation budget, 
   assert.equal(spaBefore.status, 'failed'); assert.match(spaBefore.note, /Timeout:\s+200ms/);
   assert.equal(submissions.get('spa-before'), 1, 'The SPA submission completed even though its URL postcondition was premature.');
   const spa = await run({ automation_code: spaCode('spa-ready', `await page.waitForURL("${base}/spa/spa-ready#/profile/spa-ready", { waitUntil: 'commit' });`) });
-  assert.equal(spa.status, 'passed', spa.note); assert.equal(submissions.get('spa-ready'), 1);
+  assert.equal(spa.status, 'passed', `The route wait has a 2000ms navigation budget for a 1650ms route even with the 1500ms assertion policy. ${spa.note}`);
+  assert.equal(submissions.get('spa-ready'), 1);
   const shortWait = await run({ automation_code: spaCode('spa-short', `await page.waitForURL("${base}/spa/spa-short#/profile/spa-short", { waitUntil: 'commit', timeout: 200 });`) });
   assert.equal(shortWait.status, 'failed'); assert.match(shortWait.note, /page.waitForURL: Timeout 200ms/);
   assert.equal(submissions.get('spa-short'), 1, 'An explicit route-wait timeout is preserved without resubmission.');

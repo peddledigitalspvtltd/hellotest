@@ -28,6 +28,24 @@ test('scope, blank URLs and meaningful query/fragment routes remain separate',()
  assert.equal(project(input).rows.length,input.length);assert.equal(canonicalPageUrl('https://APP.test:443/account'),'https://app.test/account');assert.equal(canonicalPageUrl('https://user:password@app.test'),null);assert.equal(canonicalPageUrl('about:blank'),null);
 });
 
+test('popup screens and iframe fields keep separate identities from identical opener selectors', () => {
+ const iframe = 'frameLocator("#workspace").getByRole("button", {name:"Save",exact:true})';
+ const input = [
+  row('main-screen', 'Review'),
+  row('main-field', 'Review', iframe),
+  row('popup-screen', 'Review Popup', '__screen__', {metadata:{screen_name:'Review Popup',repository_page_scope:'popup'}}),
+  row('popup-field', 'Review Popup', 'page.' + iframe, {metadata:{screen_name:'Review Popup',repository_page_scope:'popup'}}),
+  row('popup-recapture', 'Review Popup', iframe, {metadata:{screen_name:'Review Popup',repository_page_scope:'popup'},_pending:true}),
+  row('popup-sibling', 'Review Popup', iframe.replace('#workspace','#other'), {metadata:{screen_name:'Review Popup',repository_page_scope:'popup'}})
+ ];
+ const result = project(input);
+ assert.equal(result.byId.get('main-field').metadata.screen_entry_id,'main-screen');
+ assert.equal(result.byId.get('popup-field').metadata.screen_entry_id,'popup-screen');
+ assert.equal(result.byId.get('popup-recapture').metadata.merged_into_entry_id,'popup-field');
+ assert.equal(result.byId.get('popup-sibling').metadata.merged_into_entry_id,undefined);
+ assert.equal(result.rows.length,5);
+});
+
 test('name collisions preserve distinct fields and cross-URL screens with deterministic names and aliases',()=>{
  const result=project([row('1','Account'),row('2','Login'),row('3','Account','#first'),row('4','Login','#second'),row('5','Account','__screen__',{page_url:'https://app.test/other'})]);
  assert.equal(result.byId.get('4').metadata.object_name,'Email 2');assert.ok(result.byId.get('4').metadata.reference_aliases.includes('Login.Email'));assert.equal(result.byId.get('5').metadata.screen_name,'Account 2');

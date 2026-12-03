@@ -28,8 +28,15 @@ export function buildAttributeLocator(tag: string, attributes: Array<[string, st
 }
 
 type FieldLocatorCandidate = {locator:string;strategy:string;confidenceScore:number;isPrimary?:boolean;isFallback?:boolean;matchCount?:number;lastValidatedStatus?:string};
+const frameLocatorPrefix = /^(?:page\.)?(?:frameLocator\(\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*\)\.){1,3}/;
 /** Keep exactly one primary and preserve distinct alternatives when it changes. */
 export function changeRepositoryFieldLocator(field:{locator:string;locatorKind:string;locatorCandidates?:FieldLocatorCandidate[];fallbackLocators:FieldLocatorCandidate[]}, locator:string, strategy = field.locatorKind) {
+  const frame = field.locator.match(frameLocatorPrefix)?.[0];
+  if (frame && !frameLocatorPrefix.test(locator)) {
+    const terminal = /^(?:page\.)?(?:getBy\w+|locator)\s*\(/.test(locator)
+      ? locator.replace(/^page\./, "") : `locator(${JSON.stringify(locator)})`;
+    locator = frame + terminal;
+  }
   const candidates = [...(field.locatorCandidates || []), ...field.fallbackLocators];
   if (!candidates.some(candidate => sameRepositoryLocator(candidate.locator,field.locator))) candidates.push({locator:field.locator,strategy:field.locatorKind,confidenceScore:0});
   const selected = candidates.find(candidate => sameRepositoryLocator(candidate.locator,locator)) || {locator,strategy,confidenceScore:0};
@@ -87,7 +94,7 @@ function repositoryLocatorTree(locator:string):any {
   const methods:Record<string,string>={text:"getByText",label:"getByLabel",placeholder:"getByPlaceholder",title:"getByTitle",alt:"getByAltText",alttext:"getByAltText",testid:"getByTestId","data-testid":"getByTestId"};
   const expression=role?`page.getByRole(${JSON.stringify(role[1].trim())}${role[2]?`,{name:${JSON.stringify(role[2])}}`:""})`
     :alias?`page.${methods[alias[1].toLowerCase()]}(${JSON.stringify(alias[2].replace(/^["']|["']$/g,""))})`
-    :/^(?:page\.)?(?:getBy\w+|locator)\s*\(/.test(base)?base.replace(/^(?=getBy\w+\s*\(|locator\s*\()/,"page."):`page.locator(${JSON.stringify(base)})`;
+    :/^(?:page\.)?(?:frameLocator|getBy\w+|locator)\s*\(/.test(base)?base.replace(/^(?=(?:frameLocator|getBy\w+|locator)\s*\()/,"page."):`page.locator(${JSON.stringify(base)})`;
   return (parse(expression+(suffix?"."+suffix[1]:""),{ecmaVersion:"latest"}) as any).body[0]?.expression;
 }
 
@@ -109,6 +116,8 @@ export function collectRepositoryStepReferences(steps:RepositoryStep[],parameter
     : node?.type === "TemplateLiteral" && !node.expressions.length ? resolve(node.quasis.map((part:any)=>part.value.cooked).join(""))
     : node?.type === "MemberExpression" && node.object.name === "params" && node.computed && typeof node.property.value === "string" ? parameterValues[keyOf(node.property.value)] : undefined;
   const add=(node:any)=>{const value=literal(node);if(value)targets.add(value);};
+  const frameChain=(node:any):boolean=>node?.type==="CallExpression"&&node.callee.type==="MemberExpression"
+    && (node.callee.property?.name==="frameLocator" || frameChain(node.callee.object));
   for(const step of steps) {
     if(step.id&&/^[a-f0-9]{64}$/.test(step.automation_source_sha256||""))sourceHashes.set(step.id,step.automation_source_sha256!);
     if(step.id&&/^[a-f0-9]{64}$/.test(step.automation_context_sha256||""))contextHashes.set(step.id,step.automation_context_sha256!);
@@ -122,7 +131,7 @@ export function collectRepositoryStepReferences(steps:RepositoryStep[],parameter
           const method=node.callee.type === "MemberExpression" ? (node.callee.computed ? node.callee.property.value : node.callee.property.name) : undefined;
           const namespace=node.callee.object?.name;
           if(/^(?:getBy[A-Z]\w*|locator|nth|first|last)$/.test(method))semanticLocators.add(JSON.stringify(normalizeLocatorTree(node)));
-          const locatorCall=["locator","$","$$"].includes(method);
+          const locatorCall=["locator","$","$$"].includes(method) && !frameChain(node.callee.object);
           const targetCall=["web","android","ios","mobile","page","driver","playwrightPage"].includes(namespace) && repositoryTargetMethods.has(method);
           const nativeTargetCall=["page","playwrightPage"].includes(namespace) && nativeSelectorMethods.has(method);
           const textAssertion=["web","android","ios","mobile"].includes(namespace) && method==="expectText" && node.arguments.length>1 && node.arguments[1].value!==null;

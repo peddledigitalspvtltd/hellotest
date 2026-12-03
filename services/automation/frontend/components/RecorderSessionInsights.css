@@ -13,8 +13,8 @@
 }
 
 .recorder-insights-grid.recorder-session-insights {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
-  align-items: start;
+  container: recorder-evidence / inline-size;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
 }
 
@@ -52,6 +52,7 @@
 
 .recorder-network > summary {
   cursor: pointer;
+  font-weight: 600;
 }
 
 .recorder-insight-action .execution-operation-json {
@@ -76,4 +77,25 @@
   width: 100%;
   min-width: 0;
   max-width: 100%;
+}
+
+@container recorder-evidence (min-width: 38rem) {
+  .recorder-insight-panel .recorder-insight-list .recorder-insight-action {
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 16px;
+  }
+
+  .recorder-insight-action > .recorder-action-inclusion { justify-self: end; }
+  .recorder-insight-action > :is(.execution-operation-json, .recorder-insight-binding) { grid-column: 1 / -1; }
+  .recorder-network .recorder-insight-action > .execution-operation-json {
+    grid-column: 2;
+    max-width: min(15rem, 25cqi);
+  }
+
+  .recorder-insight-action .recorder-insight-binding {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+  }
+
+  .recorder-binding-create { grid-column: 1 / -1; }
 }

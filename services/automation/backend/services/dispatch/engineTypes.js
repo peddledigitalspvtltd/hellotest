@@ -46,7 +46,8 @@ const normalizeFallbackLocator = (value) => {
   return {
     locator,
     strategy: ports.normalizeText(value.strategy || value.locator_kind || value.kind),
-    confidenceScore: Number.isFinite(score) ? score : null
+    confidenceScore: Number.isFinite(score) ? score : null,
+    ...(value.recorded === true ? { recorded: true } : {})
   };
 };
 
@@ -84,13 +85,22 @@ const normalizeObjectRepositoryEntry = (row) => {
   // while allowing the complete scoped binding set to reach the engine.
   const executionMetadata = Object.fromEntries(['object_label', 'object_name', 'playwright_locator', 'primary_playwright_locator', 'locator']
     .filter(key => typeof metadata[key] === 'string').map(key => [key, metadata[key]]));
+  let pageUrl = ports.normalizeText(row.page_url);
+  if (metadata.repository_page_scope === "popup") {
+    executionMetadata.repository_page_scope = "popup";
+    if (metadata.observed_route_sha256) executionMetadata.observed_route_sha256 = metadata.observed_route_sha256;
+    try {
+      const url = new URL(pageUrl);
+      pageUrl = ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.origin + url.pathname : null;
+    } catch { pageUrl = null; }
+  }
 
   return {
     id: row.id,
     test_case_id: ports.normalizeText(row.test_case_id),
     source_case_ids: [...new Set((Array.isArray(metadata.source_owners) ? metadata.source_owners : [])
       .map(owner => ports.normalizeText(owner?.test_case_id)).filter(Boolean))],
-    page_url: ports.normalizeText(row.page_url),
+    page_url: pageUrl,
     page_key: ports.normalizeText(row.page_key) || "screen",
     locator_intent: ports.normalizeText(row.locator_intent) || "object",
     locator: ports.normalizeText(row.locator),

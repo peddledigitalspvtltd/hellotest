@@ -2,6 +2,7 @@ const lifecycle = require("./generationLifecycle");
 const { normalizeReferenceImages, imageUserContent } = require('@hellotest/platform/backend/src/utils/aiReferenceImages');
 const { splitGenerationContext, generationRetrievalQuery } = require('@hellotest/platform/backend/src/utils/aiGenerationContext');
 const { caseOutputSchema, stepOutputSchema, validateNativeArtifactOutput, normalizeGeneratedCaseParameterValues } = require('@hellotest/platform/backend/src/utils/aiGenerationContracts');
+const { formatAiBulletText } = require('@hellotest/platform/backend/src/utils/aiBulletText');
 const { aiInstructionBlock } = require('@hellotest/platform/backend/src/utils/aiInstructionBlocks');
 const { validateAuthoringIntent } = require('@hellotest/platform/backend/src/utils/aiAuthoringIntent');
 const aiLlmSelectionService = require("@hellotest/integration/backend/services/aiLlmSelection.service");
@@ -230,7 +231,7 @@ const normalizePreview = (payload, fallbackStepType, authoringMode = "structured
   }
   if (title.length > 255) throw Object.assign(new Error("AI authoring returned a title longer than 255 characters. Generate a shorter title."), { statusCode: 502 });
 
-  const description = normalizeRichText(payload?.description);
+  const description = formatAiBulletText(payload?.description);
   if (!description) throw Object.assign(new Error("AI authoring response is missing a description"), { statusCode: 502, code: 'AI_NATIVE_CONTRACT_INVALID' });
   const parameter_values = normalizeGeneratedCaseParameterValues(payload);
 

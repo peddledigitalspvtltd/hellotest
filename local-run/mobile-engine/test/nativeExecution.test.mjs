@@ -53,11 +53,11 @@ test('mobile local execution inherits engine timeout, honors per-step timeout, a
     steps: [step('// @hellotest-options timeoutMs=3000\n' + recordedCode)]
   });
   assert.equal(timed.results[0].status, 'passed');
-  assert.deepEqual(timeouts, [3000, 3000, 7000]);
+  assert.deepEqual(timeouts, [3000, 750, 7000]);
   assert.match(timed.results[0].evidence.dataUrl, /^data:image\/png/);
   timeouts.length = 0;
   await executeMobileStepsWithDriver(driver, { timeouts: { action_timeout_ms: 7000 }, steps: [step(recordedCode)] });
-  assert.deepEqual(timeouts, [7000, 7000, 7000], 'the engine default is used for actions and restored after each step');
+  assert.deepEqual(timeouts, [7000, 750, 7000], 'the action timeout and bounded readiness probe use separate budgets');
 
   const failingDriver = {
     setTimeout: async () => {},
@@ -73,6 +73,33 @@ test('mobile local execution inherits engine timeout, honors per-step timeout, a
     artifact_policy: { screenshot_mode: 'failed' }, steps: [step('await android.waitForDisplayed("~late");')]
   });
   assert.match(failedEvidence.results[0].evidence.dataUrl, /^data:image\/png/);
+});
+
+test('native action readiness waits for an enabled control and a soft wait failure still allows the action', async () => {
+  let enabledChecks = 0;
+  const effects = [];
+  const driver = {
+    $: selector => ({
+      waitForDisplayed: async () => { if (selector === '~busy') throw new Error('readiness timed out'); },
+      isEnabled: async () => ++enabledChecks >= 2,
+      click: async () => {
+        if (selector === '~unavailable') throw new Error('actual tap failed');
+        effects.push(selector);
+      }
+    }),
+    waitUntil: async predicate => { if (!await predicate()) assert.equal(await predicate(), true); }
+  };
+  const step = (id, source) => ({ id, step_type: 'ios', automation_code: source });
+  const result = await executeMobileStepsWithDriver(driver, { platform_name: 'ios', steps: [
+    step('enabled', 'await ios.tap("~slow");'),
+    step('advisory', 'await ios.tap("~busy");'),
+    step('actual', 'await ios.tap("~unavailable");'),
+    step('not-reached', 'await ios.tap("~unexpected");')
+  ] });
+  assert.deepEqual(effects, ['~slow', '~busy']);
+  assert.deepEqual(result.results.map(item => item.status), ['passed', 'passed', 'failed']);
+  assert.equal(result.results[2].note, 'actual tap failed');
+  assert.ok(enabledChecks >= 2);
 });
 
 test('device sessions are bounded, keep state across blocks, and release on failure', async () => {

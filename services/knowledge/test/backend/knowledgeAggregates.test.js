@@ -14,6 +14,11 @@ test("simple count questions are recognised with the entity and qualifier they n
 
 test("only complete typed grouping, duration, comparison and calendar intents are recognised", () => {
   assert.deepEqual(aggregates.detect("Show defect counts by severity in a pie chart"), { entity: "bug", qualifiers: [], groupBy: "severity" });
+  assert.deepEqual(aggregates.detect("Show a priority breakdown of defects"), { entity: "bug", qualifiers: [], groupBy: "priority" });
+  assert.deepEqual(aggregates.detect("Defect breakdown by status/priority"), { entity: "bug", qualifiers: [], groupBy: ["status", "priority"] });
+  assert.deepEqual(aggregates.detect("Break down open defects by priority"), { entity: "bug", qualifiers: ["open"], groupBy: "priority" });
+  assert.equal(aggregates.detect("Test Runs by priority"), null);
+  assert.equal(aggregates.detect("Defect breakdown by status and priority this sprint"), null);
   assert.deepEqual(aggregates.detect("What is the average test run duration?"), { entity: "execution", qualifiers: [], metric: "average" });
   assert.deepEqual(aggregates.detect("Show the average test run duration in plain text"), { entity: "execution", qualifiers: [], metric: "average" });
   assert.deepEqual(aggregates.detect("Show defect counts by severity as bullet points"), { entity: "bug", qualifiers: [], groupBy: "severity" });
@@ -94,6 +99,19 @@ test("grouped counts include every returned bucket, while comparisons validate m
   assert.equal(await aggregates.compute({ projectId: "p1", spec: { ...compare, comparison: false, qualifiers: ["open"], previousQualifier: "critical" }, store: store() }), null);
   assert.equal(await aggregates.compute({ projectId: "p1", spec: { entity: "bug", qualifiers: [], groupBy: "status" },
     store: store({ groups: Array.from({ length: 13 }, (_, index) => ({ label: `bucket ${index}`, count: 1 })) }) }), null);
+});
+
+test("defect status and priority form one complete, scoped count partition", async () => {
+  const log = [];
+  const result = await aggregates.compute({ projectId: "p1", appTypeId: "a1",
+    spec: aggregates.detect("Defects by status and priority in a table"),
+    store: store({ log, groups: [{ label: "closed", label_2: "high", count: 2 }, { label: "open", label_2: null, count: 3 }] }) });
+  assert.equal(result.group_by, "status and priority");
+  assert.deepEqual(result.series, [{ label: "closed · high", value: 2 }, { label: "open · No priority set", value: 3 }]);
+  assert.equal(result.total, 5);
+  assert.equal(result.partition, true);
+  assert.match(log[0].sql, /GROUP BY LOWER\(feedback\.status\), LOWER\(feedback\.priority\)/);
+  assert.deepEqual(log[0].params, ["p1", "a1", "a1"]);
 });
 
 test("daily counts bind a full UTC window, fill days with no records and exclude the incomplete day", async () => {

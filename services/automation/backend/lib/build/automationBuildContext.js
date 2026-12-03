@@ -59,14 +59,14 @@ function automationPromptParameters(values, canView,privateNames=[]) {
   return Object.fromEntries(Object.entries(values).map(([key,value]) => [key,
     privateKeys.has(key)||/password|secret|token|credential|api.?key|passcode|pin|otp|verification.?code|one.?time.?code/i.test(key) ? "[private parameter reference]" : value]));
 }
-async function loadAutomationParameterContext({testCase,projectId,userId,lock=false}){
+async function loadAutomationParameterContext({testCase,projectId,userId,lock=false,includeAllManualParameters=true}){
  if(!userId||!projectId)return {parameter_values:{},runtime_parameter_values:{},source_key:null};
  const access=await getOptionalEvidenceAccess({id:userId},projectId,['data.view','testcase.view']);
  if(!access['data.view'])return {parameter_values:{},runtime_parameter_values:{},source_key:null};
  const parameterCase = { ...testCase,
    test_data_options: normalizeDataOptions(testCase.test_data_options || {}, testCase.automated === 'yes' ? 'sections' : 'steps') };
  const linked=require('@hellotest/testing/backend/services/linkedManualParameters.service');
- const resolved=access['testcase.view']?await linked.resolveForCase(parameterCase,{projectId,lock}):require('@hellotest/platform/backend/src/utils/linkedManualParameters').resolveLinkedManualParameters(parameterCase);
+ const resolved=access['testcase.view']?await linked.resolveForCase(parameterCase,{projectId,lock,includeAllManualParameters}):require('@hellotest/platform/backend/src/utils/linkedManualParameters').resolveLinkedManualParameters(parameterCase);
  return {parameter_values:automationPromptParameters(resolved.effective_parameter_values,true,resolved.private_parameter_names),runtime_parameter_values:resolved.effective_parameter_values,parameter_overrides:resolved.effective_parameter_overrides||[],private_parameter_names:resolved.private_parameter_names||[],source_key:resolved.source_key};
 }
 /** Only explicit navigation is an application entry point; story/reference links are not. */

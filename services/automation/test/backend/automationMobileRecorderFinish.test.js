@@ -116,7 +116,7 @@ test('mobile finish commits plan/readiness/receipt together and keeps preparatio
   const result = await f.finish();
   assert.equal(result.generated_step_count, 1);assert.equal(result.learned_locator_count, 2);
   assert.equal(f.state.cases[0].automation_status, 'ready');assert.equal(f.state.receipts.length, 1);
-  assert.match(f.state.steps[0].automation_code, /element\.setValue/);
+  assert.match(f.state.steps[0].automation_code, /await ios\.type\("~Name", "captured-input-fixture"\)/);
   assert.equal(f.state.steps[0].action, 'Manual native action');
   assert.ok(f.calls.indexOf('repository') < f.calls.indexOf('write'));
   assert.ok(f.calls.indexOf('ready') < f.calls.indexOf('receipt'));

@@ -93,6 +93,7 @@ const ensureTestCaseDataSetAccess = async (fastify, req, projectId, dataSetId) =
     throw error;
   }
   await fastify.requirePermission("data.view", { projectId: dataSet.project_id })(req);
+  return dataSet;
 };
 
 const ensureSuiteAssignmentAccess = async (fastify, req, projectId, suiteIds = []) => {
@@ -133,15 +134,15 @@ const chunkItems = (items, size) => {
   return chunks;
 };
 
-const resolveAiParameterValues = (fastify, req, projectId, appTypeId, testCase, dataSet) => {
-  const values = req.body.parameter_values;
+const resolveAiParameterValues = (fastify, req, projectId, appTypeId, testCase, dataSet, data = req.body) => {
+  const values = data.parameter_values;
   if (!Object.values(values || {}).some(value => typeof value === 'string' && /\{\{\s*aiData\b/i.test(value))) return values;
   return require('../services/testCaseAiData.service').resolve(values, {
     projectId, appTypeId, userId: req.user.id,
     privateParameterNames: [
       ...(testCase?.effective_private_parameter_names || []),
       ...(testCase?.test_data_options?.private_parameter_names || []),
-      ...(Array.isArray(req.body.test_data_options?.private_parameter_names) ? req.body.test_data_options.private_parameter_names : []),
+      ...(Array.isArray(data.test_data_options?.private_parameter_names) ? data.test_data_options.private_parameter_names : []),
       ...(dataSet?.mode === 'key_value' && Array.isArray(dataSet.rows) ? dataSet.rows.filter(row => row?.is_secret).map(row => row.key) : [])
     ],
     authorize: () => fastify.requirePermission('data.ai', { projectId })(req)
@@ -1367,7 +1368,8 @@ module.exports = async function (fastify) {
       test_data_set_id: { required: false, type: "string" },
       target_step_id: { required: false, type: "string" },
       included_action_indices: { required: false, type: "array", items: "number" }, excluded_action_indices: { required: false, type: "array", items: "number" },
-      parameter_bindings: { required: false, type: "array", items: "object" }
+      parameter_bindings: { required: false, type: "array", items: "object" },
+      case_data: { required: false, type: "object" }
     }, req.body || {});
 
     const { testCase, projectId } = await ensureTestCasePermission(fastify, req, "automation.recorder");
@@ -1380,6 +1382,11 @@ module.exports = async function (fastify) {
       await fastify.requirePermission("mobile.manage", { projectId })(req);
     }
     await ensureTestCaseDataSetAccess(fastify, req, projectId, req.body?.test_data_set_id);
+    if (req.body?.case_data !== undefined && req.body?.included_action_indices?.length !== 0) {
+      await fastify.requirePermission("testcase.update", { projectId })(req);
+      await fastify.requirePermission("data.view", { projectId })(req);
+      await requireMobileAuthoringPermission(fastify, req, projectId, { appType, testCaseId: testCase.id });
+    }
 
     return aiAutomationBuilderService.finishRecorderSession({
       test_case_id: req.params.id,
@@ -1398,6 +1405,14 @@ module.exports = async function (fastify) {
       target_step_id: req.body?.target_step_id,
       included_action_indices: req.body?.included_action_indices, excluded_action_indices: req.body?.excluded_action_indices,
       parameter_bindings: req.body?.parameter_bindings,
+      case_data: req.body?.case_data,
+      resolve_case_data_parameters: async data => {
+        const dataSet = await ensureTestCaseDataSetAccess(fastify, req, projectId, data.test_data_set_ids?.[0]);
+        if (dataSet?.app_type_id && dataSet.app_type_id !== testCase.app_type_id) {
+          throw Object.assign(new Error('The Test Data Set must belong to this application.'), { statusCode: 403 });
+        }
+        return resolveAiParameterValues(fastify, req, projectId, testCase.app_type_id, testCase, dataSet, data);
+      },
       created_by: req.user.id
     });
   });

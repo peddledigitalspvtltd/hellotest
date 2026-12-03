@@ -30,6 +30,68 @@ const readRepositoryExpression = (expression: string, method: string) => {
 };
 
 export type RepositoryLocatorRoot = Page | Frame | FrameLocator;
+
+const repositoryFramePrefix = /^(?:page\.)?frameLocator\s*\(/;
+const repositoryFrameCall = /^(?:page\.)?frameLocator\s*\(\s*("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')\s*\)\s*\.\s*/;
+
+/** Read a persisted frame chain as data. Only the caller's guarded scope can
+ * resolve it. The terminal is evaluated by the ordinary repository parser. */
+export function splitRepositoryFrameLocator(expression: string): { path: string[]; locator: string } | null {
+  let source = expression.trim();
+  if (!repositoryFramePrefix.test(source)) return null;
+  const path: string[] = [];
+  while (repositoryFramePrefix.test(source)) {
+    const match = repositoryFrameCall.exec(source);
+    if (!match || path.length === 3) throw new Error("Repository iframe scope requires one to three literal frame selectors.");
+    const argument: any = parseExpressionAt(match[1], 0, { ecmaVersion: "latest" });
+    const selector = argument.value;
+    if (argument.type !== "Literal" || typeof selector !== "string" || !selector || selector.length > 500
+      || /[\u0000-\u001f\u007f]|>>|^(?:[\w:-]+=|\(?\/)/.test(selector)) {
+      throw new Error("Repository iframe scope requires a stable CSS frame owner.");
+    }
+    path.push(selector);
+    source = source.slice(match[0].length);
+  }
+  if (!/^(?:getBy\w+|locator)\s*\(/.test(source) || /internal:control|enter-frame/i.test(source)) throw new Error("Repository iframe scope requires a literal element locator.");
+  return { path, locator: source };
+}
+
+export const repositoryFrameLocator = (path: readonly string[], locator: string) =>
+  path.map(selector => `frameLocator(${JSON.stringify(selector)}).`).join("")
+  + (/^(?:page\.)?(?:getBy\w+|locator)\s*\(/.test(locator) ? locator.replace(/^page\./, "") : `locator(${JSON.stringify(locator)})`);
+
+const capturedScopePattern = /^(?:#(?:[\w-]|\\(?:[0-9a-f]{1,6} ?|[^\r\n]))+|(?:[a-z][\w-]*)?\[(?:data-testid|data-test|data-qa|data-cy|data-test-id|data-pw|name|aria-label|aria-labelledby)="(?:[^"\\\u0000-\u001f\u007f]|\\[^\r\n])+"\])$/i;
+type ScopedRepositoryLocator = { scope: string; method: "getByRole" | "getByLabel"; value: string; options: { name?: string; exact: true } };
+
+/** One captured ancestor followed by its exact accessible descendant. */
+export function parseScopedRepositoryLocator(expression: string): ScopedRepositoryLocator | null {
+  const source = expression.trim();
+  if (source.length > 1_000 || !/^(?:page\.)?locator\s*\(/.test(source)) return null;
+  try {
+    const node: any = parseExpressionAt(source, 0, { ecmaVersion: "latest" });
+    const member = node.callee;
+    if (node.type !== "CallExpression" || node.optional || !["", ";"].includes(source.slice(node.end).trim())
+      || member?.type !== "MemberExpression" || member.computed || member.optional || node.arguments.length !== 2) return null;
+    const method = member.property.name;
+    if (method !== "getByRole" && method !== "getByLabel") return null;
+    const owner = member.object;
+    if (owner.type !== "CallExpression" || owner.optional || owner.arguments.length !== 1
+      || !/^(?:page\.)?locator$/.test(source.slice(owner.callee.start, owner.callee.end))) return null;
+    const anchor = owner.arguments[0];
+    if (anchor.type !== "Literal" || typeof anchor.value !== "string" || anchor.value.length > 500
+      || !capturedScopePattern.test(anchor.value) || /^#(?:body|html)$/i.test(anchor.value)) return null;
+    const [identity, settings] = node.arguments;
+    if (identity.type !== "Literal" || settings.type !== "ObjectExpression"
+      || settings.properties.length !== (method === "getByRole" ? 2 : 1)) return null;
+    const { value, options } = readRepositoryExpression(source.slice(member.property.start, node.end), method.toLowerCase());
+    if (!value.trim() || value.length > 160 || !options.exact
+      || (method === "getByRole" && (!/^[a-z][a-z0-9-]{0,63}$/.test(value) || !options.name?.trim() || options.name.length > 160))) return null;
+    return { scope: anchor.value, method, value, options: { ...options, exact: true } };
+  } catch {
+    return null;
+  }
+}
+
 // One linked native-select proxy menu, followed by whole exact visible text.
 // Arbitrary locator chains, dynamic CSS and widened text remain unsupported.
 const linkedMenuText = (source: string): { scope: string; name: string } | null => {
@@ -100,6 +162,13 @@ export function resolveRepositoryLocator(page: RepositoryLocatorRoot, expression
     source = source.slice(0, parsed.end).trimEnd();
   }
   if (/^(?:page\.)?(?:frameLocator|frame|contentFrame)\s*\(/.test(source)) throw new Error("Embedded document scope must use the observed frame path; a frame expression is not an element selector.");
+  const scoped = parseScopedRepositoryLocator(source);
+  if (scoped) {
+    const owner = page.locator(scoped.scope);
+    return scoped.method === "getByRole"
+      ? owner.getByRole(scoped.value as Parameters<Page["getByRole"]>[0], scoped.options)
+      : owner.getByLabel(scoped.value, scoped.options);
+  }
   const linked = linkedMenuText(source);
   if (linked) return page.locator(linked.scope).getByText(linked.name, { exact: true });
   const suffix = source.match(/\.(nth\(\s*(\d+)\s*\)|first\(\s*\)|last\(\s*\))$/);

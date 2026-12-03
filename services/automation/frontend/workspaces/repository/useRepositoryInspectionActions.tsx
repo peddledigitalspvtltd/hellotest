@@ -348,8 +348,14 @@ const closeInspectBrowser = async () => {
     }
 };
 const persistLiveInspectResult = async (result: RecorderInspectResult) => {
-    const screenName = activeScreenName || screenInfoDraft.screen_name.trim() || inferScreenName(result.page_title, result.page_url) || "Screen";
-    const urlPattern = inferUrlPattern(result.page_url);
+    if (stagedInspectFieldsRef.current.some(field => field.inspectionPageId && (field.inspectionPageId !== result.page_id || field.pageUrl !== result.page_url))) {
+        setInspectMessage("The selected fields belong to another tab or screen. Save or clear them before capturing fields here.");
+        return;
+    }
+    const capturedName = inferScreenName(result.page_title, result.page_url) || "Screen";
+    const screenName = result.repository_page_scope === "popup" ? `${capturedName} Popup` : activeScreenName || screenInfoDraft.screen_name.trim() || capturedName;
+    const repositoryPageUrl = result.repository_page_url || result.page_url;
+    const urlPattern = inferUrlPattern(repositoryPageUrl);
     const selections = getInspectSelections(result);
     const fields = selections.map((selection) => buildRepositoryFieldFromInspectSelection(result, selection));
     const latestSelection = selections[selections.length - 1] || selections[0];
@@ -358,7 +364,7 @@ const persistLiveInspectResult = async (result: RecorderInspectResult) => {
     if (!latestSelection || !latestField) {
         return;
     }
-    setScreenUrlDraft(result.page_url || screenUrlDraft);
+    setScreenUrlDraft(repositoryPageUrl || screenUrlDraft);
     setScreenDomDraft(result.screen_dom || screenDomDraft);
     setScreenScreenshotDraft(result.screen_screenshot_url || screenScreenshotDraft);
     setScreenInfoDraft((current) => ({
@@ -490,9 +496,11 @@ const highlightRepositoryLocator = async (locator: string, label: string, entryI
     if (!targetSession?.id || !baseUrl || !pageId) {
         throw new Error("Select an open browser tab before highlighting a repository field.");
     }
+    const captured = [...stagedInspectFieldsRef.current, ...browserInspectFields].find(field => field.locator === locator && field.inspectionPageId);
+    if (captured && captured.inspectionPageId !== pageId) throw new Error("Select the captured browser tab before highlighting this field.");
     await readInspectSessionJson(targetSession, "/highlight", {
         method: "POST",
-        body: JSON.stringify({ page_id: pageId, locator, label, retain_existing: options.retainExisting === true })
+        body: JSON.stringify({ page_id: pageId, expected_page_url: captured?.pageUrl, locator, label, retain_existing: options.retainExisting === true })
     });
     setSelectedInspectTabId(pageId);
     setHighlightedRepositoryId(entryId);
@@ -518,8 +526,9 @@ const syncInspectHighlights = async (selectedFields: RepositoryExtractedField[],
         method: "POST",
         body: JSON.stringify({ page_id: pageId, clear_existing: true })
     }).catch(() => null);
-    const highlights = [...candidateFields, ...selectedFields].filter((field, index, allFields) => allFields.findIndex((item) => item.locator === field.locator) === index).slice(-12);
-    await Promise.all(highlights.map((field) => readInspectSessionJson(inspectRecorderSession, "/highlight", { method: "POST", body: JSON.stringify({ page_id: pageId, locator: field.locator, label: field.name, retain_existing: true }) }).catch(() => null)));
+    const relevantFields = [...candidateFields, ...selectedFields].filter(field => !field.inspectionPageId || field.inspectionPageId === pageId);
+    const highlights = relevantFields.filter((field, index) => relevantFields.findIndex((item) => item.locator === field.locator) === index).slice(-12);
+    await Promise.all(highlights.map((field) => readInspectSessionJson(inspectRecorderSession, "/highlight", { method: "POST", body: JSON.stringify({ page_id: pageId, expected_page_url: field.inspectionPageId ? field.pageUrl : undefined, locator: field.locator, label: field.name, retain_existing: true }) }).catch(() => null)));
     const latestHighlight = highlights[highlights.length - 1];
     if (latestHighlight) {
         setHighlightedInspectLocator(latestHighlight.locator);

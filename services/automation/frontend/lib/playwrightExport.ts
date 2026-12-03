@@ -48,6 +48,6 @@ export function buildPlaywrightExport({testCase, steps, values, suiteValues = {}
     const policy = {version:2,case:normalizeOptions({...testCase.test_data_options,override_shared_steps:overrideSharedSteps,override_shared_sections:overrideSharedSteps}),suite:normalizeOptions(suiteOptions),run:normalizeOptions()};
     return safe(resolveExecutionParameterContext({execution:{test_environment: environment ? {snapshot:environment} : null,test_configuration:configuration ? {snapshot:configuration} : null} as Execution,caseSnapshot:{parameter_values:values,suite_parameter_values:suiteValues,test_data_set_snapshot:{mode:"table",rows:[row],data_scope_policy:policy,parameter_data_layers:{case:{rows:[row]}}}} as ExecutionCaseSnapshot,stepSnapshot:{...step,execution_id:"export",snapshot_step_id:step.id,shared_parameter_values:inherited} as ExecutionStepSnapshot}).values,rowIndex);
   }));
-  const {objects,repositoryIssues} = preparePlaywrightRepository(repository);
-  return buildPlaywrightArtifact({testCase,steps,rows:data,sectionRows,objects,repositoryIssues,baseURL,executionOptions,plainText:richTextToPlainText,formatSource:formatAutomationSourceLines});
+  const portableRepository = preparePlaywrightRepository(repository);
+  return buildPlaywrightArtifact({testCase,steps,rows:data,sectionRows,...portableRepository,baseURL,executionOptions,plainText:richTextToPlainText,formatSource:formatAutomationSourceLines});
 }

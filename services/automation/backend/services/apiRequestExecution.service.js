@@ -3,6 +3,7 @@ const { normalizeApiRequest, API_VALIDATION_KINDS } = require("@hellotest/platfo
 const { materializeTemplateValue } = require("@hellotest/platform/backend/src/utils/testDataGenerators");
 const { normalizeParameterLayer } = require("@hellotest/platform/backend/src/utils/stepParameterResolution");
 const { createExecutionDiagnosticRedactor } = require("../lib/build/automationExecutionDiagnostics");
+const { expandApiPathParameters } = require('../../shared/apiPathParameters.mjs');
 
 const STEP_PARAMETER_PATTERN = /(?<![A-Za-z0-9_])@(?:(t|s|r)\.)?(\[(?:\\.|[^\]\\\r\n])+\]|[A-Za-z][A-Za-z0-9_-]*)/gi;
 const API_PREVIEW_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -298,7 +299,7 @@ const resolveApiRequestParameters = (request, parameterValues = {}) => {
 
   return {
     ...request,
-    url: (()=>{const url=interpolateText(request.url,contextValues),base=resolveContextValue(contextValues,"r.base_url");return url.startsWith("/")&&base?new URL(url,base).href:url;})(),
+    url: (()=>{const resolve=value=>interpolateText(value,contextValues),url=resolve(expandApiPathParameters(request.url,resolve)),base=resolveContextValue(contextValues,"r.base_url");return url.startsWith("/")&&base?new URL(url,base).href:url;})(),
     body: interpolateText(request.body, contextValues),
     query_params: (request.query_params || []).map(row => ({key:interpolateText(row.key,contextValues),value:interpolateText(row.value,contextValues)})),
     cookies: (request.cookies || []).map(row => ({key:interpolateText(row.key,contextValues),value:interpolateText(row.value,contextValues)})),
@@ -726,6 +727,17 @@ const buildAiResponseSuggestions = (preview) => {
   };
 };
 
+const readResponseCapture = (response, path) => {
+  const header = /^header:([a-z][a-z0-9_-]*)$/i.exec(path || '');
+  if (header) {
+    const key = header[1].toLowerCase();
+    const sensitive = /(?:^|[-_])(?:cookie|authorization|token|secret|credential|password|api[-_]?key|csrf)(?:$|[-_])/.test(key);
+    const value = !sensitive && Object.hasOwn(response.headers,key) ? response.headers[key] : undefined;
+    return { found: value !== undefined, value };
+  }
+  return readJsonPathValue(response.body_json ?? response.body_text, path || '$');
+};
+
 const extractCaptures = (request, preview) => {
   const captures = {};
 
@@ -736,10 +748,7 @@ const extractCaptures = (request, preview) => {
       continue;
     }
 
-    const source = preview.response.body_json !== null && preview.response.body_json !== undefined
-      ? preview.response.body_json
-      : preview.response.body_text;
-    const resolved = readJsonPathValue(source, capture.path || "$");
+    const resolved = readResponseCapture(preview.response, capture.path);
     captures[parameter] = resolved.found ? stringifyValue(resolved.value) : "";
   }
 
@@ -927,48 +936,53 @@ exports.executeApiRequestStep = async ({ api_request, parameter_values = {} } = 
   const assertions = preview.response.truncated ? [{kind:"response_body",passed:false,target:null,expected:"Complete response body",actual:null,
     summary:`The API response exceeded the ${API_PREVIEW_MAX_RESPONSE_BYTES}-byte preview execution limit. No assertions or captures were evaluated on the incomplete response.`}]
     : evaluateApiAssertions(preview, request.validations || []);
-  const captures = preview.response.truncated ? {} : extractCaptures(request, preview);
-  const captureSource=preview.response.body_json ?? preview.response.body_text;
-  if(!preview.response.truncated)for(const capture of request.captures || [])if(!readJsonPathValue(captureSource,capture.path||'$').found)assertions.push({kind:'json_path',passed:false,target:capture.path,expected:`Capture ${capture.parameter}`,actual:null,summary:`Required response capture ${capture.parameter} was not found at ${capture.path}.`});
+  const observedCaptures = preview.response.truncated ? {} : extractCaptures(request, preview);
+  if(!preview.response.truncated)for(const capture of request.captures || [])if(!readResponseCapture(preview.response,capture.path).found)assertions.push({kind:/^header:/i.test(capture.path)?'header_present':'json_path',passed:false,target:capture.path,expected:`Capture ${capture.parameter}`,actual:null,summary:`Required response capture ${capture.parameter} was not found at ${capture.path}.`});
   const firstFailure = assertions.find((assertion) => !assertion.passed);
   const passed = assertions.every((assertion) => assertion.passed);
+  const captures = passed ? observedCaptures : {};
   const captureLines = Object.entries(captures).map(([key, value]) => `Captured ${key} = ${stringifyValue(value)}`);
-  const evidence = createExecutionDiagnosticRedactor(parameter_values,captures,{credential:resolved?.resolved_credential})({
+  const redact = createExecutionDiagnosticRedactor(parameter_values,observedCaptures,{credential:resolved?.resolved_credential});
+  const evidence = redact({
     status: passed ? "passed" : "failed",title:request.url || "API step",url:preview.request.url,method:preview.request.method,
     responseStatus:`${preview.response.status} ${preview.response.status_text}`.trim(),captureLines
   });
 
+  const detail = redact({
+    request: {
+      method: preview.request.method,
+      url: preview.request.url,
+      headers: preview.request.headers,
+      body: preview.request.body
+    },
+    response: {
+      status: preview.response.status,
+      status_text: preview.response.status_text,
+      headers: preview.response.headers,
+      body: preview.response.body_text,
+      json: preview.response.body_json,
+      body_truncated: preview.response.truncated,
+      body_retained_bytes: preview.response.size_bytes
+    },
+    captures,
+    assertions: assertions.map((assertion) => ({
+      kind: assertion.kind,
+      passed: assertion.passed,
+      target: assertion.target,
+      expected: assertion.expected,
+      actual: assertion.actual
+    }))
+  });
+  for (const [name,value] of Object.entries(preview.request.headers)) {
+    if (value === '[credential reference]') detail.request.headers[name] = value;
+  }
   return {
     status: passed ? "passed" : "failed",
     duration_ms: preview.response.duration_ms,
-    note: passed
+    note: redact(passed
       ? `${preview.request.method} ${preview.request.url} passed with ${preview.response.status}.`
-      : firstFailure?.summary || `${preview.request.method} ${preview.request.url} failed with ${preview.response.status}.`,
-    detail: {
-      request: {
-        method: preview.request.method,
-        url: preview.request.url,
-        headers: preview.request.headers,
-        body: preview.request.body
-      },
-      response: {
-        status: preview.response.status,
-        status_text: preview.response.status_text,
-        headers: preview.response.headers,
-        body: preview.response.body_text,
-        json: preview.response.body_json,
-        body_truncated: preview.response.truncated,
-        body_retained_bytes: preview.response.size_bytes
-      },
-      captures,
-      assertions: assertions.map((assertion) => ({
-        kind: assertion.kind,
-        passed: assertion.passed,
-        target: assertion.target,
-        expected: assertion.expected,
-        actual: assertion.actual
-      }))
-    },
+      : firstFailure?.summary || `${preview.request.method} ${preview.request.url} failed with ${preview.response.status}.`),
+    detail,
     captures,
     evidence: {
       dataUrl: buildApiEvidenceDataUrl(evidence),

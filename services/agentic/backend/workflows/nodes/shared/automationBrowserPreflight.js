@@ -13,7 +13,7 @@ module.exports = async ({workflow,node,user,payload,hasInput,warnOnce}) => {
   }
   const source = loadManualSource
     ? await require('../../manualAutomationTask').loadSource({run,node,user,access,automationSteps:artifactTasks.automationSteps}) : null;
-  const resolved = await inputs.resolveNodeInputs({run,node,user,access,startUrlFallback:source?.source.automation_start_url});
+  const resolved = await inputs.resolveNodeInputs({run,node,user,access,startUrlFallback:source?.startUrlFallback});
   if ((source?.verificationMode || resolved.verificationMode) !== 'generate_only') {
     await access(user, run.project_id, ['automation.run.local', 'run.create']);
   }
@@ -21,16 +21,16 @@ module.exports = async ({workflow,node,user,payload,hasInput,warnOnce}) => {
     if (source.draft.execution_hooks?.length && resolved.browserMode === 'perform_steps') {
       warnOnce('Linked Before/After cases require a full Test Run. The authoring browser will only inspect the application.');
     }
-    const {preparedData,supplied,availableNames}=await require('../../manualAutomationTask').prepareInputs({run,node,user,access,draft:source.draft,resolved});
+    const {preparedData,supplied,inputSteps,availableNames}=await require('../../manualAutomationTask').prepareInputs({run,node,user,access,draft:source.draft,resolved,briefRuntime:source.briefRuntime});
     const gap=artifactTasks.dataPreparationGap(preparedData,source.draft,source.source.id,0)
-      || artifactTasks.draftParameterInputGap(supplied.inputDraft,supplied.draft.steps,source.source.id,0,availableNames);
+      || artifactTasks.draftParameterInputGap(supplied.inputDraft,inputSteps,source.source.id,0,availableNames);
     if (gap) throw Object.assign(new Error(gap.message),{statusCode:422,code:gap.code,effect_dispatched:false,
       publicMessage:gap.required_parameters.length
         ? `${gap.blocked_steps[0]?.reason || gap.message} Required Test Case parameters ${gap.required_parameters.join(', ')}.`
         : gap.blocked_steps[0]?.reason || gap.message});
   }
   if (resolved.browserMode === 'offline' || manual && !source) return;
-  if (source && !source.nativeSteps.some(step => step.step_type === 'web')) return;
+  if (source && !source.hasWeb) return;
   if (!resolved.startUrl) {
     if (source) normalizeAutomationStartUrl(null,{required:true});
     else warnOnce('Choose a Test Environment or Start URL to check browser reachability before generation. Case-specific Story URLs are checked when each case starts.');

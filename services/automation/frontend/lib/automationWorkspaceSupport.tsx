@@ -54,6 +54,9 @@ export type RecorderTab = {
 export type RecorderInspectResult = {
   captured_at: string;
   page_id: string | null;
+  repository_page_scope?: "popup";
+  repository_page_url?: string;
+  observed_route_sha256?: string;
   page_title: string | null;
   page_url: string | null;
   screen_dom: string | null;
@@ -488,6 +491,10 @@ export type RepositoryExtractedField = ReturnType<typeof extractRepositoryFields
   source?: "live_inspect" | "dom_candidate" | "ai_extract";
   sourceLocator?: string;
   pageUrl?: string | null;
+  inspectionPageId?: string | null;
+  repositoryPageScope?: "popup";
+  repositoryPageUrl?: string;
+  observedRouteHash?: string;
   targetCriteria?: string | null;
   elementScreenshotUrl?: string | null;
   ancestorScreenshotUrl?: string | null;
@@ -529,6 +536,10 @@ export function buildRepositoryFieldFromInspectSelection(result: RecorderInspect
     fallbackLocators: candidates.slice(1),
     source: "live_inspect",
     pageUrl: result.page_url,
+    inspectionPageId: result.page_id,
+    repositoryPageScope: result.repository_page_scope,
+    repositoryPageUrl: result.repository_page_url,
+    observedRouteHash: result.observed_route_sha256,
     targetCriteria: selection.element.text,
     elementScreenshotUrl: selection.element_screenshot_url || result.element_screenshot_url,
     ancestorScreenshotUrl: selection.ancestor_screenshot_url || result.ancestor_screenshot_url,

@@ -66,14 +66,24 @@ export function AutomationCaseDetailPage({ engineer = false }: { engineer?: bool
         getAutomationBuildRuntimeTypes(group.steps, activeAutomationCaseType).every(runtime => allowedStepTypes.includes(runtime))) : [];
     const caseHeading = activeCase || selectedCaseSummary;
     const caseType = activeCase && AUTOMATION_CASE_TYPES.find(type => type.value === activeAutomationCaseType)?.label;
-    const incompletePlan = activeCase?.automation_status === "incomplete";
-    const runDisabled = !isAutomationCaseDetailReady || runSelectedAutomationCases.isPending || activeCase?.automated !== "yes"
-        || incompletePlan || Boolean(recorderSession);
+    const canReviewRun = activeCase?.automated === "yes" || activeCase?.automation_status === "incomplete";
+    const runDisabled = !isAutomationCaseDetailReady || runSelectedAutomationCases.isPending || !canReviewRun
+        || Boolean(recorderSession) || startRecorder.isPending || controller.finishRecorder.isPending;
 
     return (<div className="page-content page-content--automation page-content--workspace-focus">
       {confirmationDialog}
           {(canInspectRepository || canUseRecorder || canRunLocalAutomation || canUseAutomationBuilder) ? <RepositoryAgentSetup connection={inspectAgent}/> : null}
-      {!engineer && <PageHeader className={"automation-cases-page-header" + (selectedCaseId ? " automation-detail-page-header" : "")} eyebrow={automationPageHeader.eyebrow} title={automationPageHeader.title} description={selectedCaseId ? undefined : automationPageHeader.description} actions={(canInspectRepository || canUseRecorder || canRunLocalAutomation || canUseAutomationBuilder) ? <RepositoryAgentStatus connection={inspectAgent}/> : undefined} meta={undefined}/>}
+      {!engineer && (
+        <PageHeader
+          className={selectedCaseId ? "automation-cases-page-header automation-detail-page-header" : "automation-cases-page-header"}
+          eyebrow={automationPageHeader.eyebrow}
+          title={automationPageHeader.title}
+          description={selectedCaseId ? undefined : automationPageHeader.description}
+          titleActions={canInspectRepository || canUseRecorder || canRunLocalAutomation || canUseAutomationBuilder
+            ? <RepositoryAgentStatus connection={inspectAgent} />
+            : undefined}
+        />
+      )}
 
       {!engineer && <>
         {automationMetricsQuery.isError ? <div role="alert">Automation metrics could not be loaded. <button className="link-button" type="button" onClick={() => void automationMetricsQuery.refetch()}>Retry</button></div> : null}
@@ -100,11 +110,10 @@ export function AutomationCaseDetailPage({ engineer = false }: { engineer?: bool
                 {canRunRemoteAutomation ? <button className={canRunLocalAutomation ? "ghost-button compact" : "primary-button compact"} disabled={runDisabled} onClick={() => requestAutomationRun("remote", [activeCase.id])} type="button"><PlayIcon/><span>Run remote</span></button> : null}
               </div> : null}
             </header>
-            {incompletePlan ? <p className="inline-message" role="status">Complete the automation plan and review its executable instructions before starting a run.</p> : null}
             {!selectedCaseId ? (<div className="empty-state compact">{controller.testCasesQuery.isFetching ? <LoadingState label="Finding the automation case"/> : <><p>Choose an automation case.</p><button className="ghost-button compact" type="button" onClick={closeAutomationCaseWorkspace}>Choose a case</button></>}</div>) : isAutomationCaseDetailPending ? (<LoadingState label="Loading automation case details"/>) : !activeCase ? (<div className="empty-state compact">
                 <div>Could not load this automation case.</div>
                 <button className="primary-button" onClick={() => void selectedAutomationCaseDetailQuery.refetch()} type="button">Retry details</button>
-              </div>) : automatedStepsQuery.isLoading ? (<TileCardSkeletonGrid />) : (<div className="automation-case-detail editor-accordion">
+              </div>) : automatedStepsQuery.isLoading ? (<TileCardSkeletonGrid label="Loading automation plan" />) : (<div className="automation-case-detail editor-accordion">
                 <DetailSectionTabs activeTab={activeAutomationWorkspaceTab} ariaLabel="Automation case sections" className="automation-detail-navigation automation-case-tabs" presentation="inline" items={[
                   { value: "details", label: "Details", icon: <PencilIcon/> },
                   { value: "steps", label: "Plan", icon: <SelectionToggleIcon checked={false}/>, count: automatedSteps.length || undefined },

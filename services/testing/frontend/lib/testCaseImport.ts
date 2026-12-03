@@ -1,6 +1,7 @@
 import type { StepApiRequest, TestStep, TestDataOptions } from "@hellotest/platform/frontend/src/types";
 import { normalizeApiRequest, normalizeStepType } from "@hellotest/automation/frontend/lib/stepAutomation";
 import { parseCsvGrid } from "@hellotest/platform/frontend/src/shared/lib/csvGrid";
+import type { ImportPreviewData } from "@hellotest/platform/frontend/src/shared/components/EditableImportPreview";
 
 export type ImportedTestCaseStep = {
   step_order?: number;
@@ -102,6 +103,37 @@ const findCanonicalKey = (header: string) => {
   )?.[0];
 };
 
+export const testCaseImportColumnWarnings = (headers: string[]) => Object.fromEntries(
+  headers.flatMap((header, index) => findCanonicalKey(header) === "title"
+    ? [[index, "A Title column is required to import test cases."]]
+    : [])
+);
+
+/** Read the file structure separately so invalid values can be corrected in the preview. */
+export function stageTestCaseCsv(text: string): { preview: ImportPreviewData; warnings: string[] } {
+  const [sourceHeaders = [], ...sourceRows] = parseCsvGrid(text.replace(/^\uFEFF/, ""), { strict: true });
+  if (!sourceHeaders.length) return { preview: { headers: [], rows: [] }, warnings: ["The CSV file is empty."] };
+  const width = sourceRows.reduce((maximum, cells) => Math.max(maximum, cells.length), sourceHeaders.length);
+  const headers = Array.from({ length: width }, (_, index) => sourceHeaders[index] || `Extra column ${index + 1}`);
+  const warnings = sourceRows.some(cells => cells.length !== sourceHeaders.length)
+    ? ["Some rows have a different number of cells than the headers. Review their alignment before queuing."] : [];
+  return { preview: { headers, rows: sourceRows.map((cells, index) => ({ sourceRow: index + 2, cells })) }, warnings };
+}
+
+/** Source reports already have typed fields. Render them without losing scalars or structured values. */
+export function stageNormalizedTestCases(rows: ImportedTestCaseRow[], sourceRows?: number[]): ImportPreviewData {
+  const fields = (Object.keys(HEADER_ALIASES) as Array<keyof ImportedTestCaseRow>)
+    .filter(key => key !== "title" && rows.some(row => Object.prototype.hasOwnProperty.call(row, key)));
+  if (rows.length) fields.unshift("title");
+  return {
+    headers: fields.map(key => key === "gherkin_document" ? "Gherkin Document" : key.split("_").map(word => word[0].toUpperCase() + word.slice(1)).join(" ")),
+    rows: rows.map((row, index) => ({ sourceRow: sourceRows?.[index] ?? index + 1, cells: fields.map(key => {
+      const value = row[key];
+      return value == null ? "" : typeof value === "object" ? JSON.stringify(value) : String(value);
+    }) }))
+  };
+}
+
 const normalizeParameterName = (value: string) =>
   value
     .trim()
@@ -125,14 +157,6 @@ const parseParameterValuesText = (value: string) =>
       return next;
     }, {});
 
-const parseJsonValue = (value: string) => {
-  try {
-    return JSON.parse(value) as unknown;
-  } catch {
-    return null;
-  }
-};
-
 const normalizeExplicitImportedSteps = (steps: ImportedTestCaseRow["steps"]) =>
   Array.isArray(steps)
     ? steps
@@ -151,61 +175,94 @@ const normalizeExplicitImportedSteps = (steps: ImportedTestCaseRow["steps"]) =>
         .sort((left, right) => left.step_order - right.step_order)
     : [];
 
-/** A malformed row never becomes an incomplete case: fix the file before queuing it. */
-export function parseTestCaseCsv(text: string): ParsedCsv {
-  const grid = parseCsvGrid(text.replace(/^\uFEFF/, ""), { strict: true });
-  if (!grid.length) return { headers: [], rows: [], warnings: ["The CSV file is empty."] };
-  const headers = grid[0];
+function prepareTestCaseColumnMapping(headers: string[]) {
   const headerMap = headers.map(findCanonicalKey);
   if (!headerMap.includes("title")) throw new Error("A Title column is required.");
   const mapped = headerMap.filter(Boolean);
   if (new Set(mapped).size !== mapped.length) throw new Error("Two columns map to the same field. Keep one column per field.");
-  const warnings = headers.filter((_header, index) => !headerMap[index]).map((header) => `Unrecognized column: ${header}`);
-  const rows = grid.slice(1).map((cells, rowIndex) => {
-    const invalid = (message: string): never => { throw new Error(`Row ${rowIndex + 2}: ${message}`); };
-    if (cells.length !== headers.length) invalid(`Expected ${headers.length} columns; found ${cells.length}. Quote values that contain commas.`);
-    const row: Partial<ImportedTestCaseRow> = {};
-    cells.forEach((raw, index) => {
-      const value = raw.trim();
-      const key = headerMap[index];
-      if (!value) return;
-      if (!key) invalid(`Unsupported column "${headers[index]}" contains data.`);
-      const json = () => { try { return JSON.parse(value) as unknown; } catch { return invalid(`${headers[index]} must contain valid JSON.`); } };
-      if (key === "priority") {
-        const priority = Number(value.replace(/^P/i, ""));
-        if (!Number.isInteger(priority) || priority < 1 || priority > 5) invalid("Priority must be an integer from 1 to 5.");
-        row.priority = priority;
-      } else if (key === "test_data_options") {
-        const parsed = json();
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
-          || Object.entries(parsed).some(([name, entry]) => name === "shared_data_kind" ? !["steps", "sections"].includes(String(entry)) : ["parameter_overrides", "private_parameter_names"].includes(name) ? !Array.isArray(entry)||entry.length>256||entry.some(key=>typeof key!=="string"||!key.trim()||key.length>220||/[\u0000-\u001f\u007f]/.test(key)) : !["override_lower_scopes", "override_shared_steps", "override_shared_sections", "override_test_case_data", "override_suite_data"].includes(name) || typeof entry !== "boolean")) {
-          invalid("Test Data Options must contain supported boolean override flags, bounded parameter name lists, and an optional shared_data_kind of steps or sections.");
-        }
-        row.test_data_options = parsed as TestDataOptions;
-      } else if (key === "parameter_values") {
-        const parsed = value.startsWith("{") ? json() : parseParameterValuesText(value);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.values(parsed).some((entry) => entry !== null && typeof entry === "object")) invalid("Parameter Values must be a JSON object of scalar values or name=value pairs.");
-        row.parameter_values = Object.fromEntries(Object.entries(parsed as Record<string, unknown>).map(([name, entry]) => [name, String(entry ?? "")]));
-      } else if (key === "steps" || key === "shared_groups") {
-        if (key === "steps" && !value.startsWith("[") && !value.startsWith("{")) {
-          row.action = value; // Legacy plain-text Steps columns remain supported.
-          return;
-        }
-        const parsed = json();
-        if (!Array.isArray(parsed) || parsed.some((entry) => !entry || typeof entry !== "object" || Array.isArray(entry))) invalid(`${headers[index]} must be a JSON array of objects.`);
-        row[key] = parsed as never;
-      } else if (key === "external_references" || key === "labels") {
-        row[key] = parseReferenceList(value);
-      } else {
-        row[key!] = value as never;
+  return headerMap;
+}
+
+function parseTestCaseImportRow(
+  cells: string[], headers: string[], headerMap: ReturnType<typeof prepareTestCaseColumnMapping>, options: { normalized?: boolean; reviewed?: boolean } = {}
+): ImportedTestCaseRow {
+  const invalid = (message: string): never => { throw new Error(message); };
+  if (cells.length > headers.length || (!options.reviewed && cells.length !== headers.length)) invalid(`Expected ${headers.length} columns; found ${cells.length}. Quote values that contain commas.`);
+  const row: Partial<ImportedTestCaseRow> = {};
+  cells.forEach((raw, index) => {
+    const value = raw?.trim() ?? "";
+    const key = headerMap[index];
+    if (!value) return;
+    if (!key) invalid(`Unsupported column "${headers[index]}" contains data.`);
+    const json = () => { try { return JSON.parse(value) as unknown; } catch { return invalid(`${headers[index]} must contain valid JSON.`); } };
+    if (key === "priority") {
+      const priority = Number(value.replace(/^P/i, ""));
+      if (!Number.isInteger(priority) || priority < 1 || priority > 5) invalid("Priority must be an integer from 1 to 5.");
+      row.priority = priority;
+    } else if (key === "test_data_options") {
+      const parsed = json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+        || Object.entries(parsed).some(([name, entry]) => name === "shared_data_kind" ? !["steps", "sections"].includes(String(entry)) : ["parameter_overrides", "private_parameter_names"].includes(name) ? !Array.isArray(entry)||entry.length>256||entry.some(key=>typeof key!=="string"||!key.trim()||key.length>220||/[\u0000-\u001f\u007f]/.test(key)) : !["override_lower_scopes", "override_shared_steps", "override_shared_sections", "override_test_case_data", "override_suite_data"].includes(name) || typeof entry !== "boolean")) {
+        invalid("Test Data Options must contain supported boolean override flags, bounded parameter name lists, and an optional shared_data_kind of steps or sections.");
       }
-    });
-    if (!row.title?.trim()) invalid("Title is required.");
-    if (row.authoring_mode && !["structured", "gherkin"].includes(row.authoring_mode)) invalid("Authoring Mode must be structured or gherkin.");
-    if (row.authoring_mode === "gherkin" && !row.gherkin_document?.trim()) invalid("Gherkin Document is required for Gherkin authoring.");
-    return row as ImportedTestCaseRow;
+      row.test_data_options = parsed as TestDataOptions;
+    } else if (key === "parameter_values") {
+      const parsed = value.startsWith("{") ? json() : parseParameterValuesText(value);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.values(parsed).some((entry) => entry !== null && typeof entry === "object")) invalid("Parameter Values must be a JSON object of scalar values or name=value pairs.");
+      row.parameter_values = Object.fromEntries(Object.entries(parsed as Record<string, unknown>).map(([name, entry]) => [name, String(entry ?? "")]));
+    } else if (key === "steps" || key === "shared_groups") {
+      if (key === "steps" && !value.startsWith("[") && !value.startsWith("{")) {
+        row.action = value; // Legacy plain-text Steps columns remain supported.
+        return;
+      }
+      const parsed = json();
+      if (!Array.isArray(parsed) || parsed.some((entry) => !entry || typeof entry !== "object" || Array.isArray(entry))) invalid(`${headers[index]} must be a JSON array of objects.`);
+      row[key] = parsed as never;
+    } else if (key === "external_references" || key === "labels") {
+      const parsed = options.normalized && value.startsWith("[") ? json() : parseReferenceList(value);
+      if (!Array.isArray(parsed) || parsed.some(entry => typeof entry !== "string")) invalid(`${headers[index]} must be a list of text values.`);
+      row[key] = parsed as string[];
+    } else {
+      row[key!] = value as never;
+    }
+  });
+  if (!row.title?.trim()) invalid("Title is required.");
+  if (row.authoring_mode && !["structured", "gherkin"].includes(row.authoring_mode)) invalid("Authoring Mode must be structured or gherkin.");
+  if (row.authoring_mode === "gherkin" && !row.gherkin_document?.trim()) invalid("Gherkin Document is required for Gherkin authoring.");
+  return row as ImportedTestCaseRow;
+}
+
+/** The full source parser keeps its strict contract for callers outside the editable dialog. */
+export function parseTestCaseCsv(text: string): ParsedCsv {
+  const [headers, ...grid] = parseCsvGrid(text.replace(/^\uFEFF/, ""), { strict: true });
+  if (!headers) return { headers: [], rows: [], warnings: ["The CSV file is empty."] };
+  const headerMap = prepareTestCaseColumnMapping(headers);
+  const warnings = headers.filter((_header, index) => !headerMap[index]).map((header) => `Unrecognized column: ${header}`);
+  const rows = grid.map((cells, index) => {
+    try {
+      return parseTestCaseImportRow(cells, headers, headerMap);
+    } catch (error) {
+      throw new Error(`Row ${index + 2}: ${error instanceof Error ? error.message : "Invalid test case"}`);
+    }
   });
   return { headers, rows, warnings };
+}
+
+/** Collect review issues before the UI submits any file to server validation. */
+export function validateTestCaseImportPreview(data: ImportPreviewData, normalized = false) {
+  const headerMap = prepareTestCaseColumnMapping(data.headers);
+  const rows: ImportedTestCaseRow[] = [];
+  const errors: Array<{ row: number; message: string }> = [];
+  let failed = 0;
+  for (const { sourceRow, cells } of data.rows) {
+    try {
+      rows.push(parseTestCaseImportRow(cells, data.headers, headerMap, { normalized, reviewed: true }));
+    } catch (error) {
+      failed += 1;
+      if (errors.length < 100) errors.push({ row: sourceRow, message: error instanceof Error ? error.message : "Invalid test case" });
+    }
+  }
+  return { rows, errors, failed };
 }
 
 /** Downloadable template is accepted unchanged and demonstrates structured metadata. */

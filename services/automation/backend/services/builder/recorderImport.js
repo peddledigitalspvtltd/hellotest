@@ -16,8 +16,23 @@ const selectStaleRecorderTransactions = ports.obsDb.prepare(`
 `);
 
 
-const applyRecorderSteps = async ({ testCase, stepCandidates, recorderMappings = [], createdBy, targetStepId, expectedSteps }) => {
+const applyRecorderSteps = async ({ testCase, stepCandidates, recorderMappings = [], createdBy, targetStepId, expectedSteps, privateParameterNames = [], saveCaseData }) => {
   const caseSteps = await ports.selectStepsForCase.all(testCase.id);
+  const saveRecorderInputs = !targetStepId || privateParameterNames.length ? async caseId => {
+    const { normalizeDataOptions } = require("@hellotest/platform/backend/src/utils/scopedTestData");
+    const row = await ports.db.prepare("SELECT test_data_options FROM test_cases WHERE id = ?").get(caseId);
+    const options = normalizeDataOptions(row?.test_data_options || {});
+    const names = [...new Set([...(options.private_parameter_names || []), ...privateParameterNames])].sort();
+    const scopeChanged = !targetStepId && options.linked_manual_parameter_policy !== 'recorded_plan';
+    if (scopeChanged || names.length !== (options.private_parameter_names || []).length) {
+      const updated = normalizeDataOptions({
+        ...options,
+        private_parameter_names: names,
+        ...(!targetStepId ? { linked_manual_parameter_policy: 'recorded_plan' } : {})
+      });
+      await ports.db.prepare("UPDATE test_cases SET test_data_options = ? WHERE id = ?").run(updated, caseId);
+    }
+  } : undefined;
   if (!targetStepId) return require(".././webRecorderPersistence.service").persistWebRecorderPlan({
     caseId: testCase.id, candidates: ports.orderRecorderCandidates(stepCandidates), expectedSteps: expectedSteps || caseSteps
   }, {
@@ -28,6 +43,8 @@ const applyRecorderSteps = async ({ testCase, stepCandidates, recorderMappings =
     createStep: ports.testStepService.createTestStep,
     deleteStep: id => ports.db.prepare('DELETE FROM test_steps WHERE id = ?').run(id),
     reorderStep: (id, order) => ports.db.prepare('UPDATE test_steps SET step_order = ? WHERE id = ?').run(order, id),
+    saveCaseData,
+    savePrivateInputs: saveRecorderInputs,
     updateCaseReadiness: async id => {
       const issues = await require("../../lib/recording/automationRecorderReadiness").recordedPlanIssues(await ports.selectStepsForCase.all(id));
       return issues.length ? ports.markTestCaseAutomationIncomplete.run(id) : ports.markTestCaseAutomationReady.run(ports.normalizeText(createdBy), id);
@@ -40,12 +57,14 @@ const applyRecorderSteps = async ({ testCase, stepCandidates, recorderMappings =
     transaction: callback => ports.db.transaction(callback)(),
     lockCase: id => ports.db.prepare('SELECT id FROM test_cases WHERE id = ? FOR UPDATE').get(id),
     readSteps: id => ports.db.prepare('SELECT * FROM test_steps WHERE test_case_id = ? ORDER BY step_order ASC, id ASC FOR UPDATE').all(id),
-    updateStep: ports.testStepService.updateTestStep
+    updateStep: ports.testStepService.updateTestStep,
+    saveCaseData,
+    savePrivateInputs: saveRecorderInputs
   });
 };
 
 
-async function preflightRecorderUploadBindings({ testCase, actions, steps, parameterBindings, createdBy, metadata, targetStepId }) {
+async function preflightRecorderUploadBindings({ testCase, actions, steps, parameterBindings, createdBy, metadata, targetStepId, caseDataSetId }) {
   if (!actions.some(action => action.type === 'upload' && action.source === 'page-recorder')) return;
   const sourceSteps = targetStepId ? steps.filter(step => step.id === targetStepId) : steps;
   const context = await ports.loadAutomationParameterContext({ testCase, projectId: testCase.project_id, userId: createdBy });
@@ -54,7 +73,7 @@ async function preflightRecorderUploadBindings({ testCase, actions, steps, param
     privateParameterNames: context.private_parameter_names, parameterOverrides: context.parameter_overrides,
     steps: sourceSteps, materialize: false, allowUnselectedSuite: true, test_suite_id: metadata.test_suite_id || undefined,
     test_environment_id: metadata.test_environment_id || undefined, test_configuration_id: metadata.test_configuration_id || undefined,
-    test_data_set_id: metadata.test_data_set_id || undefined
+    test_data_set_id: metadata.test_data_set_id || undefined, caseDataSetId
   });
   const repository = { locatorExpression: (await import("../../../shared/automationProgramCompatibility.mjs")).playwrightRepositoryLocatorExpression };
   const candidates = ports.buildRecorderStepCandidates(actions, repository);
@@ -76,6 +95,7 @@ const finalizeRecorderBuild = async ({
   targetStepId,
   parameterSelection = {},
   parameterBindings = [],
+  saveCaseData,
   recordingImport,
   expectedPlanKey
 }) => {
@@ -87,15 +107,17 @@ const finalizeRecorderBuild = async ({
     throw Object.assign(new Error('The case changed while preparing this recording. Existing instructions were retained.'), { code: 'AUTOMATION_RECORDER_CASE_CHANGED', statusCode: 409 });
   }
   const existingSteps = targetStepId ? caseSteps.filter((step) => step.id === targetStepId) : caseSteps;
+  // Keep linked inputs available to recognize private values and validate explicit
+  // bindings. Only names referenced by saved instructions are inherited at run time.
   const parameterContext=await ports.loadAutomationParameterContext({testCase,projectId:testCase.project_id,userId:createdBy});
   const recorderParameters=await require("../../lib/parameters/automationBrowserParameters").loadBrowserParameterResolver({testCase,projectId:testCase.project_id,userId:createdBy,
     caseValues:parameterContext.runtime_parameter_values,privateParameterNames:parameterContext.private_parameter_names,parameterOverrides:parameterContext.parameter_overrides,
     steps:existingSteps,materialize:false,allowUnselectedSuite:true,...parameterSelection});
-  const {bindRecorderParameterCandidates,recorderPromptProjector}=require("../../lib/recording/automationRecorderParameters");
-  const projectPrompt=recorderPromptProjector({actions:capturedActions,resolver:recorderParameters});
+  const {bindRecorderParameterCandidates,projectRecorderActions,safeRecorderStartUrl}=require("../../lib/recording/automationRecorderParameters");
+  const {projectPrompt,forCompilation,forLearning}=projectRecorderActions({actions:capturedActions,resolver:recorderParameters});
   const repositoryModel = await ports.buildRecorderRepositoryModel({
     testCase,
-    capturedActions,
+    capturedActions: forLearning,
     integrationId,
     userId: createdBy,
     transactionId,
@@ -104,7 +126,7 @@ const finalizeRecorderBuild = async ({
     projectPrompt
   });
   repositoryModel.locatorExpression = (await import("../../../shared/automationProgramCompatibility.mjs")).playwrightRepositoryLocatorExpression;
-  let stepCandidates = ports.buildRecorderStepCandidates(capturedActions, repositoryModel);
+  let stepCandidates = ports.buildRecorderStepCandidates(forCompilation, repositoryModel, { replayPrepared: true });
   let recorderMappings = [];
   let mappingSource = existingSteps.length ? "fallback" : "created";
   let aiMappingFallbackReason = null;
@@ -130,16 +152,23 @@ const finalizeRecorderBuild = async ({
   recorderMappings = ports.buildFallbackRecorderMappings(existingSteps.filter(step => ports.inferAutomationStepType(step) === 'web'), stepCandidates);
   mappingSource = targetStepId ? 'selected_section' : 'recorded';
 
-  const bound=bindRecorderParameterCandidates({candidates:stepCandidates,mappings:recorderMappings,actions:capturedActions,resolver:recorderParameters,parameterBindings,
+  const bound=bindRecorderParameterCandidates({candidates:stepCandidates,mappings:recorderMappings,actions:forCompilation,resolver:recorderParameters,parameterBindings,
+    reservedParameterNames: recorderParameters.referencedParameterNames(caseSteps),
     rebuildCandidate:(action,order)=>ports.buildRecorderStepCandidate(action,order,repositoryModel)});
   stepCandidates=bound.candidates;recorderMappings=bound.mappings;
   // Recorder targets use the same strict native source contract as generated
   // programs before any saved step is replaced.
   for (const candidate of stepCandidates) candidate.automation_code = ports.normalizeGeneratedProgram(candidate.automation_code);
   const warnings=repositoryModel.repository_warning ? [repositoryModel.repository_warning] : [];
+  const requiredPrivateParameterReferences = bound.requiredPrivateParameterNames.map(name => `@${name}`);
+  if (requiredPrivateParameterReferences.length) {
+    const preview = requiredPrivateParameterReferences.slice(0, 3).join(', ');
+    const remaining = requiredPrivateParameterReferences.length - 3;
+    warnings.push(`Set the private Run Param${requiredPrivateParameterReferences.length === 1 ? '' : 's'} ${preview}${remaining > 0 ? ` and ${remaining} more` : ''} in Parameters before running.`);
+  }
   let appliedSteps;
   const savePlan = async () => {
-    appliedSteps = await applyRecorderSteps({ testCase, stepCandidates, recorderMappings, createdBy, targetStepId, expectedSteps: caseSteps });
+    appliedSteps = await applyRecorderSteps({ testCase, stepCandidates, recorderMappings, createdBy, targetStepId, expectedSteps: caseSteps, privateParameterNames: bound.privateParameterNames, saveCaseData });
     if (appliedSteps.length) {
       const readinessIssues = await require("../../lib/recording/automationRecorderReadiness").recordedPlanIssues(await ports.selectStepsForCase.all(testCase.id));
       if (targetStepId) {
@@ -153,6 +182,8 @@ const finalizeRecorderBuild = async ({
       automation_status: appliedSteps.length ? (await ports.selectCaseWithScope.get(testCase.id))?.automation_status || 'incomplete' : testCase.automation_status || 'not_automated',
       generated_step_count: appliedSteps.length, created_step_count: appliedSteps.filter(step => step.operation === 'created').length,
       updated_step_count: appliedSteps.filter(step => step.operation === 'updated').length, learned_locator_count: 0, warnings: [...warnings],
+      ...(appliedSteps.length && saveCaseData ? { case_data_saved: true } : {}),
+      required_private_parameter_references: requiredPrivateParameterReferences,
       cache_hits: 0, fallback_used: false, fallback_reason: null, integration: null, api_test_case: null,
       recorder_session: { id: session.id, action_count: capturedActions.length, network_count: capturedNetwork.length },
       summary: appliedSteps.length ? targetStepId ? 'Recorded instructions replaced the selected section instructions.' : 'Recorded steps replaced the automation web plan.' : 'Recorder stopped cleanly, but no supported interactions were captured.',
@@ -166,8 +197,8 @@ const finalizeRecorderBuild = async ({
   try { learnedCount = await ports.persistLearning({
     testCase,
     learnedLocators: [],
-    capturedActions,
-    capturedNetwork,
+    capturedActions: forLearning,
+    capturedNetworkCount: capturedNetwork.length,
     transactionId,
     repositoryModel,
     integrationId
@@ -176,13 +207,17 @@ const finalizeRecorderBuild = async ({
   let artifact = null;
 
   if (transactionId && appliedSteps.length) {
+    const exportParameters = recorderParameters.exportParameterValues;
+    const recordedReferences = new Set(recorderParameters.referencedParameterNames(appliedSteps));
     try { artifact = await ports.workspaceTransactionService.createTransactionArtifact(transactionId, {
       file_name: `${String(testCase.display_id || testCase.id).replace(/[^A-Za-z0-9_-]+/g, "-")}-recorder-keywords.spec.ts`,
       mime_type: "text/typescript; charset=utf-8",
       content: await ports.createArtifactContent({
         testCase,
-        values:recorderParameters.exportParameterValues,
-        sensitiveNames:recorderParameters.privateParameterNames,
+        values: Object.fromEntries(Object.entries(exportParameters).filter(([name, value]) =>
+          projectPrompt(value) === value && recordedReferences.has(name))),
+        sensitiveNames:[...recorderParameters.privateParameterNames, ...bound.privateParameterNames],
+        baseURL: safeRecorderStartUrl(testCase.automation_start_url) || '',
         repositoryRows: repositoryModel.boundRows || [],
         updates: appliedSteps.map((step) => ({
           step: {
@@ -255,6 +290,8 @@ const finalizeRecorderBuild = async ({
     updated_step_count: appliedSteps.filter((step) => step.operation === "updated").length,
     learned_locator_count: learnedCount,
     warnings,
+    required_private_parameter_references: requiredPrivateParameterReferences,
+    ...(committed.case_data_saved ? { case_data_saved: true } : {}),
     api_test_case: apiCase,
     cache_hits: 0,
     fallback_used: Boolean(aiMappingFallbackReason),
@@ -415,7 +452,7 @@ exports.startRecorderSession = async ({
   if (!platform.allowed_step_types.some(type => recorderTarget === 'mobile' ? ['android','ios'].includes(type) : type === 'web')) throw Object.assign(new Error('The selected recorder does not match this automation case type.'), { statusCode: 422, code: 'AUTOMATION_RECORDER_RUNTIME_MISMATCH' });
   let recorderSuiteId=null;
   if(test_suite_id){
-    const parameters=await ports.loadAutomationParameterContext({testCase,projectId:testCase.project_id,userId:created_by});
+    const parameters=await ports.loadAutomationParameterContext({testCase,projectId:testCase.project_id,userId:created_by,includeAllManualParameters:false});
     const selected=await require("../../lib/parameters/automationBrowserParameters").loadBrowserParameterResolver({testCase,projectId:testCase.project_id,userId:created_by,
       caseValues:parameters.runtime_parameter_values,privateParameterNames:parameters.private_parameter_names,parameterOverrides:parameters.parameter_overrides,
       test_suite_id,materialize:false,steps});
@@ -627,6 +664,8 @@ exports.finishRecorderSession = async ({
   included_action_indices,
   excluded_action_indices,
   parameter_bindings,
+  case_data,
+  resolve_case_data_parameters,
   created_by
 } = {}) => {
   const testCaseId = ports.normalizeText(test_case_id);
@@ -662,9 +701,11 @@ exports.finishRecorderSession = async ({
   if (transaction && (metadata.test_case_id !== testCaseId || metadata.recorder_session_id !== (paired ? paired_recording_id : sessionId))) throw new Error("The recorder transaction does not belong to this case and session.");
   let targetStepId = ports.normalizeText(target_step_id) || ports.normalizeText(metadata.target_step_id);
   if (transaction && targetStepId !== ports.normalizeText(metadata.target_step_id)) throw Object.assign(new Error('The selected recorder target differs from the section where recording started.'), { statusCode: 409, code: 'AUTOMATION_RECORDER_TARGET_CHANGED' });
+  const caseDataModule = !discard && case_data !== undefined ? require("../../lib/recording/automationRecorderCaseData") : null;
+  const caseData = caseDataModule?.normalizeRecorderCaseData(case_data);
   const recordingImport = { projectId: testCase.project_id, sourceCaseId: testCaseId, userId: created_by, sessionId,
     transactionId, recordingId: paired_recording_id, targetStepId, parameterBindings: parameter_bindings || [],
-    includedActionIndices: included_action_indices, excludedActionIndices: excluded_action_indices, additionalContext: additional_context, capture: captured_session };
+    includedActionIndices: included_action_indices, excludedActionIndices: excluded_action_indices, additionalContext: additional_context, capture: captured_session, caseData };
   const savedImport = await require(".././recordingImport.service").load(recordingImport);
   if (savedImport) return savedImport;
   if (!transaction) throw Object.assign(new Error('The recording receipt is unavailable. Retry saving from the tab where this recording started.'), { statusCode: transactionId ? 503 : 400, code: 'AUTOMATION_RECORDER_TRANSACTION_REQUIRED' });
@@ -696,6 +737,23 @@ exports.finishRecorderSession = async ({
     const access = await ports.getOptionalEvidenceAccess({ id: created_by }, testCase.project_id, ["mobile.manage"]);
     if (!access["mobile.manage"]) throw Object.assign(new Error("Mobile management permission is required to save native automation."), { statusCode: 403 });
   }
+  let caseDataPatch;
+  if (caseData) {
+    if (testCase.automated !== 'yes' || Number(testCase.revision) !== caseData.expected_revision) {
+      const committed = await require(".././recordingImport.service").load(recordingImport);
+      if (committed) return committed;
+      throw Object.assign(new Error('The automation case data changed while recording. Refresh the case and review the data settings before saving.'), { code: 'REVISION_CONFLICT', statusCode: 409 });
+    }
+    const resolvedValues = resolve_case_data_parameters ? await resolve_case_data_parameters(caseData) : caseData.parameter_values;
+    caseDataPatch = caseDataModule.recorderCaseDataPatch(testCase, {
+      ...caseData, ...(resolvedValues !== undefined ? { parameter_values: resolvedValues } : {})
+    });
+  }
+  const parameterCase = caseDataPatch ? { ...testCase, ...caseDataPatch } : testCase;
+  const caseDataSetId = caseDataPatch?.test_data_set_ids ? caseDataPatch.test_data_set_ids[0] ?? null : undefined;
+  const saveCaseData = caseDataPatch ? caseId => require("@hellotest/testing/backend/services/testCase.service").updateTestCase(
+    caseId, { ...caseDataPatch, updated_by: created_by }, { syncSharedGroups: false }
+  ) : undefined;
   const effectiveMode = metadata.recorder_mode || ports.normalizeText(recorder_mode) || "remote";
   const localBaseUrl = !metadata.engine_base_url && !paired && effectiveMode === "local" && target !== "mobile"
     ? ports.normalizeLocalEngineBaseUrl(engine_base_url) : null;
@@ -755,15 +813,19 @@ exports.finishRecorderSession = async ({
   // Reject unsupported context or missing element contracts before creating a
   // linked automation target. The frozen capture and saved plan stay intact.
   if (target === 'web') require("../../lib/recording/automationRecorderReplayPlan").prepareRecorderReplayActions(capturedActions);
-  if (target === 'web' && capturedActions.some(action => action.type === 'upload' && action.source === 'page-recorder')) await preflightRecorderUploadBindings({ testCase, actions: capturedActions, steps: targetSteps,
-    parameterBindings: parameter_bindings || [], createdBy: created_by, metadata, targetStepId });
+  if (target === 'web' && capturedActions.some(action => action.type === 'upload' && action.source === 'page-recorder')) await preflightRecorderUploadBindings({ testCase: parameterCase, actions: capturedActions, steps: targetSteps,
+    parameterBindings: parameter_bindings || [], createdBy: created_by, metadata, targetStepId, caseDataSetId });
   if (target === 'mobile') require("../../domain/mobileRecorderPlan").buildMobileRecorderPlan({
     caseId: testCase.id, applicationPlatform: testCase.app_type_kind, existingSteps: targetSteps,
     capturedActions, targetStepId, platform: mobilePlatform
   });
   const capturedNetwork = ports.normalizeCapturedNetwork(session.network || []);
+  const capturedStartUrl = session.start_url || metadata.start_url || null;
+  const startUrl = target === 'web'
+    ? require("../../lib/recording/automationRecorderParameters").safeRecorderStartUrl(capturedStartUrl)
+    : capturedStartUrl;
   const preparedTarget = capturedActions.length
-    ? await ports.automationCasePreparationService.prepareAutomationTarget({ testCaseId, createdBy: created_by, targetStepId, startUrl:session.start_url||metadata.start_url||null })
+    ? await ports.automationCasePreparationService.prepareAutomationTarget({ testCaseId, createdBy: created_by, targetStepId, startUrl })
     : { test_case_id: testCaseId, source_test_case_id: null, target_step_id: targetStepId };
   if (preparedTarget.test_case_id !== testCaseId) {
     testCase = await ports.selectCaseWithScope.get(preparedTarget.test_case_id);
@@ -802,6 +864,7 @@ exports.finishRecorderSession = async ({
         readSteps: (caseId) => ports.db.prepare("SELECT * FROM test_steps WHERE test_case_id = ? ORDER BY step_order ASC, id ASC FOR UPDATE").all(caseId),
         updateStep: ports.testStepService.updateTestStep,
         createStep: ports.testStepService.createTestStep,
+        saveCaseData,
         updateCaseReadiness: async (caseId) => {
           mobileReadinessIssues = await require("../../lib/recording/automationRecorderReadiness").recordedPlanIssues(await ports.selectStepsForCase.all(caseId));
           return mobileReadinessIssues.length ? ports.markTestCaseAutomationIncomplete.run(caseId) : ports.markTestCaseAutomationReady.run(ports.normalizeText(created_by), caseId);
@@ -814,6 +877,7 @@ exports.finishRecorderSession = async ({
         created_step_count: stepUpdates.filter((step) => step.operation === "created").length,
         updated_step_count: stepUpdates.filter((step) => step.operation === "updated").length,
         learned_locator_count: 0,
+        ...(stepUpdates.length && saveCaseData ? { case_data_saved: true } : {}),
         warnings: [
           ...(repositoryModel.repository_warning ? [repositoryModel.repository_warning] : []),
           ...(mobileReadinessIssues.length ? [`The recording was saved. Complete these instructions before running: ${mobileReadinessIssues.join(' ')}`] : [])
@@ -881,7 +945,7 @@ exports.finishRecorderSession = async ({
   }
 
   const result = await finalizeRecorderBuild({
-    testCase,
+    testCase: caseDataPatch ? parameterCase : testCase,
     session,
     createdBy: created_by,
     transactionId: transaction_id,
@@ -890,8 +954,9 @@ exports.finishRecorderSession = async ({
     integrationId: integration_id,
     additionalContext: additional_context,
     targetStepId,
-    parameterSelection:{test_environment_id:metadata.test_environment_id||undefined,test_configuration_id:metadata.test_configuration_id||undefined,test_data_set_id:metadata.test_data_set_id||undefined,test_suite_id:metadata.test_suite_id||undefined},
+    parameterSelection:{test_environment_id:metadata.test_environment_id||undefined,test_configuration_id:metadata.test_configuration_id||undefined,test_data_set_id:metadata.test_data_set_id||undefined,test_suite_id:metadata.test_suite_id||undefined,caseDataSetId},
     parameterBindings: parameter_bindings || [],
+    saveCaseData,
     recordingImport,
     expectedPlanKey: preparedTarget.test_case_id === testCaseId ? metadata.recorder_plan_key : undefined
   });

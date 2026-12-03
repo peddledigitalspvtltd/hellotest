@@ -9,7 +9,7 @@ async function createPortableAutomationArtifact({testCase,updates,repositoryRows
   const privateValues=new Set(Object.entries(values).filter(([key])=>privateName(key)).map(([,value])=>String(value??'')).filter(Boolean));
   const publicValues=Object.fromEntries(Object.entries(values).filter(([key,value])=>String(value??'')===''||!privateName(key)&&!privateValues.has(String(value??''))).map(([key,value])=>[key,String(value??'')]));
   const steps=updates.map(update=>({...update.step,step_type:update.step_type||update.step.step_type||(update.api_request?'api':'web'),automation_code:update.automation_code||null,api_request:update.api_request||null}));
-  const {objects,repositoryIssues}=preparePlaywrightRepository(repositoryRows);
-  return buildPlaywrightArtifact({testCase,steps,rows:[publicValues],objects,repositoryIssues,baseURL,executionOptions:createPlaywrightExecutionOptions(runtimeSettings)});
+  const repository=preparePlaywrightRepository(repositoryRows);
+  return buildPlaywrightArtifact({testCase,steps,rows:[publicValues],...repository,baseURL,executionOptions:createPlaywrightExecutionOptions(runtimeSettings)});
 }
 module.exports={createPortableAutomationArtifact};

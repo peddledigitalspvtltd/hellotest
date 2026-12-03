@@ -3,6 +3,7 @@ const { normalizeReferenceImages, imageUserContent } = require('@hellotest/platf
 const dropdownCatalog = require('@hellotest/platform/backend/services/dropdownCatalog.service');
 const { splitGenerationContext, generationRetrievalQuery } = require('@hellotest/platform/backend/src/utils/aiGenerationContext');
 const { caseOutputSchema, validateNativeArtifactOutput, normalizeGeneratedCaseParameterValues } = require('@hellotest/platform/backend/src/utils/aiGenerationContracts');
+const { formatAiBulletText } = require('@hellotest/platform/backend/src/utils/aiBulletText');
 const { aiInstructionBlock } = require('@hellotest/platform/backend/src/utils/aiInstructionBlocks');
 const { validateAuthoringIntent } = require('@hellotest/platform/backend/src/utils/aiAuthoringIntent');
 const testCaseService = require("@hellotest/testing/backend/services/testCase.service");
@@ -63,7 +64,8 @@ const normalizeSteps = (steps = []) => {
       step_type: normalizeTestStepType(step?.step_type || step?.stepType, "web"),
       ...(step?.phase === 'precondition' ? { phase: 'precondition' } : {}),
       action: normalizeText(step?.action),
-      expected_result: normalizeText(step?.expected_result || step?.expectedResult)
+      expected_result: normalizeText(step?.expected_result || step?.expectedResult),
+      ...(step?.step_type === 'api' && step.api_request ? { api_request: step.api_request } : {})
     }))
     .filter((step) => step.action || step.expected_result)
     .map((step, index) => ({
@@ -213,7 +215,10 @@ const normalizeGeneratedCases = (payload, maxCases, requirements, authoringMode)
   if (!collection.length) throw Object.assign(new Error('The model did not return a usable Test Case from the supplied evidence.'), { statusCode: 422, code: 'AI_TEST_CASE_EVIDENCE_REQUIRED' });
 
   const seen = new Set();
-  return collection.slice(0, maxCases).map((item, index) => normalizeCaseDraft(item, index, {
+  return collection.slice(0, maxCases).map((item, index) => normalizeCaseDraft({
+    ...item,
+    description: formatAiBulletText(item?.description)
+  }, index, {
     requirements,
     requireRequirementMapping: requirements.length > 0,
     applicableDomain,

@@ -7,17 +7,17 @@ const step={id:'open-product',step_order:6,step_type:'web',action:'Open the obse
 const native=text=>({content:[{type:'text',text}]});
 const timeout={isError:true,content:[{type:'text',text:'### Error\nTimeoutError: locator.click: Timeout 15000ms exceeded.\nCall log: navigating https://private-user:private-pass@shop.test/item?token=PRIVATE_TOKEN\npassword=PRIVATE_PASSWORD contact buyer@example.com\n'+'x'.repeat(12000)}]};
 function fixture({onObservation,failedResult=timeout,actor}={}){
- const calls=[],phases=[],observations=[];let closed=false;
+ const calls=[],phases=[],observations=[],progress=[];let closed=false;
  const browser={tools:[
   {name:'browser_navigate',inputSchema:{type:'object',properties:{url:{type:'string'}},required:['url']}},
   {name:'browser_click',inputSchema:{type:'object',properties:{ref:{type:'string'}},required:['ref']}},
   {name:'browser_find',inputSchema:{type:'object',properties:{query:{type:'string'}},required:['query']}}
  ],call:async(name,args)=>{calls.push({name,args});if(name==='browser_navigate')return native('### Snapshot\n- link "Product" [ref=e15]');if(failedResult instanceof Error)throw failedResult;return failedResult;},close:async()=>{closed=true;}};
- const options={steps:[step],startUrl:'https://shop.test/',interactive:true,browser,
+ const options={steps:[step],startUrl:'https://shop.test/',interactive:true,browser,onProgress:async event=>progress.push(event),
   validate:require('../../backend/services/automationReadiness.service').inspectExecutablePlan,
   complete:async request=>{phases.push(request.phase);return actor?actor(request):{tool:{name:'browser_click',arguments:{ref:'e15'}}};}};
  if(onObservation)options.onObservation=async observation=>{observations.push(observation);await onObservation(observation);};
- return {run:()=>buildWithUpstreamPlaywright(options),calls,phases,observations,get closed(){return closed;}};
+ return {run:()=>buildWithUpstreamPlaywright(options),calls,phases,observations,progress,get closed(){return closed;}};
 }
 
 test('failed native actions deliver bounded redacted evidence before stopping, without another model turn or action',async()=>{
@@ -31,11 +31,18 @@ test('failed native actions deliver bounded redacted evidence before stopping, w
  await assert.rejects(state.run(),error=>{
   assert.equal(delivered,true);assert.equal(error.code,'AUTOMATION_UPSTREAM_ACTION_OUTCOME_UNCONFIRMED');
   assert.equal(error.nonRetryable,true);assert.equal(error.section_order,6);
+  assert.equal(error.recovery_action,'inspect_application');assert.equal(error.action_outcome,'unknown');assert.equal(error.retry_safe,false);
   assert.equal(error.validation_errors[0].keyword,'native_action_timeout');
   assert.match(error.validation_errors[0].message,/TimeoutError: locator.click/);return true;
  });
  assert.deepEqual(state.calls.map(row=>row.name),['browser_navigate','browser_click']);
  assert.deepEqual(state.phases,['upstream_browser_actor']);assert.equal(state.closed,true);
+ const failure=state.progress.find(event=>event.phase==='automation.agent.browser.failed');
+ assert.match(failure.message,/Inspect the application/);
+ assert.deepEqual(failure.details.native_tool_failure,{tool:'browser_click',kind:'native_action_timeout',status:'unconfirmed'});
+ assert.equal(failure.details.recovery_action,'inspect_application');
+ assert.deepEqual(failure.details.pending_step_ids,['open-product']);
+ assert.doesNotMatch(JSON.stringify(failure),/private-user|private-pass|PRIVATE_TOKEN|PRIVATE_PASSWORD|buyer@example.com|https:\/\//);
 });
 
 test('workflow preview with its default no-op observation callback still persists native reason and reconciliation provenance',async()=>{
@@ -77,6 +84,18 @@ test('a thrown HTTP transport failure keeps its active section and native tool a
   assert.equal(view.validation_errors[0].path,'/browser_tools/browser_click');assert.match(view.validation_errors[0].message,/HTTP 503/);return true;
  });
  assert.deepEqual(state.calls.map(row=>row.name),['browser_navigate','browser_click']);assert.equal(state.phases.length,1);assert.equal(state.closed,true);
+});
+
+test('a native Done result without executable action evidence stops before source authoring or replay',async()=>{
+ const state=fixture({failedResult:native('### Result\nDone\n### Snapshot\n- status "Saved"')});
+ await assert.rejects(state.run(),error=>{
+  assert.equal(error.code,'AUTOMATION_UPSTREAM_ACTION_OUTCOME_UNCONFIRMED');
+  assert.equal(error.outcome_unknown,true);assert.equal(error.effect_dispatched,true);
+  assert.deepEqual(error.native_tool_failure,{tool:'browser_click',kind:'native_receipt_missing',status:'unconfirmed'});
+  assert.equal(error.recovery_action,'inspect_application');return true;
+ });
+ assert.deepEqual(state.calls.map(row=>row.name),['browser_navigate','browser_click']);
+ assert.deepEqual(state.phases,['upstream_browser_actor']);assert.equal(state.closed,true);
 });
 
 test('a known blocker produces an explicitly unverified draft with a bounded private-safe reason',async()=>{

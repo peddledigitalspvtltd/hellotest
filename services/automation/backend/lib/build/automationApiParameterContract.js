@@ -1,6 +1,7 @@
 const { collectCaseParameterNames, tokenFor } = require('@hellotest/platform/backend/src/utils/parameterNames');
 const { normalizeParameterKey } = require('@hellotest/platform/backend/src/utils/stepParameterResolution');
-const { parseJsonValue } = require('@hellotest/platform/backend/src/utils/testStepAutomation');
+const { parseJsonValue, normalizeApiRequest, apiCaptureNames } = require('@hellotest/platform/backend/src/utils/testStepAutomation');
+const { authoredApiIntent } = require('./automationApiIntent');
 
 function references(value, { scopedOnly = false } = {}) {
   const names = new Set();
@@ -41,12 +42,16 @@ function assertApiParameterBindings(step, request, parameterValues) {
     ['request action', step.action, request],
     ['expected-result assertions', step.expected_result, request.validations]
   ];
+  // An explicitly authored capture is an output. Its token is required by
+  // the capture contract, rather than as a value consumed by an assertion.
+  const outputs = new Set(authoredApiIntent(step).captures.map(capture => normalizeParameterKey(capture.parameter, 'r')));
   const missing = [];
   for (const [field, source, output, structured] of groups) {
     const actual = references(output);
     const explicitInputs = structured ? references(source, {scopedOnly:true}) : new Set();
     const explicitOutput = explicitInputs.size ? references(output, {scopedOnly:true}) : new Set();
     for (const name of authoredBindings(source, supplied, structured)) {
+      if (field === 'expected-result assertions' && outputs.has(name)) continue;
       if (!(explicitInputs.has(name) ? explicitOutput : actual).has(name)) missing.push({field,parameter_reference:tokenFor(name)});
     }
   }
@@ -56,4 +61,38 @@ function assertApiParameterBindings(step, request, parameterValues) {
   });
 }
 
-module.exports = { assertApiParameterBindings, apiParameterBindingContext };
+function priorApiCaptureNames(step, completedUpdates = [], earlier = []) {
+  return [...new Set([...earlier, ...completedUpdates
+    .filter(update => update.api_request && Number(update.step?.step_order) < Number(step.step_order))
+    .flatMap(update => apiCaptureNames(update.api_request))])];
+}
+
+function apiCaptureContext(step, names) {
+  const referenced = references({ action:step.action, expected_result:step.expected_result, api_request:normalizeApiRequest(step.api_request) }, { scopedOnly:true });
+  for (const key of step.parameter_references || []) referenced.add(normalizeParameterKey(key, 't'));
+  const bindings = names.filter(name => referenced.has(name));
+  return bindings.length ? {
+    references:bindings.map(tokenFor), availability:'test_run_only',
+    instruction:'Use these exact references for earlier API response captures. Their values are unavailable during generation.'
+  } : undefined;
+}
+
+function assertApiCaptureDependencies(step, request, plan, earlier) {
+  const outputs = apiCaptureNames(request);
+  const fail = message => { throw Object.assign(new Error(`Step ${step.step_order || 1}: ${message}`), {
+    code:'AUTOMATION_API_CAPTURE_DEPENDENCY_INVALID', statusCode:422
+  }); };
+  if (new Set(outputs).size !== outputs.length) fail('Each response capture needs a distinct output parameter within this request.');
+  const produced = new Set(outputs);
+  for (const section of plan) {
+    if (section.step_type !== 'api' && !normalizeApiRequest(section.api_request)?.url) continue;
+    for (const name of apiCaptureNames(normalizeApiRequest(section.api_request))) produced.add(name);
+    for (const {parameter} of authoredApiIntent(section).captures) produced.add(normalizeParameterKey(parameter, 'r'));
+  }
+  const { captures, ...inputs } = request;
+  for (const name of references(inputs, { scopedOnly:true })) {
+    if (produced.has(name) && !earlier.includes(name)) fail(`${tokenFor(name)} must be captured by an earlier API section before it can be used in this request or its assertions.`);
+  }
+}
+
+module.exports = { assertApiParameterBindings, apiParameterBindingContext, priorApiCaptureNames, apiCaptureContext, assertApiCaptureDependencies };

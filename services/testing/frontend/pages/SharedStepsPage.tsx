@@ -1480,7 +1480,7 @@ export function SharedStepsPage() {
             </div>
 
             <TileBrowserPane className="test-case-library-scroll" scrollKey={`shared-steps:${projectId}:${appTypeId}`}>
-              {sharedGroupsQuery.isLoading ? <TileCardSkeletonGrid /> : null}
+              {sharedGroupsQuery.isLoading ? <TileCardSkeletonGrid label={`Loading ${groupLabel.toLowerCase()}s`} /> : null}
               {!sharedGroupsQuery.isLoading && filteredGroups.length && catalogViewMode === "tile" ? (
                 <div className="tile-browser-grid">
                   {filteredGroups.map((group) => {

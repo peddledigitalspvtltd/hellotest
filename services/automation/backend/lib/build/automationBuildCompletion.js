@@ -70,7 +70,7 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
   const availableParameterNames=[...new Set(availableParameters.map(key=>normalizeParameterKey(key,'t')).filter(Boolean))].sort();
   const suppliedParameters=new Set(availableParameterNames);
   const coverage=matchManualCoverage(steps,manualSteps);
-  const accepted=new Map(),learned=[];
+  const accepted=new Map(),acceptedUpdates=new Map(),learned=[];
   const saved=new Set();
   const sectionOrder=[...steps].sort((left,right)=>(Number(left.step_order)||0)-(Number(right.step_order)||0));
   const manualCaseOrder=[...new Set(manualSteps.map(step=>step.test_case_id||''))];
@@ -130,9 +130,11 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
       blockers.push({step_id:item.step_id,step_order:byId.get(item.step_id).step_order,dependency_type:item.dependency_type,reason:item.reason.trim(),required_context:requiredContext,required_parameters:missingParameters});
     }
     const seen=new Set(),prepared=[];
-    for(const candidate of candidates) {
-      const id=candidate?.step_id||candidate?.id;
-      const step=id?byId.get(id):byOrder.get(Number(candidate?.step_order??candidate?.order));
+    const identified = candidates.map(candidate => {
+      const id = candidate?.step_id || candidate?.id;
+      return {candidate, id, step:id ? byId.get(id) : byOrder.get(Number(candidate?.step_order ?? candidate?.order))};
+    }).sort((left,right)=>(Number(left.step?.step_order)||Infinity)-(Number(right.step?.step_order)||Infinity));
+    for(const {candidate,id,step} of identified) {
       if(!step||seen.has(step.id)){failures.push({step_id:id||null,message:'Unknown or duplicate section mapping was rejected.'});continue;}
       seen.add(step.id);
       if(sequential&&step.id!==activeWork.stepId&&!accepted.has(step.id)){failures.push({step_id:step.id,code:'AUTOMATION_SECTION_OUT_OF_ORDER',message:'Generate only the current requested section. Later sections remain queued until its instructions and manual coverage validate.'});continue;}
@@ -142,9 +144,11 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
         // Keep the validated source detached from streaming/model-owned objects.
         // Mutating an earlier partial response must never change the final save.
         retained=structuredClone(candidate);
-        normalized=validate({steps:[structuredClone(retained)]},[step]);
+        normalized=validate({steps:[structuredClone(retained)]},[step],{
+          completedUpdates:[...acceptedUpdates.values(),...prepared.flatMap(item=>item.normalized.updates||[])]
+        });
       }
-      catch(error){failures.push({step_id:step.id,...(error.code==='AUTOMATION_GENERATED_ASSERTION_NOT_PRESERVED'?{code:error.code}:{}),message:String(error.message||'Invalid section instructions').slice(0,500)});continue;}
+      catch(error){failures.push({step_id:step.id,...(['AUTOMATION_GENERATED_ASSERTION_NOT_PRESERVED','AUTOMATION_API_INTENT_MISMATCH','AUTOMATION_API_CAPTURE_DEPENDENCY_INVALID','AUTOMATION_API_PARAMETER_BINDING_DROPPED'].includes(error.code)?{code:error.code}:{}),message:String(error.message||'Invalid section instructions').slice(0,500)});continue;}
       prepared.push({step,normalized,retained});
     }
     // Validate supplied coverage before any durable write. Invalid drafts and
@@ -179,6 +183,7 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
         catch(error){throw Object.assign(error,{code:error.code||'AUTOMATION_SECTION_SAVE_FAILED',nonRetryable:true,saved_step_ids:[...saved],saved_sections:saved.size});}
       }
       accepted.set(step.id,retained);
+      for(const update of normalized.updates||[])if(update.api_request&&update.step?.id)acceptedUpdates.set(update.step.id,update);
       let preview={};
       try {preview=await onValidatedSection({step,normalized,attempt,manualCoverage:[...previewCoverage.values()]})||{};}
       catch(error){
@@ -242,7 +247,7 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
       partialQueue = task.then(() => undefined, error => { partialFailure = error; });
       return task;
     };
-    try {raw=await generate({attempt,sectionAttempt,completionOnly,activeStepId:sequential&&!completionOnly?activeWork.stepId:undefined,activeManualStepIds:sequential&&!completionOnly?[...activeWork.manualIds]:undefined,feedback,feedbackInstruction,onPartial});}
+    try {raw=await generate({attempt,sectionAttempt,completionOnly,activeStepId:sequential&&!completionOnly?activeWork.stepId:undefined,activeManualStepIds:sequential&&!completionOnly?[...activeWork.manualIds]:undefined,feedback,feedbackInstruction,onPartial,completedUpdates:[...acceptedUpdates.values()]});}
     catch(error) {
       if(error.code!=='AI_INVALID_JSON'&&(error.code!=='AI_OUTPUT_TRUNCATED'||!retryTruncatedOutput))throw error;
       failures.push({code:error.code,message:error.code==='AI_OUTPUT_TRUNCATED'

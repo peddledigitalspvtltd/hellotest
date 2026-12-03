@@ -24,6 +24,7 @@ test('Test Case import preserves authoring relationships, is atomic and keeps du
       INSERT INTO test_data_sets(id,project_id,app_type_id,name,mode,columns,rows) VALUES ('dataset','project','web','Accounts','key_value','["username"]','[{"username":"person"}]'),('foreign-data','foreign','other','Foreign','key_value','[]','[]');`);
     const steps = [{ action: 'Open @base_url', expected_result: 'Login appears', group_kind: 'reusable', group_name: 'Login setup' }, { action: 'Enter @username', expected_result: 'User input accepted', group_kind: 'local', group_name: 'Credentials' }];
     const row = { title: 'Import all metadata', description: 'Detailed\nDescription', status: 'ready', priority: 2, labels: ['smoke','authentication'], author: 'author@example.test', reviewer: 'reviewer@example.test', test_case_type: 'functional', authoring_mode: 'structured', requirements: 'STORY-71', suites: 'TS-71', modules: 'TCM-71', test_data_references: 'dataset', parameter_values: { base_url:'https://example.test', username:'person' }, steps, shared_groups: [{ name:'Login setup', steps:[steps[0]], parameter_values:{base_url:'https://example.test'} }] };
+    const reviewedBatch = { file_name: 'reviewed.csv', import_source: 'csv', row_numbers: [26], rows: [row] };
     let receipt, imported;
     await t.test('preflight validates row and reference scope without creating suites, shared groups, or cases', async () => {
       const result = await service.preflightTestCaseImport({ app_type_id: 'web', batches: [{
@@ -34,12 +35,16 @@ test('Test Case import preserves authoring relationships, is atomic and keeps du
       assert.equal(result.failed, 2);
       assert.deepEqual(result.errors.map(error => [error.file_name, error.row]), [['cases.csv', 22], ['cases.csv', 23]]);
       assert.match(result.errors[0].message, /Story not found/);
+      const reviewed = await service.preflightTestCaseImport({ app_type_id:'web', batches:[{
+        ...reviewedBatch, row_numbers: [2, 13], rows: [row, { ...row, requirements: 'STORY-72' }]
+      }] });
+      assert.deepEqual(reviewed.errors.map(error => [error.file_name, error.row]), [['reviewed.csv', 13]]);
       for (const [table, count] of [['test_suites', 1], ['shared_step_groups', 0], ['test_cases', 0]]) {
         assert.equal((await db.prepare(`SELECT count(*)::int AS count FROM ${table}`).get()).count, count);
       }
     });
     await t.test('queued receipt exists before worker execution and results link every authored field', async () => {
-      receipt = await queue.queueTestCaseImport({ app_type_id:'web', rows:[row], created_by:'author', import_source:'csv' });
+      receipt = await queue.queueTestCaseImport({ app_type_id:'web', batches:[reviewedBatch], created_by:'author', import_source:'csv' });
       const queued = await obsDb.prepare('SELECT * FROM batch_process_jobs WHERE transaction_id = ?').get(receipt.transaction_id);
       assert.equal(queued.status,'queued');
       assert.equal((await transactions.getTransaction(receipt.transaction_id)).status,'queued');
@@ -49,6 +54,8 @@ test('Test Case import preserves authoring relationships, is atomic and keeps du
       imported = finishedJob.result;
       assert.equal(imported.imported,1,JSON.stringify(imported.errors));
       assert.equal(imported.failed,0);
+      assert.equal(imported.created[0].row,26);
+      assert.equal(imported.created[0].file_name,'reviewed.csv');
       const item = await service.getTestCase(imported.created[0].id);
       assert.deepEqual(item.labels,['smoke','authentication']);
       assert.equal(item.author_id,'author'); assert.equal(item.reviewer_id,'reviewer'); assert.equal(item.review_status,'pending'); assert.equal(item.status,'draft');
@@ -91,7 +98,7 @@ test('Test Case import preserves authoring relationships, is atomic and keeps du
     await t.test('retry preserves edited imported case and never overwrites an existing shared group', async () => {
       const id = imported.created[0].id;
       await db.prepare('UPDATE test_cases SET title = ? WHERE id = ?').run('Author edited after import',id);
-      const replay = await service.bulkImportTestCases({ app_type_id:'web', rows:[row], created_by:'author', transaction_id:receipt.transaction_id });
+      const replay = await service.bulkImportTestCases({ app_type_id:'web', batches:[reviewedBatch], created_by:'author', transaction_id:receipt.transaction_id });
       assert.equal(replay.created[0].id,id); assert.equal((await service.getTestCase(id)).title,'Author edited after import');
       assert.equal((await db.prepare('SELECT COUNT(*)::int AS count FROM test_cases').get()).count,1);
       const original = await db.prepare("SELECT steps FROM shared_step_groups WHERE name = 'Login setup'").get();

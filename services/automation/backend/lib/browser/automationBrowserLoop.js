@@ -11,7 +11,7 @@ const { isDeepStrictEqual } = require('node:util');
 const { toolArgumentIssues:discoveredArgumentIssues } = require('@hellotest/platform/backend/src/utils/toolArgumentValidation');
 const { interactiveEvidenceFeedback, browserReceipt } = require("./automationInteractiveEvidence");
 const { browserPromptContext, browserCurrentSnapshotObservation, browserCurrentSnapshot } = require("./automationBrowserContext");
-const { browserBootstrapFailure } = require("./automationBrowserBootstrapFailure");
+const { browserBootstrapFailure, isRetryableSnapshotRead } = require("./automationBrowserBootstrapFailure");
 const { isBrowserTransportError } = require("./automationBrowserTransportError");
 const { stampObservation, markPageTransition, reconcileAction, exactLinearCoverage } = require("../build/automationActionReconciliation");
 const { normalizeGeneratedProgram, joinGeneratedAssertions } = require("../build/automationGeneratedProgram");
@@ -94,6 +94,7 @@ async function executeAutomationBrowserLoop({ featureKey = "ai.automation.keywor
   let previousDraft;
   let previousInvalidSource;
   let repeatedInvalidSource=0;
+  let calls = 0, screenshots = 0;
   const executionFeedback=async payload=>{
     let feedback=interactiveEvidenceFeedback({payload,execution,observations});
     const exact=exactLinearCoverage({payload,execution,observations});
@@ -123,10 +124,18 @@ async function executeAutomationBrowserLoop({ featureKey = "ai.automation.keywor
   const dispatchBrowser=async(name,args)=>{
     assertActive();
     machine.enter(mutations.has(name) ? 'acting' : 'observing');
-    machine.enter(mutations.has(name) ? 'acting' : 'observing');
     let result;
     try { result=await browser.call(name,args,{deadlineMs:deadline}); } finally { machine.enter('observing'); }
-    machine.enter('observing');
+    if (name === 'browser_snapshot' && calls < maxCalls && isRetryableSnapshotRead(result)
+      && !signal?.aborted && Date.now() < deadline) {
+      // Recheck the same frame/scope before asking the model for more work. A
+      // failed read supplies no target, and a completed action is never sent again.
+      calls++;
+      await observe({ tool: name, arguments: args, result });
+      await optionalProgress({ phase: 'automation.agent.observation.retry', message: 'The application was still loading. Checking the same browser view again.' });
+      assertActive();
+      result = await browser.call(name, args, { deadlineMs: deadline });
+    }
     const observationDeadline=browserObservationDeadline(result,{tool:name});
     if(observationDeadline){
       await observe({tool:name,arguments:{},result});
@@ -216,7 +225,6 @@ async function executeAutomationBrowserLoop({ featureKey = "ai.automation.keywor
     // actor call free to mutate the page with no review capacity afterwards.
     if(requireSemanticReview&&modelCalls>=maxModelCalls-(reviewCall?0:1))throw modelBudgetError(reviewCall);
     machine.enter(reviewCall ? 'verifying' : 'planning');
-    machine.enter(reviewCall ? 'verifying' : 'planning');
     modelCalls++;
     const output=await complete(input,Math.min(remainingMs,Math.max(1,deadline-Date.now())),traceOptions);
     assertActive(); machine.enter('validating');
@@ -275,7 +283,6 @@ async function executeAutomationBrowserLoop({ featureKey = "ai.automation.keywor
       catch(error){if(fatal(error))throw error;await optionalProgress({phase:'automation.agent.screenshot.unavailable',level:'warning',message:'Optional screenshot was unavailable. Continuing with accessible page evidence.'});}
     }
   }
-  let calls = 0, screenshots = 0;
   let blockedVerificationActions=0;
   let blockedOrderActions=0;
   let prerequisiteReviews=0;

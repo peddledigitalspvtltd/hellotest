@@ -81,6 +81,41 @@ test("queue worker stop prevents new leases and drains an active execution", asy
   assert.equal(stopped.active_jobs, 0);
 });
 
+test("parallel leases retain distinct owners when an earlier job frees a slot", async t => {
+  const pending = ["job-1", "job-2", "job-3"];
+  const leaseOwners = new Map();
+  const executions = new Map();
+  const worker = startQueueWorker(logger, telemetry, {
+    isConfigured: () => true,
+    queueRequired: true,
+    pollIntervalMs: 60_000,
+    pollConcurrency: 2,
+    leaseNextJob: async workerId => {
+      const id = pending.shift();
+      if (!id) return null;
+      leaseOwners.set(id, workerId);
+      return { id, payload: {} };
+    },
+    executeJob: (job, workerId) => new Promise(resolve => {
+      executions.set(job.id, { workerId, resolve });
+    })
+  });
+  t.after(async () => {
+    for (const { resolve } of executions.values()) resolve();
+    await worker.stop();
+  });
+
+  await worker.pollNow();
+  assert.equal(worker.getHealthSnapshot().active_jobs, 2);
+  executions.get("job-1").resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  await worker.pollNow();
+
+  assert.equal(worker.getHealthSnapshot().active_jobs, 2);
+  assert.equal(new Set(leaseOwners.values()).size, 3);
+  for (const [id, execution] of executions) assert.equal(execution.workerId, leaseOwners.get(id));
+});
+
 test("disabled direct-dispatch mode is ready, but a required unconfigured queue is not", async () => {
   const directOnly = startQueueWorker(logger, telemetry, {
     isConfigured: () => false,

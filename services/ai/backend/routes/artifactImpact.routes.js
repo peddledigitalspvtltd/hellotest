@@ -5,6 +5,11 @@ const requirementService = require("@hellotest/manual/backend/services/requireme
 const testCaseService = require("@hellotest/testing/backend/services/testCase.service");
 const appTypeService = require("@hellotest/platform/backend/public/applicationAccess");
 
+function reviewInput(body) {
+  const { project_id, integration_id, prompt_guidance, additional_context, review_purpose, assurance_baseline, proposed_change, ...fields } = body || {};
+  return { proposedChange: proposed_change || fields, assuranceBaseline: assurance_baseline, additionalContext: additional_context, reviewPurpose: review_purpose };
+}
+
 module.exports = async function artifactImpactRoutes(fastify) {
   const validateAssuranceInput = (body) => fastify.validate({
     project_id: { required: false, type: "string", maxLength: 255 },
@@ -22,8 +27,7 @@ module.exports = async function artifactImpactRoutes(fastify) {
     if (req.body?.project_id && req.body.project_id !== requirement.project_id) throw Object.assign(new Error("Story belongs to a different project"), { statusCode: 400 });
     await projectService.getProject(requirement.project_id, req.user.id);
     await fastify.requirePermission("requirement.ai", { projectId: requirement.project_id })(req);
-    return assistance.previewRequirementImpact({ user: req.user, requirementId: req.params.id, proposedChange: req.body?.proposed_change || req.body || {},
-      integrationId: req.body?.integration_id, promptGuidance: req.body?.prompt_guidance, assuranceBaseline: req.body?.assurance_baseline, additionalContext: req.body?.additional_context, reviewPurpose: req.body?.review_purpose });
+    return assistance.previewRequirementImpact({ user: req.user, requirementId: req.params.id, ...reviewInput(req.body) });
   });
 
   fastify.post("/test-cases/:id/ai-impact-preview", async (req) => {
@@ -34,7 +38,6 @@ module.exports = async function artifactImpactRoutes(fastify) {
     if (req.body?.project_id && req.body.project_id !== appType.project_id) throw Object.assign(new Error("Test Case belongs to a different project"), { statusCode: 400 });
     await projectService.getProject(appType.project_id, req.user.id);
     await fastify.requirePermission("testcase.ai", { projectId: appType.project_id })(req);
-    return assistance.previewTestCaseImpact({ user: req.user, testCaseId: req.params.id, proposedChange: req.body?.proposed_change || req.body || {},
-      integrationId: req.body?.integration_id, promptGuidance: req.body?.prompt_guidance, assuranceBaseline: req.body?.assurance_baseline, additionalContext: req.body?.additional_context, reviewPurpose: req.body?.review_purpose });
+    return assistance.previewTestCaseImpact({ user: req.user, testCaseId: req.params.id, ...reviewInput(req.body) });
   });
 };

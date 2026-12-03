@@ -42,3 +42,30 @@ test('imported Postman request steps execute login and a private captured-token 
   assert.doesNotMatch(svg,/WORKER_PRIVATE_PASSWORD|WORKER_CAPTURED_ACCESS_TOKEN/,'Public diagnostic evidence must not contain private runtime data.');
  }
 });
+
+test('OpenAPI response dataflow executes the documented path, query, and header inputs as separate values', async t=>{
+ const received=[];
+ const server=http.createServer((req,res)=>{
+  received.push({method:req.method,url:req.url,header:req.headers['if-match']});
+  res.setHeader('content-type','application/json');
+  if(req.method==='POST'){
+   res.statusCode=201;res.setHeader('etag','"snapshot"');res.end(JSON.stringify({id:'order/1?first#value'}));return;
+  }
+  res.end('{}');
+ });
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
+ const base=`http://127.0.0.1:${server.address().port}`;
+ const document={openapi:'3.1.0',servers:[{url:base}],paths:{
+  '/orders/{id}':{get:{operationId:'readOrder',parameters:[{name:'id',in:'path',schema:{type:'string'}},{name:'reference',in:'query',schema:{type:'string'}},{name:'If-Match',in:'header',schema:{type:'string'}}],responses:{200:{}}}},
+  '/orders':{post:{operationId:'createOrder',responses:{201:{content:{'application/json':{schema:{type:'object',properties:{id:{type:'string'}},required:['id']}}},links:{Read:{operationId:'readOrder',parameters:{id:'$response.body#/id',reference:'$response.body#/id','header.If-Match':'$response.header.ETag'}}}}}}}
+ }};
+ const result=parseApiSourceIntake(JSON.stringify(document));
+ const steps=result.steps.map(step=>({...step,id:String(step.step_order),order:step.step_order}));
+ const envelope={case_parameters:{},environment:{base_url:base}};
+ const first=await executeApiStepInEngine(envelope,steps[0]);
+ assert.equal(first.status,'passed');
+ assert.deepEqual(Object.values(first.captures),['order/1?first#value','"snapshot"']);
+ assert.equal((await executeApiStepInEngine(envelope,steps[1],first.captures)).status,'passed');
+ assert.deepEqual(received,[{method:'POST',url:'/orders',header:undefined},{method:'GET',url:'/orders/order%2F1%3Ffirst%23value?reference=order%2F1%3Ffirst%23value',header:'"snapshot"'}]);
+});

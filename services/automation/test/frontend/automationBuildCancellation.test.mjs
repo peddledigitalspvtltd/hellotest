@@ -18,6 +18,10 @@ const load = (file, dependencies = {}) => {
   return exports;
 };
 const monitoring = load("../../frontend/lib/automationActivityMonitoring.ts");
+const activityStream = load("../../frontend/lib/automationActivityStream.ts", {
+  "@hellotest/platform/frontend/src/lib/httpClient": {},
+  "@hellotest/platform/frontend/src/platform/lib/serviceEndpoints": {}
+});
 const page = automationOwnerAst("workspaces/case/useAutomationCaseBuildActions.tsx");
 const find = (node, predicate) => predicate(node) ? node : ts.forEachChild(node, child => find(child, predicate));
 const cancelMutation = find(page, node => ts.isVariableDeclaration(node) && node.name.getText(page) === "cancelAutomationBuild");
@@ -38,13 +42,14 @@ const mutationFixture = (overrides = {}) => {
 };
 
 const activity = (overrides = {}) => ({ id: "build", project_id: "project", app_type_id: "app", action: "automation_generator_run", status: "running", metadata: {}, ...overrides });
-function activityFixture({ current = activity(), previous, selectedId = "", denied = [], stoppingActivityId, history = [], withStop = true } = {}) {
+function activityFixture({ current = activity(), previous, selectedId = "", denied = [], stoppingActivityId, history = [], withStop = true, caseId = "case" } = {}) {
   let stateIndex = 0;
-  const stops = [], refetches = [], workspaces = [];
+  const stops = [], refetches = [], workspaces = [], retries = [], reviews = [];
   const Workspace = props => { workspaces.push(props); return React.createElement("div", { "data-workspace-stopped": props.stopped || undefined }, "Saved source and evidence"); };
   const dependencies = {
     "@hellotest/ai/agent-activity": { AgentActivityDisclosure: () => null },
     "../hooks/useAutomationActivityStream": { useAutomationActivityStream: () => ({ state: "polling", connected: false, error: null }) },
+    "../lib/automationActivityStream": activityStream,
     "../lib/automationQueryKeys": load("../../frontend/lib/automationQueryKeys.ts"),
     react: { ...React, useEffect: () => {}, useRef: value => ({ current: value }), useState: value => [stateIndex++ === 0 ? selectedId : value, () => {}] },
     "@tanstack/react-query": { useQueryClient: () => ({ setQueryData() {} }), useQuery: options => ({
@@ -62,7 +67,7 @@ function activityFixture({ current = activity(), previous, selectedId = "", deni
     "./AutomationAgentActivity.css": {}
   };
   const { AutomationAgentActivity } = load("../../frontend/components/AutomationAgentActivity.tsx", dependencies);
-  const tree = AutomationAgentActivity({ projectId: "project", appTypeId: "app", caseId: "case", caseTitle: "Case", onStop: withStop ? id => stops.push(id) : undefined, stoppingActivityId });
+  const tree = AutomationAgentActivity({ projectId: "project", appTypeId: "app", caseId: caseId || undefined, caseTitle: "Case", onStop: withStop ? id => stops.push(id) : undefined, onRetry: ids => retries.push(ids), onReview: id => reviews.push(id), stoppingActivityId });
   const nodes = [];
   const visit = node => {
     if (!React.isValidElement(node)) return;
@@ -72,7 +77,7 @@ function activityFixture({ current = activity(), previous, selectedId = "", deni
   visit(tree);
   const buttons = nodes.filter(node => node.type === "button");
   const button = text => buttons.find(node => React.Children.toArray(node.props.children).join("") === text);
-  return { tree, html: renderToStaticMarkup(tree), button, stops, refetches, workspaces };
+  return { tree, html: renderToStaticMarkup(tree), button, stops, refetches, workspaces, retries, reviews };
 }
 
 test("the cancellation API sends only an empty POST body to the encoded transaction route", async () => {
@@ -165,6 +170,31 @@ test("history summaries label cancelled builds Stopped without changing their pe
   const fixture = activityFixture({ history: [item] });
   assert.match(fixture.html, /value="older"[^>]*>[^<]*Stopped<\/option>/);
   assert.equal(item.status, "completed");
+});
+
+test("retry offers only cases with a safe restart and leaves committed sections for review", () => {
+  const partial = activity({status:"completed",metadata:{outcome_status:"partial",retry_test_case_ids:["case","inspected","safe"],case_outcomes:[
+    {test_case_id:"case",status:"incomplete",saved_sections:1,pending_step_ids:["two"],retry_safe:false,
+      recovery_action:"review_retained_evidence",code:"AUTOMATION_SECTION_SAVE_FAILED",message:"The next section could not be saved."},
+    {test_case_id:"inspected",status:"failed",recovery_action:"inspect_application",outcome_unknown:true},
+    {test_case_id:"safe",status:"failed",recovery_action:"retry_build",retry_safe:true}
+  ]}});
+  const fixture = activityFixture({caseId:null,current:partial});
+  assert.match(fixture.html,/1 section saved · 1 pending/);
+  assert.match(fixture.html,/Review the saved sections and the failed step/);
+  fixture.button("Retry 1 unfinished case").props.onClick();
+  assert.deepEqual(fixture.retries,[["safe"]]);
+});
+
+test("a manual coverage blocker sends the user to Plan instead of proposing an unchanged retry", () => {
+  const failed = activity({status:"failed",metadata:{outcome_status:"incomplete",retry_test_case_ids:["case"],case_outcomes:[
+    {test_case_id:"case",status:"failed",failure_stage:"context",code:"AUTOMATION_MANUAL_COVERAGE_INCOMPLETE",message:"The linked manual flow changed."}
+  ]}});
+  const fixture = activityFixture({current:failed});
+  assert.match(fixture.html,/Plan does not cover the linked manual steps/);
+  assert.doesNotMatch(fixture.html,/Retry 1 unfinished case/);
+  fixture.button("Review Plan").props.onClick();
+  assert.deepEqual(fixture.reviews,["case"]);
 });
 
 test("a successful scoped stop refreshes activity, history and detail without changing saved drafts", async () => {

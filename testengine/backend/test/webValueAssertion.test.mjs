@@ -66,4 +66,53 @@ test('Selenium state, text and value assertions poll settling elements and resto
   failLookups = true;
   const unavailable = await run.runStep({ id: 'driver-failed', order: 3, step_type: 'web', automation_code: 'await web.expectHidden("#hidden", {timeoutMs:250});' });
   assert.equal(unavailable.status, 'failed', 'A lost driver session must not be reported as a hidden-element assertion pass.');
+  const hiddenWait = await run.runStep({ id: 'hidden-wait', order: 4, step_type: 'web', automation_code: 'await page.locator("#hidden").waitFor({state:"hidden",timeout:250});' });
+  assert.equal(hiddenWait.status, 'failed');
+  assert.match(hiddenWait.note, /invalid session id/);
+});
+
+test('Selenium action facades wait for attached, visible and enabled elements after advisory DOM readiness', async t => {
+  const reads = new Map();
+  const clicks = [];
+  const implicit = [];
+  const driver = {
+    manage: () => ({ setTimeouts: async options => { implicit.push(options.implicit); } }),
+    getCurrentUrl: async () => 'http://fixture.local/',
+    get: async () => {},
+    executeScript: async () => 'loading',
+    quit: async () => {},
+    findElements: async ({ value }) => {
+      if (!['#keyword', '#source'].includes(value)) return [];
+      const count = (reads.get(value) || 0) + 1;
+      reads.set(value, count);
+      if (count === 1) return [];
+      return [{ isDisplayed: async () => count >= 3, isEnabled: async () => count >= 4, click: async () => clicks.push(value) }];
+    },
+    wait: async (check, timeout, message) => {
+      const deadline = Date.now() + timeout;
+      do {
+        const result = await check();
+        if (result) return result;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      } while (Date.now() < deadline);
+      throw new Error(message || 'Wait timed out');
+    }
+  };
+  t.mock.method(Builder.prototype, 'build', () => driver);
+  const run = createWebRunSession({ engine_run_id: randomUUID(), browser: 'chromium', run_timeout_seconds: 10, max_repair_attempts: 0,
+    timeouts: { action_timeout_ms: 600, assertion_timeout_ms: 500, domcontentloaded_wait_ms: 250 }, web_engine: { active: 'selenium' },
+    artifact_policy: { screenshot_mode: 'off', capture_console: false, capture_network: false } });
+  t.after(() => run.stop('passed'));
+  await run.start();
+  const runSource = (id, source) => run.runStep({ id, order: 1, step_type: 'web', automation_code: source });
+  const result = await runSource('actions', 'await web.goto("http://fixture.local/"); await web.click("#keyword"); await page.locator("#source").click();');
+  assert.equal(result.status, 'passed', result.note);
+  assert.deepEqual(clicks, ['#keyword', '#source']);
+  assert.deepEqual([...reads.values()], [4, 4]);
+  assert.ok(result.web_detail.readiness_waits.some(wait => wait.state === 'domcontentloaded' && wait.status === 'timed_out'));
+  assert.equal(implicit.at(-1), 600);
+
+  const required = await runSource('required', 'await web.waitForLoadState("load", {timeoutMs:250}); await web.click("#keyword");');
+  assert.equal(required.status, 'failed');
+  assert.deepEqual(clicks, ['#keyword', '#source']);
 });

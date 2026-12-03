@@ -3,7 +3,7 @@ import { QualityMetricStrip } from "@hellotest/dashboard/frontend/components/Qua
 /** Saved case health is separate from the authoring form and its save guard. */
 export function CaseAuthoringHealth({ metrics, suggestions, behaviorUnits, gherkin, defects, onReview }: {
   metrics: { authoring: number; stepCompleteness: number; passRate: number | null; finalizedRuns: number; passedRuns: number };
-  suggestions: string[]; behaviorUnits: number; gherkin: boolean; defects: number; onReview: () => void;
+  suggestions: string[]; behaviorUnits: number; gherkin: boolean; defects: number; onReview?: () => void;
 }) {
   return <QualityMetricStrip ariaLabel="Saved test case authoring and execution health" className="test-case-health-strip" metrics={[
     { label: "Authoring completeness", criteriaKey: "metric.test.authoring_completeness", value: `${metrics.authoring}%`,

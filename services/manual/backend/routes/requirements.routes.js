@@ -50,10 +50,8 @@ module.exports = async function (fastify) {
       project,
       userId: req.user.id,
       user: req.user,
-      integrationId: req.body?.integration_id,
       additionalContext: req.body?.additional_context,
-      proposedChange: req.body?.proposed_change,
-      promptGuidance: req.body?.prompt_guidance
+      proposedChange: req.body?.proposed_change
     });
   });
 
@@ -81,7 +79,10 @@ module.exports = async function (fastify) {
         if (app.project_id !== project.id) throw Object.assign(new Error("Application does not belong to this project"), { statusCode: 403 });
         if (!Number.isInteger(req.body.max_cases ?? 1) || Number(req.body.max_cases ?? 1) < 1 || Number(req.body.max_cases ?? 1) > 10) throw Object.assign(new Error("Generate between one and ten cases."), { statusCode: 422 });
       }
-      const job = await requirementWorkspaceService.createGenerationJob({ kind, userId: req.user.id, input: { ...req.body, project_id: project.id, requirement_id: requirement.id } });
+      const input = kind === "grooming"
+        ? { additional_context: req.body.additional_context, proposed_change: req.body.proposed_change }
+        : req.body;
+      const job = await requirementWorkspaceService.createGenerationJob({ kind, userId: req.user.id, input: { ...input, project_id: project.id, requirement_id: requirement.id } });
       reply.code(202).header("Location", `/requirements/ai-create-jobs/${encodeURIComponent(job.id)}?project_id=${encodeURIComponent(project.id)}`).header("Retry-After", "2");
       return job;
     });
@@ -210,7 +211,8 @@ module.exports = async function (fastify) {
 
     fastify.validate({
       project_id: { required: true, type: "string" },
-      rows: { required: true, type: "array", minItems:1, maxItems:10000 }
+      rows: { required: true, type: "array", minItems:1, maxItems:10000 },
+      row_numbers: { required: false, type: "array", maxItems:10000 }
     }, req.body);
 
     if (!req.body.rows.every((row) => row && typeof row === "object" && !Array.isArray(row))) {

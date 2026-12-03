@@ -35,12 +35,34 @@ function selectUpstreamSourceParameterValues({parameterValues={},parameterRefere
   return Object.fromEntries(selected);
 }
 
+function fixedOutcomeTargetPositions(source, names) {
+  const positions=new Set();
+  if(!names.length)return positions;
+  const {parseNativeSourceAliases}=require('./automationUpstreamSourceAliases');
+  const nameKey=value=>String(value||'').replace(/\s+/g,' ').trim().toLowerCase();
+  const expected=new Set(names.map(nameKey));
+  for(const statement of parseNativeSourceAliases(source).body){
+    if(statement.type!=='ExpressionStatement'||statement.expression?.type!=='AwaitExpression')continue;
+    let expectation=statement.expression.argument?.callee?.object;
+    if(member(expectation)==='not')expectation=expectation.object;
+    if(expectation?.type!=='CallExpression'||expectation.callee?.name!=='expect')continue;
+    let locator=expectation.arguments[0];
+    while(locator?.type==='CallExpression'&&member(locator.callee)==='filter')locator=locator.callee.object;
+    const method=member(locator?.callee);
+    const literal=method==='getByRole'?(locator.arguments[1]?.properties||[]).find(property=>!property.computed&&(property.key?.name??property.key?.value)==='name')?.value
+      :method==='getByText'?locator.arguments[0]:null;
+    if(literal&&expected.has(nameKey(string(literal))))positions.add(literal.start);
+  }
+  return positions;
+}
+
 /** Bind only authored data-bearing AST positions in native Playwright source.
  * Callers supply the values referenced by the current authored step. No data
  * values appear in the returned metadata or errors, and source is never run. */
-function bindUpstreamSourceParameters({source,parameterValues={},privateNames=[],secretBindings={},parameterExpressions=false}={}) {
+function bindUpstreamSourceParameters({source,parameterValues={},privateNames=[],secretBindings={},parameterExpressions=false,fixedAssertions={},fixedOutcomeNames=[]}={}) {
   if(typeof source!=='string'||!source.trim()||Buffer.byteLength(source,'utf8')>256*1024)throw error('AUTOMATION_UPSTREAM_SOURCE_INVALID','Upstream Playwright source must be bounded JavaScript.');
   const sourceComments=[];let tree;try{tree=parseSource(source,sourceComments);}catch{throw error('AUTOMATION_UPSTREAM_SOURCE_INVALID','Upstream Playwright source contains invalid JavaScript.');}
+  const fixedTargets=fixedOutcomeTargetPositions(source,fixedOutcomeNames);
   const privateKeys=new Set([...privateNames].map(name=>normalizeParameterKey(name,'t')).filter(Boolean));
   const byValue=new Map(),privateValues=new Set();
   for(const [name,raw]of entries(parameterValues)){
@@ -87,7 +109,7 @@ function bindUpstreamSourceParameters({source,parameterValues={},privateNames=[]
     return Object.values(node).some(value=>Array.isArray(value)?value.some(unresolvedComposition):value&&typeof value==='object'&&unresolvedComposition(value));
   };
   const data=(node,depth=0)=>{
-    if(!node)return;
+    if(!node||fixedTargets.has(node.start))return;
     if(parameterExpressions&&depth>32)throw error('AUTOMATION_UPSTREAM_SOURCE_INVALID','Parameter data composition exceeds its supported depth.');
     if(string(node)!==null){safe.add(node.start);return;}
     // Mixed templates retain every expression. Only their literal fragments
@@ -104,6 +126,12 @@ function bindUpstreamSourceParameters({source,parameterValues={},privateNames=[]
     for(const property of node.properties)if(property.type==='Property'&&!property.computed&&names.includes(property.key.name??property.key.value))data(property.value);
   };
   const matcherArgument=new Set(['toHaveValue','toHaveValues','toHaveText','toContainText','toHaveURL','toHaveTitle','toEqual','toStrictEqual','toBe','toContain','toContainEqual','toMatchObject']);
+  const fixedAssertionLiteral=(method,node)=>{
+    const expected=fixedAssertions[method],literal=string(node);
+    if(!expected?.length||literal===null)return false;
+    if(method!=='toHaveURL')return expected.includes(literal);
+    try{return expected.includes(new URL(literal).href);}catch{return false;}
+  };
   // A field's accessible name identifies the control, even when an authored
   // input happens to equal that label. Data-bearing option/row/record names
   // still bind independently from these static form-control labels.
@@ -134,7 +162,7 @@ function bindUpstreamSourceParameters({source,parameterValues={},privateNames=[]
     else if(method==='getByRole'&&!fieldRoles.has(string(args[0])))properties(args[1],['name']);
     else if(method==='filter')properties(args[0],['hasText','hasNotText']);
     else if(root(node.callee)==='expect'){
-      if(matcherArgument.has(method))data(args[0]);
+      if(matcherArgument.has(method)&&!fixedAssertionLiteral(method,args[0]))data(args[0]);
       else if(['toHaveAttribute','toHaveCSS','toHaveJSProperty'].includes(method))data(args[1]);
     }
   };

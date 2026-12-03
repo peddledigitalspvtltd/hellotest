@@ -1,6 +1,7 @@
 const lifecycle = require("@hellotest/ai/services/generationLifecycle");
 const { normalizeReferenceImages, imageUserContent } = require('@hellotest/platform/backend/src/utils/aiReferenceImages');
 const { aiInstructionBlock } = require('@hellotest/platform/backend/src/utils/aiInstructionBlocks');
+const { aiBulletItems, formatAiBulletText } = require('@hellotest/platform/backend/src/utils/aiBulletText');
 const { requireAiAssessment } = require("@hellotest/platform/backend/src/utils/requireAiAssessment");
 const db = require("@hellotest/platform/backend/src/db");
 const { readBoundedResponseJson, readBoundedResponseText } = require("@hellotest/platform/backend/src/utils/boundedResponse");
@@ -26,6 +27,7 @@ const { validateNativeArtifactOutput } = require("@hellotest/platform/backend/sr
 const { assertExpectedRevision } = require("@hellotest/platform/backend/src/utils/revision");
 const { storyAdditionalFields } = require("@hellotest/platform/backend/src/utils/storyAcceptanceCriteria");
 const { normalizeStoryImportRow } = require("@hellotest/platform/backend/src/utils/storyImportRow");
+const { readImportRowNumbers } = require("@hellotest/platform/backend/src/utils/importRowNumbers");
 const { groupRows, placeholdersFor, uniqueIds } = require("@hellotest/platform/backend/src/utils/batchHydration");
 const { resilientHttpRequest } = require("@hellotest/platform/backend/src/utils/resilientHttpClient");
 const { SERVICE_ERROR_CODES, serviceError } = require("@hellotest/platform/backend/src/utils/serviceErrors");
@@ -672,6 +674,9 @@ const normalizeTextList = (value, limit = 12, itemLimit = 1000) =>
     .slice(0, limit)
     .map((item) => item.slice(0, itemLimit));
 
+const normalizeGeneratedAcceptanceCriteria = (values) =>
+  normalizeTextList(Array.isArray(values) ? values.flatMap(aiBulletItems) : [], 12, 1200);
+
 const parseStoredJson = (value, fallback) => {
   if (value === null || value === undefined || value === "") return fallback;
   if (typeof value !== "string") return value;
@@ -827,8 +832,8 @@ const normalizeRequirementCreationCandidate = (candidate, index, defaults) => {
     return result;
   }, {});
   const title = (normalizeText(candidate?.title) || "").slice(0, 255);
-  const description = (normalizeText(candidate?.description) || "").slice(0, 12_000);
-  const acceptanceCriteria = normalizeTextList(candidate?.acceptance_criteria, 12, 1200);
+  const description = formatAiBulletText(candidate?.description, { maxLength: 12_000 });
+  const acceptanceCriteria = normalizeGeneratedAcceptanceCriteria(candidate?.acceptance_criteria);
   const issues = [];
   const issue = (field, reason) => issues.push({ path: `requirements[${index}].${field}`, issue: reason });
   if (!title) issue("title", "missing_value");
@@ -996,7 +1001,7 @@ const hydrateTestCaseIds = async (requirement) => {
   return (await hydrateRequirements([requirement]))[0];
 };
 
-exports.bulkImportRequirements = async ({ project_id, rows = [], created_by, transaction_id } = {}) => {
+exports.bulkImportRequirements = async ({ project_id, rows = [], row_numbers, created_by, transaction_id } = {}) => {
   if (!project_id) {
     throw new Error("project_id is required");
   }
@@ -1004,6 +1009,7 @@ exports.bulkImportRequirements = async ({ project_id, rows = [], created_by, tra
   if (!Array.isArray(rows) || !rows.length) {
     throw new Error("At least one row is required");
   }
+  const sourceRowNumbers = readImportRowNumbers(row_numbers, rows.length);
 
   const project = await db.prepare(`
     SELECT id FROM projects WHERE id = ?
@@ -1068,6 +1074,8 @@ exports.bulkImportRequirements = async ({ project_id, rows = [], created_by, tra
 
   for (const [index, row] of rows.entries()) {
     const title = typeof row?.title === "string" ? row.title.trim() : "";
+    const rowPosition = index + 1;
+    const sourceRow = sourceRowNumbers?.[index] ?? rowPosition;
 
     try {
       if (title.length < 2) {
@@ -1075,7 +1083,7 @@ exports.bulkImportRequirements = async ({ project_id, rows = [], created_by, tra
       }
 
       const normalized = normalizeStoryImportRow(row);
-      const previous = completedRows.get(index + 1);
+      const previous = completedRows.get(rowPosition);
       const response = previous ? {id:previous.id, display_id:previous.display_id, action:parseStoredJson(previous.additional_fields, {})._story_import?.action || 'created'} : await db.transaction(async () => {
         // Serialize the short match/create section across competing imports in this project.
         await db.prepare('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))').get(`story-import:${project_id}`);
@@ -1096,7 +1104,7 @@ exports.bulkImportRequirements = async ({ project_id, rows = [], created_by, tra
         status: normalized.status,
         preserve_existing: true,
         additional_fields: normalized.additional_fields,
-        import_marker: {transaction_id:transaction.id, row:index + 1, action:normalized.story_id ? 'updated' : 'created'},
+        import_marker: {transaction_id:transaction.id, row:rowPosition, action:normalized.story_id ? 'updated' : 'created'},
         created_by
       });
 
@@ -1109,20 +1117,20 @@ exports.bulkImportRequirements = async ({ project_id, rows = [], created_by, tra
 
       const bucket = response.action === "skipped" ? skipped : response.action === "updated" ? updated : created;
       bucket.push({
-        row: index + 1,
+        row: sourceRow,
         id: response.id,
         display_id: response.display_id,
         title
       });
     } catch (error) {
       errors.push({
-        row: index + 1,
+        row: sourceRow,
         title: title || null,
         message: error.message || "Unable to import Story"
       });
     }
 
-    const processed = index + 1;
+    const processed = rowPosition;
 
     if (processed === 1 || processed === rows.length || processed % 10 === 0) {
       await workspaceTransactionService.updateTransaction(transaction.id, {
@@ -1808,10 +1816,13 @@ exports.previewRequirementOptimization = lifecycle.withLifecycle("story-complete
   const savedStatus = requirement.status || "open";
   const savedAcceptanceCriteria = normalizeTextList(requirement.acceptance_criteria, 100, 2000);
   const proposedTitle = normalizeText(suggestion.title) || requirement.title;
-  const proposedDescription = normalizeText(suggestion.description) || savedDescription;
+  const generatedDescription = normalizeText(suggestion.description);
+  const proposedDescription = generatedDescription === savedDescription
+    ? savedDescription
+    : formatAiBulletText(generatedDescription, { maxLength: 12_000 }) || savedDescription;
   const proposedPriority = Number.isFinite(Number(suggestion.priority)) ? clampNumber(suggestion.priority, 1, 5, savedPriority) : savedPriority;
   const proposedStatus = normalizeText(suggestion.status) || savedStatus;
-  const proposedAcceptanceCriteria = normalizeTextList(suggestion.acceptance_criteria, 12, 1200);
+  const proposedAcceptanceCriteria = normalizeGeneratedAcceptanceCriteria(suggestion.acceptance_criteria);
   const acceptanceCriteriaChanged = JSON.stringify(proposedAcceptanceCriteria) !== JSON.stringify(savedAcceptanceCriteria);
   const unsupportedFields = [
     proposedTitle !== requirement.title && !fieldEvidence.title.length ? "title" : null,

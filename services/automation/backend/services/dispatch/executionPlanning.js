@@ -1,4 +1,6 @@
 // executionPlanning: cohesive builder implementation; dependencies are explicit lazy ports.
+const { envelopeSteps, requiredRecordingCapabilities } = require('../../lib/recording/recordingRuntimeCapabilities');
+
 function createExecutionPlanning(ports) {
 const exports = ports.exports;
 const require = ports.require;
@@ -522,12 +524,15 @@ async function runExecutionDirectLocal({ plan, integration, initiatedBy, engineB
       callback
     };
     const {usesExpressionParameterBindings}=await ports.parameterMode;
-    if([...envelope.steps,...(envelope.hooks||[]).flatMap(hook=>hook.steps||[])].some(step=>usesExpressionParameterBindings(step.automation_code))) {
+    const requiredCapabilities = requiredRecordingCapabilities([envelope]);
+    if (envelopeSteps(envelope).some(step => usesExpressionParameterBindings(step.automation_code))) requiredCapabilities.unshift('parameter_expressions_v1');
+    if (requiredCapabilities.length) {
       const health=await ports.resilientHttpRequest(`${engineHost}/health`,{method:'GET',redirect:'error'}, {
-        dependency:'test-engine',operation:'run.parameter-expressions-preflight',deadlineMs:2500,maxAttempts:1,maxResponseBytes:65536
+        dependency:'test-engine',operation:'run.source-capabilities-preflight',deadlineMs:2500,maxAttempts:1,maxResponseBytes:65536
       });
       const status=await ports.readBoundedResponseJson(health,{maxBytes:65536,label:'Local Playwright capabilities'});
-      if(!health.ok||status?.capabilities?.parameter_expressions_v1!==true)throw Object.assign(new Error('Update the local Playwright runner before running this saved native parameter program. It requires parameter_expressions_v1; no browser actions were dispatched.'),{
+      const missing = requiredCapabilities.filter(capability => status?.capabilities?.[capability] !== true);
+      if (!health.ok || missing.length) throw Object.assign(new Error(`Update the local Playwright runner before starting this Run. The saved program requires ${(missing.length ? missing : requiredCapabilities).join(', ')}.`),{
         code:'LOCAL_AGENT_UPGRADE_REQUIRED',statusCode:409
       });
     }

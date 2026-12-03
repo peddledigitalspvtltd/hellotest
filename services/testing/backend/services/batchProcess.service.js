@@ -7,6 +7,7 @@ const obsDb = require("@hellotest/platform/backend/src/obsDb");
 const { randomUUID: uuid, createHash } = require("crypto");
 const workspaceTransactionService = require("@hellotest/platform/backend/services/workspaceTransaction.service");
 const { normalizeStoredReferenceList } = require("@hellotest/platform/backend/src/utils/externalReferences");
+const { readImportRowNumbers } = require("@hellotest/platform/backend/src/utils/importRowNumbers");
 const {createBatchJobLease,RENEWAL_TIMEOUT_MS}=require('@hellotest/contracts/runtime/lease');
 const {runWithoutDatabaseOperationGuard,runWithDatabaseOperationGuard}=require('@hellotest/platform/backend/src/db/databaseOperationGuard');
 
@@ -213,7 +214,9 @@ const normalizePayload = (value) => {
   return value;
 };
 
-const isRetryableBatchError = (error) => {
+const isRetryableBatchError = (error, operation) => {
+  if (operation === 'automation_build' && (error?.effect_dispatched === true || error?.outcome_unknown === true
+    || error?.action_outcome === 'unknown' || Number(error?.saved_sections) > 0 || error?.saved_step_ids?.length > 0)) return false;
   if(error?.nonRetryable||error?.retryable===false||['AI_INSTRUCTION_MISSING','AI_FEATURE_UNMAPPED','AI_CONFIGURATION_INVALID','LLM_QUOTA_EXCEEDED','LLM_RATE_LIMIT_REQUEST_TOO_LARGE'].includes(error?.code))return false;
   const statusCode = Number(error?.statusCode || error?.status || 0);
 
@@ -410,8 +413,9 @@ exports.queueUserImport = async ({ rows = [], default_role_id, created_by } = {}
     }
   });
 
-exports.queueRequirementImport = async ({ project_id, rows = [], created_by } = {}) =>
-  exports.queueBatchJob({
+exports.queueRequirementImport = async ({ project_id, rows = [], row_numbers, created_by } = {}) => {
+  const rowNumbers = readImportRowNumbers(row_numbers, rows.length);
+  return exports.queueBatchJob({
     project_id,
     category: "bulk_import",
     action: "requirement_import",
@@ -427,9 +431,11 @@ exports.queueRequirementImport = async ({ project_id, rows = [], created_by } = 
     payload: {
       project_id,
       rows,
+      ...(rowNumbers ? { row_numbers: rowNumbers } : {}),
       created_by
     }
   });
+};
 
 exports.queueIssueImport = async ({ project_id, rows, created_by, import_id }) => {
   const relatedId = `${project_id}:${created_by}:${import_id}`;
@@ -1050,7 +1056,7 @@ exports.processQueuedJobs = async () => {
         const message = error instanceof Error ? error.message : "Batch process failed";
         const nextAttempt = Number(job.attempts || 0) + 1;
         const maxAttempts = resolveJobMaxAttempts(job);
-        const shouldRetry = nextAttempt < maxAttempts && isRetryableBatchError(error);
+        const shouldRetry = nextAttempt < maxAttempts && isRetryableBatchError(error, operation);
 
         if (shouldRetry) {
           const retryDelayMs = resolveRetryDelayMs(error, nextAttempt);

@@ -1,4 +1,5 @@
 const service = require("../services/testCase.service");
+const { readImportRowNumbers } = require("../services/testCaseImportResolution");
 const batchProcessService = require("../services/batchProcess.service");
 const appTypeService = require("@hellotest/platform/backend/public/applicationAccess");
 const projectService = require("@hellotest/platform/backend/public/projectAccess");
@@ -36,6 +37,7 @@ module.exports = function registerTestCaseImportRoutes(fastify, requireMobileAut
     ) {
       throw new Error("batches must contain import batches with row objects");
     }
+    for (const batch of req.body.batches || []) readImportRowNumbers(batch.row_numbers, batch.rows.length);
 
     const appType = await appTypeService.getAppType(req.body.app_type_id);
     await projectService.getProject(appType.project_id, req.user.id);

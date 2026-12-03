@@ -199,6 +199,11 @@ function validateApiRequest(value, { stepOrder = 1, existingRequest, expectedRes
     !capture || typeof capture !== 'object' || Array.isArray(capture) ||
     capture.path != null && typeof capture.path !== 'string' || capture.parameter != null && typeof capture.parameter !== 'string' ||
     !draft && (!normalizeText(capture.path) || !normalizeText(capture.parameter))))) fail('Each API capture needs a path and output parameter.');
+  for (const capture of request.captures || []) {
+    if (!/^header:/i.test(capture.path || '')) continue;
+    const name = capture.path.slice(7);
+    if (!/^[a-z][a-z0-9_-]*$/i.test(name) || /(?:^|[-_])(?:cookie|authorization|token|secret|credential|password|api[-_]?key|csrf)(?:$|[-_])/i.test(name)) fail('Use a non-credential response header for an output capture.');
+  }
   const normalized = normalizeApiRequest(request);
   if (request.body && (mode === 'none' || ['GET','HEAD'].includes(method))) fail('The method or body mode would discard the supplied body.');
   if (request.timeout_ms !== undefined && Number(request.timeout_ms) !== (normalized?.timeout_ms ?? 30000)) fail('The timeout must fit the runtime range of 1000 to 120000 milliseconds.');

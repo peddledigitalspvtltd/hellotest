@@ -35,6 +35,40 @@ test('linked plans require every scoped source and do not fall back to a brief w
     { code: 'AUTOMATION_FLOW_BRIEF_REQUIRED', generation_provider_requests: 0, browser_actions: 0 });
 });
 
+test('Web plans correct compound generated steps while preserving exact detailed intent and order',async()=>{
+ const webActions='Click "Open" button, then click "Confirm" button in "Checkout" dialog.';
+ const brief=webActions+' The final URL equals "https://app.test/checkout-complete".';
+ let calls=0;
+ const plan=await planAutomationFlow({featureKey:'ai.agentic.automation-engineer',context:{user_request:brief},parse:JSON.parse,
+  complete:async prompt=>{
+   const response=calls++===0?{flow_steps:[{action:webActions,step_type:'web',expected_result:'The receipt is visible'}]}
+    :{flow_steps:[{action:'Click "Open" button',step_type:'web',expected_result:'The Checkout dialog is visible'},
+     {action:'Click "Confirm" button in "Checkout" dialog',step_type:'web',expected_result:calls===2?'The receipt is visible':'The final URL equals "https://app.test/checkout-complete".'}]};
+   if(calls===2)assert.match(prompt,/groups different Web actions/);
+   if(calls===3)assert.match(prompt,/Preserve the explicitly authored Web outcome/);
+   return JSON.stringify(response);
+  }});
+ assert.deepEqual(plan.map(step=>step.action),['Click "Open" button','Click "Confirm" button in "Checkout" dialog']);
+ assert.equal(calls,3);
+});
+
+test('an intent-only Web plan can request safe new fixture samples but cannot synthesize an existing login',async()=>{
+ const featureKey='ai.agentic.automation-engineer';
+ let attempts=0;
+ const create=await planAutomationFlow({featureKey,context:{user_request:'Create a new project in this form.'},parse:JSON.parse,
+  complete:async prompt=>{
+   assert.match(prompt,/non-deliverable sample email/);
+   return JSON.stringify({flow_steps:[{action:'Fill the Project name field with @r.synthetic_label',expected_result:'Project name retains @r.synthetic_label',step_type:'web'}]});
+  }});
+ assert.equal(create[0].action,'Fill the Project name field with @r.synthetic_label');
+ await assert.rejects(planAutomationFlow({featureKey,context:{user_request:'Sign in to the existing test account.'},parse:JSON.parse,
+  complete:async prompt=>{
+   if(++attempts>1)assert.match(prompt,/does not request a new record/);
+   return JSON.stringify({flow_steps:[{action:'Enter @r.synthetic_email in the sign-in email field',expected_result:'The credential is accepted',step_type:'web'}]});
+  }}),{code:'AUTOMATION_FLOW_PLAN_INVALID'});
+ assert.equal(attempts,3);
+});
+
 test('a later linked case can repeat controls in its own authored order', () => {
   const manualCases = [[flow[0], flow[1]], [flow[1], flow[0]]].map((rows, caseIndex) => ({
     id: `manual-${caseIndex}`, steps: rows.map((step, index) => ({ ...step, id: `step-${caseIndex}-${index}`, step_order: index + 1 }))

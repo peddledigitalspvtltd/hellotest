@@ -24,3 +24,11 @@ test('an explicit private parameter selection protects an otherwise unrecognized
   assert.equal(privacy.actionText(action), '[private input]');
   assert.doesNotMatch(privacy.url('https://fixture.test/custom%20private%20value'), /custom|private%20value/);
 });
+
+test('private DOM input hints hide the captured value even with a neutral locator', () => {
+  const action = { index: 1, type: 'fill', locator: '#field-1', text: 'Sign-in key', value: 'neutral-field-secret', private_input: true };
+  const privacy = createRecorderDisplayPrivacy([action]);
+  assert.equal(privacy.isPrivateInput(action), true);
+  assert.equal(privacy.actionText(action), '[private input]');
+  assert.doesNotMatch(privacy.url('https://app.test/next?echo=neutral-field-secret'), /neutral-field-secret/);
+});

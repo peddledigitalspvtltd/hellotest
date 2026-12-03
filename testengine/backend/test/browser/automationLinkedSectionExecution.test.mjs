@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Fastify from 'fastify';
@@ -9,10 +9,11 @@ import Fastify from 'fastify';
 const require = createRequire(import.meta.url);
 const { inspectExecutablePlan, prepareExecutablePlan } = require('../../../../services/automation/backend/services/automationReadiness.service.js');
 
-test('linked action sections execute in direct and queued runs; only the saved final assertion determines its result', { timeout: 45_000 }, async t => {
+test('linked action sections preserve authored results and direct cancellation retains evidence', { timeout: 45_000 }, async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'hellotest-linked-sections-'));
   const previousEnvironment = Object.fromEntries(['ARTIFACT_ROOT', 'TESTENGINE_SHARED_SECRET', 'HELLOTEST_API_BASE_URL'].map(key => [key, process.env[key]]));
   const app = Fastify();
+  const cancellation = new AbortController();
   const visits = new Map();
   const submissions = new Map();
   let callback;
@@ -20,16 +21,32 @@ test('linked action sections execute in direct and queued runs; only the saved f
   const reports = [];
 
   app.get('/blank', async (_request, reply) => reply.type('text/html').send('<!doctype html><title>New browser session</title>'));
+  app.get('/cancel-navigation', async (_request, reply) => {
+    cancellation.abort(new Error('Browser execution cancelled by the fixture.'));
+    return reply.type('text/html').send('<!doctype html><title>Cancelled navigation</title>');
+  });
   app.get('/form/:scenario', async (request, reply) => {
     const { scenario } = request.params;
     visits.set(scenario, (visits.get(scenario) || 0) + 1);
     return reply.type('text/html').send(`<!doctype html><title>Linked sections fixture</title>
-      <label>First name<input id="first" oninput="events.push('first:' + this.value)"></label>
-      <label>Last name<input id="last" oninput="events.push('last:' + this.value)"></label>
-      <button id="save">Save</button><p role="status">Ready</p>
+      <label>First name<input id="first" disabled></label>
+      <label>Last name<input id="last" readonly></label>
+      <button id="save" disabled>Save</button><p role="status">Ready</p>
       <script>
         const events = ['navigate'];
-        document.querySelector('#save').onclick = async () => {
+        const firstInput = document.querySelector('#first');
+        const lastInput = document.querySelector('#last');
+        const save = document.querySelector('#save');
+        document.addEventListener('DOMContentLoaded', () => setTimeout(() => { firstInput.disabled = false; }, 120));
+        firstInput.oninput = () => {
+          events.push('first:' + firstInput.value);
+          setTimeout(() => { lastInput.readOnly = false; }, 120);
+        };
+        lastInput.oninput = () => {
+          events.push('last:' + lastInput.value);
+          setTimeout(() => { save.disabled = false; }, 120);
+        };
+        save.onclick = async () => {
           events.push('save');
           const first = document.querySelector('#first').value;
           const last = document.querySelector('#last').value;
@@ -52,9 +69,12 @@ test('linked action sections execute in direct and queued runs; only the saved f
   app.post('/testengine/internal/jobs/:id/heartbeat', async request => ({ job_id: request.params.id, status: 'running', authorized: true }));
   app.post('/testengine/internal/jobs/:id/steps/:step/report', async request => {
     reports.push({ step: request.params.step, ...request.body });
-    return { captures: request.body.captures || {} };
+    return { job_id: request.params.id, step_id: request.params.step, status: request.body.status, case_status: 'running', captures: request.body.captures || {} };
   });
-  app.post('/testengine/internal/jobs/:id/complete', async request => { completion = request.body; return {}; });
+  app.post('/testengine/internal/jobs/:id/complete', async request => {
+    completion = request.body;
+    return { job_id: request.params.id, status: request.body.status };
+  });
 
   t.after(async () => {
     await app.close();
@@ -105,20 +125,26 @@ test('linked action sections execute in direct and queued runs; only the saved f
           timeouts: { assertion_timeout_ms: 400 },
           artifact_policy: { trace_mode: 'off', video_mode: 'off', screenshot_on_failure: false, screenshot_on_success: false, capture_console: false, capture_network: false },
           callback: { url: `${base}/callback`, signing_secret: 'linked-sections-callback-secret' },
+          hooks: [{ id: 'setup', name: 'Setup case', scope: 'test', phase: 'pre', steps: [{
+            id: 'setup-input', order: 1, step_type: 'web', action: 'Check the setup case inputs',
+            source_case_context: { case_parameters: { 't.first_name': 'Grace' } },
+            automation_code: 'expect(params["t.first_name"]).toBe("Grace"); expect(params["r.prior_capture"]).toBe("prior case output");'
+          }] }],
           steps: JSON.parse(JSON.stringify(prepared.steps))
         };
-        const expectedStatuses = { navigate: 'passed', first: 'passed', last: 'passed', save: 'passed', assertion: shouldPass ? 'passed' : 'failed' };
+        const capturedValues = { 'r.prior_capture': 'prior case output' };
+        const expectedStatuses = { 'test:pre:setup:setup-input': 'passed', navigate: 'passed', first: 'passed', last: 'passed', save: 'passed', assertion: shouldPass ? 'passed' : 'failed' };
         let automationDetails;
 
         if (mode === 'direct') {
-          await queueRunExecution(envelope, saveAcceptedRun(envelope, buildAcceptedRun(envelope)), logger);
+          await queueRunExecution(envelope, saveAcceptedRun(envelope, buildAcceptedRun(envelope)), logger, { capturedValues });
           assert.ok(callback, 'The direct executor emits its final case result');
           assert.equal(callback.case_result.status, shouldPass ? 'passed' : 'failed', callback.summary);
           assert.deepEqual(callback.case_result.logs.stepStatuses, expectedStatuses);
           automationDetails = callback.case_result.logs.stepAutomationDetails;
           if (!shouldPass) assert.match(callback.case_result.error, /toHaveText|Incorrect saved result/);
         } else {
-          await executeQueuedJob({ id: scenario, test_case_title: envelope.hellotest_test_case_title, payload: envelope, runtime_state: {} }, 'linked-sections-worker', logger);
+          await executeQueuedJob({ id: scenario, test_case_title: envelope.hellotest_test_case_title, payload: envelope, runtime_state: { captured_values: capturedValues } }, 'linked-sections-worker', logger);
           assert.ok(completion, 'The queue worker reports its final case result');
           assert.equal(completion.status, shouldPass ? 'passed' : 'failed', completion.summary);
           assert.deepEqual(Object.fromEntries(reports.map(row => [row.step, row.status])), expectedStatuses);
@@ -138,4 +164,29 @@ test('linked action sections execute in direct and queued runs; only the saved f
     }
   }
   assert.equal(JSON.stringify(savedSteps), durableSnapshot);
+
+  await t.test('direct cancellation waits for the active browser trace', async () => {
+    callback = undefined;
+    const envelope = {
+      engine_run_id: 'cancelled-navigation', hellotest_run_id: 'cancelled-navigation',
+      hellotest_test_case_id: 'cancelled-case', hellotest_test_case_title: 'Cancelled navigation',
+      browser: 'chromium', headless: true, web_engine: { active: 'playwright' },
+      environment: { base_url: `${base}/blank` }, run_timeout_seconds: 20, max_repair_attempts: 0,
+      artifact_policy: { trace_mode: 'retain-on-failure', video_mode: 'off', screenshot_on_failure: false, screenshot_on_success: false, capture_console: false, capture_network: false },
+      callback: { url: `${base}/callback`, signing_secret: 'linked-sections-callback-secret' },
+      steps: [
+        { id: 'cancel-nav', order: 1, step_type: 'web', action: 'Open page', automation_code: 'await page.goto("/cancel-navigation");' },
+        { id: 'later', order: 2, step_type: 'web', action: 'Later navigation', automation_code: 'await page.goto("/form/after-cancellation");' }
+      ]
+    };
+
+    await queueRunExecution(envelope, saveAcceptedRun(envelope, buildAcceptedRun(envelope)), logger, { signal: cancellation.signal });
+
+    assert.equal(cancellation.signal.aborted, true);
+    assert.match(callback.case_result.error, /Browser execution cancelled by the fixture/);
+    assert.equal(visits.has('after-cancellation'), false);
+    const tracePath = `artifacts/${envelope.engine_run_id}/trace.zip`;
+    assert.equal(callback.artifact_bundle.trace_path, tracePath);
+    assert.ok((await stat(path.join(directory, tracePath))).size > 0);
+  });
 });

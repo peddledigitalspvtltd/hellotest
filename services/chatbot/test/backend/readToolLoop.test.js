@@ -16,6 +16,14 @@ test('only analytical questions enter the model-directed read path',()=>{
   assert.equal(loop.classifyIntent({intent_class:'product_help'},'Which tests cover STORY-12?'),'product_help');
 });
 
+test('the planner receives the published input contracts for allowlisted read tools only', () => {
+  const tools = loop.toolContracts();
+  assert.deepEqual(tools.map(tool => tool.name).sort(), [...loop.ALLOWED_TOOLS].sort());
+  const projection = tools.find(tool => tool.name === 'hellotest_database_query');
+  assert.ok(projection.arguments_schema.properties.entity.enum.includes('defects'));
+  assert.equal(projection.arguments_schema.additionalProperties, false);
+});
+
 test('a verified projection contributes bounded page evidence with the exact selected application', async () => {
   const args = { entity: 'test_cases', fields: ['id', 'title'], limit: 5, filters: [] };
   assert.deepEqual(scopeProjection(args, 'app-1').filters, [{ field: 'app_type_id', op: 'eq', value: 'app-1' }]);

@@ -2482,7 +2482,7 @@ export function ProjectsPage() {
               </div>
             )}
           >
-            {isProjectCatalogLoading ? <TileCardSkeletonGrid className="catalog-grid compact" /> : null}
+            {isProjectCatalogLoading ? <TileCardSkeletonGrid label="Loading projects" /> : null}
             {!isProjectCatalogLoading ? (
               projectViewMode === "tile" ? (
                 <div className="projects-grid">

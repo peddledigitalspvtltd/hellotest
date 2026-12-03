@@ -124,3 +124,35 @@ test('native verification instructions expose focus, editability, counts and all
  assert.deepEqual(rows[2].args,['li','0']);
  assert.deepEqual(rows[3].args,['input','aria-invalid','false']);
 });
+
+test('recorded readiness stays readable in order with field, iframe and absence context', () => {
+ const rows = read(`await page.goto("/login", { waitUntil: "commit" });
+   await web.waitForRecordedReadiness();
+   { const target = page.locator("#email"); await web.waitForRecordedTarget(target, "editable"); await target.fill("@t.user"); }
+   { const target = page.frameLocator("#login-frame").getByRole("button", { name: "Sign in" }); await web.waitForRecordedTarget(target, "visible-enabled"); await target.click(); }
+   await page.locator("#loader").waitFor({ state: "detached", timeout: 1500 });`, context);
+ assert.deepEqual(rows.map(row => row.label), [
+  'Open URL', 'Wait for DOM content', 'Wait for network idle', 'Wait for loading indicator to be absent',
+  'Find field', 'Wait for attached', 'Wait for visible', 'Wait for enabled', 'Wait for editable', 'Type',
+  'Find field', 'Wait for attached', 'Wait for visible', 'Wait for enabled', 'Click', 'Wait for absent'
+ ]);
+ assert.ok(rows.filter(row => row.label.startsWith('Wait for')).every(row => row.kind === 'action'));
+ assert.match(rows[2].detail, /allowance expires/);
+ assert.deepEqual(rows[8].args, ['Login.Email']);
+ assert.deepEqual(rows[13].args, ['iframe #login-frame → Sign in button']);
+ assert.match(rows[15].text, /#loader to be absent from the DOM/);
+ const dynamic = read('await page.locator("#email").waitFor({state: desired});', context)[0];
+ assert.equal(dynamic.label, 'Wait for element');
+ assert.match(dynamic.detail, /retained in Source/);
+});
+
+test('verified selector alternatives preserve readable scoped target waits and one recorded action', () => {
+ const rows = read(`{
+   const target = await web.resolveRecordedTarget([page.frameLocator("#details").locator("button#confirm"), page.frameLocator("#details").getByRole("button", { name: "Confirm", exact: true })]);
+   await web.waitForRecordedTarget(target, "visible-enabled");
+   await target.click();
+ }`, context);
+ assert.deepEqual(rows.map(row => row.label), ['Find recorded field', 'Wait for attached', 'Wait for visible', 'Wait for enabled', 'Click']);
+ assert.ok(rows.every(row => row.args[0] === 'iframe #details → button#confirm'));
+ assert.match(rows[0].detail, /2 recorded selectors/);
+});

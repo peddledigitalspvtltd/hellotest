@@ -10,7 +10,7 @@ const tree=ts.createSourceFile('recorder.ts',source,ts.ScriptTarget.Latest,true)
 const names=new Set(['highlightRepositoryElement','clearRepositoryHighlights']);
 const selected=tree.statements.filter(node=>ts.isVariableStatement(node)&&node.declarationList.declarations.some(item=>names.has(item.name.getText(tree))));
 const code=ts.transpileModule(selected.map(node=>node.getText(tree)).join('\n'),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
-const highlight=new Function('resolveRepositoryLocator','REPOSITORY_HIGHLIGHT_DURATION_MS',code+'\nreturn highlightRepositoryElement;')(resolveRepositoryLocator,3000);
+const highlight=new Function('resolveInspectionRepositoryLocator','recorderOrigin','REPOSITORY_HIGHLIGHT_DURATION_MS',code+'\nreturn highlightRepositoryElement;')(resolveRepositoryLocator,()=>null,3000);
 
 test('repository highlighting uses exact native semantics and refuses ambiguous matches',async t=>{
  const browser=await chromium.launch({headless:true});t.after(()=>browser.close());

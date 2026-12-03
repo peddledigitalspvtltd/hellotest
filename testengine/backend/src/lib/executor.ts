@@ -593,7 +593,9 @@ async function executeRun(envelope: EngineRunEnvelope, run: EngineRunRecord, log
   const orderedSteps = envelope.steps.slice().sort((left, right) => left.order - right.order);
   const preHookSteps = normalizeHooks(envelope, "pre");
   const postHookSteps = normalizeHooks(envelope, "post");
-  const webRunSession = hasWebSteps ? createWebRunSession(envelope, context.values) : null;
+  // Carry prior captures only. Flattened case values would be reapplied on
+  // top of the setup/teardown case's own source layers.
+  const webRunSession = hasWebSteps ? createWebRunSession(envelope, context.capturedValues) : null;
   const redactOutput = createExecutionOutputRedactor(envelope, () => [context, webRunSession?.context]);
   const markRunState: typeof writeRunState = (id, state, summary, extra) => writeRunState(id, state, redactOutput(summary), extra);
   const originalLogger = logger;
@@ -605,22 +607,17 @@ async function executeRun(envelope: EngineRunEnvelope, run: EngineRunRecord, log
   const persistRunSummary = (target: EngineRunRecord, payload: Parameters<typeof writeRunSummary>[1]) => writeRunSummary(target, redactOutput(payload));
   let healingAttempted = false;
   let healingSucceeded = false;
-  let webRunSessionStopped = false;
+  let webStopPromise: ReturnType<NonNullable<typeof webRunSession>["stop"]> | undefined;
   let webStartupFinished = false;
   let postHooksRun = false;
   let currentStep: EngineRunEnvelope["steps"][number] | null = null;
   const stopWebRunSession = async (status?: "passed" | "failed" | "blocked") => {
-    if (!webRunSession || webRunSessionStopped) {
-      return {};
-    }
-
-    webRunSessionStopped = true;
-    try {
-      return await webRunSession.stop(status);
-    } catch (error) {
+    if (!webRunSession) return {};
+    webStopPromise ||= webRunSession.stop(status).catch(error => {
       logger.error({ error, engineRunId: run.id }, "Unable to finalize web automation artifacts");
       return {};
-    }
+    });
+    return webStopPromise;
   };
   const executeEngineStep = async (step: EngineRunEnvelope["steps"][number]) => {
     executionOptions.signal?.throwIfAborted();
@@ -957,13 +954,7 @@ async function executeRun(envelope: EngineRunEnvelope, run: EngineRunRecord, log
     for (const values of Object.values(stepCaptures)) syncCapturedValues(directCaptures, values);
     executionOptions.onCapturedValues?.({ ...directCaptures.capturedValues });
     await mobileRunSession.close();
-    if (webRunSession && !webRunSessionStopped) {
-      try {
-        await stopWebRunSession();
-      } catch (stopError) {
-        logger.error({ error: stopError, engineRunId: run.id }, "Unable to stop web automation session cleanly");
-      }
-    }
+    await stopWebRunSession();
   }
 }
 

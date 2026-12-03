@@ -24,7 +24,6 @@ import { EntityHealthButton } from "@hellotest/manual/frontend/components/Entity
 import { TileCardSuiteIcon } from "@hellotest/platform/frontend/src/shared/components/TileCardPrimitives";
 import { TileBrowserPane } from "@hellotest/platform/frontend/src/shared/components/TileBrowserPane";
 import { TileCardSkeletonGrid } from "@hellotest/platform/frontend/src/shared/components/TileCardSkeletonGrid";
-import { type PreparedTestCaseImportBatch, type TestCaseImportSourceSelection } from "./../../lib/testCaseSourceImport";
 import { deriveModuleHealth } from "./../../lib/hierarchyHealth";
 import type { ExecutionResult, TestCase, TestCaseModule } from "@hellotest/platform/frontend/src/types";
 
@@ -101,9 +100,6 @@ export interface CaseLibraryViewInputs {
   setDraggingCaseIds: React.Dispatch<React.SetStateAction<string[]>>;
   defaultTestCaseStatus: string;
   setIsImportModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  setImportBatches: React.Dispatch<React.SetStateAction<PreparedTestCaseImportBatch[]>>;
-  setImportFileWarnings: React.Dispatch<React.SetStateAction<string[]>>;
-  setImportSourceSelection: React.Dispatch<React.SetStateAction<TestCaseImportSourceSelection>>;
   schedulerActionCaseId: string;
   schedulerActionKind: "" | "run" | "run-local" | "run-remote";
   reviewSummaryQuery: UseQueryResult<{ pending: number; overall_pending: number; }, Error>;
@@ -172,7 +168,7 @@ export interface CaseLibraryViewInputs {
   testCaseListRowGroups: { key: string; isCollapsed: boolean; rows: TestCase[]; header: JSX.Element; content: JSX.Element | null; footer: JSX.Element | null; }[];
 }
 
-export function CaseLibraryView({ setSearchParams, workflowReviewScope, session, projectId, appTypeId, canCreateTestCases, canImportTestCases, canUpdateTestCases, canDeleteTestCases, canExportTestCases, canUseTestCaseAi, canCreateSuites, canUpdateSuites, canCreateRuns, canUseAutomationWorkspace, reviewScopeKey, setReviewQueueScope, isReviewQueueOpen, reviewingCaseIds, isBulkReviewRunning, setIsBulkReviewRejectOpen, setBulkReviewError, selectedTestCaseId, searchTerm, setSearchTerm, catalogViewMode, setCatalogViewMode, isCatalogViewPending, startCatalogViewTransition, visibleTestCaseCount, setVisibleTestCaseCount, caseStatusFilter, setCaseStatusFilter, casePriorityFilter, setCasePriorityFilter, caseStepFilter, setCaseStepFilter, caseRunFilter, setCaseRunFilter, selectedActionTestCaseIds, setSelectedActionTestCaseIds, setExpandedModuleIds, isUnassignedModuleExpanded, setIsUnassignedModuleExpanded, setModulePageCursorsById, selectedModuleIds, setSelectedModuleIds, catalogFilterKey, isCatalogFiltered, isModuleExpanded, testCaseMetricsQuery, testCasesQuery, modulePageStateById, retryModulePage, toggleModuleExpansion, testCaseModules, isCreating, isDeletingSelectedTestCases, setIsCreateSuiteModalOpen, setIsCreateModuleModalOpen, setModuleDraftInitialCaseIds, setModuleAssignmentRetry, setHealthModuleId, deletingModuleId, renamingModuleId, setRenamingModuleId, renamingModuleName, setRenamingModuleName, draggingCaseIds, setDraggingCaseIds, defaultTestCaseStatus, setIsImportModalOpen, setImportBatches, setImportFileWarnings, setImportSourceSelection, schedulerActionCaseId, schedulerActionKind, reviewSummaryQuery, pendingReviewCount, createTestCase, assignCasesToModule, deleteTestCase, testCases, beginCreateCase, historyByCaseId, stepCountByCaseId, requirementTitleById, requirementDisplayIdById, caseStatusOptions, casePriorityOptions, caseModuleById, filteredCases, hasActiveCaseCatalogFilter, moduleCaseGroups, visibleModuleCaseGroups, moduleHealth, renderModuleMetrics, renderDeferredModuleMetrics, hasCompleteModuleMetrics, renderModuleLoadMoreFooter, moduleTileEntries, visibleModuleTileEntries, isUnassignedModuleTileVisible, visibleTileCaseCount, totalTileCaseCount, hasMoreVisibleTestCases, activeCaseFilterCount, hasIncompleteCaseFilterScope, selectableFilteredCases, selectableModuleIds, unassignedCaseIds, areAllFilteredCasesSelected, areAllUnassignedCasesSelected, setTestCaseIdsSelected, setAllFilteredTestCaseItemsSelected, setModuleSelected, setUnassignedTestCasesSelected, testCaseApiOnlyState, openRunBuilder, startDraggingTestCases, moveTestCasesToModule, handleDropCaseOnModule, getTestCaseDropState, handleRenameModule, handleDeleteModule, handleDeleteSelectedTestCaseItems, selectedReviewCases, handleBulkReview, openSuiteTransferModal, exportCasesToCsv, handleCloneCase, handleDeleteCaseItem, openAiStudio, isLibraryLoading, closeCaseWorkspace, openLibraryCase, openLatestFailureRun, renderReviewDecision, testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups }: CaseLibraryViewInputs) {
+export function CaseLibraryView({ setSearchParams, workflowReviewScope, session, projectId, appTypeId, canCreateTestCases, canImportTestCases, canUpdateTestCases, canDeleteTestCases, canExportTestCases, canUseTestCaseAi, canCreateSuites, canUpdateSuites, canCreateRuns, canUseAutomationWorkspace, reviewScopeKey, setReviewQueueScope, isReviewQueueOpen, reviewingCaseIds, isBulkReviewRunning, setIsBulkReviewRejectOpen, setBulkReviewError, selectedTestCaseId, searchTerm, setSearchTerm, catalogViewMode, setCatalogViewMode, isCatalogViewPending, startCatalogViewTransition, visibleTestCaseCount, setVisibleTestCaseCount, caseStatusFilter, setCaseStatusFilter, casePriorityFilter, setCasePriorityFilter, caseStepFilter, setCaseStepFilter, caseRunFilter, setCaseRunFilter, selectedActionTestCaseIds, setSelectedActionTestCaseIds, setExpandedModuleIds, isUnassignedModuleExpanded, setIsUnassignedModuleExpanded, setModulePageCursorsById, selectedModuleIds, setSelectedModuleIds, catalogFilterKey, isCatalogFiltered, isModuleExpanded, testCaseMetricsQuery, testCasesQuery, modulePageStateById, retryModulePage, toggleModuleExpansion, testCaseModules, isCreating, isDeletingSelectedTestCases, setIsCreateSuiteModalOpen, setIsCreateModuleModalOpen, setModuleDraftInitialCaseIds, setModuleAssignmentRetry, setHealthModuleId, deletingModuleId, renamingModuleId, setRenamingModuleId, renamingModuleName, setRenamingModuleName, draggingCaseIds, setDraggingCaseIds, defaultTestCaseStatus, setIsImportModalOpen, schedulerActionCaseId, schedulerActionKind, reviewSummaryQuery, pendingReviewCount, createTestCase, assignCasesToModule, deleteTestCase, testCases, beginCreateCase, historyByCaseId, stepCountByCaseId, requirementTitleById, requirementDisplayIdById, caseStatusOptions, casePriorityOptions, caseModuleById, filteredCases, hasActiveCaseCatalogFilter, moduleCaseGroups, visibleModuleCaseGroups, moduleHealth, renderModuleMetrics, renderDeferredModuleMetrics, hasCompleteModuleMetrics, renderModuleLoadMoreFooter, moduleTileEntries, visibleModuleTileEntries, isUnassignedModuleTileVisible, visibleTileCaseCount, totalTileCaseCount, hasMoreVisibleTestCases, activeCaseFilterCount, hasIncompleteCaseFilterScope, selectableFilteredCases, selectableModuleIds, unassignedCaseIds, areAllFilteredCasesSelected, areAllUnassignedCasesSelected, setTestCaseIdsSelected, setAllFilteredTestCaseItemsSelected, setModuleSelected, setUnassignedTestCasesSelected, testCaseApiOnlyState, openRunBuilder, startDraggingTestCases, moveTestCasesToModule, handleDropCaseOnModule, getTestCaseDropState, handleRenameModule, handleDeleteModule, handleDeleteSelectedTestCaseItems, selectedReviewCases, handleBulkReview, openSuiteTransferModal, exportCasesToCsv, handleCloneCase, handleDeleteCaseItem, openAiStudio, isLibraryLoading, closeCaseWorkspace, openLibraryCase, openLatestFailureRun, renderReviewDecision, testCaseListColumns, renderTestCaseRowActions, testCaseListRowGroups }: CaseLibraryViewInputs) {
   return ((
           <Panel title="Test Cases" titleVariant="eyebrow" subtitle={appTypeId ? undefined : "Choose an app type to begin."}>
             <div className="design-list-toolbar catalog-command-toolbar test-case-catalog-toolbar">
@@ -334,9 +330,6 @@ export function CaseLibraryView({ setSearchParams, workflowReviewScope, session,
                     visible: canImportTestCases,
                     disabled: !canImportTestCases || !appTypeId,
                     onClick: () => {
-                      setImportBatches([]);
-                      setImportFileWarnings([]);
-                      setImportSourceSelection("auto");
                       setIsImportModalOpen(true);
                     }
                   },
@@ -463,7 +456,7 @@ export function CaseLibraryView({ setSearchParams, workflowReviewScope, session,
                 : ""}
             </div>
             <TileBrowserPane className="test-case-library-scroll" scrollKey={`test-cases:${projectId}:${appTypeId}`}>
-              {isLibraryLoading ? <TileCardSkeletonGrid /> : null}
+              {isLibraryLoading ? <TileCardSkeletonGrid label="Loading cases" /> : null}
               {testCasesQuery.isFetching && !testCasesQuery.isFetchingNextPage && !isLibraryLoading ? (
                 <div className="hierarchy-pagination-status" role="status" aria-live="polite">Updating test cases…</div>
               ) : null}

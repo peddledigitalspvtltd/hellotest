@@ -39,3 +39,17 @@ test('manual API diagnostic SVG redacts private inputs and captures before encod
   const svg=Buffer.from(result.evidence.dataUrl.split(',')[1],'base64').toString('utf8');
   assert.doesNotMatch(svg,/PRIVATE_PASSWORD|CAPTURED_PRIVATE_TOKEN/);assert.match(svg,/REDACTED/);
 });
+
+test('failed assertions and missing fields never publish partial response captures', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({token:'FAILED_CAPTURE_TOKEN'}));
+  for (const patch of [
+    {validations:[{kind:'status',expected:'201'}]},
+    {captures:[{path:'$.token',parameter:'token'},{path:'$.missing',parameter:'next'}]}
+  ]) {
+    const result = await executeApiRequestStep({api_request:{url:'https://api.fixture/items',captures:[{path:'$.token',parameter:'token'}],...patch}});
+    assert.equal(result.status,'failed');
+    assert.deepEqual(result.captures,{});
+    assert.deepEqual(result.detail.captures,{});
+    assert.doesNotMatch(JSON.stringify(result.detail),/FAILED_CAPTURE_TOKEN/);
+  }
+});

@@ -102,7 +102,7 @@ test('the isolated verifier uses configured navigation for a recorded goto while
  t.after(()=>rm(directory,{recursive:true,force:true}));
  for(const configured of [undefined,1000,45_000]){
   const gotos=[];let defaultTimeout,currentUrl='https://fixture.test/start';
-  const page={setDefaultTimeout(){},setDefaultNavigationTimeout:value=>{defaultTimeout=value;},url:()=>currentUrl,
+  const page={on(){},off(){},isClosed:()=>false,waitForLoadState:async()=>{},setDefaultTimeout(){},setDefaultNavigationTimeout:value=>{defaultTimeout=value;},url:()=>currentUrl,
    goto:async(url,options)=>{
     gotos.push({url,timeout:options?.timeout??defaultTimeout});
     if(gotos.length===2)throw new Error('Fixture stops after recording the actual recorded-navigation timeout');

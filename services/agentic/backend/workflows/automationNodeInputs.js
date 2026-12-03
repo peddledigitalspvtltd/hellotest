@@ -1,5 +1,6 @@
 const { normalizeAutomationStartUrl } = require('@hellotest/platform/backend/src/utils/automationStartUrl');
 const { resolveAutomationDraftSteps } = require('@hellotest/platform/backend/src/utils/automationCaseType');
+const { normalizeRichText } = require('@hellotest/platform/backend/src/utils/testStepAutomation');
 const { normalizeParameterKey, normalizeParameterLayer } = require('@hellotest/platform/backend/src/utils/stepParameterResolution');
 const { referenceKey, referencedParameterNames, parameterReference, createBrowserParameterResolver } = require('@hellotest/automation/parameters');
 const { fail } = require('./endpointPolicy');
@@ -79,11 +80,19 @@ function validateNodeOptions(data = {}) {
     credentialId: data.automationCredentialId || null, testEnvironmentId: data.testEnvironmentId || null };
 }
 
-function caseRuntime(draft, appTypeKind, options) {
+function caseRuntime(draft, appTypeKind, options, { allowBrief = false } = {}) {
   const nativeSteps = resolveAutomationDraftSteps(draft, draft.steps, { appTypeKind }).steps;
-  const hasWeb = nativeSteps.some(step => step.step_type === 'web');
+  const brief = (normalizeRichText(draft.description) || '').replace(/<[^>]+>/g, ' ').trim();
+  const briefRuntime = allowBrief && !nativeSteps.length && draft.authoring_mode !== 'gherkin' && !draft.gherkin_document
+    && brief.length <= 3500 && (brief.match(/[\p{L}\p{N}]+/gu) || []).length >= 6
+    ? (options.runtime === 'auto' ? appTypeKind : options.runtime) : null;
+  if (allowBrief && !nativeSteps.length && !['web','api'].includes(briefRuntime)) {
+    throw Object.assign(fail('Supply authored steps, or describe the intended behavior and expected result for a Web or API Test Case.',422),
+      {code:'AUTOMATION_CASE_STEPS_INVALID',effect_dispatched:false,outcome_unknown:false});
+  }
+  const hasWeb = briefRuntime === 'web' || nativeSteps.some(step => step.step_type === 'web');
   let reason;
-  if (options.runtime === 'api' && (!nativeSteps.length || nativeSteps.some(step => step.step_type !== 'api'))) {
+  if (options.runtime === 'api' && briefRuntime !== 'api' && (!nativeSteps.length || nativeSteps.some(step => step.step_type !== 'api'))) {
     reason = 'API Automation Agent requires a manual case with API steps only.';
   } else if (options.runtime === 'web' && (!hasWeb || nativeSteps.some(step => !['web', 'api'].includes(step.step_type)))) {
     reason = 'Web Automation Agent requires a manual case with browser steps. The case can also include API steps.';
@@ -94,7 +103,7 @@ function caseRuntime(draft, appTypeKind, options) {
   });
   const interactive = hasWeb && options.browserMode === 'perform_steps';
   const verificationMode = interactive && nativeSteps.every(step => step.step_type === 'web') ? options.verificationMode : 'generate_only';
-  return { nativeSteps, interactive, inspectBrowser: hasWeb && options.browserMode !== 'offline',
+  return { nativeSteps, briefRuntime, hasWeb, interactive, inspectBrowser: hasWeb && options.browserMode !== 'offline',
     verificationMode, requestedVerification: options.requestedVerification,
     verificationDriver: verificationMode !== 'generate_only' ? options.verificationDriver : 'native' };
 }
@@ -179,8 +188,24 @@ function storyStartUrl(story) {
   return urls.size === 1 ? urls.values().next().value : null;
 }
 
-async function resolveCaseNodeInputs({ run, node, user, access, story }) {
-  return resolveNodeInputs({ run, node, user, access, startUrlFallback: storyStartUrl(story) });
+function authoredBrowserStartUrl(steps = []) {
+  for (const step of steps) {
+    if (step.api_request || ![undefined, null, '', 'manual', 'web'].includes(step.step_type)) continue;
+    const text = (normalizeRichText(step.action) || '').replace(/<br\s*\/?\s*>|<\/(?:p|div|li)>/gi,'\n').replace(/<[^>]+>/g,' ').replace(/&amp;/gi,'&');
+    const navigation = text.split(/\r?\n/).find(line => /^\s*(?:(?:given|when|and)\s+)?(?:(?:i|we|the (?:user|tester))\s+)?(?:open|visit|navigate to|go to|browse to)\s+/i.test(line));
+    if (!navigation) continue;
+    const addresses = [...navigation.matchAll(/https?:\/\/[^\s<>"']+/gi)];
+    if (addresses.length > 1) return null;
+    if (addresses.length === 1) {
+      try { return checkedStartUrl(addresses[0][0].replace(/[),.;!?\]}]+$/g, '')); }
+      catch { return null; }
+    }
+  }
+  return null;
+}
+
+async function resolveCaseNodeInputs({ run, node, user, access, story, steps }) {
+  return resolveNodeInputs({ run, node, user, access, startUrlFallback: authoredBrowserStartUrl(steps) || storyStartUrl(story) });
 }
 
 // Remap authored reference lexemes once. Parameter values stay literal at run
@@ -263,4 +288,4 @@ function caseInputs(draft, steps, inputs) {
       ...(inputs.credentialId ? { credential_id: inputs.credentialId, credential_origin: new URL(inputs.startUrl).origin } : {}) }
   };
 }
-module.exports = { validateNodeOptions, caseRuntime, manualCaseSource, checkManualInput, resolveNodeInputs, resolveCaseNodeInputs, selectedEnvironment, environmentParameterNames, storyStartUrl, caseInputs, bindDraftParameters, parameterData };
+module.exports = { validateNodeOptions, caseRuntime, manualCaseSource, checkManualInput, resolveNodeInputs, resolveCaseNodeInputs, selectedEnvironment, environmentParameterNames, storyStartUrl, authoredBrowserStartUrl, caseInputs, bindDraftParameters, parameterData };

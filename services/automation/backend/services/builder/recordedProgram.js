@@ -3,6 +3,11 @@ function createRecordedProgram(ports) {
 const exports = ports.exports;
 const require = ports.require;
 
+const capturedLocatorAlternatives = (action) => {
+  if (!Array.isArray(action?.locator_alternatives)) return {};
+  const alternatives = require("../../lib/recording/automationRecorderReplayPlan").recordedLocatorAlternatives(ports.normalizeText(action.locator), action.locator_alternatives);
+  return alternatives.length ? { locator_alternatives: alternatives } : {};
+};
 
 const normalizeCapturedActions = (actions = []) =>
   (Array.isArray(actions) ? actions : [])
@@ -11,12 +16,19 @@ const normalizeCapturedActions = (actions = []) =>
       type: ports.normalizeText(action?.type) || "action",
       url: ports.normalizeText(action?.url),
       locator: ports.normalizeText(action?.locator),
+      ...capturedLocatorAlternatives(action),
       text: ports.normalizeText(action?.text),
       value: typeof action?.value === 'string' ? action.value.replace(/\r\n/g, '\n') : null,
+      ...(action?.private_input === true ? { private_input: true } : {}),
+      ...(action?.unverified_target === true ? { unverified_target: true } : {}),
       page_id: ports.normalizeText(action?.page_id || action?.pageId),
+      ...(action?.opener_page_id ? { opener_page_id: ports.normalizeText(action.opener_page_id) } : {}),
+      ...(action?.repository_page_scope === 'popup' ? { repository_page_scope: 'popup' } : {}),
+      ...(Array.isArray(action?.repository_locator_candidates) ? { repository_locator_candidates: action.repository_locator_candidates } : {}),
       page_title: ports.normalizeText(action?.page_title || action?.pageTitle),
       frame_scope: action?.frame_scope === 'child' ? 'child' : null,
       frame_url: ports.normalizeText(action?.frame_url),
+      ...(action?.frame_path !== undefined ? { frame_path: action.frame_path } : {}),
       click_count: Number.isSafeInteger(action?.click_count) ? action.click_count : null,
       remote_input_id: ports.normalizeText(action?.remote_input_id),
       keyboard_activation_id: ports.normalizeText(action?.keyboard_activation_id),
@@ -67,15 +79,9 @@ const getRecorderRepositoryMember = (action, repositoryModel) =>
   repositoryModel?.byActionIndex?.get(Number(action?.index)) || null;
 
 
-const resolveRecorderTarget = (action, repositoryModel) => {
-  const repositoryMember = getRecorderRepositoryMember(action, repositoryModel);
-  // A newly named object is not durable until optional learning succeeds.
-  // Save its observed locator directly so a successful recording can replay
-  // even when repository storage is temporarily unavailable.
-  if (repositoryMember?.reference && repositoryMember.persisted) {
-    return repositoryMember.reference;
-  }
-
+const resolveRecorderTarget = (action) => {
+  // Preserve the observed selector from this capture. Repository entries can
+  // supply names and learning, but their locators may change independently.
   const locator = stripRecorderLocatorPrefix(action.locator);
 
   if (locator && !ports.NON_REPOSITORY_RECORDING_LOCATORS.has(locator)) {
@@ -104,7 +110,7 @@ const playwrightLocatorBlock = (target, lines = [], formatter) => [
 
 const inferRecorderFillValue = (action) => {
   // A recorder captures actual data, including a deliberately empty input.
-  // Parameter names come from the mapped source step, never field-name guesses.
+  // The save operation binds private input before persisting source.
   return typeof action.value === 'string' ? action.value : '';
 };
 
@@ -127,10 +133,27 @@ const keywordComment = (keyword, args = []) =>
   `// Keyword: ${keyword}(${args.map((arg) => quoteCodeString(arg)).join(", ")})`;
 
 
-const buildRecorderStepCandidate = (action, order, repositoryModel) => {
-  const locatorBlock = (target, lines) => playwrightLocatorBlock(target, lines, repositoryModel?.locatorExpression);
+const compileRecorderStepCandidate = (action, order, repositoryModel) => {
+  const { recorderFramePath, recordedTargetCandidateSources } = require("../../lib/recording/automationRecorderReplayPlan");
+  const frame = recorderFramePath(action);
+  const formatLocator = locator => {
+    if (frame || /^(?:page\.)?locator\s*\(.*\)\s*\.\s*getBy(?:Role|Label)\s*\(/.test(locator)) {
+      const source = require("../../lib/browser/automationRecordedProgram").recordedLocatorSource(locator, frame);
+      if (source) return source;
+      throw Object.assign(new Error("The recorded scope and target need a supported locator."), { code: "AUTOMATION_RECORDER_REPLAY_UNSUPPORTED", statusCode: 422 });
+    }
+    return playwrightLocatorCode(locator, repositoryModel?.locatorExpression);
+  };
+  const locatorBlock = (target, readiness, lines) => {
+    const alternatives = target === action.locator && action.locator_alternatives
+      ? recordedTargetCandidateSources(target, action.locator_alternatives, frame) : [];
+    return playwrightLocatorBlock(target, [
+      `await web.waitForRecordedTarget(target, ${quoteCodeString(readiness)});`,
+      ...lines
+    ], alternatives.length ? () => `await web.resolveRecordedTarget([${alternatives.join(", ")}])` : formatLocator);
+  };
   const type = String(action.type || "").toLowerCase();
-  const target = resolveRecorderTarget(action, repositoryModel);
+  const target = resolveRecorderTarget(action);
   const targetLabel = describeRecorderTarget(action, "recorded target", repositoryModel);
   const url = ports.normalizeText(action.url);
   const key = ports.normalizeText(action.text || action.value);
@@ -147,7 +170,7 @@ const buildRecorderStepCandidate = (action, order, repositoryModel) => {
   }
 
   if (type === "navigation") {
-    if (!url || url === "about:blank") {
+    if (frame || !url || url === "about:blank") {
       return null;
     }
 
@@ -163,7 +186,8 @@ const buildRecorderStepCandidate = (action, order, repositoryModel) => {
         keywordComment(keyword, [url]),
         action.replay_navigation === 'observed'
           ? `await page.waitForURL(${quoteCodeString(url)}, { waitUntil: "commit" });`
-          : `await page.goto(${quoteCodeString(url)});`
+          : `await page.goto(${quoteCodeString(url)}, { waitUntil: "commit" });`,
+        "await web.waitForRecordedReadiness();"
       ].join("\n")
     };
   }
@@ -180,7 +204,7 @@ const buildRecorderStepCandidate = (action, order, repositoryModel) => {
       keyword_arguments: [target],
       automation_code: [
         keywordComment(keyword, [target]),
-        locatorBlock(target, [`await target.click();`])
+        locatorBlock(target, "visible-enabled", ["await target.click();"])
       ].join("\n")
     };
     }
@@ -202,7 +226,7 @@ const buildRecorderStepCandidate = (action, order, repositoryModel) => {
       keyword_arguments: [target],
       automation_code: [
         keywordComment(keyword, [target]),
-        locatorBlock(target, [type === "dblclick" ? `await target.dblclick();` : `await target.click({ button: "right" });`])
+        locatorBlock(target, "visible-enabled", [type === "dblclick" ? "await target.dblclick();" : 'await target.click({ button: "right" });'])
       ].join("\n")
     };
   }
@@ -221,7 +245,7 @@ const buildRecorderStepCandidate = (action, order, repositoryModel) => {
       keyword_arguments: [target, value],
       automation_code: [
         keywordComment(keyword, [target, value]),
-        locatorBlock(target, [`await target.fill(${quoteCodeString(value)});`])
+        locatorBlock(target, "editable", [`await target.fill(${quoteCodeString(value)});`])
       ].join("\n")
     };
     }
@@ -240,7 +264,7 @@ const buildRecorderStepCandidate = (action, order, repositoryModel) => {
       keyword_arguments: [target, value],
       automation_code: [
         keywordComment(keyword, [target, value]),
-        locatorBlock(target, [`await target.setInputFiles(${quoteCodeString(value)});`])
+        locatorBlock(target, "attached", [`await target.setInputFiles(${quoteCodeString(value)});`])
       ].join("\n")
     };
     }
@@ -259,7 +283,7 @@ const buildRecorderStepCandidate = (action, order, repositoryModel) => {
       keyword_arguments: [target, value],
       automation_code: [
         keywordComment(keyword, [target, value]),
-        locatorBlock(target, [`await target.selectOption(${quoteCodeString(value)});`])
+        locatorBlock(target, "visible-enabled", [`await target.selectOption(${quoteCodeString(value)});`])
       ].join("\n")
     };
     }
@@ -279,13 +303,17 @@ const buildRecorderStepCandidate = (action, order, repositoryModel) => {
       keyword_arguments: [target],
       automation_code: [
         keywordComment(keyword, [target]),
-        locatorBlock(target, [`await target.${type}();`])
+        locatorBlock(target, "visible-enabled", [`await target.${type}();`])
       ].join("\n")
     };
   }
 
   if (type === "press") {
     const normalizedKey = key || "Enter";
+    // Target activation and directional keys follow the verified DOM control
+    // even if the application rerendered it and moved focus during playback.
+    const targeted = frame || target && action.source === 'page-recorder'
+      && /^(?:Enter|Space|Backspace|Delete|ArrowUp|ArrowDown|ArrowLeft|ArrowRight)$/.test(normalizedKey);
 
     return {
       source_action_index: action.index,
@@ -297,7 +325,8 @@ const buildRecorderStepCandidate = (action, order, repositoryModel) => {
       keyword_arguments: [normalizedKey],
       automation_code: [
         keywordComment(keyword, [normalizedKey]),
-        `await page.keyboard.press(${quoteCodeString(normalizedKey)});`
+        targeted ? locatorBlock(target, "visible", [`await target.press(${quoteCodeString(normalizedKey)});`])
+          : `await page.keyboard.press(${quoteCodeString(normalizedKey)});`
       ].join("\n")
     };
   }
@@ -313,37 +342,71 @@ const buildRecorderStepCandidate = (action, order, repositoryModel) => {
       keyword_arguments: ["Tab"],
       automation_code: [
         keywordComment(keyword, ["Tab"]),
-        `await page.keyboard.press("Tab");`
+        frame ? locatorBlock(target, "visible", ['await target.press("Tab");']) : 'await page.keyboard.press("Tab");'
       ].join("\n")
     };
   }
 
   if (type === "scroll") {
     const position = action.replay_scroll || require("../../lib/recording/automationRecorderReplayPlan").scrollPosition(action);
-    const code = position.absolute
-      ? position.element
-        ? locatorBlock(target, [`await target.evaluate((element, position) => element.scrollTo({ left: position.x, top: position.y, behavior: "instant" }), { x: ${position.x}, y: ${position.y} });`])
-        : `await page.evaluate(({ x, y }) => window.scrollTo({ left: x, top: y, behavior: "instant" }), { x: ${position.x}, y: ${position.y} });`
-      : `await page.mouse.wheel(${position.x}, ${position.y});`;
+    const keyword = position.absolute ? position.element ? 'page.locator.evaluate' : 'page.evaluate' : 'web.scroll';
+    let code;
+    if (position.absolute && (position.element || frame)) {
+      const scroll = position.element ? 'element.scrollTo' : 'element.ownerDocument.defaultView?.scrollTo';
+      code = [keywordComment(keyword, [String(position.x), String(position.y)]),
+        locatorBlock(position.element ? target : 'html', "attached", [
+          `await target.evaluate((element, position) => ${scroll}({ left: position.x, top: position.y, behavior: "instant" }), { x: ${position.x}, y: ${position.y} });`
+        ])].join("\n");
+    } else if (position.absolute) {
+      code = `await page.evaluate(({ x, y }) => window.scrollTo({ left: x, top: y, behavior: "instant" }), { x: ${position.x}, y: ${position.y} });`;
+    } else {
+      const point = [action.x, action.y].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0);
+      code = `${point ? `await page.mouse.move(${action.x}, ${action.y});\n` : ''}await page.mouse.wheel(${position.x}, ${position.y});`;
+    }
     return { source_action_index: action.index, step_order: order,
       action: position.absolute ? `Scroll ${position.element ? targetLabel : 'page'} to ${position.x}, ${position.y}` : 'Scroll page',
-      expected_result: '', step_type: 'web', keyword: position.absolute ? position.element ? 'page.locator.evaluate' : 'page.evaluate' : 'web.scroll', keyword_arguments: [String(position.x), String(position.y)], automation_code: code };
+      expected_result: '', step_type: 'web', keyword, keyword_arguments: [String(position.x), String(position.y)], automation_code: code };
   }
 
   return null;
 };
 
+const buildRecorderStepCandidate = (action, order, repositoryModel) => {
+  const opener = action.replay_tab_opener ? `await web.switchTab(${JSON.stringify(action.replay_tab_opener)});\n` : '';
+  if (action.replay_browser_command) {
+    const command = {
+      switch: { keyword: 'web.switchTab', label: 'Switch to the recorded tab' },
+      close: { keyword: 'web.closeTab', label: 'Close the recorded tab' },
+      wait_closed: { keyword: 'web.waitForCurrentTabClosed', label: 'Wait for the recorded tab to close' }
+    }[action.replay_browser_command];
+    if (!command) return null;
+    const target = action.replay_tab;
+    return { source_action_index: action.index, step_order: order, action: command.label, expected_result: '', step_type: 'web',
+      keyword: command.keyword, keyword_arguments: target ? [target.identity.url] : [],
+      automation_code: `${opener}await ${command.keyword}(${target ? JSON.stringify(target) : ''});` };
+  }
+  const candidate = compileRecorderStepCandidate(action, order, repositoryModel);
+  if (!candidate || !action.replay_tab) return candidate;
+  return {
+    ...candidate,
+    action: `Switch to the recorded tab and ${candidate.action[0].toLowerCase()}${candidate.action.slice(1)}`,
+    automation_code: `${opener}await web.switchTab(${JSON.stringify(action.replay_tab)});\n${candidate.automation_code}`
+  };
+};
 
 const isRecorderActionSuperseded = (action, actions, index) => {
   const type = String(action.type || "").toLowerCase();
 
-  if (type === "click" && action.source === "remote-control") {
+  if (type === "click" && action.source === "remote-control" && !action.remote_input_id
+    && Number.isFinite(action.x) && Number.isFinite(action.y)) {
     const timestamp = parseActionTimestamp(action.timestamp);
     return actions.slice(index + 1, index + 4).some((candidate) =>
       String(candidate.type || "").toLowerCase() === "click"
-      && (candidate.locator || candidate.text)
-      && candidate.source !== "remote-control"
-      && (!timestamp || Math.abs(parseActionTimestamp(candidate.timestamp) - timestamp) < 2_000)
+      && candidate.locator === action.locator
+      && candidate.x === action.x && candidate.y === action.y
+      && candidate.page_id === action.page_id && candidate.url === action.url
+      && candidate.source === "page-recorder"
+      && timestamp && Math.abs(parseActionTimestamp(candidate.timestamp) - timestamp) < 250
     );
   }
 
@@ -352,25 +415,15 @@ const isRecorderActionSuperseded = (action, actions, index) => {
   }
 
   if (type === "navigation") {
-    const url = ports.normalizeText(action.url);
-
-    if (!url || url === "about:blank") {
-      return true;
-    }
-
-    return actions.slice(0, index).some((candidate) =>
-      String(candidate.type || "").toLowerCase() === "navigation"
-      && ports.normalizeText(candidate.url) === url
-      && Math.abs(parseActionTimestamp(candidate.timestamp) - parseActionTimestamp(action.timestamp)) < 1_500
-    );
+    return !action.url || action.url === "about:blank";
   }
 
   return false;
 };
 
 
-const buildRecorderStepCandidates = (actions = [], repositoryModel = null) => {
-  actions = require("../../lib/recording/automationRecorderReplayPlan").prepareRecorderReplayActions(actions);
+const buildRecorderStepCandidates = (actions = [], repositoryModel = null, { replayPrepared = false } = {}) => {
+  if (!replayPrepared) actions = require("../../lib/recording/automationRecorderReplayPlan").prepareRecorderReplayActions(actions);
   const allowedTypes = new Set(["navigation", "click", "dblclick", "rightclick", "fill", "change", "upload", "select", "check", "uncheck", "submit", "press", "tab", "scroll"]);
   const candidates = [];
 

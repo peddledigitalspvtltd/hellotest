@@ -133,7 +133,7 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
   const recordedInput = result && Object.prototype.hasOwnProperty.call(result, "input") ? result.input : result?.input_context;
   const inputContext = recordedInput && typeof recordedInput === "object" && !Array.isArray(recordedInput) ? recordedInput as Record<string, unknown> : undefined;
   const progress = result?.progress as { percent?: number } | undefined;
-  const automationProgress = automationAgent && result?.status === 'running'
+  const automationProgress = automationAgent && (result?.status === 'running' || result?.status === 'failed' || result?.status === 'interrupted')
     ? automationBuildProgress(progress) : undefined;
   const output = result?.output as Record<string, unknown> | undefined;
   const failure = result?.error_details as AgenticWorkflowFailureDetails | undefined;
@@ -249,11 +249,14 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
       {kind === "condition" && typeof output?.matched === "boolean" && <p role="status">Selected branch <strong>{output.matched ? "True" : "False"}</strong></p>}
       {kind === "errorHandler" && output?.recovery_status === "failure_routed" && <p role="status">Upstream failure recorded and passed to this branch.</p>}
       {titledResult && <h4>{titledResult}</h4>}
-      {automationProgress && <section aria-label="Automation progress">
+      {automationProgress && (automationProgress.message || automationProgress.detail || result?.status === 'running') && <section aria-label="Automation progress">
         <h4>Automation progress</h4>
         {automationProgress.message && <p role="status">{automationProgress.message}</p>}
         {automationProgress.detail && <p className="studio-caption">{automationProgress.detail}</p>}
-        <progress max={100} value={progress?.percent} aria-label="Automation generation progress" />
+        {result?.status === 'running' && <progress max={100} value={progress?.percent} aria-label="Automation generation progress" />}
+        {automationProgress.activity && <details><summary>Recent build activity</summary><ol>{automationProgress.activity.map((entry, index) => <li key={index}>
+          {entry.message}{entry.detail && <span className="studio-caption"> · {entry.detail}</span>}
+        </li>)}</ol></details>}
       </section>}
       {result?.status === 'running' && !automationProgress && <progress max={100} value={progress?.percent} aria-label="Workflow step progress" />}
       {artifactOutput ? !output && !result?.error && <p>{result?.status === 'running' ? 'Completed automation code appears here when this case finishes.'

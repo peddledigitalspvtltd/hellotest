@@ -37,17 +37,18 @@ const appType = { id: "app", project_id: "project", type: "web", name: "Billing"
 const steps = [{ step_order: 1, step_type: "web", action: "Approve the invoice", expected_result: "The invoice is approved" }];
 const validCase = { title: "Approval", description: "Valid invoice approval", priority: 2, test_case_type: "functional", parameter_values: {}, steps, requirement_refs: ["R1"] };
 const response = value => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(value) } }] }), { headers: { "content-type": "application/json" } });
-test('Story description rephrase selects its own profile while project HTML uses its native bullet contract', async () => {
-  for (const entityType of ['requirement','project']) {
+test('rich-text rephrase uses its feature and returns semantic bullets for prose fields', async () => {
+  for (const [entityType, fieldLabel] of [['requirement', 'Description'], ['project', 'Description'], ['issue', 'Root cause']]) {
     const calls=[],selections=[];
     const service=load('richTextAi.service',{
       './aiLlmSelection.service':{resolveLlmIntegrationForUsage:async input=>{selections.push(input);return integration;}},
-      '../utils/llmHttpClient':{fetchLlmWithRetry:async(_url,init,policy)=>{calls.push({body:JSON.parse(init.body),policy});return new Response(JSON.stringify({choices:[{message:{content:'<p>Preserved business behavior.</p>'}}]}));}}
+      '../utils/llmHttpClient':{fetchLlmWithRetry:async(_url,init,policy)=>{calls.push({body:JSON.parse(init.body),policy});return new Response(JSON.stringify({choices:[{message:{content:'- Preserved business behavior.\n- Preserved issue HT-42.'}}]}));}}
     });
-    await service.rephrase({user,projectId:'project',content:'Preserved business behavior.',entityType,fieldLabel:'Description'});
+    const result = await service.rephrase({user,projectId:'project',content:'Preserved business behavior. Preserved issue HT-42.',entityType,fieldLabel});
     assert.equal(selections[0].usageKey,entityType==='requirement'?'ai.requirement.description_rephrase':'ai.content.rephrase');
     assert.equal(calls[0].policy.featureKey,selections[0].usageKey);
-    if(entityType==='project')assert.match(calls[0].body.messages[0].content,/richTextAi.response.7/);
+    assert.match(calls[0].body.messages[0].content,/richTextAi.response.7/);
+    assert.equal(result.content, '<ul><li>Preserved business behavior.</li><li>Preserved issue HT-42.</li></ul>');
   }
 });
 test('Story change-impact selects its own controls and supplies saved and proposed snapshots',async()=>{
@@ -155,6 +156,7 @@ test("Defect drafting uses configured completion endpoints and dedicated Story a
   assert.equal(fixture.calls[0].url, "https://llm.invalid/v1/chat/completions");
   assert.equal(fixture.calls[0].options.headers.Authorization, undefined);
   assert.equal(result.draft.title, "Invoice approval fails");
+  assert.equal(result.draft.message, "- Invoice approval fails");
   assert.notEqual(result.provenance.generation_mode, "deterministic");
   assert.equal(result.draft.expected_result, "Approved invoices display a confirmation number");
   assert.match(fixture.calls[0].body.messages[1].content, /Approved invoices display a confirmation number/);
@@ -397,7 +399,7 @@ test("permitted assurance relationships are project scoped before reaching the m
   assert.deepEqual(reviews[0].linkedEvidence[0].acceptance_criteria, story.acceptance_criteria);
 });
 
-test("assurance routes forward the live draft, selected provider, prompt and locked baseline", async () => {
+test("assurance routes forward the live draft and locked baseline using the managed model and prompt", async () => {
   const handlers = new Map();
   const captured = [];
   const routes = load("artifactImpact.routes", {
@@ -412,7 +414,14 @@ test("assurance routes forward the live draft, selected provider, prompt and loc
   const body = { project_id: "project", integration_id: "provider", review_purpose: "assurance", prompt_guidance: "Review guidance", additional_context: "Reviewed context", assurance_baseline: { overall_score: 45 }, proposed_change: { acceptance_criteria: ["LIVE"] } };
   for (const route of ["/requirements/:id/ai-impact-preview", "/test-cases/:id/ai-impact-preview"]) await handlers.get(route)({ user, params: { id: "record" }, body });
   assert.equal(captured.length, 2);
-  for (const args of captured) { assert.equal(args.integrationId, "provider"); assert.equal(args.reviewPurpose, 'assurance'); assert.equal(args.promptGuidance, body.prompt_guidance); assert.equal(args.additionalContext, body.additional_context); assert.deepEqual(args.assuranceBaseline, body.assurance_baseline); assert.deepEqual(args.proposedChange, body.proposed_change); }
+  for (const args of captured) {
+    assert.equal(args.integrationId, undefined);
+    assert.equal(args.promptGuidance, undefined);
+    assert.equal(args.reviewPurpose, "assurance");
+    assert.equal(args.additionalContext, body.additional_context);
+    assert.deepEqual(args.assuranceBaseline, body.assurance_baseline);
+    assert.deepEqual(args.proposedChange, body.proposed_change);
+  }
   assert.deepEqual(validations[0].schema.review_purpose.enum, ['assurance', 'change-impact']);
   assert.equal(validations[0].schema.prompt_guidance.maxLength, 12000);
   await assert.rejects(handlers.get("/requirements/:id/ai-impact-preview")({ user, params: { id: "record" }, body: { project_id: "foreign" } }), error => error.statusCode === 400);
@@ -482,22 +491,32 @@ test('prompt and screenshot design completes request validation before preservin
  assert.equal(result.generated,1);assert.equal(result.cases[0].title,validCase.title);assert.equal(result.context_reduced,false);
 });
 test('Story create and complete pass the selected screenshot as actual bounded vision content',async()=>{
- const creation=providerFixture({requirements:[{title:'Approve invoice',description:'Reviewers approve invoices.',acceptance_criteria:['Approval records the reviewer.'],priority:2,field_evidence:{title:['user-guidance:story-brief'],description:['user-guidance:story-brief'],acceptance_criteria:['user-guidance:story-brief']}}]});
+ const description='Reviewers approve invoices.\nApproval records the reviewer.';
+ const criteria=['• Approval records the reviewer.'];
+ const creation=providerFixture({requirements:[{title:'Approve invoice',description,acceptance_criteria:criteria,priority:2,field_evidence:{title:['user-guidance:story-brief'],description:['user-guidance:story-brief'],acceptance_criteria:['user-guidance:story-brief']}}]});
  const create=load('requirement.service',{...creation.overrides,'../db':{prepare:()=>({})},'./aiKnowledge.service':{buildKnowledgeContextPackage:async()=>({knowledge:[]})}});
- await create.previewRequirementCreation({project_id:'project',additional_context:'Reviewers approve invoices. Approval records the reviewer.',images:[referenceScreenshot]});assertScreenshotRequest(creation.calls[0]);
- const completion=providerFixture({...story,field_evidence:{title:['story:story'],description:['story:story'],acceptance_criteria:['story:story']}});
+ const drafted=await create.previewRequirementCreation({project_id:'project',additional_context:'Reviewers approve invoices. Approval records the reviewer.',images:[referenceScreenshot]});assertScreenshotRequest(creation.calls[0]);
+ assert.equal(drafted.requirements[0].description,'- Reviewers approve invoices.\n- Approval records the reviewer.');
+ assert.deepEqual(drafted.requirements[0].acceptance_criteria,['Approval records the reviewer.']);
+ const completion=providerFixture({...story,description,acceptance_criteria:criteria,field_evidence:{title:['story:story'],description:['story:story'],acceptance_criteria:['story:story']}});
  const complete=load('requirement.service',{...completion.overrides,'../db':{prepare:()=>({get:async()=>story})},'./optionalEvidenceAccess.service':{getOptionalEvidenceAccess:async()=>({'testcase.view':false})},'./aiKnowledge.service':{buildKnowledgeContextPackage:async()=>({knowledge:[]})}});
- await complete.previewRequirementOptimization({id:story.id,user,images:[referenceScreenshot]});assertScreenshotRequest(completion.calls[0]);
+ const refined=await complete.previewRequirementOptimization({id:story.id,user,images:[referenceScreenshot]});assertScreenshotRequest(completion.calls[0]);
+ assert.equal(refined.suggestion.description,drafted.requirements[0].description);
+ assert.deepEqual(refined.suggestion.acceptance_criteria,drafted.requirements[0].acceptance_criteria);
 });
 test('Test Case generation and improvement retain screenshots, configured type and priority through preview and acceptance',async()=>{
- const candidate={...validCase,test_case_type:'regression',parameter_values:{amount:'100'},steps:[{action:'Approve invoice for @t.amount',expected_result:'Approval is recorded'}]};
+ const candidate={...validCase,description:'<p>Valid invoice approval</p><p>Approved amount is @t.amount</p>',test_case_type:'regression',parameter_values:{amount:'100'},steps:[{action:'Approve invoice for @t.amount',expected_result:'Approval is recorded'}]};
  const improveFixture=providerFixture(candidate),improve=load('aiCaseAuthoring.service',improveFixture.overrides);
  const improvement=await improve.previewCaseAuthoring({appType,test_case:{title:'Approval',priority:3,test_case_type:'functional'},images:[referenceScreenshot]});
  assertScreenshotRequest(improveFixture.calls[0]);assert.equal(improvement.case.test_case_type,'regression');assert.equal(improvement.case.priority,2);assert.equal(improvement.case.parameter_values['t.amount'],'100');
  assert.equal(improvement.case.parameter_values.amount,undefined);assert.equal(improvement.case.steps[0].action,'Approve invoice for @t.amount');
+ assert.equal(improvement.case.description,'- Valid invoice approval\n- Approved amount is @t.amount');
  const writes=[],designFixture=providerFixture({testCases:[candidate]}),design=load('requirementDesign.service',{...designFixture.overrides,'./aiKnowledge.service':{buildKnowledgeContextPackage:async()=>({knowledge:[]})},'./testCase.service':{createTestCase:async input=>{writes.push(input);return{id:'new-case'};}}});
  const generated=await design.previewRequirementsTestCases({appType,requirements:[story],images:[referenceScreenshot],max_cases:1});assertScreenshotRequest(designFixture.calls[0]);assert.equal(generated.cases[0].test_case_type,'regression');
- await design.acceptGeneratedTestCases({appType,requirements:[story],cases:generated.cases,created_by:user.id});assert.equal(writes[0].test_case_type,'regression');assert.equal(writes[0].priority,2);assert.equal(writes[0].parameter_values['t.amount'],'100');
+ assert.equal(generated.cases[0].description,improvement.case.description);
+ const reviewedDescription='Human-reviewed invoice approval and recorded amount.';
+ await design.acceptGeneratedTestCases({appType,requirements:[story],cases:[{...generated.cases[0], description:reviewedDescription}],created_by:user.id});assert.equal(writes[0].test_case_type,'regression');assert.equal(writes[0].priority,2);assert.equal(writes[0].parameter_values['t.amount'],'100');
+ assert.equal(writes[0].description,reviewedDescription);
  assert.equal(writes[0].parameter_values.amount,undefined);assert.equal(writes[0].steps[0].action,'Approve invoice for @t.amount');
  assert.deepEqual(designFixture.calls[0].policy.nativeArtifactTestCaseTypes,['functional','regression']);
 });

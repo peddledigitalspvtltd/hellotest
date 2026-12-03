@@ -68,6 +68,12 @@ function caseParameterValues(draft) {
   return normalizeParameterLayer(asObject(draft.parameter_values), 't');
 }
 
+function stepInputs(step) {
+  const api = normalizeApiRequest(step.api_request);
+  if (!api) return step;
+  return { ...step, api_request: { ...api, captures: api.captures.map(capture => ({ path: capture.path })) } };
+}
+
 function caseDemand(draft, steps, configured = new Set()) {
   const caseValues = caseParameterValues(draft);
   const resolver = createBrowserParameterResolver({ testCase: draft, caseValues, steps, materialize: false,
@@ -76,14 +82,18 @@ function caseDemand(draft, steps, configured = new Set()) {
   const demand = new Map(), legacy = {}, captures = new Map();
   for (const [index, step] of steps.entries()) {
     const captured = apiCaptureNames(step.api_request ? normalizeApiRequest(step.api_request) : null);
-    for (const reference of referencedParameterNames([step], token => {
+    const bindReference = token => {
       const name = referenceKey(token);
       if (!name || !token.startsWith('@') || /^@[tsr]\./i.test(token)) return name;
       const caseName = `t.${name.slice(2)}`;
-      if (captures.has(name) || isSupplied(caseValues[name]) || generators.has(name) || !isSupplied(caseValues[caseName]) && configured.has(name)) return name;
+      if (captures.has(name) || captured.includes(name) || isSupplied(caseValues[name]) || generators.has(name) || !isSupplied(caseValues[caseName]) && configured.has(name)) return name;
       legacy[name] = caseName;
       return caseName;
-    })) {
+    };
+    const input = stepInputs(step);
+    const requestReferences = new Set(referencedParameterNames([{ api_request: input.api_request }], bindReference));
+    for (const reference of referencedParameterNames([input], bindReference)) {
+      if (captured.includes(reference) && !requestReferences.has(reference)) continue;
       const demandEntry = demand.get(reference) || { uses: [], capture: captures.get(reference) };
       demandEntry.uses.push({ step, order: step.step_order || index + 1 });
       demand.set(reference, demandEntry);
@@ -436,4 +446,4 @@ function automationDraftWithData(draft, testData, {omitUnresolvedAiTemplates = f
     ...(testData?.test_data_set_id ? { test_data_set_ids: [testData.test_data_set_id] } : {}) };
 }
 
-module.exports = { validateNodeOptions, promptGuidance, loadDataSet, configuredInputs, caseParameterReferences, caseParameterValues, prepareCase, prepareSelectedCase, automationDraftWithData, _internals: { matchingDatasetValue, fixtureRequired, downstreamBindings } };
+module.exports = { validateNodeOptions, promptGuidance, loadDataSet, configuredInputs, caseParameterReferences, caseParameterValues, prepareCase, prepareSelectedCase, automationDraftWithData, stepInputs, _internals: { matchingDatasetValue, fixtureRequired, downstreamBindings } };

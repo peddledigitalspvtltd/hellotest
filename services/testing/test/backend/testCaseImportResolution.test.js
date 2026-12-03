@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { buildNameLookup, resolveImportRow } = require('../../backend/services/testCaseImportResolution');
+const { buildNameLookup, resolveImportRow, readImportRowNumbers } = require('../../backend/services/testCaseImportResolution');
 
 test('scope resolution validates real links and supports virtual definitions before database writes', async () => {
   const rowSuiteLookup = buildNameLookup([], 'name');
@@ -23,4 +23,12 @@ test('scope resolution validates real links and supports virtual definitions bef
   assert.deepEqual(result.resolvedSuites, [{ id: 'virtual-suite', name: '__proto__' }]);
   assert.equal(result.importedSteps[0].reusable_group_id, 'virtual-group');
   await assert.rejects(resolveImportRow({ requirements: 'STORY-2' }, lookups, options), /Story not found/);
+});
+
+test('explicit source row numbers allow gaps and reject mismatched or colliding retry identities', () => {
+  assert.equal(readImportRowNumbers(undefined, 2), undefined);
+  assert.deepEqual(readImportRowNumbers([2, 8], 2), [2, 8]);
+  for (const input of [null, [2], [2, 2], [8, 2], [0, 2], ['2', 8], [2, Number.MAX_SAFE_INTEGER + 1]]) {
+    assert.throws(() => readImportRowNumbers(input, 2), { statusCode: 400 });
+  }
 });

@@ -62,7 +62,7 @@ test('the actual upstream saved-section callback retains protected per-step arti
  const declaration=parse(activitySource,{ecmaVersion:'latest'}).body.find(node=>node.type==='FunctionDeclaration'&&node.id.name==='createSectionPreview');
  const artifacts=[],events=[],applied=[];
  const createPreview=new Function('transactions','require',`return (${activitySource.slice(declaration.start,declaration.end)});`)({createTransactionArtifact:async(id,input)=>{artifacts.push({id,...input});return {id:'preview-actual'};}},createRequire(activityFile));
- const context={steps,manualLineage:lineage(),require:name=>{assert.equal(name,'./automationAgentActivity.service');return {createSectionPreview:createPreview};},transaction_id:'activity',test_case_id:'auto-case',applyBuild:async input=>applied.push(input),buildIdentity:{},execution_guard:undefined,created_by:'actor',progressiveState:{},progress:async event=>events.push(event)};
+ const context={steps,manualLineage:lineage(),require:name=>{assert.equal(name,'./automationAgentActivity.service');return {createSectionPreview:createPreview};},transaction_id:'activity',test_case_id:'auto-case',applyBuild:async input=>applied.push(input),buildIdentity:{},execution_guard:undefined,created_by:'actor',progressiveState:{},progress:async event=>events.push(event),savedWebSectionIds:new Set()};
  const callback=new Function(...Object.keys(context),`return (${source.slice(hook.start,hook.end)});`)(...Object.values(context));
  await callback({step:{id:'auto-1'},step_type:'web',automation_code:'await expect(page.getByRole("heading",{name:"Login"})).toBeVisible();'},{snapshot_artifact_id:'native-observation',active_step_id:'auto-1',active_manual_step_ids:['manual-open']});
  const preview=JSON.parse(artifacts[0].content);
@@ -78,6 +78,7 @@ test('the actual upstream saved-section callback retains protected per-step arti
  const degradedCallback = new Function(...Object.keys(context), `return (${source.slice(hook.start,hook.end)});`)(...Object.values(context));
  await degradedCallback({step:{id:'auto-2'},step_type:'web',automation_code:'await expect(page.getByLabel("Username")).toBeVisible();'},{});
  assert.equal(applied.length,2);
+ assert.deepEqual([...context.savedWebSectionIds], ['auto-1','auto-2']);
  assert.equal(events[1].details.preview_status,'unavailable');
  assert.equal(events[1].details.instruction_status,'saved');
  assert.equal(diagnostics[0].operation,'upstream_section_preview');

@@ -3,22 +3,50 @@ const {navigationHttpStatus,navigationHttpFailureMessage}=require("../browser/au
 const {browserTransportMessages}=require("../browser/automationBrowserTransportError");
 const {unsupportedBrowserFlowMessage}=require("../browser/automationBrowserFlowPolicy");
 
+const upstreamBrowserFailures = Object.freeze({
+  AUTOMATION_UPSTREAM_ACTION_OUTCOME_UNCONFIRMED: 'The browser could not confirm the action outcome. Inspect the application before taking another action. Previously saved Plan sections remain available.',
+  AUTOMATION_UPSTREAM_ACTION_REPLAY_STALLED: 'Playwright had already confirmed an action that the model proposed again. Review its retained result and the remaining manual work. Previously saved Plan sections remain available.',
+  AUTOMATION_UPSTREAM_SELECTOR_RECOVERY_STALLED: 'The model kept using a rejected or stale native target. Review the current browser evidence and the intended control to continue.',
+  AUTOMATION_UPSTREAM_READ_STALLED: 'Repeated browser reads returned the same evidence. Review the last observed page and the outstanding manual expectation.',
+  AUTOMATION_UPSTREAM_AUTHORED_ACTION_UNCONFIRMED: 'The browser evidence did not establish the authored action. Review the intended target and the retained evidence for this section.',
+  AUTOMATION_UPSTREAM_AUTHORED_INPUT_UNCONFIRMED: 'The browser evidence did not establish the authored input. Review the configured value and the retained action evidence for this section.'
+});
+const upstreamModelFailures = Object.freeze({
+  AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED: 'The model repeatedly returned an invalid browser request after correction feedback. Review the unfinished manual step and its required data. Previously saved Plan sections remain available.',
+  AUTOMATION_UPSTREAM_MODEL_PROPOSAL_EXHAUSTED: 'The model reached its decision allowance before finishing this section. Review the outstanding manual action and expected result. Previously saved Plan sections remain available.',
+  AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE: 'The generated instructions still lack a check for an authored outcome. Review the highlighted expected result and preserve every required assertion.'
+});
+const stages = new Set(['context','save','browser_startup','browser','model']);
+const recoveryActions = new Set(['inspect_application','review_retained_evidence','retry_build']);
+const nativeFailureStatuses = new Set(['unconfirmed','not_attempted','read_failed']);
+const safeStepIds = values => Array.isArray(values) ? values.filter(id=>typeof id==='string'&&id.length<=100).slice(0,500) : [];
+function nativeFailureSummary(value) {
+  if (!value || !/^browser_[a-z0-9_]{1,48}$/.test(value.tool || '') || !/^[a-z][a-z0-9_]{1,80}$/.test(value.kind || '')
+    || !nativeFailureStatuses.has(value.status)) return {};
+  return {native_tool_failure:{tool:value.tool,kind:value.kind,status:value.status}};
+}
+
 function buildFailureProgress(error, { modelStarted = false } = {}) {
   const code = typeof error?.code === 'string' ? error.code : null;
   const httpStatus = code === 'AUTOMATION_BROWSER_NAVIGATION_HTTP_ERROR' ? navigationHttpStatus(error.http_status) : null;
   let stage;
-  if (Object.hasOwn(providerFailureMessages, code)) stage = 'model';
+  if (Object.hasOwn(providerFailureMessages, code) || Object.hasOwn(upstreamModelFailures, code)) stage = 'model';
   else if (Object.hasOwn(prerequisiteFailureMessages, code)) stage = 'context';
   else if (Object.hasOwn(retainedSubjectFailureMessages, code)) stage = 'context';
   else if (['AUTOMATION_DEPENDENCY_MISSING','AUTOMATION_FLOW_PLAN_INVALID','AUTOMATION_FLOW_PLAN_CONTEXT_INVALID','AUTOMATION_FLOW_BRIEF_REQUIRED','AUTOMATION_LINKED_MANUAL_SOURCE_REQUIRED','AUTOMATION_REPAIR_PLAN_REQUIRED','AUTOMATION_MANUAL_ORDER_CONFLICT','AUTOMATION_MANUAL_COVERAGE_INCOMPLETE','AUTOMATION_GOAL_OBLIGATIONS_INVALID'].includes(code)) stage = 'context';
   else if (error?.automation_stage === 'save') stage = 'save';
   else if (code === 'AUTOMATION_BROWSER_STARTUP_FAILED') stage = 'browser_startup';
+  else if (Object.hasOwn(upstreamBrowserFailures, code)) stage = 'browser';
+  else if (stages.has(error?.failure_stage)) stage = error.failure_stage;
   else if (/^(?:AUTOMATION_BROWSER_|AUTOMATION_SEMANTIC_REVIEW_|BROWSER_)/.test(code || '') || ['AUTOMATION_BUILD_DEADLINE','AUTOMATION_MCP_CAPABILITY_MISSING'].includes(code) || !modelStarted) stage = 'browser';
   else stage = 'model';
   const phase = { context: 'automation.agent.blocked', save: 'automation.agent.save.failed', browser_startup: 'automation.agent.browser.startup.failed',
     browser: 'automation.agent.browser.failed', model: 'automation.llm.failed' }[stage];
   const issues=code?.startsWith('AUTOMATION_SEMANTIC_REVIEW_')?semanticIssues(error.details?.semantic_issues):[];
-  const message = Object.hasOwn(providerFailureMessages, code) ? providerFailureMessages[code]
+  const recoveryAction = recoveryActions.has(error?.recovery_action) ? error.recovery_action : null;
+  const baseMessage = Object.hasOwn(upstreamBrowserFailures, code) ? upstreamBrowserFailures[code]
+    : Object.hasOwn(upstreamModelFailures, code) ? upstreamModelFailures[code]
+    : Object.hasOwn(providerFailureMessages, code) ? providerFailureMessages[code]
     : Object.hasOwn(browserTransportMessages, code) ? browserTransportMessages[code]
     : code === 'AUTOMATION_BROWSER_FLOW_UNSUPPORTED' ? unsupportedBrowserFlowMessage(error.unsupported_capability)
     : code === 'AUTOMATION_BUILD_DEADLINE' ? 'The automation build time allowance ended. No further browser action or instruction save was started. Previously saved Plan sections remain available; review the unfinished section before retrying.'
@@ -44,8 +72,18 @@ function buildFailureProgress(error, { modelStarted = false } = {}) {
         : 'Browser inspection could not continue. Previously saved Plan sections were retained; review the browser failure before retrying.'
         : stage === 'save' ? 'This section could not be saved. Previously committed Plan sections remain available and current edits were preserved.'
           : 'Automation generation could not continue. Previously saved Plan sections remain available; review the reported issue before retrying.';
+  const message = recoveryAction==='inspect_application'&&code!=='AUTOMATION_UPSTREAM_ACTION_OUTCOME_UNCONFIRMED'
+    ? `${baseMessage} Inspect the application to establish the last action’s outcome before another live build.` : baseMessage;
+  const savedStepIds=safeStepIds(error?.saved_step_ids),pendingStepIds=safeStepIds(error?.pending_step_ids);
   return { level: stage === 'context' ? 'warning' : 'error', phase, message,
     details: { error_code: code, failure_stage: stage, saved_sections: Number(error?.saved_sections) || 0,
+      ...(savedStepIds.length?{saved_step_ids:savedStepIds}:{}),
+      ...(pendingStepIds.length?{pending_step_ids:pendingStepIds}:{}),
+      ...(Number.isSafeInteger(error?.total_sections)&&error.total_sections>0?{total_sections:error.total_sections}:{}),
+      ...(recoveryAction?{recovery_action:recoveryAction}:{}),
+      ...(typeof error?.effect_dispatched==='boolean'?{effect_dispatched:error.effect_dispatched}:{}),
+      ...(typeof error?.outcome_unknown==='boolean'?{outcome_unknown:error.outcome_unknown}:{}),
+      ...nativeFailureSummary(error?.native_tool_failure),
       ...(issues.length?{semantic_issues:issues}:{}),
       ...(issues.length&&error.details?.requirement==='independent_field_validation_predicate'?{requirement:error.details.requirement}:{}),
       ...(typeof error?.active_step_id==='string'&&error.active_step_id.length<=100?{active_step_id:error.active_step_id}:{}),

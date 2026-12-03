@@ -215,7 +215,10 @@ export function useAutomationCaseModel(input: AutomationCaseScope & AutomationCa
         parameterPreviewCache.current = nextCache;
         return values;
     }, [mergedParameterValues, projectId, selectedCaseId, effectiveCaseDataSetId, parameterPreviewRevision]);
-    const detectedStepParameters = useMemo(() => lastAutomationCaseDraftSeedRef.current?.caseKey !== `case:${projectId}:${activeCase?.id}` ? [] : collectCaseStepParameters({ steps: [{ id: "automation-case-metadata", action: caseDraft.title, expected_result: richTextToPlainText(caseDraft.description) }, ...automatedSteps.map((step) => ({
+    const recordedParameterPolicy = activeCase?.test_data_options?.linked_manual_parameter_policy === "recorded_plan";
+    const detectedStepParameters = useMemo(() => lastAutomationCaseDraftSeedRef.current?.caseKey !== `case:${projectId}:${activeCase?.id}` ? [] : collectCaseStepParameters({ steps: [
+        ...(recordedParameterPolicy ? [] : [{ id: "automation-case-metadata", action: caseDraft.title, expected_result: richTextToPlainText(caseDraft.description) }]),
+        ...automatedSteps.map((step) => ({
                 id: step.id,
                 action: [automationDraftStore.read("steps")[step.id]?.name ?? step.action, automationDraftStore.read("steps")[step.id]?.objectRef, automationDraftStore.read("steps")[step.id]?.value].filter(Boolean).join(" "),
                 expected_result: automationDraftStore.read("steps")[step.id]?.expected_result ?? step.expected_result,
@@ -224,12 +227,13 @@ export function useAutomationCaseModel(input: AutomationCaseScope & AutomationCa
             }))], ownValues: testCaseParameterValues, inheritedValues: inheritedManualParameterValues,
         availableValues: mergedParameterValues, dataSet: testDataSets.find(item => item.id === effectiveCaseDataSetId),
         privateNames: [...casePrivateNames, ...(privateCaseParameterDraft.scope === caseParameterPrivacyScope ? privateCaseParameterDraft.names : [])]
-    }).map(parameter => {
+    }).filter(parameter => !recordedParameterPolicy || parameter.occurrenceCount > 0 || parameter.source === "data_set"
+        || Object.prototype.hasOwnProperty.call(effectiveCaseParameterValues, parameter.name)).map(parameter => {
         const protectedParameter = visiblePrivateNames.has(parameter.name) ? { ...parameter, sensitive: true } : parameter;
         const source = activeCase?.parameter_sources?.[parameter.name];
         return Object.prototype.hasOwnProperty.call(inheritedManualParameterValues, parameter.name)
             ? { ...protectedParameter, sourceLabel: source?.kind === "linked_manual" ? `Manual case ${source.display_id || source.test_case_id}` : "Manual case" } : protectedParameter;
-    }), [projectId, activeCase?.id, automatedSteps, automationDraftStore.read("code"), automationDraftStore.read("steps"), mergedParameterValues, testDataSets, effectiveCaseDataSetId, caseDraft.title, caseDraft.description, activeCase?.parameter_sources, inheritedManualParameterValues, testCaseParameterValues, visiblePrivateNames, casePrivateNames, privateCaseParameterDraft, caseParameterPrivacyScope]);
+    }), [projectId, activeCase?.id, automatedSteps, automationDraftStore.read("code"), automationDraftStore.read("steps"), mergedParameterValues, testDataSets, effectiveCaseDataSetId, caseDraft.title, caseDraft.description, activeCase?.parameter_sources, inheritedManualParameterValues, testCaseParameterValues, visiblePrivateNames, casePrivateNames, privateCaseParameterDraft, caseParameterPrivacyScope, recordedParameterPolicy, effectiveCaseParameterValues]);
     const recorderParameterDefinitions = useMemo(() => {
         const parameters = new Map(detectedStepParameters.map(parameter => [parameter.name, parameter]));
         for (const name of [...Object.keys(suiteParameterValues), ...Object.values(recorderParameterBindings)]) {

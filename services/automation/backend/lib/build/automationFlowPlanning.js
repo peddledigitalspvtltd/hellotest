@@ -1,7 +1,10 @@
 const { randomUUID } = require('node:crypto');
 const { aiInstructionBlock } = require('@hellotest/platform/backend/src/utils/aiInstructionBlocks');
 const { FLOW_PLANNING_READ_TOOLS, createAutomationFlowPlanningProtocol } = require("./automationFlowPlanningProtocol");
-const { parameterReference, referenceKey } = require("../parameters/automationBrowserParameters");
+const { parameterReference, referenceKey, referencedParameterNames: flowParameterNames } = require("../parameters/automationBrowserParameters");
+const { safeAutomationSampleTemplate } = require('@hellotest/platform/backend/src/utils/testDataGenerators');
+const { authoredActionClauses, authoredActionRequirements } = require('../upstream/automationUpstreamAuthoredActions');
+const { authoredOutcomeRequirements } = require('../upstream/automationUpstreamOutcome');
 
 const failure = message => Object.assign(new Error(message), { code: 'AUTOMATION_FLOW_PLAN_INVALID', statusCode: 422 });
 const platformTypes = new Set(['web', 'api', 'android', 'ios']);
@@ -27,6 +30,56 @@ function flowPlanningParameterContract(requiredParameterNames, referencedParamet
       if (missing.length) throw failure(`Keep required input references in flow_steps: ${missing.map(parameterReference).join(', ')}. Do not replace them with literal values or omit them; preserve the intended manual actions and outcomes.`);
     }
   };
+}
+
+function validateProposedSyntheticSamples(rows, context, existingNames) {
+  const candidates=flowParameterNames(rows).filter(key=>safeAutomationSampleTemplate(key)&&!existingNames.includes(key));
+  if(!candidates.length)return;
+  const intent=String(context?.user_request||'');
+  const syntheticIntention=/\b(?:creat(?:e|ing)|add(?:ing)?|new|draft|register(?:ing)?|synthetic|fictional|random|arbitrary|sample|(?:use|enter|type)\s+any)\b/i.test(intent);
+  if(!syntheticIntention)throw failure('The brief does not request a new record or permit sample data. Preserve the required supplied inputs instead of adding synthetic aliases.');
+  for(const parameter of candidates){
+    const initial=rows.find(row=>flowParameterNames([row]).includes(parameter));
+    const clause=authoredActionClauses(initial?.action).find(action=>flowParameterNames([{action}]).includes(parameter));
+    if(initial?.step_type!=='web'||!clause||!/^\s*(?:(?:given|when|and|i|the user|user)\s+)*(?:fill|type|enter|set)\b/i.test(clause)
+      || /\b(?:sign[- ]?in|log[- ]?in|authenticat\w*|password|passcode|verification|one.?time|existing|registered|seeded|provisioned|account ID)\b/i.test(clause)){
+      throw failure(`${parameterReference(parameter)} needs an initial non-sensitive Web form input for a new record or permitted sample. Keep real accounts, credentials, codes and existing fixtures as supplied input.`);
+    }
+  }
+}
+
+function validateProposedWebActions(rows, userRequest) {
+  const pointerOrInput=/^(?:(?:given|when|then|and|i|the user|user)\s+)*(?:navigate|visit|click|double[ -]click|tap|press|hover|drag|fill|type|enter|select|choose|check|uncheck|submit|upload)\b/i;
+  for(const row of rows.filter(step=>step.step_type==='web')){
+    if(authoredActionClauses(row.action).filter(clause=>pointerOrInput.test(clause)).length>1){
+      throw failure(`Flow step ${row.step_order} groups different Web actions. Give each action its own ordered section and keep its observable expected result.`);
+    }
+  }
+  const outcomeKey=({kind,target,control,expected})=>JSON.stringify([kind,target,control,expected]);
+  const expectedOutcomes=authoredOutcomeRequirements({expected_result:String(userRequest||'')});
+  if(expectedOutcomes.length&&rows.some(row=>row.step_type==='web')){
+    const plannedOutcomes=new Set(rows.filter(row=>row.step_type==='web').flatMap(row=>authoredOutcomeRequirements(row).map(outcomeKey)));
+    if(expectedOutcomes.some(outcome=>!plannedOutcomes.has(outcomeKey(outcome)))){
+      throw failure('Preserve the explicitly authored Web outcome in expected_result, including its target, polarity and exact expected value.');
+    }
+  }
+  let expected;
+  try { expected=authoredActionRequirements(userRequest); }
+  catch(error){
+    if(error.code==='AUTOMATION_UPSTREAM_AUTHORED_ACTION_LIMIT')return;
+    throw error;
+  }
+  if(!expected.length)return;
+  const planned=rows.filter(step=>step.step_type==='web').flatMap(row=>authoredActionRequirements(row.action));
+  let index=0;
+  for(const candidate of planned){
+    const target=expected[index];
+    if(!target)break;
+    const sameName=target.exact_name?candidate.target===target.target:candidate.target.toLowerCase()===target.target.toLowerCase();
+    if(candidate.action===target.action&&sameName&&(!target.role||candidate.role===target.role)
+      &&(!target.context||candidate.context?.name===target.context.name&&(!target.context.role||candidate.context.role===target.context.role)))index++;
+  }
+  if(index<expected.length)throw failure(`Preserve the authored action on ${JSON.stringify(expected[index].target)} with its control and scope, in the order stated in the brief.`);
 }
 
 /** Keep authored data bindings symbolic. General task projection materializes
@@ -119,7 +172,7 @@ function normalizeFlowPlan(payload, { allowedTypes = ['web'], authored = false }
 }
 
 /** Reuse the configured Engineer, with browser mutations unavailable during planning. */
-async function planAutomationFlow({ featureKey, context, allowedTypes = ['web'], browser, startUrl, complete, parse, observations = [], onObservation = () => {}, onProgress = async () => {}, deadlineMs, signal, requiredParameterNames = [], referencedParameterNames }) {
+async function planAutomationFlow({ featureKey, context, allowedTypes = ['web'], browser, startUrl, complete, parse, observations = [], onObservation = () => {}, onProgress = async () => {}, deadlineMs, signal, requiredParameterNames = [], referencedParameterNames, draftOnly = false }) {
   assertFlowPlanningFeature(featureKey);
   const parameterContract = flowPlanningParameterContract(requiredParameterNames, referencedParameterNames, featureKey);
   const readTools = new Set(FLOW_PLANNING_READ_TOOLS);
@@ -155,10 +208,17 @@ async function planAutomationFlow({ featureKey, context, allowedTypes = ['web'],
   } };
   const observe = async observation => { ledger.push(observation); await onObservation(observation); };
   let feedback;
-  await onProgress({ phase: 'automation.agent.flow.planning', message: 'Developing the manual flow from the supplied brief and application context. Browser actions begin after the flow is saved.', details: { flow_source: 'agent_brief', verification_status: 'unverified' } });
+  await onProgress({ phase: 'automation.agent.flow.planning', message: draftOnly
+    ? 'Developing an unsaved manual flow from the supplied brief and application context.'
+    : 'Developing the manual flow from the supplied brief and application context. Browser actions begin after the flow is saved.', details: { flow_source: 'agent_brief', verification_status: 'unverified' } });
   for (let attempt = 1; attempt <= limits.validation_attempts; attempt++) {
     const prompt = [aiInstructionBlock(featureKey, 'automationFlowPlanning.instructions'),
       JSON.stringify({ generation_stage: 'manual_flow_planning', browser_interaction_mode:'read_only', allowed_step_types: allowedTypes, context, planning_protocol: protocol,
+        ...(draftOnly ? { publication_policy: 'This proposal remains an unsaved draft. Do not claim that any case or section has been saved.' } : {}),
+        ...(allowedTypes.includes('web') ? { synthetic_test_data: {
+          aliases: { '@r.synthetic_label': 'unique synthetic record label', '@r.synthetic_name': 'fictional display name', '@r.synthetic_note': 'ordinary sample text', '@r.synthetic_email': 'non-deliverable sample email' },
+          instruction: 'Use these aliases only for a new record or an arbitrary non-sensitive accepted input when the objective permits synthetic data. Apply the same alias in its action and expected result. Keep all supplied values and parameter references. A fictional mailbox cannot receive messages. Existing records, credentials, real verification codes and required fixture data must come from approved inputs.'
+        } } : {}),
         ...(parameterContract.prompt ? { planning_parameter_contract: parameterContract.prompt } : {}),
         planning_budget: { remaining_model_calls: Math.max(0, limits.model_calls - modelCalls), remaining_browser_calls: Math.max(0, limits.browser_calls - browserCalls), validation_attempt: attempt, max_validation_attempts: limits.validation_attempts },
         ...(feedback ? { validation_feedback: feedback } : {}) })].join('\n\n');
@@ -167,7 +227,9 @@ async function planAutomationFlow({ featureKey, context, allowedTypes = ['web'],
         ? await require("../browser/automationBrowserAgent").runAutomationBrowserAgent({ featureKey, phase: 'flow_plan', prompt, browser: planningBrowser, startUrl: attempt === 1 ? startUrl : undefined, navigationActions:[context?.user_request], complete: completePlanning, parse: parsePlanning, onProgress, onObservation: observe, initialObservations: ledger, maxTurns: 3, maxCalls: Math.max(0, limits.browser_calls - browserCalls), deadlineMs: deadline, signal })
         : parsePlanning(await completePlanning(prompt, deadline - Date.now()));
       const rows = normalizeFlowPlan(response, { allowedTypes });
+      validateProposedWebActions(rows,context?.user_request);
       parameterContract.validate(rows);
+      validateProposedSyntheticSamples(rows,context,requiredParameterNames);
       return rows;
     }
     catch (error) {

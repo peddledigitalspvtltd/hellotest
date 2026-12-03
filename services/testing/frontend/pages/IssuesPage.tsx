@@ -2511,7 +2511,7 @@ export function IssuesPage() {
             </div>
 
             {issues.isLoading ? (
-              <TileCardSkeletonGrid />
+              <TileCardSkeletonGrid label="Loading defects" />
             ) : null}
             {issues.isFetching && !issues.isLoading && !issues.isFetchingNextPage ? <p role="status" className="inline-message">Updating defects…</p> : null}
 

@@ -259,17 +259,11 @@
 :root:not(:has(.auth-page)) body :is(.story-create-backdrop,.report-bug-modal-backdrop) { justify-content:center !important; align-items:center !important; }
 :root:not(:has(.auth-page)) body :is(.story-studio-primary-action,.ai-test-generator-primary,.ai-smart-context-button) { color:var(--app-accent-contrast,#fff) !important; background:var(--app-accent) !important; border-color:var(--app-accent) !important; }
 @media(max-width:720px){:root:not(:has(.auth-page)) body .projects-page-header{flex-wrap:wrap}:root:not(:has(.auth-page)) body .projects-page-header .page-actions{margin-left:0;justify-content:flex-start}}
-:root:not(:has(.auth-page)) body .object-repository-page-header { align-items:center; }
-:root:not(:has(.auth-page)) body .object-repository-page-header .page-header-meta { grid-column:1 / -1; grid-row:2; }
 :root:not(:has(.auth-page)) body .knowledge-repo-content { display:grid; gap:18px; min-width:0; }
 :root:not(:has(.auth-page)) body .knowledge-repo-workspace { display:grid; gap:18px; min-width:0; }
 :root:not(:has(.auth-page)) body :is(.story-grooming-refresh,.story-grooming-primary,.artifact-assurance-analyze-button) { color:var(--app-accent-contrast,#fff); background:var(--app-accent); border-color:var(--app-accent); box-shadow:none; border-radius:9px; }
 :root:not(:has(.auth-page)) { --app-accent-contrast:#fff; }
 :root[data-theme="dark"]:not(:has(.auth-page)) { --app-accent-contrast:#103a35; }
-@media(min-width:601px) {
-  :root:not(:has(.auth-page)) body #root .object-repository-page-header { display:grid !important; grid-template-columns:minmax(0,1fr) auto; align-items:end; }
-  :root:not(:has(.auth-page)) body #root .object-repository-page-header > .page-actions { grid-column:2; grid-row:1; align-self:end; padding-bottom:3px; }
-}
 @media(min-width:901px) {
   :root:not(:has(.auth-page)) body #root .projects-page-header { display:grid !important; grid-template-columns:minmax(0,1fr) minmax(280px,440px); align-items:start; }
   :root:not(:has(.auth-page)) body #root .projects-page-header > .page-header-text { grid-column:1; grid-row:1; }

@@ -11,6 +11,7 @@ import { AutomationAgentSetup } from "@hellotest/ai/frontend/components/Automati
 import { asArray } from "@hellotest/platform/frontend/src/shared/lib/collectionGuards";
 import { AutomationAgentActivity } from "../../components/AutomationAgentActivity";
 import { automationBuildSubmissionPending } from "../../lib/automationBuildTracking";
+import { automationActivityLiveValidation } from "../../lib/automationActivityMonitoring";
 import { automationProposalEditorStep } from "../../lib/automationSourceProposal";
 import { ExecutionContextSelector } from "@hellotest/testing/frontend/components/ExecutionContextSelector";
 import { RecorderStartControls } from "../../components/RecorderStartControls";
@@ -61,11 +62,14 @@ const hasApi = automationRuntimeTypes.includes("api");
 const allWeb = automationStartUrlRequired && automationRuntimeTypes.every(type => type === "web");
 const recordsBrowser = recorderPlatform === "web" || recorderPlatform === "unified";
 const contextLabel = browserSetup.environment?.name || (selectedExecutionEnvironmentId ? "Environment selected" : selectedExecutionConfigurationId || selectedExecutionDataSetId ? "Context selected" : "Choose context");
-const buildSuggestions = ["Prioritize assertions", automationStartUrlRequired ? "Reuse repository objects" : hasApi ? "Check the response contract" : "Use supplied device locators", "Cover edge cases"];
-const buildStatusLabel = buildSingleAutomation.isPending ? "Submitting" : activeAgentBuildStatus === "running" ? "Building" : activeAgentBuildStatus === "completed" ? activeCase.automation_status === "incomplete" ? "Incomplete plan" : "Build finished" : activeAgentBuildStatus === "cancelled" ? "Stopped" : activeAgentBuildStatus[0].toUpperCase() + activeAgentBuildStatus.slice(1);
+const buildSuggestions = ["Prioritize assertions", automationStartUrlRequired ? "Reuse repository objects" : hasApi ? "Check the response contract" : "Use supplied device locators", linkedManualCaseIds.length ? "Keep the manual step order" : "Cover edge cases"];
+const latestBuild = latestAgentActivityRef.current;
+const draftNeedsReview = activeAgentBuildStatus === "completed" && latestBuild
+    && automationActivityLiveValidation(latestBuild.metadata, latestBuild.events, activeCase.id).length > 0;
+const buildStatusLabel = buildSingleAutomation.isPending ? "Submitting" : activeAgentBuildStatus === "running" ? "Building" : activeAgentBuildStatus === "completed" ? draftNeedsReview ? "Draft needs review" : activeCase.automation_status === "incomplete" ? "Incomplete plan" : "Build finished" : activeAgentBuildStatus === "cancelled" ? "Stopped" : activeAgentBuildStatus[0].toUpperCase() + activeAgentBuildStatus.slice(1);
 return <><section className="automation-agent-workspace automation-case-build" aria-label="Automation build tools">
                     <header className="automation-build-header">
-                      <h3>{canUseAutomationAi ? "Build automation" : "Record automation"}</h3>
+                      {!canUseAutomationAi ? <h3>Record automation</h3> : !showRecorder ? <h3>Automation Build Agent</h3> : null}
                       {canUseAutomationAi && showRecorder ? <div className="automation-build-methods" role="group" aria-label="Build method">
                         <button aria-pressed={buildMethod === "agent"} onClick={() => setBuildMethod("agent")} type="button"><SparkIcon size={15}/><span>Automation Build Agent</span></button>
                         <button aria-pressed={buildMethod === "record"} onClick={() => setBuildMethod("record")} type="button"><MousePointerIcon size={15}/><span>Record &amp; playback{recorderSession?.status === "running" ? " · Recording" : ""}</span></button>
@@ -120,7 +124,10 @@ return <><section className="automation-agent-workspace automation-case-build" a
                                     selectAutomationWorkspaceTab("steps");
                                 else
                                     selectAutomationCase(id);
-                            }} onRetry={openAutomationBuild} onStop={canUseAutomationBuilder && canUseAutomationAi ? transactionId => cancelAutomationBuild.mutate(transactionId) : undefined} stoppingActivityId={cancelAutomationBuild.isPending ? cancelAutomationBuild.variables : undefined} sourceIntegrationId={buildAgentSelection.integrationId || undefined} onReviewSource={canUseAutomationBuilder && canUseAutomationAi ? proposal => {
+                            }} onReviewInputs={hasPermission(session, "data.view", projectId) && areFeatureFlagsEnabled(featureFlagsQuery.data, ["hellotest.manual.test_data"]) ? id => {
+                                if (id !== activeCase.id) selectAutomationCase(id);
+                                selectAutomationWorkspaceTab("data");
+                            } : undefined} onRetry={canUseAutomationBuilder && canUseAutomationAi ? openAutomationBuild : undefined} onStop={canUseAutomationBuilder && canUseAutomationAi ? transactionId => cancelAutomationBuild.mutate(transactionId) : undefined} stoppingActivityId={cancelAutomationBuild.isPending ? cancelAutomationBuild.variables : undefined} sourceIntegrationId={buildAgentSelection.integrationId || undefined} onReviewSource={canUseAutomationBuilder && canUseAutomationAi ? proposal => {
                                 if (proposal.test_case_id !== activeCase.id)
                                     throw new Error("Select the proposal’s automation case before reviewing it.");
                                 const current = automatedSteps.find(step => step.id === proposal.step_id);
@@ -145,7 +152,7 @@ return <><section className="automation-agent-workspace automation-case-build" a
                         </div>
                       </AutomationOverlay>}
                       {recorderSession?.live_view_url ? <iframe allow="clipboard-read; clipboard-write" className="recorder-live-frame" src={recorderSession.live_view_url} title="HelloTest automation recorder"/> : null}
-                      {recorderSession && recorderStartOptions?.recorder_target === "web" ? <div className="automation-case-build__record-data"><p className="automation-case-build__hint">Bind private inputs before saving.</p><button className="ghost-button compact" disabled={finishRecorder.isPending} onClick={() => setIsParameterDialogOpen(true)} type="button">Manage recording parameters</button></div> : null}
+                      {recorderSession && recorderStartOptions?.recorder_target === "web" ? <div className="automation-case-build__record-data"><p className="automation-case-build__hint">Private inputs without a binding become required Run Params when you save.</p><button className="ghost-button compact" disabled={finishRecorder.isPending} onClick={() => setIsParameterDialogOpen(true)} type="button">Manage recording parameters</button></div> : null}
                       <RecorderSessionInsights key={recorderSession?.id || "no-recording"} session={recorderSession}
                         excludedActionIndices={recording?.excludedActionIndices}
                         onActionInclusionChange={recording ? (index, included) => authoring.recordingActionInclusionChanged(recording.origin.caseId, recording.operationId, index, included) : undefined}

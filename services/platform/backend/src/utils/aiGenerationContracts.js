@@ -1,15 +1,28 @@
 // These schemas describe code-owned application fields and allowed values.
 // Behavioral guidance belongs to AI Controls; labels are serialized as data.
 const { normalizeParameterKey } = require('./stepParameterResolution');
+const { validateAuthoredApiRequest, API_VALIDATION_KINDS, API_VALIDATION_OPERATORS } = require('./testStepAutomation');
 const string = { type: 'string' };
 const parameters = { type: 'object', maxProperties: 100, additionalProperties: string };
+const requestRows = { type:'array', maxItems:24, items:{type:'object', required:['key','value'], properties:{key:string,value:string}} };
+const apiRequest = { type:['object','null'], description:'Optional native contract for an explicit API step. Specify only source-supported request fields, response assertions and captures. Observations from a HAR are not expected outcomes unless the Story requires them.',
+  required:['method','url'], properties:{
+    method:{enum:['GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS']}, url:{type:'string',maxLength:2000},
+    headers:requestRows, query_params:requestRows, cookies:requestRows, body_mode:{enum:['none','json','text','xml','form']},
+    body:{type:['string','null'],maxLength:8000}, follow_redirects:{type:'boolean'}, timeout_ms:{type:'integer',minimum:1000,maximum:120000},
+    auth:{type:'object',required:['type'],properties:{type:{enum:['none','basic','bearer','api_key','oauth2_ref']},credential_reference:string,key_name:string,location:{enum:['header','query']}}},
+    validations:{type:'array',maxItems:24,items:{type:'object',required:['kind'],properties:{kind:{enum:[...API_VALIDATION_KINDS]},
+      operator:{enum:[...API_VALIDATION_OPERATORS].filter(value=>value!=='matches')},target:string,expected:string}}},
+    captures:{type:'array',maxItems:16,items:{type:'object',required:['path','parameter'],properties:{path:string,parameter:string}}}
+  }
+};
 const step = { type: 'object', required: ['action', 'expected_result'], properties: {
   step_order: { type: 'integer', minimum: 1 }, step_type: { enum: ['web', 'api', 'android', 'ios'] },
   phase: { enum: ['precondition', 'action'], description: 'Use precondition for required session, fixture, or initial-state checks. Use action for behavior under test.' },
-  action: { type: 'string', minLength: 1 }, expected_result: { type: 'string', minLength: 1 }
+  action: { type: 'string', minLength: 1 }, expected_result: { type: 'string', minLength: 1 }, api_request: apiRequest
 } };
 function caseOutputSchema(mode = 'structured', { count, refs, testCaseTypes } = {}) {
-  const properties = { title: { type: 'string', minLength: 1, maxLength: 255 }, description: { type: 'string', minLength: 1 },
+  const properties = { title: { type: 'string', minLength: 1, maxLength: 255 }, description: { type: 'string', minLength: 1, description: 'Markdown bullet list in a single string. Put each test objective, condition, or relevant scope detail on its own line beginning with "- ".' },
     priority: { type: 'integer', minimum: 1, maximum: 5 }, test_case_type: testCaseTypes?.length ? { enum: testCaseTypes } : { type: 'string', minLength: 1 },
     authoring_mode: { enum: [mode] }, parameter_values: parameters, steps: { type: 'array', minItems: mode === 'gherkin' ? 0 : 1, maxItems: 30, items: step },
     gherkin_document: mode === 'gherkin' ? { type: 'string', minLength: 1 } : { type: ['string', 'null'] } };
@@ -35,13 +48,34 @@ const nativeContracts = Object.freeze({
 });
 const isObject = value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const parameterPattern = /(?<![A-Za-z0-9_])@([tsr])\.(\[(?:\\.|[^\]\\\r\n])+\]|[A-Za-z][A-Za-z0-9_-]*)/gi;
+const credentialField = /(?:^|[-_.])(?:authorization|credential|cookie|password|secret|token|api[-_]?key|signature|session)(?:$|[-_.])/i;
+const protectedReference = /^(?:(?:Bearer|Basic)\s+)?@[tsr]\.(?:[A-Za-z][A-Za-z0-9_-]*|\[(?:\\.|[^\\\]\r\n])+\])$/i;
+function validGeneratedApiStep(row, index) {
+  const request = row?.api_request;
+  if (request == null) return true;
+  if (row.step_type !== 'api' || !isObject(request) || Buffer.byteLength(JSON.stringify(request)) > 12 * 1024
+    || typeof request.method !== 'string' || typeof request.url !== 'string' || !request.url.trim() || request.url.length > 2000
+    || ['headers','query_params','cookies','validations'].some(key => request[key]?.length > 24) || request.captures?.length > 16) return false;
+  try {
+    validateAuthoredApiRequest(request,{stepOrder:index+1});
+    if (!/^(https?:\/\/|\/(?!\/)|@[tsr]\.)/i.test(request.url) || /[\r\n\\]/.test(request.url)) return false;
+    const url = new URL(request.url, 'https://api-contract.example.invalid');
+    if (url.username || url.password) return false;
+    const sensitive = [...url.searchParams].map(([key,value])=>({key,value}));
+    sensitive.push(...(request.headers || []),...(request.query_params || []));
+    return sensitive.every(entry => !credentialField.test(entry.key) || protectedReference.test(entry.value))
+      && (request.cookies || []).every(entry => protectedReference.test(entry.value));
+  } catch { return false; }
+}
 // These native aliases materialize synthetic values through testDataGenerators,
 // rather than looking up an undeclared Test Param.
 const generatedParameters = new Set(['t.random', 't.string', 't.randomstring', 't.randomnumber', 't.yopmail', 't.today', 't.timestamp']);
 const references = text => [...String(text || '').matchAll(parameterPattern)].map(match => normalizeParameterKey(match[0])).filter(name => !generatedParameters.has(name));
 const caseParameterTexts = item => [item?.title, item?.description,
   String(item?.gherkin_document || '').split('\n').filter(line => !/^\s*[@#]/.test(line)).join('\n'),
-  ...(Array.isArray(item?.steps) ? item.steps.flatMap(row => [row?.action, row?.expected_result]) : [])];
+  ...(Array.isArray(item?.steps) ? item.steps.flatMap(row => [row?.action, row?.expected_result,
+    row?.api_request && JSON.stringify({...row.api_request,
+      captures:Array.isArray(row.api_request.captures) ? row.api_request.captures.map(capture=>capture?.path) : undefined})]) : [])];
 function generatedParameterNameResolver(item) {
   const scopes = new Map();
   for (const reference of [...caseParameterTexts(item), ...Object.values(isObject(item?.parameter_values) ? item.parameter_values : {})].flatMap(references)) {
@@ -165,6 +199,7 @@ function validateNativeArtifactOutput(id, parsed, { testCaseTypes } = {}) {
       if (item.authoring_mode === 'gherkin' || (item.authoring_mode == null && item.gherkin_document)) {
         if (!validGherkinCase(item.gherkin_document)) missing(path, 'gherkin_document');
       } else if (!Array.isArray(item.steps) || !item.steps.length || item.steps.length > 30 || item.steps.every(row => row?.phase === 'precondition') || item.steps.some(row => !isObject(row) || typeof row.action !== 'string' || !row.action.trim() || typeof row.expected_result !== 'string' || !row.expected_result.trim() || (row.step_type != null && !['web', 'api', 'android', 'ios'].includes(row.step_type)) || (row.phase != null && !['precondition', 'action'].includes(row.phase)))) missing(path, 'steps');
+      else item.steps.forEach((row,index) => { if (!validGeneratedApiStep(row,index)) missing(path ? path+'.steps['+index+']' : 'steps['+index+']', 'api_request'); });
     }
     if (id === 'ai.bug.draft') {
       if (!['', 'critical', 'high', 'medium', 'low'].includes(item.severity)) missing(path, 'severity');

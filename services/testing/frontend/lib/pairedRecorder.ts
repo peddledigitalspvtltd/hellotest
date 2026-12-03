@@ -1,4 +1,4 @@
-import { probePairedLocalAgent } from "@hellotest/automation/frontend/lib/localAgentPairing";
+import { probePairedRecordingAgent } from "@hellotest/automation/frontend/lib/localAgentPairing";
 import type { RecorderSessionResponse } from "@hellotest/platform/frontend/src/types";
 
 type PairedRecording = RecorderSessionResponse & { paired_recording_id: string; inspector_agent_token: string; engine_base_url: string };
@@ -18,8 +18,8 @@ async function agentJson<T>(agent: { publicBaseUrl: string; token: string }, pat
 }
 
 export async function startPairedRecording(prepare: () => Promise<PrepareResponse>, releaseRejected?: (prepared: PrepareResponse) => Promise<unknown>): Promise<RecorderSessionResponse> {
-  let agent: Awaited<ReturnType<typeof probePairedLocalAgent>>;
-  try { agent = await probePairedLocalAgent(); } catch (error) {
+  let agent: Awaited<ReturnType<typeof probePairedRecordingAgent>>;
+  try { agent = await probePairedRecordingAgent(); } catch (error) {
     throw Object.assign(error instanceof Error ? error : new Error('The paired browser is unavailable.'), { status: 422 });
   }
   const prepared = await prepare();

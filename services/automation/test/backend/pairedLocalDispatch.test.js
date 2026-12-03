@@ -172,28 +172,32 @@ test('paired dispatch rejects nonloopback origins, embedded credentials and URL 
   }
 });
 
-test('direct local marked programs require advertised runtime support before transaction publication or action dispatch',async t=>{
- for(const [marked,capability] of [[true,undefined],[true,false],[true,true],[false,undefined]])await t.test(`${marked?'marked':'legacy'} / ${String(capability)}`,async t=>{
+test('direct local source features require advertised runtime support before transaction publication or action dispatch',async t=>{
+ const programs = {
+  parameter_expressions_v1: '// @hellotest-parameter-bindings expressions-v1\nawait page.locator("#email").fill(params["t.email"]);await expect(page.locator("#email")).toHaveValue(params["t.email"]);',
+  recorded_browser_contexts_v1: 'await web.waitForCurrentTabClosed(); await web.switchTab("first"); await expect(page).toHaveTitle("Opener");'
+ };
+ for(const [feature,capability] of [["parameter_expressions_v1",undefined],["parameter_expressions_v1",false],["parameter_expressions_v1",true],["recorded_browser_contexts_v1",undefined],["recorded_browser_contexts_v1",true],[null,undefined]])await t.test(`${feature || 'legacy'} / ${String(capability)}`,async t=>{
   const f=fixture(t),requests=[];
   f.execution.case_snapshots=f.execution.case_snapshots.slice(0,1);
   Object.assign(f.execution.case_snapshots[0],{test_data_set_id:null,test_data_set_name:null,test_data_set_snapshot:null});
   f.execution.step_snapshots=f.execution.step_snapshots.slice(0,1);
-  if(marked)f.execution.step_snapshots[0].automation_code='// @hellotest-parameter-bindings expressions-v1\nawait page.locator("#email").fill(params["t.email"]);await expect(page.locator("#email")).toHaveValue(params["t.email"]);';
+  if(feature)f.execution.step_snapshots[0].automation_code=programs[feature];
   const before=process.env.HELLOTEST_TESTENGINE_SECRET;process.env.HELLOTEST_TESTENGINE_SECRET='expression-runtime-fixture-secret';
   t.after(()=>{if(before===undefined)delete process.env.HELLOTEST_TESTENGINE_SECRET;else process.env.HELLOTEST_TESTENGINE_SECRET=before;});
   t.mock.method(globalThis,'fetch',async(url,options)=>{
    requests.push({url:String(url),method:options.method});
-   return new Response(JSON.stringify(String(url).endsWith('/health')?{ready:true,capabilities:{parameter_expressions_v1:capability}}:{accepted:true}),{status:200,headers:{'content-type':'application/json'}});
+   return new Response(JSON.stringify(String(url).endsWith('/health')?{ready:true,capabilities:{[feature]:capability}}:{accepted:true}),{status:200,headers:{'content-type':'application/json'}});
   });
   const plan=await dispatch.planExecutionDispatch(f.execution);
   const run=()=>dispatch.runExecutionDirectLocal({plan,integration:{base_url:'http://127.0.0.1:4313',config:{}},engineBaseUrl:'http://127.0.0.1:4313',initiatedBy:'actor'});
-  if(marked&&capability!==true){
+  if(feature&&capability!==true){
    await assert.rejects(run(),{code:'LOCAL_AGENT_UPGRADE_REQUIRED'});
    assert.equal(f.transactions.length,0);assert.deepEqual(requests,[{url:'http://127.0.0.1:4313/health',method:'GET'}]);
   }else{
    assert.equal((await run()).local_run_count,1);
    assert.equal(f.transactions.length,1);assert.equal(requests.filter(request=>request.method==='POST').length,1);
-   assert.equal(requests.filter(request=>request.method==='GET').length,marked?1:0);
+   assert.equal(requests.filter(request=>request.method==='GET').length,feature?1:0);
   }
  });
 });

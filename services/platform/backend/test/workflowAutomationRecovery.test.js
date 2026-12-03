@@ -32,6 +32,44 @@ function setup(t, count=3) {
 const built = input => ({steps:input.draft.steps,validation:{status:'passed'},verification_status:'unverified',summary:`Built ${input.draft.client_id}`});
 const completedCaseCheckpoint = value => value.automation_checkpoint?.stories?.some(packet => packet.automation_progress?.processed >= value.current_case);
 
+test('mixed Sprint cases use the authored browser entry while configuration retains precedence', async () => {
+  const run = { project_id:'project',app_type_id:'app',input_payload:{} };
+  const node = {data:{}};
+  const story = {description:'Read the documentation at https://docs.example/catalog.'};
+  const steps = [
+    {step_type:'api',action:'GET https://api.example/catalog'},
+    {step_type:'manual',action:'<p>Open the catalog at https://catalog.example/start.</p>'},
+    {step_type:'web',action:'Visit https://catalog.example/results'}
+  ];
+  assert.equal((await inputs.resolveCaseNodeInputs({run,node,story,steps})).startUrl,'https://catalog.example/start');
+  node.data.automationStartUrl='https://configured.example/';
+  assert.equal((await inputs.resolveCaseNodeInputs({run,node,story,steps})).startUrl,'https://configured.example/');
+  assert.equal(inputs.authoredBrowserStartUrl([{step_type:'web',action:'Open https://example.test/form?token=secret-value'}]),null);
+});
+
+test('mixed workflow preflight treats API captures as outputs and rejects an input that precedes its capture', () => {
+  const declaration={step_type:'manual',action:'Create an invoice',expected_result:'Save $.id as @r.invoice_id',api_request:{method:'POST',url:'/invoices',
+    captures:[{path:'$.id',parameter:'@r.invoice_id'}]}};
+  const use={step_type:'web',action:'Find @r.invoice_id',expected_result:'The invoice is visible'};
+  const { caseParameterReferences } = require('../../../agentic/backend/workflows/testDataGenerator');
+  const draft={steps:[declaration,use],parameter_values:{}};
+  assert.equal(tasks.draftParameterInputGap(draft,draft.steps,'story',0),null);
+  assert.deepEqual(caseParameterReferences(draft,[{...declaration,api_request:{...declaration.api_request,captures:[{path:'$.id',parameter:'@t.invoice_id'}]}}]),[]);
+  const invalid=tasks.draftParameterInputGap(draft,[use,declaration],'story',0);
+  assert.deepEqual(invalid?.required_parameters,['@r.invoice_id']);
+  const selfDependent={...declaration,api_request:{...declaration.api_request,url:'/invoices/@r.invoice_id'}};
+  assert.deepEqual(tasks.draftParameterInputGap(draft,[selfDependent],'story',0)?.required_parameters,['@r.invoice_id']);
+});
+
+test('workflow completion rejects an altered native API request even when its visible step text is the same', () => {
+  const { preservesSections } = require('../../../agentic/backend/workflows/automationResult');
+  const source={id:'api',step_order:1,step_type:'api',action:'Read the saved invoice',expected_result:'Response status is 200',
+    api_request:{method:'GET',url:'/invoices/one',validations:[{kind:'status',expected:'200'}],captures:[{path:'$.id',parameter:'r.invoice_id'}]}};
+  assert.equal(preservesSections([source],[structuredClone(source)]),true);
+  assert.equal(preservesSections([source],[{...source,api_request:{...source.api_request,url:'/invoices/two'}}]),false);
+  assert.equal(preservesSections([source],[{...source,api_request:{...source.api_request,captures:[]}}]),false);
+});
+
 test('workflow browser builds select the shared upstream Engineer without granting interactive browser actions',async t=>{
   const fixture=setup(t,1),requests=[];
   t.mock.method(require('../public/applicationAccess'),'getAppType',async()=>({id:'app',project_id:'project',type:'web'}));
@@ -52,7 +90,7 @@ test('workflow browser builds select the shared upstream Engineer without granti
   assert.equal(requests[0].user_id,'actor');assert.equal(requests[0].project_id,'project');assert.equal(requests[0].app_type_id,'app');
   assert.equal(requests[0].integration_id,'selected-model');
   assert.equal(requests[0].draft.automation_start_url,'https://application.example/');
-  assert.deepEqual(requests[0].draft.steps,draft.steps);
+  assert.deepEqual(requests[0].draft.steps,draft.steps.map((step,index)=>({...step,id:`draft-step-${index+1}`,step_order:index+1})));
   assert.equal(first.output.data[0].automation[0].build_engine,'upstream-playwright-v1');
   assert.equal(first.output.data[0].automation[0].browser_evidence.transport,'upstream_playwright_mcp');
   assert.equal(first.output.data[0].automation[0].browser_evidence.interaction_mode,'read_only','The workflow retains the shared preview contract.');
@@ -156,13 +194,23 @@ test('interactive multi-case generation reuses durable artifacts after a lost ch
 test('a nested model pre-dispatch flag cannot release a whole interactive case after possible browser effects',async t=>{
  const fixture=webSetup(t,1),store=journalStore(t);fixture.node.data.automationBrowserMode='perform_steps';let calls=0;
  t.mock.method(automation,'previewAutomationDraft',async()=>{
-  calls++;throw Object.assign(new Error('Model dispatch was rejected after a browser action'),{code:'AI_OUTPUT_SCHEMA_VIOLATION',statusCode:502,effect_dispatched:false});
+  calls++;throw Object.assign(new Error('Model dispatch was rejected after a browser action'),{code:'AI_OUTPUT_SCHEMA_VIOLATION',statusCode:502,effect_dispatched:false,outcome_unknown:false});
  });
  await assert.rejects(fixture.execute(),error=>error.outcome_unknown===true&&error.effect_dispatched===true);
  assert.equal([...store.rows.values()][0].state,'outcome_unknown');
  assert.equal(store.queries.some(sql=>sql.startsWith('DELETE FROM workflow_operation_receipts')),false);
  await assert.rejects(fixture.execute(),{code:'AGENT_OPERATION_OUTCOME_UNKNOWN',outcome_unknown:true});
  assert.equal(calls,1,'Retrying the workflow cannot replay the case because a nested model had not dispatched.');
+});
+
+test('the actual preview host can prove an interactive case stopped before dispatch and release its receipt',async t=>{
+  const fixture=webSetup(t,1),store=journalStore(t);
+  fixture.node.data.automationBrowserMode='perform_steps';
+  const actualPreview=automation.previewAutomationDraft;
+  t.mock.method(automation,'previewAutomationDraft',()=>actualPreview({}));
+  await assert.rejects(fixture.execute(),failure=>failure.statusCode===400&&failure.effect_dispatched===false);
+  assert.equal(store.rows.size,0);
+  assert.ok(store.queries.some(sql=>sql.startsWith('DELETE FROM workflow_operation_receipts')));
 });
 
 test('interactive receipts persist only the privacy-projected final artifact',async t=>{

@@ -18,8 +18,11 @@ test('native Test Engine executes API request contracts and chains captures with
  assert.equal(failed.status,'failed');assert.match(failed.note,/JSON Schema/);
  await assert.rejects(executeApiStepInEngine(envelope,{id:'missing-auth',order:4,step_type:'api',api_request:{method:'GET',url:'/orders/41',auth:{type:'bearer',credential_reference:'@r.missing'}}}),/credential_reference/);
  assert.equal(received.length,3,'missing credentials stop before target dispatch');
- const missing=await executeApiStepInEngine(envelope,{api_request:{method:'GET',url:'/orders',captures:[{path:'$.missing',parameter:'@r.next_id'}]}});
+ const missing=await executeApiStepInEngine(envelope,{api_request:{method:'GET',url:'/orders',captures:[{path:'$.token',parameter:'@r.token'},{path:'$.missing',parameter:'@r.next_id'}]}});
  assert.equal(missing.status,'failed');assert.match(missing.note,/Required response capture/);
+ assert.deepEqual(missing.captures,{});
+ assert.deepEqual(missing.detail.captures,{});
+ assert.doesNotMatch(JSON.stringify(missing.detail),/captured-fixture-token/);
 });
 
 test('redirect policy and JSON schema failure remain observable in real HTTP responses',async t=>{

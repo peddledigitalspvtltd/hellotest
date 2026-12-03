@@ -25,6 +25,17 @@ test('case repository bindings exclude unrelated objects and similarly named fie
   assert.equal(isRepositoryMemberUsed(member, 'case', [{ objectRefs: ['Login.Email'] }]), true);
   assert.equal(isRepositoryMemberUsed(member, 'case', [{ automation_code: 'await web.fill("[name=\\"email\\"]", "example");' }]), true);
 });
+
+test('iframe locator edits retain the verified ancestry and do not bind same-selector page objects', () => {
+  const scope = 'frameLocator("#workspace").frameLocator("#details").';
+  const old = { locator: scope + 'locator("#email")', locatorKind:'css', fallbackLocators:[] };
+  const edited = changeRepositoryFieldLocator(old, 'getByLabel("Email", {exact:true})');
+  assert.equal(edited.locator, scope + 'getByLabel("Email", {exact:true})');
+  assert.equal(edited.fallbackLocators[0].locator, old.locator);
+  const steps = [{ automation_code: 'await page.' + scope + 'locator("#email").fill("fixture");' }];
+  assert.equal(isRepositoryMemberUsed({ref:'Details.Email', entry:{id:'scoped',locator:old.locator}},'case',steps),true);
+  assert.equal(isRepositoryMemberUsed({ref:'Top.Email', entry:{id:'top',locator:'#email'}},'case',steps),false);
+});
 test('used-only case objects ignore captured ownership and literal data but resolve explicit parameter targets', () => {
   const member={ref:'Login.Email',entry:{id:'email',test_case_id:'case',locator:'#email'}};
   assert.equal(isRepositoryMemberUsed(member,'case',[],{includeCaseOwned:false}),false);

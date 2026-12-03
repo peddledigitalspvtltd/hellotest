@@ -185,7 +185,21 @@ const persistCanonicalRepositoryRow=args=>ports.obsDb.transaction(async()=>{
   const candidate={id,project_id:projectId,app_type_id:appTypeId,test_case_id:testCaseId,page_url:pageUrl,page_key:pageKey,locator_intent:intent,locator,locator_kind:kind,confidence,source,metadata:ports.repositoryInputMetadata(metadata),_pending:true};
   const projection=await canonicalRepositoryProjection([...rows,candidate]);
   const proposed=projection.byId.get(id),target=projection.byId.get(proposed.metadata.merged_into_entry_id)||proposed;
-  if(target!==proposed){for(const [key,value]of Object.entries(candidate.metadata))if(value!==null&&value!==undefined&&target.metadata[key]===undefined)target.metadata[key]=value;}
+  if (target !== proposed) {
+    for (const [key, value] of Object.entries(candidate.metadata)) {
+      if (value !== null && value !== undefined && target.metadata[key] === undefined) target.metadata[key] = value;
+    }
+    const observed = Array.isArray(candidate.metadata.fallback_locators)
+      ? candidate.metadata.fallback_locators.filter(fallback => fallback?.recorded === true) : [];
+    if (observed.length && Array.isArray(target.metadata.fallback_locators)) {
+      const fallbacks = new Map(target.metadata.fallback_locators.map(value => [typeof value === "string" ? value : value?.locator, value]));
+      for (const fallback of observed) {
+        const existing = fallbacks.get(fallback.locator);
+        fallbacks.set(fallback.locator, existing && typeof existing === "object" ? { ...existing, recorded: true } : fallback);
+      }
+      target.metadata.fallback_locators = [...fallbacks.values()];
+    }
+  }
   await saveRepositoryProjection(projection);
   if(target===proposed)await upsertLearningCacheRecord.run(id,projectId,appTypeId,testCaseId,pageUrl,target.metadata.screen_name||pageKey,intent,locator,kind,confidence,source,target.metadata);
   return {id:target.id,changes:1};
@@ -278,6 +292,13 @@ const normalizeRepositoryPatch = (existing, patch = {}) => {
       nextMetadata.locator_candidates = nextMetadata.locator_candidates
         .filter(candidate => candidate && !candidate.isPrimary && candidate.locator !== nextLocator);
     }
+    if (Array.isArray(nextMetadata.fallback_locators)) {
+      nextMetadata.fallback_locators = nextMetadata.fallback_locators.map(candidate => {
+        if (candidate?.recorded !== true) return candidate;
+        const { recorded, ...editedFallback } = candidate;
+        return editedFallback;
+      });
+    }
   }
 
   nextMetadata.repository_version = Number(nextMetadata.repository_version || 0) + 1;
@@ -301,6 +322,7 @@ const persistLearning = async ({
   learnedLocators = [],
   capturedActions = [],
   capturedNetwork = [],
+  capturedNetworkCount = capturedNetwork.length,
   transactionId,
   repositoryModel = null,
   integrationId = null
@@ -338,6 +360,7 @@ const persistLearning = async ({
           platform: screen.platform || "web",
           page_identity: screen.page_identity || null,
           ...(screen.observed_route_sha256 ? { observed_route_sha256: screen.observed_route_sha256 } : {}),
+          ...(screen.repository_page_scope ? { repository_page_scope: screen.repository_page_scope } : {}),
           page_title: screen.page_title || null,
           url_pattern_type: screen.url_pattern_type || "contains",
           url_pattern_value: screen.url_pattern_value || screen.page_identity || screen.page_url || null,
@@ -372,6 +395,12 @@ const persistLearning = async ({
           parameter_hint: field.parameter_hint || null,
           page_identity: field.page_identity || null,
           ...(field.observed_route_sha256 ? { observed_route_sha256: field.observed_route_sha256 } : {}),
+          ...(field.repository_page_scope ? { repository_page_scope: field.repository_page_scope } : {}),
+          ...(field.action?.repository_locator_candidates?.length ? {
+            fallback_locators: field.action.repository_locator_candidates.map(locator => ({
+              locator, strategy: inferLocatorStrategy(locator, "recorder"), confidenceScore: 0.8, isFallback: true, recorded: true
+            }))
+          } : {}),
           page_title: field.page_title || null,
           source_action_indexes: field.source_action_indexes || [],
           value_captured: Boolean(field.action?.value),
@@ -411,12 +440,12 @@ const persistLearning = async ({
     persisted += 1;
   }
 
-  if (capturedNetwork.length) {
+  if (capturedNetworkCount) {
     await ports.appendEvent(transactionId, {
       phase: "recorder.network.learned",
-      message: `Recorder retained ${capturedNetwork.length} API interaction${capturedNetwork.length === 1 ? "" : "s"} as flow evidence without creating a companion case.`,
+      message: `Recorder retained ${capturedNetworkCount} API interaction${capturedNetworkCount === 1 ? "" : "s"} as flow evidence without creating a companion case.`,
       details: {
-        captured_network_count: capturedNetwork.length,
+        captured_network_count: capturedNetworkCount,
         companion_case_created: false
       }
     });
@@ -644,7 +673,9 @@ exports.updateLearningCacheEntry = async (id, patch = {}, internal = {}) => {
   if (duplicate && !ports.canonicalPageUrl(next.page_url)) {
     throw new Error("Another object repository field on this screen already uses the same locator.");
   }
-  if(duplicate&&!isRepositoryScreenRecord(existing)&&ports.canonicalPageUrl(next.page_url)===ports.canonicalPageUrl(duplicate.page_url)){
+  if(duplicate&&!isRepositoryScreenRecord(existing)&&ports.canonicalPageUrl(next.page_url)===ports.canonicalPageUrl(duplicate.page_url)
+    && next.metadata.repository_page_scope === duplicate.metadata?.repository_page_scope
+    && (next.metadata.observed_route_sha256 || null) === (duplicate.metadata?.observed_route_sha256 || null)){
     const metadata={...next.metadata,merged_into_entry_id:duplicate.id};
     await ports.obsDb.prepare('UPDATE automation_learning_cache SET metadata = ? WHERE id = ? AND metadata IS DISTINCT FROM ?::jsonb').run(metadata,existing.id,metadata);
     await reconcileRepositoryScope(scope);
@@ -711,6 +742,13 @@ const resolveRepositoryScreenBinding = async (input, existing = null) => {
     throw new Error("The selected repository screen and field must belong to the same project and app type.");
   }
   const screenName = ports.normalizeText(screen.metadata?.screen_name) || ports.normalizeText(screen.page_key);
+  if (metadata.repository_page_scope === "popup" && screen.metadata?.repository_page_scope !== "popup") {
+    throw new Error("Save the captured popup field under its popup screen.");
+  }
+  const popupScope = screen.metadata?.repository_page_scope === "popup" ? {
+    repository_page_scope: "popup",
+    observed_route_sha256: screen.metadata?.observed_route_sha256 || null
+  } : {};
   return {
     ...input,
     project_id: screen.project_id || requestedProject || null,
@@ -718,7 +756,7 @@ const resolveRepositoryScreenBinding = async (input, existing = null) => {
     page_key: screenName,
     page_url: screen.page_url || input.page_url || null,
     screen_name: screenName,
-    metadata: { ...metadata, screen_entry_id: screen.id, screen_name: screenName, record_kind: "field" }
+    metadata: { ...metadata, ...popupScope, screen_entry_id: screen.id, screen_name: screenName, record_kind: "field" }
   };
 };
 
@@ -752,7 +790,9 @@ exports.createLearningCacheEntry = async (input = {}) => {
   if (duplicate) {
     // Inspect can retry after a partial save or a stale repository reload.
     // The confirmed parent and locator identify the same field durably.
-    if (metadata.screen_entry_id && !isRepositoryScreenRecord(duplicate)) {
+    if (metadata.screen_entry_id && !isRepositoryScreenRecord(duplicate)
+      && metadata.repository_page_scope === duplicate.metadata?.repository_page_scope
+      && (metadata.observed_route_sha256 || null) === (duplicate.metadata?.observed_route_sha256 || null)) {
       return exports.updateLearningCacheEntry(duplicate.id, {...input,locator:duplicate.locator});
     }
     if(!ports.canonicalPageUrl(input.page_url))throw new Error("Another object repository field on this screen already uses the same locator.");

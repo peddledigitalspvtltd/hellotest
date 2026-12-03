@@ -4,7 +4,7 @@ import type { AgentGuardrail } from "@hellotest/contracts/agents";
 export type {User, Role} from './types/identity';
 export type AutomationAgentContextOptions = { context_scopes?: string[]; inputs?: Record<string,string>; smart_context?: {query?:string;source_ids?:string[];source_kinds?:string[];reviewed_context?:string} };
 export type AutomationCaseType = "web" | "api" | "android" | "ios" | "unified";
-export type TestDataOptions = { automation_case_type?: AutomationCaseType; test_environment_id?: string | null; parameter_overrides?: string[]; private_parameter_names?: string[]; override_shared_sections?: boolean; shared_data_kind?: "steps" | "sections"; override_lower_scopes?: boolean; override_test_case_data?: boolean; override_suite_data?: boolean; override_shared_steps?: boolean; runtime_policy?: { version: number; case?: TestDataOptions; suite?: TestDataOptions; run?: TestDataOptions } };
+export type TestDataOptions = { automation_case_type?: AutomationCaseType; test_environment_id?: string | null; parameter_overrides?: string[]; private_parameter_names?: string[]; linked_manual_parameter_policy?: "recorded_plan"; override_shared_sections?: boolean; shared_data_kind?: "steps" | "sections"; override_lower_scopes?: boolean; override_test_case_data?: boolean; override_suite_data?: boolean; override_shared_steps?: boolean; runtime_policy?: { version: number; case?: TestDataOptions; suite?: TestDataOptions; run?: TestDataOptions } };
 export type DataSetValidation = { valid: boolean; missing_parameters: string[]; required_parameters: string[]; available_parameters: string[]; iteration_count?: number; reason?: string; test_data_set_id?: string; data_set_id?: string };
 export type Permission = {
   id: string;
@@ -2374,8 +2374,10 @@ export type RecorderSessionResponse = {
     index: number;
     type: string;
     locator?: string | null;
+    locator_alternatives?: string[];
     text?: string | null;
     value?: string | null;
+    private_input?: boolean;
     url?: string | null;
     page_id?: string | null;
     page_title?: string | null;
