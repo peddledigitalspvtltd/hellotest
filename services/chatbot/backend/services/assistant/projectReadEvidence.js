@@ -9,6 +9,10 @@ const projections = {
   defects: { scope: "bugs", label: "Defects", permission: "feedback.view" }
 };
 
+// Receipts hold up to this many rows / bytes; the model prompt budget, not the page size, is the limit.
+const MAX_RECEIPT_ROWS = 25;
+const MAX_RECEIPT_BYTES = 3200;
+
 const clean = (value, limit) => sanitizeAiText(String(value ?? "").slice(0, limit)).text;
 const isRecord = value => value && typeof value === "object" && !Array.isArray(value);
 
@@ -42,17 +46,17 @@ function projectReadEvidence({ result, projectId, appTypeId, args }) {
     observed_at: clean(result.observed_at, 40),
     rows: []
   };
-  // Keep this receipt small enough to fit into the per-evidence model prompt.
-  // A page of records is never a population count, even if all rows are visible.
-  for (const row of result.rows.slice(0, 8)) {
+  // Keep this receipt inside the per-evidence model prompt, but large enough to answer a "list the ..." request
+  // with a useful table. A page of records is never a population count, even if all rows are visible.
+  for (const row of result.rows.slice(0, MAX_RECEIPT_ROWS)) {
     if (!isRecord(row)) continue;
     const cells = Object.fromEntries(Object.entries(row).filter(([key, value]) => /^[a-z][a-z0-9_]{0,45}$/i.test(key)
       && (value === null || ["string", "boolean", "number"].includes(typeof value))).map(([key, value]) => [
-      key, typeof value === "string" ? clean(value, 140) : value
+      key, typeof value === "string" ? clean(value, 120) : value
     ]));
     if (!Object.keys(cells).length) continue;
     payload.rows.push(cells);
-    if (Buffer.byteLength(JSON.stringify(payload)) > 1050) {
+    if (Buffer.byteLength(JSON.stringify(payload)) > MAX_RECEIPT_BYTES) {
       payload.rows.pop();
       break;
     }

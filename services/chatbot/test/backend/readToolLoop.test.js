@@ -92,3 +92,37 @@ test('tool failure becomes a visible gap and does not fail the assistant turn',a
   assert.deepEqual(result.gaps,['hellotest_graph_resolve did not return a verified read result.']);
   assert.ok(!JSON.stringify(result).includes('hidden detail'));
 });
+
+test('the planner is offered the analytics tool and distribution questions take the aggregate path', () => {
+  const analytics = loop.toolContracts().find(tool => tool.name === 'hellotest_analytics_query');
+  assert.ok(analytics, 'planner can see the exact-breakdown tool');
+  assert.deepEqual(analytics.arguments_schema.properties.entity.enum, ['defects', 'test_cases', 'test_runs', 'test_results', 'stories']);
+  assert.equal(analytics.arguments_schema.additionalProperties, false);
+  assert.match(loop.planningInstructions(), /hellotest_analytics_query/);
+  for (const question of ['Split defects by status and severity', 'Show test results per day for two weeks', 'What share of runs failed?', 'Daily failed runs as a stacked chart', 'Break down test cases by automation status'])
+    assert.equal(loop.classifyIntent({}, question), 'aggregate', question);
+  assert.equal(loop.normalizeCalls([{ name: 'hellotest_analytics_query', arguments: { entity: 'defects', group_by: ['status', 'severity'] } }], catalog).calls[0].arguments.measure, 'count');
+  assert.equal(loop.normalizeCalls([{ name: 'hellotest_analytics_query', arguments: { entity: 'defects', sql: 'select 1' } }], catalog).rejected, 1);
+});
+
+test('an analytics result becomes cited computed evidence, and a gap is shown to the continuation planner with its valid values', async () => {
+  const { analyze, normalizeSpec } = require('@hellotest/knowledge/backend/services/knowledgeAggregates.service');
+  const store = { prepare: sql => ({ all: async () => /GROUP BY/.test(sql) ? [{ label: 'open', count: 4 }, { label: 'closed', count: 6 }] : [{ value: 'open' }, { value: 'closed' }], get: async () => ({ count: 0 }) }) };
+  const computed = await analyze({ projectId: 'p1', spec: normalizeSpec({ entity: 'defects', group_by: 'status' }), store });
+  const result = { source: 'authorized_aggregate_projection', entity: 'defects', scope: 'selected project', evidence: [computed.hit], gap: null, summary: { group_count: 2, total: 10 } };
+  const gap = await analyze({ projectId: 'p1', spec: normalizeSpec({ entity: 'defects', filters: { status: 'fail' } }), store });
+  const missed = { source: 'authorized_aggregate_projection', entity: 'defects', evidence: [], gap: gap.gap, vocabulary: gap.vocabulary };
+  const calls = [{ name: 'hellotest_analytics_query', arguments: { entity: 'defects', group_by: ['status'], measure: 'count', filters: {}, timeout_ms: 8000 } },
+    { name: 'hellotest_analytics_query', arguments: { entity: 'defects', group_by: [], measure: 'count', filters: { status: ['fail'] }, timeout_ms: 8000 } }];
+  let continuationSaw;
+  const outcome = await loop.run({ intentClass: 'aggregate', proposedCalls: calls, projectId: 'p1', maxCalls: 4, deadlineAt: Date.now() + 5_000,
+    dispatch: async (name, args) => args.filters.status ? missed : result,
+    continuePlan: async observations => { continuationSaw = observations; return { read_tools: [] }; } });
+  assert.equal(outcome.status, 'completed');
+  assert.equal(outcome.evidence.length, 1, 'the gap contributes no evidence');
+  assert.equal(outcome.evidence[0].citation.id, `K-${computed.hit.chunk_id}`);
+  const seen = continuationSaw.map(item => item.result);
+  assert.deepEqual(seen[0].groups, [{ label: 'open', value: 4 }, { label: 'closed', value: 6 }]);
+  assert.match(seen[1].gap, /No status value matches "fail"/);
+  assert.deepEqual(seen[1].valid_values.status, ['open', 'closed'], 'the planner can correct the filter');
+});

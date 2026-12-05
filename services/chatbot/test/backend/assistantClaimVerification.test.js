@@ -120,3 +120,17 @@ test("model verification is opt-in", () => {
   assert.equal(verification.verificationMode({ KNOWLEDGE_ANSWER_VERIFICATION: "Model" }), "model");
   assert.equal(verification.verificationMode({ KNOWLEDGE_ANSWER_VERIFICATION: "whatever" }), "off");
 });
+
+test("shares and group totals that follow from a complete count partition are accepted; other percentages are not", () => {
+  const partition = (extra = {}) => [{ source_kind: "live_project", source_id: "live-project-qa-aggregate-bugs", source_ref_id: "qa", content: JSON.stringify({
+    computed_fact: true, metric: "count", entity: "defects", group_by: "status and severity", group_dimensions: ["status", "severity"], complete: true, partition: true, total: 10,
+    series: [{ label: "open · high", value: 3 }, { label: "open · low", value: 2 }, { label: "closed · high", value: 1 }, { label: "closed · low", value: 4 }], ...extra }) }];
+  const verdict = (statement, evidence = partition()) => verification.specificsVerifier({ statement, evidence });
+  assert.notEqual(verdict("Open defects total 5, which is 50% of all 10 defects."), false, "a row total and its share");
+  assert.notEqual(verdict("High severity is 4 of 10 defects, or 40 percent."), false, "a column total and its share");
+  assert.notEqual(verdict("Closed low severity defects are 40.0% of the total."), false);
+  assert.equal(verdict("Open defects are 55% of the total."), false, "a share the data does not produce");
+  assert.equal(verdict("Open defects rose 20 percentage points."), false, "a difference of shares is not derived");
+  assert.equal(verdict("There are 7 high severity defects."), false, "a total no group produces");
+  assert.equal(verdict("Open is 50% of defects.", partition({ partition: false })), false, "an overlapping series has no meaningful share");
+});

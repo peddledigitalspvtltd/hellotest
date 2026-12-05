@@ -7,10 +7,12 @@ const text = (value: unknown, maximum = 20_000) => typeof value === "string" ? v
 const strings = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").slice(0, 100) : [];
 const dropRawCitationTokens = (value: string, evidenceIds: string[]) => value.replace(/\[([A-Za-z0-9][A-Za-z0-9_.:-]*)\]/g, (token, id: string) => evidenceIds.includes(id) ? "" : token).trim();
 export const KNOWLEDGE_CHARTS = ["BAR_CHART", "LINE_CHART", "PIE_CHART"] as const;
-export const KNOWLEDGE_PRESENTATIONS = ["TEXT", "BULLET_LIST", "TABLE", "TIMELINE", "COMPARISON", "RELATIONSHIP_GRAPH", "METRIC", "DOCUMENT_RESULTS", "IMAGE_RESULTS", ...KNOWLEDGE_CHARTS] as const;
+export const KNOWLEDGE_STACKED_CHART = "STACKED_BAR_CHART" as const;
+export const KNOWLEDGE_PRESENTATIONS = ["TEXT", "BULLET_LIST", "TABLE", "TIMELINE", "COMPARISON", "RELATIONSHIP_GRAPH", "METRIC", "DOCUMENT_RESULTS", "IMAGE_RESULTS", ...KNOWLEDGE_CHARTS, KNOWLEDGE_STACKED_CHART] as const;
 export type ValidatedKnowledgePresentation = { type: typeof KNOWLEDGE_PRESENTATIONS[number]; payload: Record<string, unknown> };
 export type KnowledgeChartType = typeof KNOWLEDGE_CHARTS[number];
 export type KnowledgeChartData = { title?: string; unit?: string; items: Array<{ label: string; value: number; evidence_ids: string[] }> };
+export type KnowledgeStackedChartData = { title?: string; unit?: string; items: Array<{ label: string; segments: Array<{ label: string; value: number }>; evidence_ids: string[] }> };
 export type KnowledgeBullet = { text: string; classification?: string; evidence_ids: string[] };
 type KnowledgeClaim = { id: string; text: string; classification: string; evidenceIds: string[] };
 
@@ -19,6 +21,7 @@ const bulletMatchesClaim = (item: KnowledgeBullet, claim: KnowledgeClaim) => ite
   && claim.evidenceIds.every(id => item.evidence_ids.includes(id));
 
 export const isKnowledgeChart = (type: string): type is KnowledgeChartType => KNOWLEDGE_CHARTS.some(chart => chart === type);
+export const isKnowledgeStackedChart = (type: string): type is typeof KNOWLEDGE_STACKED_CHART => type === KNOWLEDGE_STACKED_CHART;
 export const knowledgeClaimIsBlock = ({ text }: KnowledgeClaim) => /\n|^\s*(?:```|#{1,6}\s|[-*+]\s|\d+[.)]\s)/.test(text);
 
 function knowledgeProseGroups(claims: KnowledgeClaim[], paragraphs: unknown) {
@@ -85,6 +88,18 @@ export function validateKnowledgePresentation(input: unknown, evidenceIds: Set<s
     const points = items.map(item => ({ label: (item.label as string).trim(), value: item.value as number, evidence_ids: strings(item.evidence_ids) }));
     if (type === "PIE_CHART" && (points.some(point => point.value < 0) || points.every(point => point.value === 0))) return fallback;
     return { type, payload: { title: text(payload.title, 200).trim(), unit: text(payload.unit, 60).trim(), items: points } };
+  }
+  if (type === KNOWLEDGE_STACKED_CHART) {
+    if (!Array.isArray(payload.items) || !payload.items.length || payload.items.length > 30) return fallback;
+    const items = payload.items.map(record);
+    const label = (value: unknown) => typeof value === "string" && value.trim().length > 0 && value.length <= 200;
+    const valid = items.every(item => evidence(item) && label(item.label) && Array.isArray(item.segments) && item.segments.length > 0 && item.segments.length <= 12
+      && item.segments.map(record).every(segment => label(segment.label) && typeof segment.value === "number" && Number.isFinite(segment.value) && segment.value >= 0));
+    if (!valid || items.every(item => (item.segments as unknown[]).map(record).every(segment => segment.value === 0))) return fallback;
+    return { type, payload: { title: text(payload.title, 200).trim(), unit: text(payload.unit, 60).trim(), items: items.map(item => ({
+      label: (item.label as string).trim(), evidence_ids: strings(item.evidence_ids),
+      segments: (item.segments as unknown[]).map(record).map(segment => ({ label: (segment.label as string).trim(), value: segment.value as number }))
+    })) } };
   }
   if (type === "TABLE" || type === "COMPARISON") {
     if (!Array.isArray(payload.columns) || !Array.isArray(payload.rows) || !payload.columns.length || !payload.rows.length || payload.columns.length > 12 || payload.rows.length > 100) return fallback;
@@ -167,7 +182,12 @@ export function validateKnowledgeAnswer(message: KnowledgeAssistantMessage) {
     });
     presentation = items.every(Boolean) ? { type: "BULLET_LIST", payload: { items } } : { type: "TEXT", payload: {} };
   }
+  // Further exact visuals for the other calculations a multi-part answer cites. One that fails validation is dropped.
+  const additionalPresentations = (Array.isArray(contract.additional_presentations) ? contract.additional_presentations : []).slice(0, 3)
+    .map(item => validateKnowledgePresentation(item, evidenceIds, packet?.relationships || packet?.relationship_evidence, [...citations.values()]))
+    .filter(item => item.type !== "TEXT" && item.type !== "BULLET_LIST");
   return {
+    additionalPresentations,
     summary: rejectedClaims ? "Some statements could not be verified against the returned evidence. The supported statements are shown below." : text(contract.answer?.summary || contract.summary),
     claims, proseGroups: knowledgeProseGroups(claims, contract.answer?.paragraphs), citations, gaps, partial,
     limitations: limitations as NonNullable<KnowledgeAnswerContract["limitations"]>,
@@ -198,7 +218,7 @@ export function structuredKnowledgeProse(answer: NonNullable<ReturnType<typeof v
   const { type, payload } = answer.presentation;
   if (type === "TEXT") return { lead: [], details: [] };
   const bullets = type === "BULLET_LIST" ? payload.items as KnowledgeBullet[] : [];
-  const supportsLead = type === "TABLE" || type === "COMPARISON" || isKnowledgeChart(type);
+  const supportsLead = type === "TABLE" || type === "COMPARISON" || isKnowledgeChart(type) || isKnowledgeStackedChart(type);
   const leadClaim = supportsLead ? answer.claims.find(claim => claim.classification === "INTERPRETATION" && claim.text.length <= 360
     && !knowledgeClaimIsBlock(claim) && !/\p{N}/u.test(claim.text)) : undefined;
   const details = answer.proseGroups.map(group => group.filter(claim => claim !== leadClaim && !bullets.some(item => item.classification === claim.classification

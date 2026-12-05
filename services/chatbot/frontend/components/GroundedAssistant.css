@@ -198,30 +198,6 @@
 .grounded-assistant-panel .knowledge-answer-documents li { display: grid; gap: 5px; padding: 12px; border: 1px solid var(--chat-border); border-radius: 9px; }
 .grounded-assistant-panel .knowledge-answer-documents li > span { color: var(--chat-secondary); font-size: 10px; }
 .grounded-assistant-panel .knowledge-answer-relationships { display: grid; gap: 9px; padding-left: 17px; }
-.grounded-assistant-panel .knowledge-answer-chart { display: grid; gap: 12px; min-width: 0; margin: 0; padding: 14px; border: 1px solid var(--chat-border); border-radius: 13px; background: var(--chat-surface); }
-.grounded-assistant-panel .knowledge-answer-chart figcaption { font-size: 14px; font-weight: 650; }
-.grounded-assistant-panel .knowledge-chart-pie-layout { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; }
-.grounded-assistant-panel .knowledge-chart-pie { flex: none; width: 120px; aspect-ratio: 1; border-radius: 50%; }
-.grounded-assistant-panel :is(.knowledge-chart-legend, .knowledge-chart-bars) { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
-.grounded-assistant-panel .knowledge-chart-legend { flex: 1 1 180px; min-width: 0; max-height: 210px; overflow-y: auto; }
-.grounded-assistant-panel .knowledge-chart-bars { max-height: 320px; overflow-y: auto; }
-.grounded-assistant-panel .knowledge-chart-legend li { display: grid; grid-template-columns: 9px minmax(0, 1fr) minmax(3ch, auto); align-items: baseline; gap: 8px; }
-.grounded-assistant-panel .knowledge-chart-swatch { width: 9px; height: 9px; border-radius: 2px; }
-.grounded-assistant-panel .knowledge-chart-bars li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(3ch, auto); align-items: baseline; gap: 4px 12px; }
-.grounded-assistant-panel :is(.knowledge-chart-bars, .knowledge-chart-legend) strong { font-size: 11px; font-variant-numeric: tabular-nums; text-align: end; }
-.grounded-assistant-panel .knowledge-chart-bar-track { position: relative; grid-column: 1 / -1; height: 7px; overflow: hidden; border-radius: 999px; background: var(--chat-muted); }
-.grounded-assistant-panel .knowledge-chart-bar { position: absolute; inset-block: 0; border-radius: 999px; background: var(--chat-accent); }
-.grounded-assistant-panel .knowledge-chart-bar-zero { position: absolute; inset-block: 0; width: 1px; background: var(--chat-secondary); }
-.grounded-assistant-panel .knowledge-chart-line { display: grid; grid-template-columns: minmax(30px, max-content) minmax(0, 1fr); gap: 6px 9px; min-width: 0; }
-.grounded-assistant-panel .knowledge-chart-canvas { display: block; width: 100%; height: 138px; color: var(--chat-accent); background: repeating-linear-gradient(to bottom, transparent 0 calc(33.33% - 1px), var(--chat-border) calc(33.33% - 1px) 33.33%); }
-.grounded-assistant-panel :is(.knowledge-chart-y-axis, .knowledge-chart-x-axis) { display: flex; justify-content: space-between; gap: 6px; min-width: 0; color: var(--chat-secondary); font-size: 10px; line-height: 1.4; }
-.grounded-assistant-panel .knowledge-chart-y-axis { flex-direction: column; max-width: 7rem; text-align: end; }
-.grounded-assistant-panel .knowledge-chart-y-axis:has(> :only-child) { justify-content: center; }
-.grounded-assistant-panel .knowledge-chart-x-axis { grid-column: 2; }
-.grounded-assistant-panel .knowledge-chart-x-axis > :last-child { text-align: end; }
-.grounded-assistant-panel .knowledge-chart-data { color: var(--chat-secondary); font-size: 11px; }
-.grounded-assistant-panel .knowledge-chart-data > summary { cursor: pointer; }
-.grounded-assistant-panel .knowledge-chart-data .knowledge-answer-table-scroll { margin-top: 7px; color: var(--chat-text); }
 .grounded-assistant-panel .knowledge-context-provenance { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--chat-border); border-radius: 10px; min-width: 0; }
 .grounded-assistant-panel .knowledge-context-provenance > strong { font-size: 12px; }
 .grounded-assistant-panel .knowledge-context-provenance dl { display: grid; gap: 9px; margin: 0; }
@@ -305,3 +281,13 @@
   .grounded-assistant-history-popover { max-width: calc(100vw - 40px); }
   .grounded-assistant-next-moves :is(button,a) { min-height: 32px; }
 }
+.grounded-assistant-panel .knowledge-answer-table { display: grid; gap: 6px; min-width: 0; }
+.grounded-assistant-panel .knowledge-answer-table-scroll { max-height: 380px; }
+.grounded-assistant-panel .knowledge-validated-answer thead th { position: sticky; top: 0; z-index: 1; background: var(--chat-muted); }
+.grounded-assistant-panel .knowledge-validated-answer tbody tr:nth-child(even) { background: color-mix(in srgb, var(--chat-muted) 55%, transparent); }
+.grounded-assistant-panel .knowledge-validated-answer :is(th, td).is-numeric { text-align: end; font-variant-numeric: tabular-nums; }
+.grounded-assistant-panel .knowledge-answer-table-foot { display: flex; align-items: center; justify-content: space-between; color: var(--chat-secondary); font-size: 11px; }
+.grounded-assistant-panel .knowledge-answer-table-foot button { padding: 3px 10px; border: 1px solid var(--chat-border); border-radius: 8px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.grounded-assistant-panel .knowledge-answer-table-foot button:hover { color: var(--chat-text); background: var(--chat-muted); }
+.grounded-assistant-panel .knowledge-answer-metrics > div { border-top: 3px solid var(--viz-1, var(--chat-accent)); background: var(--chat-muted); border-color: var(--chat-border); border-top-color: var(--viz-1, var(--chat-accent)); }
+.grounded-assistant-panel .knowledge-answer-metrics strong { font-size: 24px; line-height: 1.15; font-variant-numeric: tabular-nums; }

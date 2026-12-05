@@ -25,7 +25,7 @@ test('scopes are completed with what they require, ordered, deduplicated and str
 test('tools classify by exact name or generated shape, and anything else belongs to no set',()=>{
  const expected={
   hellotest_context_build:'knowledge',hellotest_graph_trace:'knowledge',hellotest_knowledge_collections_list:'knowledge',hellotest_knowledge_source_get:'knowledge',
-  hellotest_capabilities:'records',hellotest_database_query:'records',hellotest_stories_list:'records',hellotest_test_cases_get:'records',hellotest_project_get:'records',
+  hellotest_capabilities:'records',hellotest_database_query:'records',hellotest_analytics_query:'records',hellotest_stories_list:'records',hellotest_test_cases_get:'records',hellotest_project_get:'records',
   hellotest_operation_prepare:'actions',hellotest_operation_execute:'actions',hellotest_operation_status:'actions',hellotest_story_create_prepare:'actions',hellotest_defect_update_prepare:'actions',
   hellotest_automation_engineer_prepare:'automation',hellotest_browser_mission_status:'automation'
  };

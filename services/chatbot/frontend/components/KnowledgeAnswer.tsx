@@ -1,7 +1,8 @@
 import { memo } from "react";
 import type { KnowledgeAssistantMessage, KnowledgeCitation } from "@hellotest/platform/frontend/src/types";
-import { isKnowledgeChart, knowledgeAnswerEvidenceNotes, knowledgeCitationHref, knowledgeCitationLocation, knowledgeClaimIsBlock, structuredKnowledgeProse, validateKnowledgeAnswer, type KnowledgeBullet, type KnowledgeChartData } from "../lib/knowledgeAnswer";
+import { isKnowledgeChart, isKnowledgeStackedChart, knowledgeAnswerEvidenceNotes, knowledgeCitationHref, knowledgeCitationLocation, knowledgeClaimIsBlock, structuredKnowledgeProse, validateKnowledgeAnswer, type KnowledgeBullet, type KnowledgeChartData, type KnowledgeStackedChartData } from "../lib/knowledgeAnswer";
 import { KnowledgeChart } from "./KnowledgeChart";
+import { KnowledgeTable } from "./KnowledgeTable";
 import { KnowledgeFormattedText, knowledgeInlineText } from "./KnowledgeFormattedText";
 
 export const KnowledgeAnswer = memo(function KnowledgeAnswer({ message, answer = validateKnowledgeAnswer(message), onEvidenceOpen }: {
@@ -23,12 +24,26 @@ export const KnowledgeAnswer = memo(function KnowledgeAnswer({ message, answer =
   })}</span>;
   const { type, payload } = answer.presentation;
   const structured = !excerptsOnly && type !== "TEXT";
-  const tableColumns = (payload.columns || []) as Array<{ key: string; label: string }>;
-  const tableRows = (payload.rows || []) as Array<{ cells: Record<string, string>; evidence_ids: string[] }>;
-  const items = (payload.items || []) as Array<{ date: string; title: string; description?: string; label: string; value: string; unit?: string; evidence_ids: string[]; evidence_id: string }>;
-  const bullets = type === "BULLET_LIST" ? (payload.items as KnowledgeBullet[]) : [];
-  const nodes = (payload.nodes || []) as Array<{ id: string; label: string; type: string; evidence_ids: string[] }>;
-  const edges = (payload.edges || []) as Array<{ source: string; target: string; type: string; evidence_ids: string[] }>;
+  const visual = ({ type, payload }: { type: string; payload: Record<string, unknown> }) => {
+    const tableColumns = (payload.columns || []) as Array<{ key: string; label: string }>;
+    const tableRows = (payload.rows || []) as Array<{ cells: Record<string, string>; evidence_ids: string[] }>;
+    const items = (payload.items || []) as Array<{ date: string; title: string; description?: string; label: string; value: string; unit?: string; evidence_ids: string[]; evidence_id: string }>;
+    const bullets = type === "BULLET_LIST" ? (payload.items as KnowledgeBullet[]) : [];
+    const nodes = (payload.nodes || []) as Array<{ id: string; label: string; type: string; evidence_ids: string[] }>;
+    const edges = (payload.edges || []) as Array<{ source: string; target: string; type: string; evidence_ids: string[] }>;
+    return <>
+      {bullets.length ? <ul className="knowledge-answer-bullets">{bullets.map((item, index) => <li key={index}>
+        {interpretation(item.classification)}{knowledgeInlineText(item.text)}{evidenceLinks(item.evidence_ids)}
+      </li>)}</ul> : null}
+      {isKnowledgeChart(type) ? <KnowledgeChart type={type} data={payload as KnowledgeChartData} evidenceLinks={evidenceLinks} /> : null}
+      {isKnowledgeStackedChart(type) ? <KnowledgeChart type={type} data={payload as KnowledgeStackedChartData} evidenceLinks={evidenceLinks} /> : null}
+      {["TABLE", "COMPARISON"].includes(type) ? <KnowledgeTable columns={tableColumns} evidenceLinks={evidenceLinks} label={type === "COMPARISON" ? "Evidence comparison" : "Evidence table"} rows={tableRows} /> : null}
+      {type === "TIMELINE" ? <ol className="knowledge-answer-timeline">{items.map((item, index) => <li key={index}><time>{item.date}</time><div><strong>{item.title}</strong>{item.description ? <p>{item.description}</p> : null}{evidenceLinks(item.evidence_ids)}</div></li>)}</ol> : null}
+      {type === "METRIC" ? <dl className="knowledge-answer-metrics">{items.map((item, index) => <div key={index}><dt>{item.label}</dt><dd><strong>{item.value} {item.unit}</strong>{evidenceLinks(item.evidence_ids)}</dd></div>)}</dl> : null}
+      {type === "RELATIONSHIP_GRAPH" ? <ul className="knowledge-answer-relationships">{edges.map((edge, index) => <li key={index}><span>{nodes.find((node) => node.id === edge.source)?.label}</span><span aria-label="relationship"> → {edge.type.replace(/_/g, " ").toLowerCase()} → </span><span>{nodes.find((node) => node.id === edge.target)?.label}</span>{evidenceLinks(edge.evidence_ids)}</li>)}</ul> : null}
+      {["DOCUMENT_RESULTS", "IMAGE_RESULTS"].includes(type) ? <ul className="knowledge-answer-documents">{items.map((item) => { const source = answer.citations.get(item.evidence_id); return source ? <li key={item.evidence_id}><strong>{source.title || source.label || "Source"}</strong><span>{knowledgeCitationLocation(source)}</span>{evidenceLinks([item.evidence_id])}</li> : null; })}</ul> : null}
+    </>;
+  };
   const evidenceNotes = knowledgeAnswerEvidenceNotes(answer);
   const interpretation = (classification?: string) => classification === "INTERPRETATION" ? <strong className="knowledge-interpretation-label">Interpretation </strong> : null;
   const prose = (groups: typeof answer.proseGroups) => <div className="knowledge-answer-paragraphs">{groups.map((group, index) =>
@@ -48,15 +63,8 @@ export const KnowledgeAnswer = memo(function KnowledgeAnswer({ message, answer =
         : <KnowledgeFormattedText className="knowledge-answer-summary" softWrap text={answer.summary} /> : null}
       {!structured && !excerptsOnly ? answer.claims.length ? prose(answer.proseGroups) : answer.summary ? <KnowledgeFormattedText className="knowledge-answer-summary" softWrap text={answer.summary} /> : null : null}
       {lead.length ? prose(lead) : null}
-      {structured && bullets.length ? <ul className="knowledge-answer-bullets">{bullets.map((item, index) => <li key={index}>
-        {interpretation(item.classification)}{knowledgeInlineText(item.text)}{evidenceLinks(item.evidence_ids)}
-      </li>)}</ul> : null}
-      {structured && isKnowledgeChart(type) ? <KnowledgeChart type={type} data={payload as KnowledgeChartData} evidenceLinks={evidenceLinks} /> : null}
-      {structured && ["TABLE", "COMPARISON"].includes(type) ? <div className="knowledge-answer-table-scroll" tabIndex={0} role="region" aria-label={type === "COMPARISON" ? "Evidence comparison" : "Evidence table"}><table><thead><tr>{tableColumns.map((column) => <th key={column.key} scope="col">{column.label}</th>)}<th scope="col">Evidence</th></tr></thead><tbody>{tableRows.map((row, index) => <tr key={index}>{tableColumns.map((column) => <td key={column.key}>{knowledgeInlineText(row.cells[column.key])}</td>)}<td>{evidenceLinks(row.evidence_ids)}</td></tr>)}</tbody></table></div> : null}
-      {structured && type === "TIMELINE" ? <ol className="knowledge-answer-timeline">{items.map((item, index) => <li key={index}><time>{item.date}</time><div><strong>{item.title}</strong>{item.description ? <p>{item.description}</p> : null}{evidenceLinks(item.evidence_ids)}</div></li>)}</ol> : null}
-      {structured && type === "METRIC" ? <dl className="knowledge-answer-metrics">{items.map((item, index) => <div key={index}><dt>{item.label}</dt><dd><strong>{item.value} {item.unit}</strong>{evidenceLinks(item.evidence_ids)}</dd></div>)}</dl> : null}
-      {structured && type === "RELATIONSHIP_GRAPH" ? <ul className="knowledge-answer-relationships">{edges.map((edge, index) => <li key={index}><span>{nodes.find((node) => node.id === edge.source)?.label}</span><span aria-label="relationship"> → {edge.type.replace(/_/g, " ").toLowerCase()} → </span><span>{nodes.find((node) => node.id === edge.target)?.label}</span>{evidenceLinks(edge.evidence_ids)}</li>)}</ul> : null}
-      {structured && ["DOCUMENT_RESULTS", "IMAGE_RESULTS"].includes(type) ? <ul className="knowledge-answer-documents">{items.map((item) => { const source = answer.citations.get(item.evidence_id); return source ? <li key={item.evidence_id}><strong>{source.title || source.label || "Source"}</strong><span>{knowledgeCitationLocation(source)}</span>{evidenceLinks([item.evidence_id])}</li> : null; })}</ul> : null}
+      {structured ? visual(answer.presentation) : null}
+      {structured ? answer.additionalPresentations.map((item, index) => <div className="knowledge-answer-extra" key={index}>{visual(item)}</div>) : null}
     </section>
     {supplementalClaims.length ? <details className="knowledge-answer-limitations"><summary>Supporting details</summary>{prose(supplementalClaims)}</details> : null}
     {evidenceNotes.length ? <details className="knowledge-answer-limitations"><summary>Evidence information · {evidenceNotes.length}</summary><ul>{evidenceNotes.map((gap, index) => <li key={index}>{gap}</li>)}</ul></details> : null}

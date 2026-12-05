@@ -1,5 +1,5 @@
 const VERSION = "1.0";
-const PRESENTATIONS = Object.freeze(["TEXT", "BULLET_LIST", "TABLE", "TIMELINE", "COMPARISON", "BAR_CHART", "LINE_CHART", "PIE_CHART", "RELATIONSHIP_GRAPH", "METRIC", "DOCUMENT_RESULTS", "IMAGE_RESULTS"]);
+const PRESENTATIONS = Object.freeze(["TEXT", "BULLET_LIST", "TABLE", "TIMELINE", "COMPARISON", "BAR_CHART", "LINE_CHART", "PIE_CHART", "STACKED_BAR_CHART", "RELATIONSHIP_GRAPH", "METRIC", "DOCUMENT_RESULTS", "IMAGE_RESULTS"]);
 const STAGES = Object.freeze([
   "QUERY_RECEIVED", "QUERY_UNDERSTANDING", "INTENT_ANALYSIS", "AUTHORIZATION", "RETRIEVAL_PLANNING",
   "READING_PROJECT", "READING_STORIES", "READING_TEST_CASES", "READING_RUNS", "READING_BUGS",
@@ -202,6 +202,15 @@ const chartPayload = object({
   items: array(object({ label: string(120), value: { type: "number", minimum: -Number.MAX_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER },
     evidence_ids: evidenceIds }, ["label", "value", "evidence_ids"]), 30)
 }, ["items"]);
+// One bar per category, split into labelled segments; every value must equal a native two-dimension calculation.
+const stackedChartPayload = object({
+  title: string(120), unit: string(120),
+  items: array(object({
+    label: string(120),
+    segments: array(object({ label: string(120), value: { type: "number", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } }, ["label", "value"]), 12),
+    evidence_ids: evidenceIds
+  }, ["label", "segments", "evidence_ids"]), 30)
+}, ["items"]);
 const presentationPayloads = {
   TEXT: object({}),
   BULLET_LIST: object({ items: array(object({ text: string(2000), evidence_ids: evidenceIds }, ["text", "evidence_ids"]), 40) }, ["items"]),
@@ -210,6 +219,7 @@ const presentationPayloads = {
   BAR_CHART: chartPayload,
   LINE_CHART: chartPayload,
   PIE_CHART: chartPayload,
+  STACKED_BAR_CHART: stackedChartPayload,
   TIMELINE: object({ items: array(object({ date: string(2000), title: string(2000), description: string(2000), evidence_ids: evidenceIds }, ["date", "title", "description", "evidence_ids"]), 40) }, ["items"]),
   METRIC: object({ items: array(object({ label: string(2000), value: string(2000), unit: string(2000), evidence_ids: evidenceIds }, ["label", "value", "unit", "evidence_ids"]), 40) }, ["items"]),
   RELATIONSHIP_GRAPH: object({
@@ -427,6 +437,8 @@ const JSON_SCHEMAS = Object.freeze({
         unverified_claim_count: integer()
       }, ["status", "label", "method", "verified_claim_count", "extractive_claim_count", "unverified_claim_count"])
     }),
+    // Further exact tables or charts for the other native calculations a multi-part answer cites.
+    additional_presentations: array(presentation, 3),
     limitations,
     evidence_quality: openObject,
     termination_reason: nullable(string(100)),

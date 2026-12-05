@@ -8,7 +8,7 @@ const installTransport=call=>{transport=call;};
 // proposal cannot name a tool outside this list, and MCP validates its actual
 // schema and rechecks the current user/project permissions on every call.
 const CHATBOT_READ_TOOLS=new Set(['hellotest_graph_resolve','hellotest_graph_context','hellotest_graph_trace',
- 'hellotest_database_query','hellotest_context_graph_list','hellotest_context_graph_explore']);
+ 'hellotest_database_query','hellotest_analytics_query','hellotest_context_graph_list','hellotest_context_graph_explore']);
 const SPECIALIST_READ_TOOLS=new Set(['hellotest_context_build','hellotest_operation_read','hellotest_graph_context']);
 async function callSpecialistReadTool({userId,projectId,name,args,signal,traceScope,timeoutMs=10000}){
  if(!SPECIALIST_READ_TOOLS.has(name))throw Object.assign(new Error('The requested specialist read tool is unavailable.'),{code:'MCP_SPECIALIST_TOOL_DENIED',statusCode:403});

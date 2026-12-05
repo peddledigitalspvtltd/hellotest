@@ -20,22 +20,28 @@ const ENTITIES = Object.freeze({
     durationDescription: "Measured active duration of finalized test result attempts, including separately recorded retries." },
   execution: { label: "test runs", scope: "aggregate-runs", liveScope: "runs", permission: "run.view", noun: /\b(?:(?:test )?runs?|executions?)\b/gi,
     from: "executions", where: "executions.project_id = ?", appKind: "run", alias: "executions", status: "executions.status", created: "executions.created_at",
+    execution_mode: "executions.execution_mode",
     duration: `CASE WHEN executions.started_at IS NOT NULL AND executions.ended_at >= executions.started_at
       THEN EXTRACT(EPOCH FROM (executions.ended_at - executions.started_at)) * 1000
       WHEN executions.duration_ms >= 0 THEN executions.duration_ms END`,
     durationPopulation: "executions.status IN ('passed', 'failed', 'skipped', 'blocked', 'cancelled', 'aborted', 'partially_completed', 'completed')",
     durationDescription: "Measured elapsed duration of finalized Test Runs, using recorded duration when valid timestamps are unavailable." },
   requirement: { label: "stories", scope: "aggregate-stories", liveScope: "stories", permission: "requirement.view", noun: /\b(?:stor(?:y|ies)|requirements?)\b/gi,
-    from: "requirements", where: "requirements.project_id = ?", appKind: "story", alias: "requirements", status: "requirements.status", created: "requirements.created_at" },
+    from: "requirements", where: "requirements.project_id = ?", appKind: "story", alias: "requirements", status: "requirements.status", priority: "requirements.priority", created: "requirements.created_at" },
   test_case: { label: "test cases", scope: "aggregate-test-cases", liveScope: "test-cases", permission: "testcase.view", noun: /\b(?:test cases?|cases)\b/gi,
-    from: "test_cases JOIN app_types ON app_types.id = test_cases.app_type_id", where: "app_types.project_id = ?", appKind: "test_case", alias: "test_cases", status: "test_cases.status", created: "test_cases.created_at" }
+    from: "test_cases JOIN app_types ON app_types.id = test_cases.app_type_id", where: "app_types.project_id = ?", appKind: "test_case", alias: "test_cases", status: "test_cases.status", priority: "test_cases.priority",
+    automation_status: "test_cases.automation_status", created: "test_cases.created_at" }
 });
 const ENTITY_ORDER = ["execution_result", "bug", "execution", "test_case", "requirement"];
 const COUNT_INTENT = /\b(?:how many|(?:total\s+)?(?:number|count) of|counts?|total)\b/gi;
 const AVERAGE_INTENT = /\b(?:average|mean|avg)\b/gi;
 const DURATION = /\b(?:duration|elapsed time|execution time|time)\b/gi;
 const COMPARISON = /\b(?:compare|comparison of|versus|vs\.?|difference between)\b/gi;
-const DIMENSIONS = ["status", "severity", "priority"];
+const DIMENSIONS = ["status", "severity", "priority", "automation_status", "execution_mode"];
+// Wording the model-facing analytics tool accepts for each entity. Internal keys stay private to this module.
+const TOOL_ENTITIES = Object.freeze({ defects: "bug", test_cases: "test_case", test_runs: "execution", test_results: "execution_result", stories: "requirement" });
+const MAX_MATRIX_SERIES = 72;
+const MAX_WHERE_VALUES = 6;
 const GROUP = /\b(?:(?:grouped\s+|broken down\s+)?by\s+((?:status|severity|priority)(?:\s*(?:\/|,|&|\band\b)\s*(?:by\s+)?(?:status|severity|priority))?)|((?:status|severity|priority)(?:\s*-\s*wise|\s+(?:breakdown|distribution))))\b/gi;
 const DAILY = /\b(?:by day|per day|daily)\b/gi;
 const DAYS_WINDOW = /\b(?:(?:for|over|in)\s+)?(?:the\s+)?(?:last|past)\s+(\d{1,2})\s+(?:complete\s+)?(?:UTC\s+)?(?:calendar\s+)?days\b/gi;
@@ -47,6 +53,7 @@ const MAX_COMBINED_BUCKETS = 30;
 const MAX_COMPARISON_BUCKETS = 6;
 const MAX_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const PART_SEPARATOR = " · ";
 const filler = /\b(?:what|is|are|there|do|we|have|can|could|you|please|show|tell|give|me|the|a|an|of|that|were|for|with|and|in|as|break\s+down|breakdown|distribution|group|summari[sz]e|bar|pie|line|chart|table|graph|plot|our|currently)\b/gi;
 
 const canonical = word => SYNONYMS[String(word).toLowerCase()] || String(word).toLowerCase();
@@ -138,7 +145,8 @@ async function compute({ projectId, appTypeId, spec, store = db, signal, observe
   const dimensions = groupDimensions(spec);
   const average = spec.metric === "average";
   if ((average && !entity.duration) || !supportsGrouping(entity, dimensions) || (spec.comparison && dimensions.length)) return null;
-  if (spec.days !== undefined && (!Number.isInteger(spec.days) || spec.days < 2 || spec.days > MAX_DAYS || average || spec.comparison || dimensions.length)) return null;
+  // A calendar window may carry one more dimension (a stacked daily trend); regex-detected questions never do.
+  if (spec.days !== undefined && (!Number.isInteger(spec.days) || spec.days < 2 || spec.days > MAX_DAYS || average || spec.comparison || dimensions.length > 1)) return null;
   const window = spec.days ? completedUtcDays(observedAt, spec.days) : null;
   const application = applicationPredicate(entity.appKind, entity.alias, appTypeId);
   const conditions = [`${entity.where}${application.sql}`];
@@ -147,6 +155,19 @@ async function compute({ projectId, appTypeId, spec, store = db, signal, observe
   const filters = {};
   let comparisonDimension;
   signal?.throwIfAborted();
+
+  // Exact, model-supplied dimension filters. Values are bound parameters; the column always comes from the catalog.
+  const where = spec.where === undefined ? {} : spec.where;
+  if (!where || typeof where !== "object" || Array.isArray(where) || (spec.comparison && Object.keys(where).length)) return null;
+  for (const [dimension, values] of Object.entries(where)) {
+    if (!DIMENSIONS.includes(dimension) || !entity[dimension] || !Array.isArray(values) || !values.length || values.length > MAX_WHERE_VALUES
+      || values.some(value => typeof value !== "string" || !value.trim() || value.length > 80)) return null;
+    const lowered = [...new Set(values.map(value => value.trim().toLowerCase()))];
+    conditions.push(`${normalizedColumn(entity[dimension])} IN (${lowered.map(() => "?").join(", ")})`);
+    params.push(...lowered);
+    labels.push(...lowered.map(quote));
+    filters[dimension] = lowered.length === 1 ? lowered[0] : lowered;
+  }
 
   if (spec.qualifiers.length) {
     const distinct = async column => (await store.prepare(`SELECT DISTINCT ${normalizedColumn(column)} AS value FROM ${entity.from} WHERE ${conditions[0]} LIMIT 101`).all(...params))
@@ -188,7 +209,7 @@ async function compute({ projectId, appTypeId, spec, store = db, signal, observe
   if (average) conditions.push(entity.durationPopulation);
   const selections = average ? `ROUND(AVG((${entity.duration})::NUMERIC), 2) AS value, COUNT(${entity.duration})::BIGINT AS sample_count` : "COUNT(*)::INTEGER AS count";
   const from = `FROM ${entity.from} WHERE ${conditions.join(" AND ")}`;
-  const groups = window ? ["day"] : comparisonDimension ? [comparisonDimension] : dimensions;
+  const groups = window ? ["day", ...dimensions] : comparisonDimension ? [comparisonDimension] : dimensions;
   if (!groups.length) {
     const sql = `SELECT ${selections} ${from}`;
     const row = await store.prepare(sql).get(...params);
@@ -199,25 +220,38 @@ async function compute({ projectId, appTypeId, spec, store = db, signal, observe
     return { value, filters, query: provenance(sql, labels), ...(average ? { unit: "milliseconds", sample_count: sampleCount } : {}) };
   }
 
-  const columns = window ? [`TO_CHAR(${entity.created} AT TIME ZONE 'UTC', 'YYYY-MM-DD')`] : groups.map(group => normalizedColumn(entity[group]));
+  const dayColumn = `TO_CHAR(${entity.created} AT TIME ZONE 'UTC', 'YYYY-MM-DD')`;
+  const columns = window ? [dayColumn, ...dimensions.map(group => normalizedColumn(entity[group]))] : groups.map(group => normalizedColumn(entity[group]));
   const aliases = groups.map((_, index) => index === 0 ? "label" : `label_${index + 1}`);
-  const rowLimit = window?.labels.length ?? (groups.length > 1 ? MAX_COMBINED_BUCKETS : MAX_BUCKETS);
+  const rowLimit = window ? (dimensions.length ? MAX_MATRIX_SERIES : window.labels.length) : (groups.length > 1 ? MAX_COMBINED_BUCKETS : MAX_BUCKETS);
   const keys = columns.map((column, index) => `${column} AS ${aliases[index]}`).join(", ");
   const orderBy = columns.map(column => `${column} NULLS LAST`).join(", ");
   const sql = `SELECT ${keys}, ${selections} ${from} GROUP BY ${columns.join(", ")} ORDER BY ${orderBy} LIMIT ${rowLimit + 1}`;
   const rows = await store.prepare(sql).all(...params);
   signal?.throwIfAborted();
   if (rows.length > rowLimit) return null;
-  const selectedLabels = window?.labels || (spec.comparison ? spec.qualifiers : null);
-  const data = selectedLabels ? selectedLabels.map(label => rows.find(row => row.label === label) || { label, count: 0 }) : rows;
-  const series = data.map(row => ({ label: groups.map((group, index) => row[aliases[index]]?.trim() || `No ${group} set`).join(" · "),
-    value: average ? number(row.value) : number(row.count), ...(average ? { sample_count: number(row.sample_count) ?? 0 } : {}) }));
+  const partLabel = (row, index) => row[aliases[index]]?.trim() || `No ${groups[index].replace(/_/g, " ")} set`;
+  let series;
+  if (window && dimensions.length) {
+    // Every day gets every observed group (zero when absent) so a stacked trend has no holes.
+    const columnLabels = [...new Set(rows.map(row => partLabel(row, 1)))];
+    if (window.labels.length * columnLabels.length > MAX_MATRIX_SERIES) return null;
+    const counts = new Map(rows.map(row => [`${row.label}\u0000${partLabel(row, 1)}`, number(row.count)]));
+    series = window.labels.flatMap(day => columnLabels.map(column => ({ label: `${day}${PART_SEPARATOR}${column}`, value: counts.get(`${day}\u0000${column}`) ?? 0 })));
+  } else {
+    const selectedLabels = window?.labels || (spec.comparison ? spec.qualifiers : null);
+    const data = selectedLabels ? selectedLabels.map(label => rows.find(row => row.label === label) || { label, count: 0 }) : rows;
+    series = data.map(row => ({ label: groups.map((_, index) => partLabel(row, index)).join(PART_SEPARATOR),
+      value: average ? number(row.value) : number(row.count), ...(average ? { sample_count: number(row.sample_count) ?? 0 } : {}) }));
+  }
+  // A part that contains the separator would make a combined label ambiguous.
+  if (groups.length > 1 && series.some(point => point.label.split(PART_SEPARATOR).length !== groups.length)) return null;
   if (series.some(point => point.label.length > 120)
     || new Set(series.map(point => point.label.toLowerCase())).size !== series.length || (!average && series.some(point => !Number.isSafeInteger(point.value)))) return null;
   const difference = spec.comparison && series.length === 2 && series.every(point => Number.isFinite(point.value))
     ? { value: Number(Math.abs(series[0].value - series[1].value).toFixed(2)),
       higher_label: series[0].value === series[1].value ? null : (series[0].value > series[1].value ? series[0].label : series[1].label) } : null;
-  return { filters, query: provenance(sql, labels), series, group_by: groups.join(" and "), complete: true, partition: !average && !spec.comparison,
+  return { filters, query: provenance(sql, labels), series, group_by: groups.join(" and "), ...(groups.length > 1 ? { group_dimensions: groups } : {}), complete: true, partition: !average && !spec.comparison,
     ...(window ? { period: { start_date: window.labels[0], end_date_exclusive: window.end.toISOString().slice(0, 10), time_zone: "UTC", complete_calendar_days: spec.days } } : {}),
     ...(difference ? { difference } : {}),
     ...(average ? { unit: "milliseconds" } : { total: series.reduce((total, point) => total + point.value, 0) }) };
@@ -268,5 +302,76 @@ async function hits({ projectId, user, question, history, filters = {}, store = 
   return result ? [factHit({ projectId, appTypeId, spec, result, asOf: observedAt.toISOString() })] : [];
 }
 
-module.exports = { ENTITIES, SCOPE_PERMISSIONS: Object.freeze(Object.fromEntries(Object.values(ENTITIES).map(entity => [entity.scope, [entity.permission]]))),
+// ---- Model-directed analytics -------------------------------------------------
+// A planner chooses a typed specification; the SQL, columns and permissions stay in this catalog.
+// Nothing here parses free text, so an unusual phrasing cannot silently become a different calculation.
+const specError = (message, code = "ANALYTICS_SPEC_INVALID") => Object.assign(new Error(message), { statusCode: 400, code, publicMessage: message });
+const dimensionLabel = dimension => dimension.replace(/_/g, " ");
+
+function catalog() {
+  return Object.entries(TOOL_ENTITIES).map(([name, key]) => {
+    const entity = ENTITIES[key];
+    return { entity: name, label: entity.label, dimensions: DIMENSIONS.filter(dimension => entity[dimension]),
+      measures: entity.duration ? ["count", "average_duration"] : ["count"], can_trend_by_creation_day: Boolean(entity.created) };
+  });
+}
+
+function normalizeSpec(input) {
+  const raw = input && typeof input === "object" && !Array.isArray(input) ? input : null;
+  if (!raw) throw specError("Provide an analytics specification object.");
+  const key = TOOL_ENTITIES[raw.entity] || (Object.hasOwn(ENTITIES, raw.entity) ? raw.entity : null);
+  if (!key) throw specError(`Unknown entity. Use one of: ${Object.keys(TOOL_ENTITIES).join(", ")}.`);
+  const entity = ENTITIES[key];
+  const groupBy = [...new Set((raw.group_by === undefined ? [] : Array.isArray(raw.group_by) ? raw.group_by : [raw.group_by]).map(value => String(value).trim().toLowerCase()))];
+  const days = raw.days === undefined || raw.days === null ? undefined : raw.days;
+  const metric = raw.measure === undefined || raw.measure === "count" ? undefined : raw.measure === "average_duration" ? "average" : null;
+  if (metric === null) throw specError("measure must be count or average_duration.");
+  const unsupported = groupBy.filter(dimension => !DIMENSIONS.includes(dimension) || !entity[dimension]);
+  if (unsupported.length) throw specError(`${entity.label} cannot be grouped by ${unsupported.join(", ")}. Available: ${DIMENSIONS.filter(dimension => entity[dimension]).join(", ")}.`);
+  if (groupBy.length > 2) throw specError("Group by at most two dimensions.");
+  if (days !== undefined && (!Number.isInteger(days) || days < 2 || days > MAX_DAYS)) throw specError(`days must be a whole number from 2 to ${MAX_DAYS}.`);
+  if (days !== undefined && groupBy.length > 1) throw specError("A daily trend can be split by at most one dimension.");
+  if (metric === "average" && !entity.duration) throw specError(`${entity.label} have no measured duration.`);
+  if (metric === "average" && days !== undefined) throw specError("Average duration cannot be combined with a daily trend.");
+  const where = {};
+  for (const [dimension, value] of Object.entries(raw.filters && typeof raw.filters === "object" && !Array.isArray(raw.filters) ? raw.filters : {})) {
+    if (!DIMENSIONS.includes(dimension) || !entity[dimension]) throw specError(`${entity.label} cannot be filtered by ${dimension}.`);
+    const values = (Array.isArray(value) ? value : [value]).map(item => String(item ?? "").trim().toLowerCase()).filter(Boolean);
+    if (!values.length || values.length > MAX_WHERE_VALUES) throw specError(`Filter ${dimension} needs 1 to ${MAX_WHERE_VALUES} values.`);
+    where[dimension] = [...new Set(values)];
+  }
+  return { entity: key, qualifiers: [], ...(Object.keys(where).length ? { where } : {}), ...(metric ? { metric } : {}),
+    ...(groupBy.length ? { groupBy: groupBy.length > 1 ? groupBy : groupBy[0] } : {}), ...(days !== undefined ? { days } : {}) };
+}
+
+// Valid values for the dimensions a request filters or groups on, so a near-miss ("fail" for "failed")
+// becomes an actionable correction instead of a silent zero.
+async function dimensionVocabulary({ projectId, appTypeId, spec, store = db, signal }) {
+  const entity = ENTITIES[spec.entity];
+  const application = applicationPredicate(entity.appKind, entity.alias, appTypeId);
+  const names = [...new Set([...Object.keys(spec.where || {}), ...groupDimensions(spec)])];
+  const vocabulary = {};
+  for (const dimension of names) {
+    signal?.throwIfAborted();
+    const rows = await store.prepare(`SELECT DISTINCT ${normalizedColumn(entity[dimension])} AS value FROM ${entity.from} WHERE ${entity.where}${application.sql} LIMIT 51`).all(projectId, ...application.params);
+    vocabulary[dimension] = rows.map(row => row.value).filter(Boolean).slice(0, 50);
+  }
+  return vocabulary;
+}
+
+/**
+ * Compute one authorized aggregate and package it as cited evidence.
+ * Returns { gap } when the request cannot be answered exactly (never an approximation).
+ */
+async function analyze({ projectId, appTypeId, spec, store = db, signal, observedAt = new Date() }) {
+  const vocabulary = await dimensionVocabulary({ projectId, appTypeId, spec, store, signal });
+  const unknown = Object.entries(spec.where || {}).flatMap(([dimension, values]) =>
+    values.filter(value => !vocabulary[dimension]?.includes(value)).map(value => ({ dimension, value })));
+  if (unknown.length) return { gap: `No ${dimensionLabel(unknown[0].dimension)} value matches "${unknown[0].value}".`, vocabulary };
+  const result = await compute({ projectId, appTypeId, spec, store, signal, observedAt });
+  if (!result) return { gap: "This breakdown has too many groups or is not supported. Narrow it with a filter, fewer dimensions or a shorter window.", vocabulary };
+  return { result, vocabulary, hit: factHit({ projectId, appTypeId, spec, result, asOf: observedAt.toISOString() }) };
+}
+
+module.exports = { catalog, normalizeSpec, analyze, TOOL_ENTITIES, MAX_MATRIX_SERIES, ENTITIES, SCOPE_PERMISSIONS: Object.freeze(Object.fromEntries(Object.values(ENTITIES).map(entity => [entity.scope, [entity.permission]]))),
   compute, detect, detectWithHistory, matchRequest, hits };

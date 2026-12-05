@@ -65,7 +65,10 @@ const createSynthesis = (deps) => {
         outcome = respondWithoutModel({ status: "insufficient_context", reason: "The selected evidence is no longer available under your current permissions." });
         return { outcome, provider, model, trustedDeterministic, claimVerifier, verificationMethod };
       }
-      const exactCalculation = computedAnswer(hits, contextPacket?.project_id);
+      // A calculation answers the whole turn only when it was the whole plan. When the model also read other
+      // records or relationships, the question may have parts the number does not cover, so it is narrated
+      // together with that evidence (and the exact calculation still supplies the table or chart).
+      const exactCalculation = Number(retrieval.assistant_read_tool_calls_used || 0) > 0 ? null : computedAnswer(hits, contextPacket?.project_id);
       if (exactCalculation) {
         return { outcome: exactCalculation, provider, model, trustedDeterministic: true, claimVerifier, verificationMethod };
       }

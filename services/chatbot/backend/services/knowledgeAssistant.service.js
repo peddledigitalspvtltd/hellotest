@@ -33,6 +33,9 @@ const LIVE_SCOPE_BY_SOURCE_KIND = Object.freeze({ requirement: "stories", test_c
 const { requestsSensitiveDisclosure, isOutsideDomain } = require("./assistant/domainGate");
 const ASSISTANT_TURN_TIMEOUT_MS = 120_000;
 const ANSWER_FINALIZATION_RESERVE_MS = 12_000;
+// Model-directed reads and plan-informed refinement must finish early enough that synthesis keeps this much of the
+// turn. Without a floor, a slow read could leave the answer model a few seconds and the user a fallback excerpt.
+const SYNTHESIS_MIN_WINDOW_MS = 35_000;
 const MIN_MODEL_CALL_GAP_MS = 300;
 const scheduleAssistantDelay = setTimeout;
 const cancelAssistantDelay = clearTimeout;
@@ -453,7 +456,8 @@ const requestGroundedAnswer = async ({ integration, question, hits, history = []
       { role: "system", content: [
         aiInstructionBlock("ai.knowledge.assistant", "knowledgeAssistant.request.10"),
         "Answer all supported parts of the original request using the combined authorized evidence. Lead with the direct answer in supported_claims. For product guidance give actionable steps in the order the user should take them. For project analysis explain the result and name material evidence gaps. Choose one presentation for the whole answer and avoid repeating its contents as separate summaries or raw tool output.",
-        "Use TEXT for narrative, BULLET_LIST for findings or steps, TABLE or COMPARISON for exact fields side by side, and METRIC for a few scalar facts. Use BAR_CHART for comparable groups, LINE_CHART for dated measurements, or PIE_CHART for a complete non-overlapping count breakdown. Honor an explicit format when supported. Bullet items must match their cited supported claims. Chart items must use exact native computed series label/value pairs, with their evidence IDs. Use returned calculations as recorded and avoid inventing values, percentages or missing groups. Mention a tool or retrieval status only if it materially limits the answer.",
+        "Use TEXT for narrative, BULLET_LIST for findings or steps, TABLE or COMPARISON for exact fields side by side, and METRIC for a few scalar facts. Use BAR_CHART for comparable groups, LINE_CHART for dated measurements, PIE_CHART for a complete non-overlapping count breakdown, or STACKED_BAR_CHART (items of {label, segments:[{label,value}], evidence_ids}) for a count split by two dimensions, copying every category, segment and value exactly from the computed evidence. Honor an explicit format when supported. Bullet items must match their cited supported claims. Chart items must use exact native computed series label/value pairs, with their evidence IDs. Use returned calculations as recorded and avoid inventing values, percentages or missing groups. Mention a tool or retrieval status only if it materially limits the answer.",
+        "When the request has several parts, answer each part in order: one short direct-answer claim first, then the supporting figures, then what they mean and what to do next. Keep supported_claims to the few that carry the answer (at most eight, each one sentence) because the application draws the table or chart from the cited computed evidence and a long answer risks running out of time. State a number only when it appears in the evidence, and say which measure and population it covers.",
         "Set presentation.recommended_type and presentation.structured_payload for the chosen format. Use each bullet as its own claim with matching text and citations. If a cited TEXT claim contains a Markdown list, put each item on its own line. Keep prose in short paragraphs.",
         ...(!contextPacket.evidence.length?[require('@hellotest/platform/backend/src/utils/aiPromptEnvelope').policy.context_gap]:[])
       ].join(" ") + aiInstructionBlock("ai.knowledge.assistant", "knowledgeAssistant.request.27") + JSON.stringify(modelRequest.output_schema) },
@@ -1094,9 +1098,9 @@ const gatherContext = async ({ sessionRow, user, userMessage, sanitizedQuestion,
   const totalCalls = retrievalRequest.budgets.max_tool_calls;
   if (mergedFilters.as_of) await assistantRead(() => knowledgeAuthorization.assertHistoricalAccess(user, sessionRow.project_id));
   const retrievalDeadline = () => Math.max(1, execution.current().turn.deadlineAt - Date.now() - ANSWER_FINALIZATION_RESERVE_MS);
-  const retrieveWith = (plan, maxToolCalls, extraBudgets = {}) => gateway.retrieveContext({
+  const retrieveWith = (plan, maxToolCalls, extraBudgets = {}, timeoutMs = retrievalDeadline()) => gateway.retrieveContext({
     request: { ...retrievalRequest, budgets: { ...retrievalRequest.budgets, ...extraBudgets, max_tool_calls: Math.max(0, maxToolCalls) } },
-    user, history, smartContext, integration, intentPlan: plan, focusSourceIds, signal: execution.current()?.signal, timeoutMs: retrievalDeadline()
+    user, history, smartContext, integration, intentPlan: plan, focusSourceIds, signal: execution.current()?.signal, timeoutMs: Math.max(1, timeoutMs)
   });
   const failedContext = (request) => {
     const budget = new knowledgeContracts.RetrievalBudget(request.budgets); budget.terminate(knowledgeContracts.TERMINATION_REASONS.FAILED);
@@ -1178,10 +1182,10 @@ const gatherContext = async ({ sessionRow, user, userMessage, sanitizedQuestion,
       const appTypeId = mergedFilters.app_type_id || sessionRow.app_type_id;
       readToolResult = await readToolLoop.run({ intentClass:planned.intentClass, proposedCalls:planned.readTools,
         projectId:sessionRow.project_id, appTypeId,
-        maxCalls:toolBudget, deadlineAt:execution.current().turn.deadlineAt-ANSWER_FINALIZATION_RESERVE_MS, signal:execution.current()?.signal,
+        maxCalls:toolBudget, deadlineAt:execution.current().turn.deadlineAt-ANSWER_FINALIZATION_RESERVE_MS-SYNTHESIS_MIN_WINDOW_MS, signal:execution.current()?.signal,
         dispatch:(name,args,options)=>{
           const scopedArgs={...args};
-          if(['hellotest_graph_resolve','hellotest_graph_context','hellotest_graph_trace','hellotest_context_graph_list','hellotest_context_graph_explore'].includes(name)) {
+          if(['hellotest_graph_resolve','hellotest_graph_context','hellotest_graph_trace','hellotest_context_graph_list','hellotest_context_graph_explore','hellotest_analytics_query'].includes(name)) {
             if(scopedArgs.app_type_id&&appTypeId&&scopedArgs.app_type_id!==appTypeId)
               throw createError('A read tool cannot switch the active application.',403,'MCP_CONTEXT_SCOPE_MISMATCH');
             if(appTypeId)scopedArgs.app_type_id=appTypeId;
@@ -1221,11 +1225,11 @@ const gatherContext = async ({ sessionRow, user, userMessage, sanitizedQuestion,
       source_kind_gaps: kindGaps, refined_with_plan: false, first_round_hits: context.hits.length };
     const remainingRetrieval = refinementBudgets(retrievalRequest.budgets, context);
     let refinedContext;
-    if (intentPlan && !sufficient && planAddsSomething && remainingCalls >= 2 && retrievalDeadline() > 1_500
+    if (intentPlan && !sufficient && planAddsSomething && remainingCalls >= 2 && retrievalDeadline() - SYNTHESIS_MIN_WINDOW_MS > 1_500
       && remainingRetrieval.max_rounds > 0 && remainingRetrieval.max_queries > 0 && remainingRetrieval.max_candidates > 0) {
       // The first round was not enough: read again with the plan's queries and source kinds.
       const refinedRequest = { ...retrievalRequest, budgets: { ...retrievalRequest.budgets, ...remainingRetrieval, max_tool_calls: remainingCalls } };
-      const refined = await settleRetrieval(retrieveWith(intentPlan, remainingCalls, remainingRetrieval), refinedRequest);
+      const refined = await settleRetrieval(retrieveWith(intentPlan, remainingCalls, remainingRetrieval, retrievalDeadline() - SYNTHESIS_MIN_WINDOW_MS), refinedRequest);
       retrievalToolCalls += usedCalls(refined.context);
       refinedContext = refined.context;
       retrieval.parallel_planning.refined_with_plan = !refined.failed;

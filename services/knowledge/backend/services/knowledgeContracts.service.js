@@ -2,7 +2,7 @@ const { aiInstructionBlock } = require('@hellotest/platform/backend/src/utils/ai
 const { createHash, randomUUID: uuid } = require("crypto");
 const { VERSION, PRESENTATIONS, STAGES, JSON_SCHEMAS, MODEL_ANSWER_SCHEMA, validateContract, validateNode, contractError } = require("./knowledgeContractSchemas.service");
 const { validateGroundedClaims, validatePresentation, normalizeClaimText } = require("./knowledgeGrounding.service");
-const { computedPresentation, isComputedSource, readComputedFact } = require("./knowledgeChartGrounding");
+const { additionalPresentations, computedPresentation, isComputedSource, readComputedFact } = require("./knowledgeChartGrounding");
 const { groupParagraphs, renderParagraph, renderAnswerBody } = require("./knowledgeAnswerBody");
 const {validContentScope,witnessVisible} = require('./knowledgeGraphEvidence');
 const CONTRACTS = Object.freeze({
@@ -584,6 +584,8 @@ const buildAnswerContract = ({ outcome, contextPacket, terminationReason, claimV
   const requestedBullets = !plainTextRequested && /\b(?:bullet(?:ed)? (?:list|points|summary)|in bullets)\b/i.test(displayQuestion);
   const bullets = requestedBullets && presentation.presentation.recommended_type !== "BULLET_LIST" && claims.length && claims.every(claim => claim.statement.length <= 2000)
     ? { recommended_type: "BULLET_LIST", structured_payload: { items: claims.map(claim => ({ text: claim.statement, evidence_ids: claim.evidence_ids })) } } : null;
+  const primaryPresentation = bullets || computed || presentation.presentation;
+  const extraPresentations = status === "answered" || isProviderFallback ? additionalPresentations(packet, claims, primaryPresentation) : [];
   const answer = {
     ...contractFields("AnswerContract"),
     answer_id: uuid(),
@@ -596,7 +598,8 @@ const buildAnswerContract = ({ outcome, contextPacket, terminationReason, claimV
       summary,
       ...(paragraphs.length ? { paragraphs } : {})
     },
-    presentation: bullets || computed || presentation.presentation,
+    presentation: primaryPresentation,
+    ...(extraPresentations.length ? { additional_presentations: extraPresentations } : {}),
     summary,
     findings: rendered,
     recommendations: [],

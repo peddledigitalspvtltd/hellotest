@@ -17,12 +17,16 @@ const loadComponent = (file, imports = require) => {
   return output;
 };
 const formattedText = loadComponent("../../../platform/frontend/src/shared/components/FormattedText.tsx", path => path.endsWith(".css") ? {} : require(path));
-const chartExports = loadComponent("../../frontend/components/KnowledgeChart.tsx");
+const chartModel = loadComponent("../../frontend/lib/knowledgeChartModel.ts");
+const chartExports = loadComponent("../../frontend/components/KnowledgeChart.tsx", path => path.endsWith(".css") ? {} : path === "../lib/knowledgeChartModel" ? chartModel : require(path));
+const tableExports = loadComponent("../../frontend/components/KnowledgeTable.tsx", path => path === "../lib/knowledgeChartModel" ? chartModel
+  : path === "./KnowledgeFormattedText" ? { knowledgeInlineText: formattedText.knowledgeInlineText } : require(path));
 const componentExports = {};
 const source = readFileSync(new URL("../../frontend/components/KnowledgeAnswer.tsx", import.meta.url), "utf8");
 new Function("require", "exports", transpile(source))((path) => path === "../lib/knowledgeAnswer" ? helpers
   : path === "./KnowledgeFormattedText" ? { KnowledgeFormattedText: formattedText.FormattedText, knowledgeInlineText: formattedText.knowledgeInlineText }
     : path === "./KnowledgeChart" ? chartExports
+    : path === "./KnowledgeTable" ? tableExports
     : require(path), componentExports);
 const message = (overrides = {}) => ({ id: "message", role: "assistant", content: "Legacy content", citations: [{ id: "e1", title: "Permission design", uri: "https://example.test/source" }], context_packet: { contract_version: "1.0", packet_id: "packet", evidence: [{ id: "e1", evidence_id: "e1", title: "Permission design", uri: "https://example.test/source", freshness: { current: true }, visibility: { state: "FULL" } }], retrieval: { status: "COMPLETE" } }, answer_contract: { contract_type: "AnswerContract", contract_version: "1.0", status: "answered", summary: "The design changed.", claims: [{ claim_id: "c1", statement: "The source supports this statement.", classification: "SUPPORTED", evidence_ids: ["e1"] }], citation_ids: ["e1"], evidence_gaps: [], presentation: { recommended_type: "TEXT", structured_payload: {} }, limitations: { retrieval_status: "COMPLETE" }, ...overrides } });
 const html = (input) => renderToStaticMarkup(createElement(componentExports.KnowledgeAnswer, { message: input, onEvidenceOpen() {} }));
@@ -247,4 +251,77 @@ test('restored answers derive their status from the retained contract without ne
   assert.equal(helpers.knowledgeAnswerGrounding(input),'refused');
   input.answer_contract.status='answered';input.answer_contract.claims=[];
   assert.equal(helpers.knowledgeAnswerGrounding(input),'insufficient_context');
+});
+
+const stacked = (items, extra = {}) => ({ recommended_type: "STACKED_BAR_CHART", structured_payload: { title: "Defects by status and severity", unit: "defects", items, ...extra } });
+const stackItem = (label, ...segments) => ({ label, segments: segments.map(([name, value]) => ({ label: name, value })), evidence_ids: ["e1"] });
+
+test("a stacked bar chart renders legend, totals and a data table, and is accepted only with finite cited segments", () => {
+  const items = [stackItem("open", ["high", 3], ["low", 2]), stackItem("closed", ["high", 1], ["low", 4])];
+  const markup = html(message({ presentation: stacked(items) }));
+  assert.match(markup, /aria-label="Stacked bar chart: Defects by status and severity"/);
+  assert.match(markup, /aria-label="Legend"/);
+  assert.match(markup, /knowledge-chart-stacks/);
+  assert.match(markup, /<th scope="col">Total<\/th>/);
+  assert.match(markup, /<th scope="row">open<\/th><td>3<\/td><td>2<\/td><td>5<\/td>/);
+  assert.match(markup, /Copy CSV/);
+  assert.equal(helpers.validateKnowledgePresentation(stacked(items), new Set(["e1"])).type, "STACKED_BAR_CHART");
+  for (const bad of [
+    [stackItem("open", ["high", -1])], [stackItem("open", ["high", Infinity])], [stackItem("open", ["high", 0])], [{ ...stackItem("open", ["high", 1]), evidence_ids: ["outside"] }],
+    [{ ...stackItem("open", ["high", 1]), segments: [] }], [], Array.from({ length: 31 }, (_, index) => stackItem(`c${index}`, ["x", 1]))
+  ]) assert.equal(helpers.validateKnowledgePresentation(stacked(bad), new Set(["e1"])).type, "TEXT");
+});
+
+test("a dated stacked chart is drawn as columns along one baseline with a legend", () => {
+  const days = ["2026-11-27", "2026-11-28", "2026-11-29", "2026-11-30"];
+  const markup = html(message({ presentation: stacked(days.map((day, index) => stackItem(day, ["failed", index], ["passed", 5 + index]))) }));
+  assert.match(markup, /<svg[^>]*class="knowledge-chart-svg"/);
+  assert.equal(markup.split('class="knowledge-chart-segment"').length - 1, 7, "the zero-height failed segment of the first day is not drawn");
+  assert.match(markup, /11-27/);
+  assert.match(markup, /aria-label="Legend"/);
+});
+
+test("the donut folds a ninth group into Other for the picture while the table keeps every group", () => {
+  const items = Array.from({ length: 10 }, (_, index) => ({ label: `Group ${index + 1}`, value: 10 - index, evidence_ids: ["e1"] }));
+  const markup = html(message({ presentation: { recommended_type: "PIE_CHART", structured_payload: { title: "Share", items } } }));
+  assert.match(markup, /knowledge-chart-donut/);
+  assert.match(markup, /<span class="knowledge-chart-breakdown-label">Other<\/span>/);
+  assert.equal(markup.split("<th scope=\"row\">Group").length - 1, 10);
+});
+
+test("chart arithmetic is exact: folding, axis maxima and spreadsheet-safe CSV", () => {
+  const model = require("typescript").transpileModule(readFileSync(new URL("../../frontend/lib/knowledgeChartModel.ts", import.meta.url), "utf8"), { compilerOptions: { module: 1, target: 9 } }).outputText;
+  const exports = {}; new Function("exports", model)(exports);
+  const folded = exports.groupedSlices(Array.from({ length: 10 }, (_, index) => ({ label: `g${index}`, value: index + 1 })), 8);
+  assert.equal(folded.length, 8);
+  assert.deepEqual(folded.at(-1), { label: "Other", value: 1 + 2 + 3 }, "the three smallest groups are folded");
+  assert.equal(folded.reduce((sum, slice) => sum + slice.value, 0), 55, "folding never changes the total");
+  assert.deepEqual([exports.niceMax(0), exports.niceMax(7), exports.niceMax(13), exports.niceMax(180), exports.niceMax(1000)], [1, 10, 20, 200, 1000]);
+  assert.equal(exports.csvFromRows([["a,b", "=SUM(1)", "-5", "say \"hi\""]]), '"a,b",\'=SUM(1),-5,"say ""hi"""');
+  const columns = exports.stackedColumns([{ label: "a", segments: [{ label: "x", value: 1 }] }, { label: "b", segments: [{ label: "y", value: 2 }, { label: "x", value: 1 }] }]);
+  assert.deepEqual(columns.segmentLabels, ["x", "y"]);
+  assert.deepEqual(columns.categories[0].segments, [{ label: "x", value: 1 }, { label: "y", value: 0 }]);
+  assert.equal(columns.maximum, 3);
+});
+
+test("answer tables align numbers, count rows and can be copied as CSV", () => {
+  const presentation = { recommended_type: "TABLE", structured_payload: { columns: [{ key: "name", label: "Test case" }, { key: "steps", label: "Steps" }],
+    rows: [{ cells: { name: "Login", steps: "4" }, evidence_ids: ["e1"] }, { cells: { name: "Logout", steps: "12" }, evidence_ids: ["e1"] }] } };
+  const markup = html(message({ presentation }));
+  assert.match(markup, /<th class="is-numeric" scope="col">Steps<\/th>/);
+  assert.match(markup, /<td class="is-numeric">12<\/td>/);
+  assert.doesNotMatch(markup, /<td class="is-numeric">Login/);
+  assert.match(markup, /2 rows/);
+  assert.match(markup, /Copy CSV/);
+});
+
+test("additional visuals for further calculations render after the primary one and invalid extras are dropped", () => {
+  const pie = { recommended_type: "PIE_CHART", structured_payload: { title: "Runs by status", items: [{ label: "passed", value: 8, evidence_ids: ["e1"] }, { label: "failed", value: 2, evidence_ids: ["e1"] }] } };
+  const bad = { recommended_type: "PIE_CHART", structured_payload: { items: [{ label: "x", value: 1, evidence_ids: ["outside"] }] } };
+  const markup = html(message({ presentation: stacked([stackItem("open", ["high", 3]), stackItem("closed", ["low", 4])]), additional_presentations: [pie, bad] }));
+  const first = markup.indexOf("Stacked bar chart: Defects by status and severity");
+  const second = markup.indexOf("Pie chart: Runs by status");
+  assert.ok(first > -1 && second > first, "primary visual first, then the additional one");
+  assert.equal(markup.split("knowledge-answer-extra").length - 1, 1, "the unverifiable extra is not rendered");
+  assert.equal(helpers.validateKnowledgeAnswer({ ...message(), answer_contract: { ...message().answer_contract } }).additionalPresentations.length, 0);
 });

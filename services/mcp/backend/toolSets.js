@@ -57,7 +57,7 @@ const KNOWLEDGE_TOOLS = new Set([
 ]);
 const RECORD_TOOLS = new Set([
   'hellotest_capabilities', 'hellotest_operation_describe', 'hellotest_operation_read',
-  'hellotest_database_schema', 'hellotest_database_query', 'hellotest_project_get', 'hellotest_test_case_steps_get'
+  'hellotest_database_schema', 'hellotest_database_query', 'hellotest_analytics_query', 'hellotest_project_get', 'hellotest_test_case_steps_get'
 ]);
 const ACTION_TOOLS = new Set(['hellotest_operation_prepare', 'hellotest_operation_execute', 'hellotest_operation_status']);
 const AUTOMATION_TOOLS = new Set([

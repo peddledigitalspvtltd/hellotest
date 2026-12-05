@@ -60,3 +60,36 @@ attach its packet to a different saved reply. Recording an answer does not
 approve a proposed action or establish that automation executed successfully.
 Relationship presentations require exact directed, typed packet witnesses and
 canonical endpoints, in addition to visible citations.
+
+### Complex requests, exact analytics and visual answers
+
+The intent model decomposes a request into the facts each part needs and chooses
+the narrowest read tool for each. Counts, totals, shares, distributions,
+comparisons and trends use `hellotest_analytics_query`: it computes complete
+groups from fixed, permission-checked projections (up to two dimensions, exact
+filters, an optional trailing window of complete UTC days) instead of paging
+records, so a total is never inferred from a sample. A near-miss filter value
+returns the project's valid values and the continuation planner corrects the
+call. Calls are confined to the selected application, share the turn's
+tool-call budget and are audited at the MCP boundary like every other read.
+`hellotest_database_query` is for listing individual records; its receipts hold
+up to 25 rows so a "list the ..." request can be a useful table.
+
+Model-directed reads and plan-informed refinement must finish with at least 35
+seconds (plus the 12-second finalization reserve) left in the turn, so a slow
+read cannot leave synthesis with only a few seconds. If synthesis still fails,
+the exact calculations are rendered deterministically as a table or chart. A
+calculation answers a turn by itself only when it was the whole plan; when
+other records were also read, the answer is narrated from the combined
+evidence.
+
+Answers choose among text, bullets, tables, metrics, bar, line, pie (shown as a
+donut; a ninth group folds into "Other" in the picture, never in the data),
+and **stacked bar** charts. A count split by two dimensions is a stacked bar
+(dated categories become columns for a trend) or a status-by-priority grid with
+totals. Every category, segment and value must equal the native calculation, so
+a model cannot draw a chart the data does not support. A request that cites
+several calculations shows one exact visual for each (`additional_presentations`,
+up to three). Every table and chart can be copied as CSV, and copied or
+exported answers carry each visual as text. Percentages are accepted in claims
+only when they are exact shares of a complete count partition.

@@ -352,12 +352,66 @@ test("a chat turn is idempotent, grounded, degrades gracefully and rechecks acce
     assert.equal(response.assistant_message.status, "answered");
     const presentation = response.answer_contract.presentation;
     assert.equal(presentation.recommended_type, "TABLE");
-    assert.deepEqual(presentation.structured_payload.rows.map(row => row.cells), [
-      { group: "closed · No priority set", value: "1" },
-      { group: "open · high", value: "1" },
-      { group: "open · medium", value: "1" }
-    ]);
+    // A two-dimension count is a grid: one row per status, one column per priority, and a total.
+    assert.deepEqual(presentation.structured_payload.columns.map(column => column.label), ["Status", "high", "medium", "No priority set", "Total"]);
+    assert.deepEqual(presentation.structured_payload.rows.map(row => Object.values(row.cells)), [["closed", "0", "0", "1", "1"], ["open", "1", "1", "0", "2"]]);
     assert.ok(response.citations.some(citation => citation.label === "Computed count of defects by status and priority"));
+  });
+
+  await t.test("a multi-part analytical request reads exact breakdowns through MCP and answers with a stacked chart and a second exact visual", async (subtest) => {
+    fx.reset();
+    await db.query(`INSERT INTO executions(id,project_id,app_type_id,name,status,duration_ms) VALUES
+      ('ana-run-1','turn-project','turn-app','A','passed',10),('ana-run-2','turn-project','turn-app','B','failed',20),('ana-run-3','turn-project','turn-app','C','failed',30)`);
+    await db.query("UPDATE executions SET created_at=CURRENT_TIMESTAMP - INTERVAL '2 days' WHERE id IN ('ana-run-1','ana-run-2')");
+    await db.query("UPDATE executions SET created_at=CURRENT_TIMESTAMP - INTERVAL '3 days' WHERE id = 'ana-run-3'");
+    subtest.after(() => db.query("DELETE FROM executions WHERE id LIKE 'ana-run-%'"));
+    fx.script.plan = () => ({ search_queries: ["defects by status and severity"], source_kinds: ["bug"], information_needs: ["defect split", "daily run results"],
+      retrieval_strategy: "hybrid_evidence", intent_class: "aggregate", read_tools: [
+        { name: "hellotest_analytics_query", arguments: { entity: "defects", group_by: ["status", "severity"] } },
+        { name: "hellotest_analytics_query", arguments: { entity: "test_runs", group_by: ["status"], days: 7 } },
+        { name: "hellotest_analytics_query", arguments: { entity: "test_cases", group_by: ["automation_status"], filters: { status: ["opened"] } } }] });
+    let invalid;
+    fx.script.continue = (input) => {
+      invalid = JSON.parse(input.messages[1].content).prior_read_results.find(item => item.result?.gap);
+      return { read_tools: [{ name: "hellotest_analytics_query", arguments: { entity: "test_cases", group_by: ["automation_status"], filters: { status: ["ready"] } } }] };
+    };
+    fx.script.synthesize = (input) => {
+      const computed = evidenceOf(input).filter(item => /computed_fact/.test(item.content));
+      const defects = computed.find(item => /defects/.test(item.content)), runs = computed.find(item => /test runs/.test(item.content));
+      return { status: "answered", executive_summary: "Defects and runs are summarised.", findings: [], recommendations: [], evidence_gaps: [],
+        citation_ids: [defects.evidence_id, runs.evidence_id], supported_claims: [
+          { statement: "Defects are split across status and severity.", citation_ids: [defects.evidence_id] },
+          { statement: "Test runs are split by day and status.", citation_ids: [runs.evidence_id] }] };
+    };
+    const response = await assistant.respond({ sessionId: await fx.newSession(), message: "Show defects by status and severity as a stacked chart, plus daily test run results for the last week", user, clientTurnId: "turn-multi-analytics" });
+    assert.equal(response.assistant_message.status, "answered");
+    assert.deepEqual(calls.map(call => call.kind), ["plan", "continue", "synthesize"]);
+    assert.match(invalid.result.gap, /No status value matches "opened"/, "a near-miss filter is reported with its valid values, not answered with zero");
+    assert.ok(invalid.result.valid_values.status.includes("ready"));
+    assert.equal(response.retrieval.assistant_read_tool_calls_used, 4);
+    const presentation = response.answer_contract.presentation;
+    assert.equal(presentation.recommended_type, "STACKED_BAR_CHART");
+    const open = presentation.structured_payload.items.find(item => item.label === "open");
+    assert.deepEqual(open.segments.map(segment => [segment.label, segment.value]), [["high", 1], ["low", 1]]);
+    assert.equal(response.answer_contract.additional_presentations.length, 1);
+    const trend = response.answer_contract.additional_presentations[0];
+    assert.equal(trend.recommended_type, "STACKED_BAR_CHART", "a daily trend split by status is stacked columns");
+    assert.equal(trend.structured_payload.items.length, 7, "every day of the window is present");
+    assert.equal(trend.structured_payload.items.flatMap(item => item.segments).reduce((sum, segment) => sum + segment.value, 0), 3);
+    assert.deepEqual(trend.structured_payload.items.map(item => item.label), [...trend.structured_payload.items.map(item => item.label)].sort(), "days are chronological");
+    const audited = await db.prepare("SELECT COUNT(*)::INT AS n FROM mcp_audit_events WHERE project_id='turn-project' AND tool='hellotest_analytics_query'").get();
+    assert.equal(audited.n, 4, "every model-selected analytics read is audited at the MCP boundary");
+  });
+
+  await t.test("analytics calls cannot leave the selected application", async (subtest) => {
+    fx.reset();
+    await db.query("INSERT INTO app_types(id,project_id,name,type) VALUES ('ana-other-app','turn-project','Other','web')");
+    subtest.after(() => db.query("DELETE FROM app_types WHERE id = 'ana-other-app'"));
+    fx.script.plan = () => ({ search_queries: ["runs"], source_kinds: ["execution"], information_needs: ["runs"], retrieval_strategy: "hybrid_evidence", intent_class: "aggregate",
+      read_tools: [{ name: "hellotest_analytics_query", arguments: { entity: "test_runs", group_by: ["status"], app_type_id: "ana-other-app" } }] });
+    const response = await assistant.respond({ sessionId: (await assistant.createSession({ projectId: fx.project, appTypeId: "turn-app", title: "Scoped", user })).id, message: "Show test runs by status and explain which status needs attention", user, clientTurnId: "turn-analytics-scope" });
+    const call = response.retrieval.read_tool_loop.calls.find(item => item.name === "hellotest_analytics_query");
+    assert.equal(call?.status, "failed", "a tool call naming another application is refused");
   });
 
   await t.test("a count question the typed filters cannot express exactly is not answered with a misleading total", async () => {

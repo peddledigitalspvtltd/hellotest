@@ -40,6 +40,7 @@ The direct API endpoint is `/mcp`; the browser reverse-proxy endpoint is `/api/m
 | `hellotest_context_build` | Cited, budgeted live project and knowledge evidence |
 | `hellotest_database_schema` | Actual fields of permitted PostgreSQL projections and relationships |
 | `hellotest_database_query` | Bounded, parameterized read projections |
+| `hellotest_analytics_query` | Exact counts, durations, distributions and daily trends over fixed projections; complete groups or a corrective gap |
 | `hellotest_knowledge_fetch` | Exact indexed fragment with fresh source ACL/version/readiness checks |
 | `hellotest_graph_resolve` | Exact canonical/native IDs, titles and curated aliases, with ambiguity and visibility checks |
 | `hellotest_graph_context` | Exact typed entity seeds, bounded graph expansion and authorized source passages |

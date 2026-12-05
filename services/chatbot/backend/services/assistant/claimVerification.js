@@ -29,17 +29,42 @@ const identifiers = (statement) => [...new Set((String(statement).match(new RegE
 // Figures with at least two digits, or a decimal / percentage, so "step 2" is not flagged.
 const figures = (statement) => [...new Set((String(statement).match(/\b\d{2,}(?:[.,]\d+)?%?|\b\d+[.,]\d+%?|\b\d+%/g) || []).map((value) => value.replace(/,/g, "")))];
 
+// Totals and shares that follow arithmetically from a complete count partition. They are derived here, from the
+// same native series the answer cites, so "high severity is 60% of open defects" is checkable and not merely allowed.
+function derivedFigures(fact) {
+  const empty = { totals: [], shares: [] };
+  if (fact.metric !== "count" || fact.partition !== true || !Array.isArray(fact.series) || !(fact.total > 0)) return empty;
+  const groups = [fact.series.map(item => item.value)];
+  if (Array.isArray(fact.group_dimensions) && fact.group_dimensions.length === 2) {
+    for (const index of [0, 1]) {
+      const sums = new Map();
+      for (const item of fact.series) sums.set(item.parts?.[index], (sums.get(item.parts?.[index]) || 0) + item.value);
+      groups.push([...sums.values()]);
+    }
+  }
+  const totals = groups.flat();
+  return { totals, shares: totals.map(value => value / fact.total * 100) };
+}
+const shareMatches = (shares, value) => shares.some(share => Number.isInteger(value) ? Math.round(share) === value : Math.abs(share - value) < 0.051);
+
 function hasUncomputedFigure(statement, evidence) {
   const facts = evidence.map(item => readComputedFact(item));
   if (!facts.length || facts.some(fact => !fact)) return false;
-  const supported = new Set(facts.flatMap(fact => [fact.value, fact.total, fact.sample_count, fact.difference?.value, fact.period?.complete_calendar_days,
-    ...(Array.isArray(fact.series) ? fact.series.flatMap(item => [item?.value, item?.sample_count]) : [])]).filter(Number.isFinite));
+  const derived = facts.map(derivedFigures);
+  const shares = derived.flatMap(item => item.shares);
+  const supported = new Set([...derived.flatMap(item => item.totals), ...facts.flatMap(fact => [fact.value, fact.total, fact.sample_count, fact.difference?.value, fact.period?.complete_calendar_days,
+    ...(Array.isArray(fact.series) ? fact.series.flatMap(item => [item?.value, item?.sample_count]) : [])])].filter(Number.isFinite));
   const exactDates = facts.flatMap(fact => [fact.as_of, fact.period?.start_date, fact.period?.end_date_exclusive,
     ...(Array.isArray(fact.series) ? fact.series.map(item => item?.label) : [])])
     .flatMap(value => typeof value === "string" ? value.match(/^\d{4}-\d{2}-\d{2}/) || [] : []);
   const prose = exactDates.reduce((text, date) => text.replaceAll(date, " "), String(statement));
   const numbers = Array.from(prose.matchAll(/(?<![\p{L}\p{N}])([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:e[-+]?\d+)?)(?:([ \t]*(?:%|percent\b|percentage points?\b))|(?=ms\b|$|[^\p{L}\p{N}]))/giu));
-  return numbers.some(([, number, percent]) => percent || !supported.has(Number(number.replace(/,/g, ""))));
+  return numbers.some(([, number, percent]) => {
+    const value = Number(number.replace(/,/g, ""));
+    // "percentage points" is a difference between shares, which is not derived here.
+    if (percent) return /point/i.test(percent) || !shareMatches(shares, value);
+    return !supported.has(value);
+  });
 }
 
 /**

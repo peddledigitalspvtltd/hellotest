@@ -3416,7 +3416,8 @@ export type KnowledgeAnswerContract = {
   contract_version: "AnswerContract.v1" | string;
   schema_id?: string;
   status: string;
-  presentation: string | { recommended_type: "TEXT" | "BULLET_LIST" | "TABLE" | "TIMELINE" | "COMPARISON" | "RELATIONSHIP_GRAPH" | "METRIC" | "BAR_CHART" | "LINE_CHART" | "PIE_CHART" | "DOCUMENT_RESULTS" | "IMAGE_RESULTS"; structured_payload?: Record<string, unknown> };
+  presentation: string | { recommended_type: "TEXT" | "BULLET_LIST" | "TABLE" | "TIMELINE" | "COMPARISON" | "RELATIONSHIP_GRAPH" | "METRIC" | "BAR_CHART" | "LINE_CHART" | "PIE_CHART" | "STACKED_BAR_CHART" | "DOCUMENT_RESULTS" | "IMAGE_RESULTS"; structured_payload?: Record<string, unknown> };
+  additional_presentations?: Array<{ recommended_type: string; structured_payload?: Record<string, unknown> }>;
   summary: string;
   answer?: { summary?: string; paragraphs?: Array<{ text: string; evidence_ids: string[]; claim_ids?: string[]; classification?: string }> };
   claims: Array<{ claim_id?: string; statement: string; text?: string; classification?: string; evidence_ids: string[] }>;

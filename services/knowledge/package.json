@@ -23,6 +23,7 @@
     "./backend/services/knowledgeIntentPlanning.service": "./backend/services/knowledgeIntentPlanning.service.js",
     "./backend/services/knowledgeRag.service": "./backend/services/knowledgeRag.service.js",
     "./backend/services/knowledgeRetrieval.service": "./backend/services/knowledgeRetrieval.service.js",
+    "./backend/services/knowledgeAggregates.service": "./backend/services/knowledgeAggregates.service.js",
     "./backend/services/knowledgeApplicationSerializers": "./backend/services/knowledgeApplicationSerializers.service.js",
     "./backend/services/knowledgeWorkerMetrics": "./backend/services/knowledgeWorkerMetrics.service.js",
     "./backend/services/knowledgeSourceLifecycle.service": "./backend/services/knowledgeSourceLifecycle.service.js",
