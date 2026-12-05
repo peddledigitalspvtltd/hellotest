@@ -1115,6 +1115,81 @@ test('three native read-only verifications share one actor decision and keep the
 
 const formSnapshot=(code,fields)=>({content:[{type:'text',text:`${native(code).content[0].text}\n### Snapshot\n${fields}`}]});
 
+test('sign-in identity recovery grounds Username in the observed Email field and keeps the credential binding',async()=>{
+ const fields='- main [ref=e5]:\n  - textbox "Email" [ref=e16]\n  - textbox "Password" [ref=e17]\n  - button "Sign in to HelloTest" [ref=e18]';
+ const email='fixture@example.test',password='Synthetic fixture password';
+ const passwordEnvironmentKey='HELLOTEST_R_PASSWORD';
+ const login='await expect(page.getByRole("textbox",{name:"Email",exact:true})).toBeVisible();\n'
+  +'await expect(page.getByRole("textbox",{name:"Password",exact:true})).toBeVisible();\n'
+  +'await expect(page.getByRole("button",{name:"Sign in to HelloTest",exact:true})).toBeVisible();';
+ const emailWrite='await page.getByLabel("Email",{exact:true}).fill(params["r.username"]);';
+ const passwordWrite='await page.getByLabel("Password",{exact:true}).fill(params["r.password"]);';
+ const nativePasswordWrite=`await page.getByLabel("Password",{exact:true}).fill(process.env.${passwordEnvironmentKey});`;
+ const find={name:'browser_find',inputSchema:{type:'object',properties:{text:{type:'string'}},required:['text']}};
+ const form={name:'browser_fill_form',inputSchema:{type:'object',required:['fields'],properties:{fields:{type:'array'}}}};
+ const steps=[
+  {id:'entry',step_order:1,step_type:'web',action:'Open the HelloTest application sign-in page',
+   expected_result:'The sign-in form is displayed with Username and Password inputs and a way to submit credentials'},
+  {id:'credentials',step_order:2,step_type:'web',action:'Enter credentials on the sign-in form: Username=@r.username and Password=@r.password',
+   expected_result:'The Username field shows @r.username and the Password field is populated',parameter_references:['r.username','r.password']}
+ ];
+ const f=fixture({catalog:[...tools,find,form],steps,navigation:formSnapshot(goto,''),parameterBindings:{
+  parameterValues:{'r.username':email},references:{'@r.password':passwordEnvironmentKey},
+  secretBindings:{[passwordEnvironmentKey]:'r.password'},secrets:{[passwordEnvironmentKey]:password}
+ },
+  actor:(request,count)=>{
+   const packet=JSON.parse(request.prompt);
+   if(count===1)return {tool:{name:'browser_find',arguments:{text:'Username'}}};
+   assert.deepEqual(packet.sign_in_form_evidence.controls.identity,{role:'textbox',name:'Email',ref:'e16'});
+   if(count===2){
+    assert.equal(packet.latest_observation.tool,'browser_snapshot');
+    assert.ok(packet.current_section_outcomes.some(outcome=>outcome.target==='Email'));
+    return {done:true};
+   }
+   if(count===3)return {done:true};
+   if(count===4){
+    assert.equal(packet.host_feedback.code,'AUTOMATION_UPSTREAM_SIGN_IN_PROOF_REQUIRED');
+    return {tool:{name:'browser_click',arguments:{ref:'e18'}}};
+   }
+   if(count===5){
+    assert.equal(packet.host_feedback.code,'AUTOMATION_UPSTREAM_SIGN_IN_ACTION_MISMATCH');
+    return {tool:type('e16','@r.password')};
+   }
+   if(count===6){
+    assert.equal(packet.host_feedback.code,'AUTOMATION_UPSTREAM_SIGN_IN_BINDING_MISMATCH');
+    return {tool:type('e16',email)};
+   }
+   if(count===7){
+    assert.equal(packet.host_feedback.code,'AUTOMATION_UPSTREAM_SIGN_IN_BINDING_MISMATCH');
+    return {tool_calls:[type('e16','@r.username'),type('e17','@r.password')]};
+   }
+   if(count===8){
+    assert.ok(packet.sign_in_form_evidence.credential_bindings.every(binding=>binding.confirmed));
+    return {tool:{name:'browser_fill_form',arguments:{fields:[{target:'e16',name:'Email',type:'textbox',value:'@r.username'}]}}};
+   }
+   assert.equal(packet.host_feedback.code,'AUTOMATION_UPSTREAM_SIGN_IN_CREDENTIAL_CONFIRMED');
+   return {done:true};
+  },call:async(name,args)=>{
+   if(name==='browser_find')return {content:[{type:'text',text:'### Result\nNo matches found for "Username".'}]};
+   if(name==='browser_snapshot')return formSnapshot('',fields);
+   assert.equal(name,'browser_type');
+   assert.equal(args.text,args.ref==='e16'?email:passwordEnvironmentKey);
+   return formSnapshot(args.ref==='e16'?emailWrite:nativePasswordWrite,fields);
+  },source:request=>{
+   const packet=JSON.parse(request.prompt);
+   assert.ok(packet.authored_outcomes.some(outcome=>outcome.target==='Email'));
+   return {automation_code:request.step.id==='entry'?`${goto}\n${login}`:[emailWrite,passwordWrite,
+    'await expect(page.getByRole("textbox",{name:"Email",exact:true})).toHaveValue(params["r.username"]);',
+    'await expect(page.getByRole("textbox",{name:"Password",exact:true})).not.toHaveValue("");'].join('\n')};
+  }});
+ const result=await f.run();
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_find','browser_snapshot','browser_type','browser_type']);
+ assert.equal(result.browser_evidence.live_validation.status,'observed');
+ assert.equal(f.saved.length,2);
+ assert.match(f.saved[1].automation_code,/getByLabel\("Email",\{exact:true\}\)\.fill\(params\["r.username"\]\)/);
+ assert.ok(!JSON.stringify({requests:f.requests,saved:f.saved}).includes(password));
+});
+
 test('a text write that reveals dependent fields withholds the rest of its actor batch',async()=>{
  const original='- textbox "Country" [ref=e16]\n- textbox "Postal code" [ref=e17]';
  const changed='- textbox "Country" [ref=e16]\n- textbox "Region" [ref=e17]\n- textbox "Postal code" [ref=e18]';

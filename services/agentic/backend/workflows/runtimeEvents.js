@@ -1,6 +1,6 @@
 const { sanitizeAiText } = require("@hellotest/platform/backend/src/security/aiTextPolicy");
 const { sanitizeInternalErrorText } = require("@hellotest/platform/backend/src/utils/serviceErrors");
-const { failureResolution } = require('./failureResolutions');
+const { failureResolution, automationActorStopCodes, actorFeedbackMessage } = require('./failureResolutions');
 const { isRetryableGenerationError } = require('@hellotest/contracts/runtime/retry');
 const { isPostgresConnectionFailure: databaseConnectionFailure } = require('@hellotest/platform/backend/src/utils/postgresConnectionRetry');
 const safeMessage = (value, fallback = "This node failed. Review its configuration and connection.") =>
@@ -15,7 +15,7 @@ const outputContractFailures = new Set(['AI_INVALID_JSON','AI_INVALID_TOOL_ARGUM
   'AI_ASSURANCE_REVIEW_INVALID','AI_REVIEW_INVALID','AI_OUTPUT_TRUNCATED']);
 const terminalFailures = new Set([...outputContractFailures,'AI_PROVIDER_REFUSAL','AI_BUDGET_EXCEEDED',
   'AI_INPUT_BUDGET_EXCEEDED','AGENT_BUDGET_EXCEEDED','AGENT_DEADLINE','NODE_TIMEOUT','DEADLINE_EXCEEDED','WORKFLOW_DEADLINE',
-  'MCP_UNAUTHORIZED','MCP_ACCESS_DENIED','MCP_HOST_DENIED','MCP_ORIGIN_DENIED','CORS_ORIGIN_DENIED']);
+  'MCP_UNAUTHORIZED','MCP_ACCESS_DENIED','MCP_HOST_DENIED','MCP_ORIGIN_DENIED','CORS_ORIGIN_DENIED',...automationActorStopCodes]);
 const unknownOutcome = failure => Boolean(failure?.outcome_unknown || failure?.transactionOutcomeUnknown);
 const retryable = (failure = {}) => !unknownOutcome(failure) && !failure.generation_received && failure.nonRetryable !== true
   && failure.retryable !== false && !terminalFailures.has(failure.code) && [408, 429, 500, 502, 503, 504].includes(failure.statusCode);
@@ -82,6 +82,14 @@ function failureInfo(input) {
  // Keep the original classification visible while guarding uncertain effects.
  const outcomeUnknown = unknownOutcome(failure);
  const category = outcomeUnknown ? 'outcome_unknown' : failureCategory;
+ const actorStopped = automationActorStopCodes.includes(code);
+ const feedback = (Array.isArray(failure.validation_feedback) ? failure.validation_feedback : []).slice(0, 5);
+ // Actor rejections carry classifications. Project reviewed text from the code
+ // so browser evidence and rejected model responses cannot reach the workflow.
+ const actorFeedback = actorStopped ? feedback.flatMap(item => {
+   const message = actorFeedbackMessage(item?.code);
+   return message ? [{...(identifier(item.step_id) ? {step_id:item.step_id} : {}),code:item.code,message}] : [];
+ }) : [];
  const resolution = code === 'NODE_EXECUTION_FAILED' && !origin.automation_engineer && artifact.artifact_task !== 'automation-engineer'
    ? undefined : failureResolution(classification,code,outcomeUnknown,failure.effect_dispatched === true);
  const fallback = failure.transactionOutcomeUnknown && (failureCategory === 'execution' || databaseUnavailable)
@@ -125,23 +133,25 @@ function failureInfo(input) {
       ...(identifier(artifact.case_client_id)?{case_client_id:artifact.case_client_id}:{})}
   }:{}),
   ...(Number.isFinite(failure.retryAfterMs) && failure.retryAfterMs >= 0 ? {retry_after_ms:Math.min(failure.retryAfterMs,86400000)} : {}),
-  ...(Array.isArray(failure.validation_errors) ? { validation_errors:failure.validation_errors.slice(0,8).filter(item=>item&&typeof item==='object').map(item=>({
+  ...(!actorStopped && Array.isArray(failure.validation_errors) ? { validation_errors:failure.validation_errors.slice(0,8).filter(item=>item&&typeof item==='object').map(item=>({
     ...(typeof item.path==='string'?{path:diagnosticText(item.path).slice(0,200)}:{}),
     ...(typeof item.keyword==='string'&&/^[A-Za-z][A-Za-z0-9_$-]{0,63}$/.test(item.keyword)&&identifier(item.keyword)?{keyword:item.keyword}:{}),
     ...(typeof item.required_property==='string'&&/^[A-Za-z_][A-Za-z0-9_.-]{0,99}$/.test(item.required_property)&&identifier(item.required_property)?{required_property:item.required_property}:{}),
     ...(typeof item.issue==='string'?{issue:diagnosticText(item.issue).slice(0,500)}:{}),
     ...(typeof item.message==='string'?{message:diagnosticText(item.message).slice(0,500)}:{})
   })).filter(item=>Object.keys(item).length) } : {}),
-  ...(['AUTOMATION_BUILD_INCOMPLETE','AUTOMATION_UPSTREAM_BUILD_INCOMPLETE','AUTOMATION_UPSTREAM_SOURCE_INVALID','AUTOMATION_UPSTREAM_ACTION_OUTCOME_UNCONFIRMED'].includes(failure.code) ? {
+  ...(actorStopped || ['AUTOMATION_BUILD_INCOMPLETE','AUTOMATION_UPSTREAM_BUILD_INCOMPLETE','AUTOMATION_UPSTREAM_SOURCE_INVALID','AUTOMATION_UPSTREAM_ACTION_OUTCOME_UNCONFIRMED'].includes(failure.code) ? {
     ...Object.fromEntries(["completed_sections", "total_sections"].filter(key => Number.isInteger(failure[key]) && failure[key] >= 0 && failure[key] <= 200).map(key => [key, failure[key]])),
-    validation_feedback: (Array.isArray(failure.validation_feedback) ? failure.validation_feedback : []).slice(0, 5)
+    validation_feedback: actorStopped ? actorFeedback : feedback
       .filter(item => item && typeof item.message === "string").map(item => ({
         ...(typeof item.step_id === "string" && /^[\w:-]{1,255}$/.test(item.step_id) ? { step_id: item.step_id } : {}),
         ...(typeof item.code === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(item.code) ? { code: item.code } : {}),
         message: diagnosticText(item.message).slice(0, 500),
       })),
   } : {}),
-  message: safeMessage(failure.publicMessage, fallback), retryable: retryable(failure),
+  message: actorStopped ? (outcomeUnknown ? 'The outcome of an earlier operation is unknown. Verify the original operation before rebuilding.'
+    : actorFeedback[0]?.message || resolution?.cause) : safeMessage(failure.publicMessage, fallback),
+  retryable: retryable(failure),
  };
 }
 function log(result, event) {

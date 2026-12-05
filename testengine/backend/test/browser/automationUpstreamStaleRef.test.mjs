@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
 import { createRequire } from 'node:module';
+import { expect } from 'playwright/test';
 import { registerAutomationPlaywrightMcp, PLAYWRIGHT_MCP_ENDPOINT } from '../../dist/lib/automationPlaywrightMcp.js';
 
 const require = createRequire(import.meta.url);
@@ -278,4 +279,70 @@ test('a real MCP text write reveals a dependent field before the builder admits 
   assert.deepEqual(calls.filter(call => call.name === 'browser_type').map(call => call.args.target), [currentPostal]);
   assert.equal(result.side_effects.browser_actions, 2);
   assert.match(result.updates[0].automation_code, /Canada[\s\S]*K1A 0B1[\s\S]*Address details ready/);
+});
+
+test('the real MCP sign-in form binds the configured username to the Email input', { timeout: 45000 }, async t => {
+  const prior = process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
+  process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = [prior, '127.0.0.1'].filter(Boolean).join(',');
+  const app = Fastify();
+  app.get('/', (_request, reply) => reply.type('text/html').send(`<!doctype html><title>Sign in</title>
+    <main><form>
+      <label>Email <span aria-hidden="true">*</span><input type="email" autocomplete="email" autofocus required></label>
+      <label>Password <span aria-hidden="true">*</span><input type="password" autocomplete="current-password" required></label>
+      <button>Sign in to HelloTest</button>
+    </form></main>`));
+  await registerAutomationPlaywrightMcp(app, async () => {}, { validateTarget: async () => ({ address: '127.0.0.1', port: 80 }),
+    launchBrowser: options => upstream.chromium.launch({ ...options, executablePath: require('playwright').chromium.executablePath() }) });
+  const startUrl = (await app.listen({ host: '127.0.0.1', port: 0 })) + '/';
+  t.after(async () => {
+    await app.close();
+    if (prior === undefined) delete process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
+    else process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = prior;
+  });
+  const init = await invoke(app, 'initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'sign-in-identity-fixture', version: '1' },
+    capabilities: {}, _meta: { hellotest: { start_url: startUrl } } });
+  const session = init.headers['mcp-session-id'];
+  assert.ok(session);
+  await invoke(app, 'notifications/initialized', {}, session, null);
+  const { tools } = (await invoke(app, 'tools/list', {}, session)).json().result;
+  const typed = [];
+  let turns = 0;
+  const result = await buildWithUpstreamPlaywright({
+    startUrl, interactive: true, validate: inspectExecutablePlan,
+    steps: [{ id: 'credentials', step_order: 1, action: 'Enter credentials on the sign-in form: Username=@r.username and Password=@r.password',
+      expected_result: 'The Username field shows @r.username and the Password field is populated', parameter_references: ['r.username', 'r.password'] }],
+    parameterBindings: { parameterValues: { 'r.username': 'qa@example.test', 'r.password': 'Fictional login fixture' } },
+    browser: { tools, close: async () => {}, call: async (name, args) => {
+      if (name === 'browser_type') typed.push(args.target);
+      return (await invoke(app, 'tools/call', { name, arguments: args }, session)).json().result;
+    } },
+    complete: async request => {
+      const packet = JSON.parse(request.prompt);
+      if (request.phase === 'upstream_browser_actor') {
+        if (++turns > 1) return { done: true };
+        const { identity, password } = packet.sign_in_form_evidence.controls;
+        assert.equal(identity.name, 'Email');
+        assert.equal(password.name, 'Password');
+        return { tool_calls: [
+          { name: 'browser_type', arguments: { target: identity.ref, text: '@r.username' } },
+          { name: 'browser_type', arguments: { target: password.ref, text: '@r.password' } }
+        ] };
+      }
+      assert.equal(request.phase, 'upstream_source');
+      return { automation_code: [packet.native_emitted_code,
+        'await expect(page.getByRole("textbox",{name:"Email",exact:true})).toHaveValue(params["r.username"]);',
+        'await expect(page.getByRole("textbox",{name:"Password",exact:true})).not.toHaveValue("");'].join('\n') };
+    }
+  });
+  assert.equal(typed.length, 2);
+  assert.equal(new Set(typed).size, 2);
+  assert.equal(result.browser_evidence.live_validation.status, 'observed');
+  assert.match(result.updates[0].automation_code, /Email[\s\S]*\.fill\(params\["r.username"\]\)/);
+  const replayBrowser = await upstream.chromium.launch({ executablePath: require('playwright').chromium.executablePath() });
+  t.after(() => replayBrowser.close());
+  const page = await replayBrowser.newPage();
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const replay = new AsyncFunction('page', 'expect', 'params', result.updates[0].automation_code);
+  await replay(page, expect, { 'r.username': 'replay@example.test', 'r.password': 'Second fictional fixture' });
+  await expect(page.getByRole('textbox', { name: 'Email', exact: true })).toHaveValue('replay@example.test');
 });

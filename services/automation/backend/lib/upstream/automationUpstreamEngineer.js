@@ -16,7 +16,7 @@ const { apiCaptureNames } = require('@hellotest/platform/backend/src/utils/testS
 const { generateApiSection } = require('../build/automationApiProgram');
 const { buildFailureProgress } = require('../build/automationBuildFailureProgress');
 const { authoredOutcomeRequirements, bindObservedOutcomeAliases, missingAuthoredOutcomes, authoredNavigationContract, selectedOptionLabelOutcome, groupedFormContract, groupedFormOutcomes,
- authoredEditableTextOutcome, expectsNativeOptionAvailability, observedOptionAvailability } = require('./automationUpstreamOutcome');
+ authoredEditableTextOutcome, expectsNativeOptionAvailability, observedOptionAvailability, signInFormIntent, observedSignInForm } = require('./automationUpstreamOutcome');
 const { authoredActionClauses, authoredActionRequirements, singlePurposeButtonIntent, uniqueObservedPurposeButton,
  unmatchedAuthoredActions, nativeAuthoredActionReceipt, normalizeConfirmedDialogClick, conflictingAuthoredTarget, targetMatches } = require('./automationUpstreamAuthoredActions');
 const { liveBuildInputBlocker } = require('../build/automationBuildInputPreflight');
@@ -815,7 +815,13 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
     const signature=JSON.stringify([feedback.code,feedback.message,feedback.validation_errors,feedback.confirmed_controls]);
     repeatedInvalidProposals=lastInvalidProposal===signature?repeatedInvalidProposals+1:1;
     lastInvalidProposal=signature;
-    if(repeatedInvalidProposals>=3)throw Object.assign(fail('The model kept returning an invalid browser proposal after correction feedback.','AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED'),{failure_stage:'model'});
+    if(repeatedInvalidProposals>=3)throw Object.assign(fail('The model kept returning an invalid browser proposal after correction feedback.','AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED'),{
+     failure_stage:'model',
+     ...(/^[A-Z][A-Z0-9_]{0,95}$/.test(feedback.code||'')?{validation_feedback:[{step_id:step.id,code:feedback.code}]}:{}),
+     ...(feedback.code==='AUTOMATION_UPSTREAM_BLOCKER_EVIDENCE_INVALID'?{
+      publicMessage:'Repeated blocker proposals cited browser searches without the required verification check. Review the authored expectation against the observed control.'
+     }:{})
+    });
     modelFeedback=feedback;
     await onProgress({phase:'automation.agent.model.proposal.retry',level:'warning',message:'Requesting a corrected model proposal for this section.',
      details:{...identity(step.id),error_code:feedback.code,action_outcome:'not_attempted'}});
@@ -1053,6 +1059,26 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
     return verification&&!verification.result.isError&&verifiedFieldValues.get(verification)===expected?target:false;
    };
    const authoredOutcomes=authoredOutcomeRequirements({action:redact(String(step.action||'')),expected_result:redact(String(step.expected_result||''))});
+   const signInIntent=signInFormIntent(step);
+   const confirmedCredentialBindings=new Set();
+   let retainedSignInOutcomes,signInCorrectionOffered=false;
+   const signInEvidence=()=>{
+    const observed=signInIntent&&observedSignInForm(step,completeSnapshotTargets.get(currentFullSnapshot)||[]);
+    if(!observed||!Object.values(observed.controls).every(({name,context})=>redact(name)===name
+     &&(context||[]).every(scope=>redact(scope.name)===scope.name)))return null;
+    retainedSignInOutcomes={page:activePage,outcomes:observed.outcomes};
+    return observed;
+   };
+   let signInRefreshUsed=false;
+   const refreshSignInEvidence=async()=>{
+    const tool=catalog.get('browser_snapshot');
+    if(signInRefreshUsed||section.length>=maxCallsPerSection||!tool||toolArgumentIssues(tool.inputSchema,{}).length)return;
+    signInRefreshUsed=true;
+    try{
+     const snapshots=await observeSnapshot({},step.id,maxCallsPerSection-section.length);
+     section.push(...snapshots);current=snapshots.at(-1);
+    }catch(error){if(!canRetainAfterObservationTransportFailure(error))throw error;}
+   };
    const expectedResult=String(step.expected_result||'');
    const protectedOutcomeValue=!expectedResult.includes(privateValueMask)&&(parameterTemplateParts(expectedResult)||[])
     .some(part=>privateScope.availability[part.reference]==='configured');
@@ -1124,6 +1150,19 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
    if(!authoringBlocker){
    for(let turn=0;turn<maxCallsPerSection+5;turn++){
     await guard();
+    const signInAfterEdit=signInIntent?.mode==='enter'&&current&&!current.result.isError&&isTextOnlyMutation(current)&&!currentFullSnapshot;
+    if(signInAfterEdit||signInIntent&&current?.tool==='browser_find'&&currentTargetObservation!==currentFullSnapshot)await refreshSignInEvidence();
+    const signIn=signInEvidence();
+    const currentSignInTargets=snapshotTargets.get(currentTargetObservation)||[];
+    const modelSignInEvidence=signIn&&{
+     evidence_id:currentFullSnapshot.evidence_id,
+     controls:Object.fromEntries(Object.entries(signIn.controls).map(([field,{role,name,ref}])=>[field,{
+      role,name,...(currentSignInTargets.some(item=>item.ref===ref&&item.role===role&&item.name===name)?{ref}:{})
+     }])),
+     credential_bindings:signIn.bindings.map(binding=>({control:binding.name,reference:tokenFor(binding.parameter),confirmed:confirmedCredentialBindings.has(binding.parameter)})),
+     instruction:'This is the observed sign-in form. In this step the authored identity denotes the account credential field. Verify its actual accessible name. Enter only the exact configured value into the mapped control and retain the separate authored submission step. For a populated password check use presence/nonempty evidence without reading or exposing its exact value.'
+    };
+    const currentOutcomes=signIn?[...authoredOutcomes,...signIn.outcomes]:authoredOutcomes;
     const grouped=interactive&&completeGroupedFormEvidence();
     if(grouped){
      confirmedFormFields=grouped;
@@ -1221,13 +1260,14 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
       question:formWritesConfirmed?'Which named scope or retained state still requires current evidence? Use one focused read for that requirement. If the MCP tool cannot express it, cite the current evidence and report the limitation so the exact expectation can be retained in source.'
        :'Which authored value has not been confirmed yet? Use its exact scoped binding and the current textbox evidence.'}}:{}),
      current_section:{id:step.id,action:step.action,expected_result:step.expected_result},
+     ...(modelSignInEvidence?{sign_in_form_evidence:modelSignInEvidence}:signInIntent?{sign_in_form_planning:'The account identity may be called Username, Email or a combined label on the current sign-in form. Inspect the current page for the credential field, Password and a sign-in action. Keep any exact label expectation and original credential binding.'}:{}),
      ...(currentFormChanges?{form_control_changes:currentFormChanges.evidence_id===currentTargetObservation?.evidence_id?currentFormChanges:{
       ...currentFormChanges,added:currentFormChanges.added.map(({ref,...field})=>field),changed:currentFormChanges.changed.map(({ref,...field})=>field)
      }}:{}),
      ...(authoredActions.length?{current_section_actions:{confirmed:authoredActions.length-pendingActions.length,remaining:pendingActions},
       action_planning:interactive?'Perform the listed exact named controls in their authored order. Use a fresh native ref and retain earlier confirmed actions. A different control or an assertion cannot complete an authored action. Only use a prerequisite when required to reach the current target.'
        :'Retain these actions for executable source. Record only locator and contract evidence available on the starting page.'}:{}),
-     ...(authoredOutcomes.length?{current_section_outcomes:authoredOutcomes,
+     ...(currentOutcomes.length?{current_section_outcomes:currentOutcomes,
       outcome_planning:interactive?'Plan evidence for each listed authored outcome and the full expected result after the final action. Preserve scope, polarity, exact values and scoped parameter references. Choose native read-only checks where they can establish the requirement. When native checks cannot express a requirement, collect precise evidence for its saved assertion and report a genuine mismatch as a blocker. An earlier action or a generic success message cannot establish a separate outcome.'
        :'Preserve all authored expected results as executable assertions. Only use checks that meaningfully apply to the starting page and pass the remaining checks to source authoring.'}:{}),
      planner_budget:{section_tool_calls:{limit:maxCallsPerSection,used:section.length,remaining:remainingToolCalls,includes_host_snapshots:true},
@@ -1298,6 +1338,22 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
     }
     if(decision?.done===true&&decision.tool===undefined&&(decision.tool_calls===undefined||Array.isArray(decision.tool_calls)&&decision.tool_calls.length===0)){
      if(interactive){
+      if(signInIntent){
+       if(!signInEvidence())await refreshSignInEvidence();
+       const requiredCredentials=signInIntent.mode==='enter'?[signInIntent.identity_parameter,signInIntent.password_parameter]:[];
+       const remainingCredentials=requiredCredentials.filter(parameter=>!confirmedCredentialBindings.has(parameter));
+       if(!signInEvidence()||remainingCredentials.length){
+        if(signInCorrectionOffered){
+         await stopLiveValidation(step,'The browser did not establish the sign-in form and its required credential entry.',{kind:'observation_unavailable'});
+         ready=true;
+         break;
+        }
+        signInCorrectionOffered=true;
+        modelFeedback={code:'AUTOMATION_UPSTREAM_SIGN_IN_PROOF_REQUIRED',remaining_credentials:remainingCredentials.map(tokenFor),
+         message:'Establish the current sign-in controls and complete any remaining credential entries with their original bindings. Retain confirmed writes.'};
+        continue;
+       }
+      }
       await establishPurposeButton();
       if(authoredNavigation&&!navigatedAsAuthored()){
        await rejectProposal({code:'AUTOMATION_UPSTREAM_AUTHORED_NAVIGATION_REQUIRED',message:'The exact authored destination has no successful native navigation receipt. Navigate to it once and verify the current outcome.'});
@@ -1397,7 +1453,7 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
        message:'The authored actions are complete and their outcome check remains unresolved. Continue with read-only verification or report the mismatch. No new browser action was dispatched.'};
       break;
      }
-     let args;
+     let args,credentialBindings;
      try{
       let submitted=request?.arguments||{};
       privateScope.assertArguments(submitted);
@@ -1412,6 +1468,32 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
       args=resolveSecretReferences(request?.name,submitted,privateScope.references,bindings.secrets,privateScope.parameterValues);
       privateScope.assertArguments(args);
       args=validateRequest({...request,arguments:args},catalog,{interactive,startUrl,tabs,step});
+      if(signInIntent&&changesBrowserState(request.name,args)){
+       const credentialWrite=['browser_type','browser_fill_form'].includes(request.name)&&!args.submit;
+       if(signInIntent.mode==='enter'?!credentialWrite:request.name!=='browser_navigate'){
+        throw fail(signInIntent.mode==='enter'?'Enter the credentials in this section. Submit only in the separate authored step.'
+         :'Open and verify the sign-in form in this section. Enter credentials and submit only in their authored steps.','AUTOMATION_UPSTREAM_SIGN_IN_ACTION_MISMATCH');
+       }
+      }
+      if(signInIntent?.mode==='enter'&&['browser_type','browser_fill_form'].includes(request.name)){
+       const currentSignIn=signInEvidence();
+       const writes=request.name==='browser_type'?[{ref:args.target??args.ref,value:args.text,type:'textbox'}]
+        :(args.fields||[]).map(field=>({...field,ref:field.target??field.ref}));
+       const submittedValues=request.name==='browser_type'?[submitted.text]:submitted.fields.map(field=>field.value);
+       const targets=snapshotTargets.get(currentTargetObservation)||[];
+       if(!currentSignIn||!writes.length||writes.some((write,index)=>{
+        const binding=currentSignIn.bindings.find(item=>item.ref===write.ref);
+        if(write.type!=='textbox'||!binding||!targets.some(item=>item.ref===binding.ref&&item.name===binding.name&&item.role===binding.role))return true;
+        const reference=tokenFor(binding.parameter),submittedValue=submittedValues[index];
+        const parts=parameterTemplateParts(submittedValue),privateBinding=privateScope.references[reference];
+        const originalBinding=parts?.length===1&&parts[0].key===binding.parameter||typeof privateBinding==='string'&&submittedValue===privateBinding;
+        return !originalBinding||resolveInput(reference,'text')!==write.value;
+       }))throw fail('Use the observed sign-in identity and password controls with their original scoped credential references. Enter only into the matching fields and keep submission for its authored step.','AUTOMATION_UPSTREAM_SIGN_IN_BINDING_MISMATCH');
+       credentialBindings=currentSignIn.bindings.filter(binding=>writes.some(write=>write.ref===binding.ref));
+       if(credentialBindings.some(binding=>confirmedCredentialBindings.has(binding.parameter))){
+        throw fail('That credential entry already has a confirmed browser receipt. Check it or enter only the remaining credential.','AUTOMATION_UPSTREAM_SIGN_IN_CREDENTIAL_CONFIRMED');
+       }
+      }
       if(changesFormChoices(request.name,args)&&(!catalog.has('browser_snapshot')||maxCallsPerSection-section.length<2))throw fail('A native choice needs enough tool allowance for both the action and its current page snapshot. No choice was dispatched.','AUTOMATION_UPSTREAM_TOOL_INVALID');
       if(mismatchedFixedInput({inputs:fixedInputs,name:request.name,args,targets:snapshotTargets.get(currentTargetObservation)||[],resolve:resolveInput})){
        throw fail('The proposed value would change a fixed manual input. Retain its exact configured reference or authored literal. Inspect the current control and report a blocker if it cannot accept that value.','AUTOMATION_UPSTREAM_AUTHORED_INPUT_MISMATCH');
@@ -1421,7 +1503,7 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
       }
      }catch(error){
       if(error.code==='AUTOMATION_UPSTREAM_OPTION_EVIDENCE_REQUIRED'&&!choiceOptions.length&&await refreshAuthoredChoice())break;
-      if(['AUTOMATION_UPSTREAM_TOOL_INVALID','AUTOMATION_UPSTREAM_PRIVATE_BINDING_SCOPE','AUTOMATION_UPSTREAM_PARAMETER_INVALID','AUTOMATION_UPSTREAM_AUTHORED_INPUT_MISMATCH','AUTOMATION_UPSTREAM_OPTION_EVIDENCE_REQUIRED'].includes(error.code)){
+      if(['AUTOMATION_UPSTREAM_TOOL_INVALID','AUTOMATION_UPSTREAM_PRIVATE_BINDING_SCOPE','AUTOMATION_UPSTREAM_PARAMETER_INVALID','AUTOMATION_UPSTREAM_AUTHORED_INPUT_MISMATCH','AUTOMATION_UPSTREAM_OPTION_EVIDENCE_REQUIRED','AUTOMATION_UPSTREAM_SIGN_IN_ACTION_MISMATCH','AUTOMATION_UPSTREAM_SIGN_IN_BINDING_MISMATCH','AUTOMATION_UPSTREAM_SIGN_IN_CREDENTIAL_CONFIRMED'].includes(error.code)){
        await rejectProposal({code:error.code,message:error.message+' No browser action was dispatched from this rejected request.'});break;
       }
       throw error;
@@ -1573,6 +1655,10 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
      const confirmedAction=!first.result.isError&&changesBrowserState(request.name,args);
      if(confirmedAction){
       confirmedActions.record(actionKeys);
+      if(credentialBindings){
+       const writtenTargets=request.name==='browser_type'?[args.target??args.ref]:args.fields.map(field=>field.target??field.ref);
+       for(const binding of credentialBindings)if(writtenTargets.includes(binding.ref))confirmedCredentialBindings.add(binding.parameter);
+      }
       const changedTargets=actionPages.get(first)===activePage?fullyObservedTextTargets(first):null;
       for(const proof of editorOutcomes.values()){
        if(!changedTargets||changedTargets.some(target=>sameTextbox(proof.original,target)))proof.current=false;
@@ -1670,8 +1756,10 @@ async function buildWithUpstreamPlaywright({steps,startUrl,brief='',context={},p
     try{const snapshot=await observe('browser_snapshot',{},step.id);section.push(snapshot);current=snapshot;}
     catch(error){if(!canRetainAfterObservationTransportFailure(error))throw error;}
    }
-   const sourceOutcomes=authoringBlocker?authoredOutcomes:[...bindObservedOutcomeAliases(authoredOutcomes,
-    outcomeTargets(completeSnapshotTargets.get(currentFullSnapshot))),...confirmedFormFields];
+   const signInOutcomes=!authoringBlocker||authoringBlocker.stopped_at_step_id===step.id
+    ? signInEvidence()?.outcomes||(retainedSignInOutcomes?.page===activePage?retainedSignInOutcomes.outcomes:[]) : [];
+   const sourceOutcomes=[...(authoringBlocker?authoredOutcomes:bindObservedOutcomeAliases(authoredOutcomes,
+    outcomeTargets(completeSnapshotTargets.get(currentFullSnapshot)))),...confirmedFormFields,...signInOutcomes];
    const dialogAssertionTargets=authoringBlocker?[]:outcomeTargets(completeDialogAssertions.get(currentFullSnapshot));
    const emitted=section.filter(item=>!item.result.isError&&!editorFollowupReads.has(item)).map(item=>item.code).filter(Boolean).join('\n');
    const lockedNativeActions=confirmedGroupedWrites

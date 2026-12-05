@@ -149,6 +149,117 @@ function bindObservedOutcomeAliases(requirements, targets) {
   });
 }
 
+const signInWord = '(?:sign[ -]?in|log[ -]?in)';
+const signInIdentity = '(?:user ?name|email(?: address)?)';
+const authFieldRef = /^(?:f\d+)?e\d+$/;
+const openingSignIn = new RegExp(`^(?:open|visit|navigate to|go to)\\s+[^;\\r\\n]*?\\b${signInWord}\\s+(?:page|form|screen)[.!]?$`, 'iu');
+const signInPresence = new RegExp(`^(?:the\\s+)?${signInWord}\\s+(?:form|page|screen)\\s+(?:is (?:displayed|visible|shown) with|shows|contains|presents)\\s+(${signInIdentity})\\s+and\\s+(password)\\s+(?:inputs|fields|textboxes)\\s+and\\s+(?:a way to submit credentials|a submit control|(?:a|the) ${signInWord} button)[.!]?$`, 'iu');
+const credentialAction = new RegExp(`^(?:enter|fill in|type)\\s+(?:the\\s+)?credentials\\s+(?:on|in|into)\\s+(?:the\\s+)?${signInWord}\\s+form\\s*:\\s*(${signInIdentity})\\s*=\\s*(.+?)\\s+and\\s+(password)\\s*=\\s*(.+?)[.!]?$`, 'iu');
+const credentialResult = new RegExp(`^(?:the\\s+)?(${signInIdentity})\\s+field\\s+(?:shows|retains|displays)\\s+(.+?)\\s+and\\s+(?:the\\s+)?(password)\\s+field\\s+is\\s+(?:populated|filled|nonempty|non-empty)[.!]?$`, 'iu');
+
+/** Unquoted functional sign-in wording identifies a credential role. Quoted
+ * controls and label assertions keep their original authored meaning. */
+function signInFormIntent(step) {
+  const action = authoredText(step?.action).trim();
+  const expectation = authoredText(step?.expected_result).trim();
+  const shown = openingSignIn.test(action) && signInPresence.exec(expectation);
+  if (shown) return {mode:'open', identity:shown[1], password:shown[2]};
+  const entry = credentialAction.exec(action);
+  const values = entry && credentialResult.exec(expectation);
+  if (!values || nameKey(entry[1]) !== nameKey(values[1])) return null;
+  const identity = authoredValue(entry[2])?.parameter;
+  const password = authoredValue(entry[4])?.parameter;
+  if (!identity || !password || identity === password || identity !== authoredValue(values[2])?.parameter) return null;
+  return {mode:'enter', identity:entry[1], password:entry[3], identity_parameter:identity, password_parameter:password};
+}
+
+const signInControlKinds = {
+  identity: {role:'textbox'},
+  password: {role:'textbox'},
+  submit: {role:'button'}
+};
+const loginIdentityName = /^(?:user ?name|email(?: address)?|(?:user ?name or email|email(?: address)? or user ?name))$/i;
+const loginSubmitName = /^(?:sign[ -]?in|log[ -]?in)(?: to [\p{L}\p{N}][\p{L}\p{N} &'._-]{0,80})?$/iu;
+
+function sharedAuthScope(controls) {
+  const nodes = Object.values(controls);
+  const explicit = nodes.map(node=>node.auth_scopes?.findLast(scope=>['form','dialog'].includes(scope.role)));
+  if (explicit.some(Boolean)) return explicit.every(scope=>scope && scope.ref===explicit[0]?.ref && scope.role===explicit[0].role);
+  const branches = nodes.map(node=>{
+    const scopes=node.auth_scopes||[];
+    const main=scopes.findLastIndex(scope=>scope.role==='main');
+    return main<0?null:{main:scopes[main].ref,children:scopes.slice(main+1)};
+  });
+  if (branches.some(branch=>!branch || branch.main!==branches[0]?.main)) return false;
+  if (branches.every(branch=>!branch.children.length)) return true;
+  return branches[0].children.some(scope=>branches.slice(1)
+    .every(branch=>branch.children.some(candidate=>candidate.role===scope.role && candidate.ref===scope.ref)));
+}
+
+function observedSignInForm(step, targets = []) {
+  const intent = signInFormIntent(step);
+  if (!intent) return null;
+  const identityCandidates = targets.filter(node=>node.role==='textbox' && loginIdentityName.test(nameKey(node.name)));
+  const namedIdentities = identityCandidates.filter(node=>nameKey(node.name)===nameKey(intent.identity));
+  const identities = namedIdentities.length ? namedIdentities : identityCandidates;
+  const passwords = targets.filter(node=>node.role==='textbox' && nameKey(node.name)==='password');
+  const submits = targets.filter(node=>node.role==='button' && loginSubmitName.test(nameKey(node.name)));
+  if ([identities,passwords,submits].some(matches=>matches.length!==1)) return null;
+  const controls = {identity:identities[0], password:passwords[0], submit:submits[0]};
+  if (Object.values(controls).some(node=>!authFieldRef.test(node.ref)||node.in_frame)
+    || controls.identity.disabled || controls.password.disabled || !sharedAuthScope(controls)) return null;
+  // An authored e-mail field requires an observed e-mail-capable identity label.
+  if (/^email/i.test(intent.identity) && !/\bemail\b/i.test(controls.identity.name)) return null;
+  const form = Object.fromEntries(Object.entries(controls).map(([key,node])=>[key,{...signInControlKinds[key],name:node.name}]));
+  const check = (control, matcher, expected) => ({
+    id:`sign-in-${control}`,kind:'sign-in control',target:controls[control].name,
+    authored_target:intent[control],form,control,required_matchers:[matcher],...(expected?{expected}:{})
+  });
+  const bindings = intent.mode==='enter'?['identity','password'].map(control=>({
+    ref:controls[control].ref, name:controls[control].name, role:controls[control].role, parameter:intent[`${control}_parameter`]
+  })):[];
+  const outcomes = intent.mode==='open'
+    ? ['identity','password','submit'].map(control=>check(control,'toBeVisible'))
+    : [check('identity','toHaveValue',{parameter:intent.identity_parameter}),check('password','!toHaveValue',{literal:''})];
+  return {mode:intent.mode,controls,bindings,outcomes};
+}
+
+function signInControlSource(outcome) {
+  const {role}=signInControlKinds[outcome.control];
+  const target=JSON.stringify(outcome.target);
+  const query=`getByRole(${JSON.stringify(role)}, { name: ${target}, exact: true })`;
+  const [matcher]=outcome.required_matchers;
+  const method=matcher.startsWith('!')?`not.${matcher.slice(1)}`:matcher;
+  const value=outcome.expected?.parameter?`params[${JSON.stringify(outcome.expected.parameter)}]`
+    : outcome.expected?JSON.stringify(outcome.expected.literal):'';
+  return `await expect(page.${query}).${method}(${value});`;
+}
+
+function signInControlMatches(node, requirement) {
+  if (!isPage(node?.callee?.object) || node.arguments.length!==2) return false;
+  const method=callMethod(node), options=exactOptions(node.arguments[1]);
+  return method==='getByRole' && options?.size===2
+    && quoted(node.arguments[0])===signInControlKinds[requirement.control].role && quoted(options.get('name'))===requirement.target;
+}
+
+function signInSourceUsesUnsupportedControl(source, outcomes) {
+  const aliases = new Set(outcomes.filter(outcome=>outcome.authored_target
+    && nameKey(outcome.target)!==nameKey(outcome.authored_target)).map(outcome=>nameKey(outcome.authored_target)));
+  const liveFields = new Set(outcomes.filter(outcome=>outcome.control!=='submit').map(outcome=>nameKey(outcome.target)));
+  if (!aliases.size && !liveFields.size) return false;
+  return parseNativeSourceAliases(source).body.some(statement=>{
+    const locator=assertionCall(awaitedCall(statement))?.expectCall.arguments[0];
+    const method=callMethod(locator);
+    const name=method==='getByRole'?optionsLiteralName(locator.arguments[1])
+      : ['getByLabel','getByText'].includes(method)?quoted(locator.arguments[0]):null;
+    return Boolean(name && (aliases.has(nameKey(name)) || method==='getByLabel' && liveFields.has(nameKey(name))));
+  });
+}
+
+function optionsLiteralName(node) {
+  return node?.type==='ObjectExpression'?quoted(node.properties.find(property=>optionName(property)==='name')?.value):null;
+}
+
 /** A native select's option label is distinct from its submitted value. Use
  * the selected option under the same observed control, never bare page text. */
 const literalLabelPattern = value => `(?<![\\p{L}\\p{N}_])${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`;
@@ -443,6 +554,7 @@ function exactOptions(node) {
 function locatorMatches(node, requirement) {
   const method = callMethod(node);
   if (!rootedLocator(node)) return false;
+  if (requirement.kind==='sign-in control') return signInControlMatches(node,requirement);
   if (requirement.observed_role) {
     const options=method==='getByRole'&&exactOptions(node.arguments[1]), scope=node.callee?.object;
     if (!options || node.arguments.length!==2 || options.size!==2 || quoted(node.arguments[0])!==requirement.observed_role
@@ -851,6 +963,7 @@ function assertAuthoredOutcomes(source, requirements) {
 }
 
 module.exports = { authoredOutcomeRequirements, missingAuthoredOutcomes, assertAuthoredOutcomes, completeDirectNavigationOutcomes,
+  signInFormIntent, observedSignInForm, signInControlSource, signInSourceUsesUnsupportedControl,
   bindObservedOutcomeAliases, strengthenScopedButtonAssertions, strengthenScopedVisibleTextAssertions, scopeConfirmedFieldAssertions,
   selectedOptionLabelOutcome, groupedFormContract, groupedFormOutcomes, selectedOptionLabelSource, selectedControlHasInvalidLabelCheck,
   expectsNativeOptionAvailability, observedOptionAvailability, availableOptionOutcomes, availableOptionSource, availableOptionHasVisibilityCheck,

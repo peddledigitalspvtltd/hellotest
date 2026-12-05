@@ -21,6 +21,60 @@ test('native completion failures retain actionable bounded diagnostics without p
   assert.equal(projected.validation_feedback[0].step_id, 'draft-step-1');
 });
 
+test('actor stalls show host-owned evidence guidance and keep private proposal contents out of workflow results', () => {
+  const failure = {
+    code:'AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED', statusCode:422, effect_dispatched:true,
+    section_order:3, completed_sections:2, total_sections:4, operation_id:'build-observed',
+    message:'PRIVATE_ERROR', publicMessage:'PRIVATE_PUBLIC_TEXT', validation_errors:[{message:'PRIVATE_RAW_CHECK'}],
+    validation_feedback:[
+      {step_id:'verify-row', code:'AUTOMATION_UPSTREAM_BLOCKER_EVIDENCE_INVALID', message:'PRIVATE_BROWSER_RESULT', browser_response:'PRIVATE_PROPOSAL'},
+      {step_id:'verify-row', code:'PRIVATE_UNKNOWN_CLASSIFICATION', message:'PRIVATE_FALLBACK'},
+      'PRIVATE_UNSTRUCTURED_NOTE',
+      {step_id:'invalid / step', code:'AUTOMATION_UPSTREAM_READ_REPEATED'},
+      null,
+      {step_id:'not-part-of-bounded-output', code:'AUTOMATION_UPSTREAM_ACTION_ALREADY_CONFIRMED'}
+    ]
+  };
+  const projected = failureInfo(failure);
+  assert.equal(projected.category,'validation');
+  assert.equal(projected.section_order,3);
+  assert.equal(projected.completed_sections,2);
+  assert.equal(projected.total_sections,4);
+  assert.equal(projected.operation_id,'build-observed');
+  assert.equal(projected.retryable,false);
+  assert.equal(projected.validation_feedback.length,2);
+  assert.equal(projected.validation_feedback[0].step_id,'verify-row');
+  assert.equal(projected.validation_feedback[0].code,'AUTOMATION_UPSTREAM_BLOCKER_EVIDENCE_INVALID');
+  assert.equal(projected.validation_feedback[1].step_id,undefined);
+  assert.equal(projected.message,projected.validation_feedback[0].message);
+  assert.match(projected.message,/Page searches did not establish the expected result.*Check the result directly/);
+  assert.match(projected.resolution.retry,/checking prior actions and resetting/);
+  assert.doesNotMatch(JSON.stringify(projected),/PRIVATE|not-part-of-bounded-output/);
+
+  const unknown = failureInfo({...failure,outcome_unknown:true});
+  assert.equal(unknown.retryable,false);
+  assert.equal(unknown.reconciliation_required,true);
+  assert.equal(unknown.resolution.retry,'Reconciliation required');
+  assert.match(unknown.message,/Verify the original operation before rebuilding/);
+});
+
+test('each bounded browser recovery stop has actionable guidance without permitting an automatic retry', () => {
+  const stops = {
+    AUTOMATION_UPSTREAM_MODEL_PROPOSAL_EXHAUSTED: /proposal limit/,
+    AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED: /repeated a rejected browser proposal/,
+    AUTOMATION_UPSTREAM_SELECTOR_RECOVERY_STALLED: /could not recover the target/,
+    AUTOMATION_UPSTREAM_READ_STALLED: /Repeated browser reads/,
+    AUTOMATION_UPSTREAM_ACTION_REPLAY_STALLED: /already been confirmed/,
+    AUTOMATION_BROWSER_TOOL_BUDGET_EXHAUSTED: /browser operation limit/
+  };
+  for (const [code, guidance] of Object.entries(stops)) {
+    const projected = failureInfo({code,statusCode:503,section_order:1});
+    assert.match(projected.message,guidance);
+    assert.match(projected.resolution.cause,guidance);
+    assert.equal(projected.retryable,false);
+  }
+});
+
 test('model JSON mode failures keep actionable safe protocol diagnostics and never retry unchanged invalid requests', () => {
   const failure=createLlmProviderError({status:400,headers:new Headers({'x-request-id':'req-workflow-fixture'}),detail:JSON.stringify({error:{code:null,type:'invalid_request_error',param:'messages',message:"'messages' must contain the word 'json' in some form, to use 'response_format' of type 'json_object'. password=private-fixture-password",prompt:'PRIVATE_PROMPT'}})});
   const view=failureInfo(failure);

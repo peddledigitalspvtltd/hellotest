@@ -7,6 +7,7 @@ const {auditAuthoredInputWrites,authoredFixedInputs}=require("./automationUpstre
 const { authoredOutcomeRequirements, assertAuthoredOutcomes, completeDirectNavigationOutcomes, strengthenScopedButtonAssertions, strengthenScopedVisibleTextAssertions, scopeConfirmedFieldAssertions,
  missingAuthoredOutcomes, selectedOptionLabelSource, selectedControlHasInvalidLabelCheck, editableTextOutcomeSource, editableControlHasValueCheck,
  availableOptionOutcomes, availableOptionSource, availableOptionHasVisibilityCheck, groupedFormContract,
+ signInControlSource, signInSourceUsesUnsupportedControl,
  authoredNavigationContract, preserveAuthoredNavigation } = require("./automationUpstreamOutcome");
 const { authoredActionRequirements, countAuthoredActionsFromSource, assertAuthoredActionSource } = require('./automationUpstreamAuthoredActions');
 const fail=(message,code='AUTOMATION_UPSTREAM_BUILD_INCOMPLETE')=>Object.assign(new Error(message),{code,statusCode:422,nonRetryable:true});
@@ -205,6 +206,7 @@ function validateAuthoredSource(source, step, {
 async function generateUpstreamSectionSource({step,startUrl,emitted,lockedNativeActions='',brief='',taskContext,sourceContext,sourceBindings,privateScope,completed=[],interactive=true,authoringOnly=false,authoredActionReceipts,retainSavedAssertions=true,referenceImages=[],sourceOutcomes,dialogAssertionTargets,selectedLabel,availableOption,editableTexts=[],complete,validate,guard=async()=>{},redact=value=>value,onProgress=async()=>{},identity=id=>({step_id:id,active_step_id:id}),onStage=()=>{},signal}){
  const {validateSectionSource,preserveNativeActions}=require("./automationUpstreamEngineer");
  const outcomes = [...(sourceOutcomes||authoredOutcomeRequirements(step))];
+ const signInOutcomes = outcomes.filter(outcome=>outcome.kind==='sign-in control');
  if(selectedLabel)outcomes.push(selectedLabel);
  const availabilityOutcomes=availableOptionOutcomes(availableOption);
  outcomes.push(...editableTexts,...availabilityOutcomes);
@@ -238,6 +240,10 @@ async function generateUpstreamSectionSource({step,startUrl,emitted,lockedNative
  if(editableTexts.length)outcomeContract.rich_text_assertions = {
   source: editableTexts.map(editableTextOutcomeSource),
   instruction: 'These observed rich text controls need exact scoped text assertions in TestEngine. Preserve plain input value checks. Do not assert a DOM value for a rich text control or substitute a page-wide text locator.'
+ };
+ if(signInOutcomes.length)outcomeContract.sign_in_control_assertions = {
+  source:signInOutcomes.map(signInControlSource),
+  instruction:'Use the confirmed sign-in controls with their exact observed native role and accessible name. Keep configured identity data under the original parameter binding.'
  };
  if(availableOption)outcomeContract.available_option_assertions = {
   source: availabilityOutcomes.map(availableOptionSource),
@@ -325,12 +331,16 @@ async function generateUpstreamSectionSource({step,startUrl,emitted,lockedNative
      if(availableOption&&availableOptionHasVisibilityCheck(completedSource,availableOption))throw fail(
       'The authored dropdown outcome is option availability. Assert one exact enabled option inside the named control without requiring popup visibility or selection.',
       'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE');
+     if(signInOutcomes.length&&signInSourceUsesUnsupportedControl(completedSource,signInOutcomes))throw fail(
+      'Use the supplied exact native role and accessible-name locators for the confirmed sign-in controls. Functional names in the case identify the credential roles.',
+      'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE');
      const confirmedFields=outcomes.filter(outcome=>outcome.kind==='observed exact field value');
-     const scopedOutcomes=[...(selectedLabel?[selectedLabel]:[]),...editableTexts,...availabilityOutcomes,...confirmedFields];
+     const scopedOutcomes=[...(selectedLabel?[selectedLabel]:[]),...editableTexts,...availabilityOutcomes,...confirmedFields,...signInOutcomes];
      const bound=bindUpstreamSourceParameters({source:completedSource,parameterValues:sourceBindings.parameterValues,privateNames:Object.values(sourceBindings.secretBindings||{}),secretBindings:sourceBindings.secretBindings,parameterExpressions:true,fixedAssertions,fixedOutcomeNames,fixedInputLiterals});
      const scopedSource=scopeConfirmedFieldAssertions(bound.source,confirmedFields);
      const additions=missingAuthoredOutcomes(scopedSource,scopedOutcomes)
       .map(outcome=>outcome.kind==='editable text'||outcome.kind==='observed exact field value'?editableTextOutcomeSource(outcome):
+       outcome.kind==='sign-in control'?signInControlSource(outcome):
        outcome.kind==='available option'?availableOptionSource(outcome):selectedOptionLabelSource(outcome));
      const labeledSource=additions.length?[scopedSource,...additions].join('\n'):scopedSource;
      const exactSource=strengthenScopedVisibleTextAssertions(strengthenScopedButtonAssertions(labeledSource,dialogAssertionTargets));

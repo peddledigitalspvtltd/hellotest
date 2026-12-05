@@ -1,8 +1,9 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { authoredOutcomeRequirements, bindObservedOutcomeAliases, assertAuthoredOutcomes, completeDirectNavigationOutcomes, strengthenScopedButtonAssertions,
-  strengthenScopedVisibleTextAssertions, groupedFormContract, groupedFormOutcomes } = require('../../backend/lib/upstream/automationUpstreamOutcome');
-const { nativeDialogAssertionTargets } = require('../../backend/lib/upstream/automationUpstreamNextActions');
+  strengthenScopedVisibleTextAssertions, groupedFormContract, groupedFormOutcomes, signInFormIntent,
+  observedSignInForm, signInControlSource } = require('../../backend/lib/upstream/automationUpstreamOutcome');
+const { nativeDialogAssertionTargets, nativeSnapshotTargets } = require('../../backend/lib/upstream/automationUpstreamNextActions');
 const { generateUpstreamSectionSource } = require('../../backend/lib/upstream/automationUpstreamSectionSource');
 const { inspectExecutablePlan } = require('../../backend/services/automationReadiness.service');
 
@@ -207,6 +208,82 @@ test('source authoring receives the still-unproved grouped form scope', async ()
     assert.match(packet.authored_form_scope.instruction, /same row/);
     throw confirmation;
   } }), error => error === confirmation);
+});
+
+const signInEntry = {
+  ...step,
+  action:'Open the HelloTest application sign-in page',
+  expected_result:'The sign-in form is displayed with Username and Password inputs and a way to submit credentials'
+};
+const signInCredentials = {
+  ...step,
+  action:'Enter credentials on the sign-in form: Username=@r.username and Password=@r.password',
+  expected_result:'The Username field shows @r.username and the Password field is populated'
+};
+const signInInventory = `- main [ref=e1]:
+  - generic [ref=e2]:
+    - generic [ref=e3]:
+      - textbox "Email" [ref=e4]
+    - generic [ref=e5]:
+      - textbox "Password" [ref=e6]
+    - button "Sign in to HelloTest" [ref=e7]`;
+const authTargets = text=>nativeSnapshotTargets({content:[{type:'text',text:`### Snapshot\n${text}`}]},{options:true,states:true});
+
+test('functional sign-in synonyms need one corroborated form and keep explicit labels and authorized data exact',()=>{
+  const fields=authTargets(signInInventory);
+  assert.deepEqual(signInFormIntent(signInEntry),{mode:'open',identity:'Username',password:'Password'});
+  assert.equal(observedSignInForm(signInEntry,[]),null);
+  const entry=observedSignInForm(signInEntry,fields);
+  assert.equal(entry.controls.identity.name,'Email');
+  assert.equal(entry.controls.submit.name,'Sign in to HelloTest');
+  assert.equal(entry.outcomes.length,3);
+  const credentials=observedSignInForm(signInCredentials,fields);
+  assert.deepEqual(credentials.bindings.map(({name,parameter})=>({name,parameter})),[
+    {name:'Email',parameter:'r.username'},{name:'Password',parameter:'r.password'}
+  ]);
+  const checks=credentials.outcomes.map(signInControlSource).join('\n');
+  assert.match(checks,/name: "Email", exact: true.*toHaveValue\(params\["r.username"\]\)/);
+  assert.match(checks,/name: "Password", exact: true.*not.toHaveValue\(""\)/);
+  assert.doesNotThrow(()=>assertAuthoredOutcomes(checks,credentials.outcomes));
+  assert.throws(()=>assertAuthoredOutcomes(checks.replace('params["r.username"]','params["r.other"]'),credentials.outcomes),
+    {code:'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE'});
+  assert.equal(signInFormIntent({...signInEntry,expected_result:signInEntry.expected_result.replace('Username','"Username"')}),null);
+  assert.equal(signInFormIntent({...signInEntry,action:'Open the user registration page'}),null);
+  assert.equal(signInFormIntent({...signInCredentials,expected_result:signInCredentials.expected_result.replace('@r.username','@r.other')}),null);
+  const bothIdentities=authTargets(signInInventory+'\n    - textbox "Username" [ref=e8]');
+  assert.equal(observedSignInForm(signInEntry,bothIdentities)?.controls.identity.name,'Username');
+  assert.equal(observedSignInForm(signInEntry,authTargets(signInInventory+'\n    - textbox "Email address" [ref=e8]')),null);
+  assert.equal(observedSignInForm(signInEntry,authTargets(signInInventory.replace('textbox "Password" [ref=e6]','textbox "Password" [disabled] [ref=e6]'))),null);
+  assert.ok(observedSignInForm(signInEntry,authTargets(signInInventory.replace('button "Sign in to HelloTest" [ref=e7]','button "Sign in to HelloTest" [disabled] [ref=e7]'))));
+  assert.equal(observedSignInForm(signInEntry,authTargets(`- main [ref=e1]:
+  - form "One" [ref=e2]:
+    - textbox "Email" [ref=e4]
+  - form "Two" [ref=e5]:
+    - textbox "Password" [ref=e6]
+    - button "Sign in to HelloTest" [ref=e7]`)),null);
+  assert.equal(observedSignInForm(signInEntry,authTargets(`- main [ref=e1]:
+  - generic [ref=e2]:
+    - textbox "Email" [ref=e4]
+  - generic [ref=e5]:
+    - textbox "Password" [ref=e6]
+    - button "Sign in to HelloTest" [ref=e7]`)),null);
+});
+
+test('source authoring recovers an incorrect functional sign-in alias and adds exact observed assertions',async()=>{
+  const observed=observedSignInForm(signInEntry,authTargets(signInInventory));
+  const emitted='await page.goto("https://app.test/login");';
+  const prompts=[];
+  const draft=await generate({step:signInEntry,emitted,sourceOutcomes:observed.outcomes,complete:async ({prompt})=>{
+    const packet=JSON.parse(prompt);
+    prompts.push(packet);
+    assert.match(packet.sign_in_control_assertions.source.join('\n'),/name: "Email", exact: true/);
+    if(prompts.length===1)return {automation_code:emitted+'\nawait expect(page.getByRole("textbox",{name:"Username",exact:true})).toBeVisible();'};
+    assert.match(packet.feedback,/exact native role and accessible-name locators/);
+    return {automation_code:emitted};
+  }});
+  assert.equal(prompts.length,2);
+  assert.doesNotMatch(draft.automation_code,/Username/);
+  assert.doesNotThrow(()=>assertAuthoredOutcomes(draft.automation_code,observed.outcomes));
 });
 
 test('wrong subject, weakened route, changed scope and pre-action checks cannot cover a pinned expected outcome', () => {

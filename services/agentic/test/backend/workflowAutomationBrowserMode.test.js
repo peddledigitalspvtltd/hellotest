@@ -169,8 +169,11 @@ test('a bounded Build recovery failure stays on its exact acknowledged case and 
     case_fingerprint: tasks.fingerprint(draft), verification: { status: 'passed' }, assurance_review: { summary: 'Ready.' }
   }));
   const models = t.mock.method(builder, 'previewAutomationDraft', async input => {
-    if (input.draft.client_id === fixture.draft.client_id) throw Object.assign(new Error('Browser proposal exhausted during this case.'),
-      { code: 'AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED', statusCode: 422, section_order: 1, effect_dispatched: true, outcome_unknown: false });
+    if (input.draft.client_id === fixture.draft.client_id) throw Object.assign(new Error('PRIVATE_BROWSER_RESULT'), {
+      code:'AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED', statusCode:422, section_order:1, effect_dispatched:true, outcome_unknown:false,
+      completed_sections:0, total_sections:1,
+      validation_feedback:[{step_id:'verify-search-result',code:'AUTOMATION_UPSTREAM_BLOCKER_EVIDENCE_INVALID',message:'PRIVATE_MODEL_PROPOSAL'}]
+    });
     return { steps: resolveAutomationDraftSteps(input.draft, input.draft.steps).steps, validation: { status: 'passed' } };
   });
   const receipts = t.mock.method(journal, 'invoke', async (input, dispatch) => ({
@@ -187,7 +190,13 @@ test('a bounded Build recovery failure stays on its exact acknowledged case and 
   assert.equal(failure.client_id, fixture.draft.client_id);
   assert.equal(failure.code, 'AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED');
   assert.equal(failure.operation_id, 'effect-0');
+  assert.equal(failure.section_order, 1);
+  assert.equal(failure.completed_sections, 0);
+  assert.equal(failure.total_sections, 1);
   assert.equal(failure.retryable, false);
+  assert.equal(failure.validation_feedback[0].code,'AUTOMATION_UPSTREAM_BLOCKER_EVIDENCE_INVALID');
+  assert.match(failure.validation_feedback[0].message,/Check the result directly/);
+  assert.doesNotMatch(JSON.stringify(first),/PRIVATE_BROWSER_RESULT|PRIVATE_MODEL_PROPOSAL/);
   const second = (await runCase(sibling, 1)).__workflow_result.output;
   assert.equal(second.verification.status, 'passed');
   assert.equal(second.data[0].automation[0].client_id, sibling.client_id);

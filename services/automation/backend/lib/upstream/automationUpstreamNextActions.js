@@ -57,6 +57,9 @@ function nativeSnapshotTargets(result, { states = false, options = false, source
       const regionSubject = options && ['region', 'heading', 'combobox'].includes(role);
       if (ref || options && role === 'option' && name || dialogSubject || regionSubject) {
         const insideFrame = ancestors.some(parent => parent.role === 'iframe');
+        const authScopes = options && source === 'snapshot' && ['textbox', 'button'].includes(role)
+          ? ancestors.filter(parent => parent.ref && ['form', 'dialog', 'main', 'generic'].includes(parent.role))
+            .map(({ role, ref }) => ({ role, ref })) : [];
         const entry = { ref, role, name, disabled: /\[disabled\]/.test(attributes),
           ...(states ? { expanded: /\[expanded(?:=true)?\]/.test(attributes) ? true : /\[expanded=false\]/.test(attributes) ? false : undefined,
             selected: /\[selected(?:=true)?\]/.test(attributes) } : {}),
@@ -64,6 +67,7 @@ function nativeSnapshotTargets(result, { states = false, options = false, source
           ...(insideFrame ? { in_frame: true } : {}),
           ...(dialogSubject ? { dialog_refs: ancestors.filter(parent => parent.role === 'dialog').map(parent => parent.ref).filter(Boolean) } : {}),
           ...(regionSubject ? { region_refs: ancestors.filter(parent => parent.role === 'region').map(parent => parent.ref) } : {}),
+          ...(authScopes.length ? { auth_scopes: authScopes } : {}),
           context: targetContext(ancestors) };
         if (ref) {
           if (seen.has(ref)) {
@@ -78,7 +82,8 @@ function nativeSnapshotTargets(result, { states = false, options = false, source
       }
       // Main-document refs also gain a frame sequence after document
       // navigation. Only actual iframe ancestry identifies nested content.
-      if (name || role === 'iframe' || dialogInventory && role === 'dialog' || options && ['combobox', 'listbox', 'region'].includes(role)) ancestors.push({ indent: indent.length, role, name, ref });
+      if (name || role === 'iframe' || dialogInventory && role === 'dialog'
+        || options && ['combobox', 'listbox', 'region', 'form', 'dialog', 'main', 'generic'].includes(role)) ancestors.push({ indent: indent.length, role, name, ref });
     }
   }
   if (dialogInventory && duplicates.size) return [];
