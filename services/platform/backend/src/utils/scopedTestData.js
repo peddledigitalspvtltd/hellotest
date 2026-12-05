@@ -23,6 +23,14 @@ function normalizeDataOptions(value = {}, sharedKind) {
     const names=[...new Set(value[key].map(name=>normalizeParameterKey(name,'t')).filter(Boolean))].sort();
     if(names.length)result[key]=names;
   }
+  if (value.environment_parameter_names !== undefined) {
+    if (!Array.isArray(value.environment_parameter_names) || value.environment_parameter_names.length > 256
+      || value.environment_parameter_names.some(name => typeof name !== 'string' || !/^r\.[^\u0000-\u001f\u007f]{1,218}$/i.test(name))) {
+      throw Object.assign(new Error('Environment bindings must use bounded Run parameter names.'), { statusCode: 400 });
+    }
+    const names = [...new Set(value.environment_parameter_names.map(name => normalizeParameterKey(name)))].filter(Boolean).sort();
+    if (names.length && result.test_environment_id) result.environment_parameter_names = names;
+  }
   const kind = sharedKind || value.shared_data_kind;
   if (kind === 'steps' || kind === 'sections') result.shared_data_kind = kind;
   if (kind === 'sections') result.override_shared_steps = result.override_shared_sections;

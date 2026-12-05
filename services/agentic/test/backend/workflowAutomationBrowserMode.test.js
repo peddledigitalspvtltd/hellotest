@@ -160,6 +160,41 @@ test('known source failures after acknowledged browser actions return a journale
   assert.doesNotMatch(JSON.stringify(failure),/PRIVATE_SOURCE/);
 });
 
+test('a bounded Build recovery failure stays on its exact acknowledged case and permits a sibling build', async t => {
+  const fixture = progressFixture(t, [step('Click Search', 'web')]);
+  fixture.node.data.automationBrowserMode = 'perform_steps';
+  const sibling = { ...fixture.draft, client_id: 'sibling', title: 'Search independently' };
+  fixture.packet.cases = [fixture.draft, sibling];
+  fixture.packet.case_assurance = fixture.packet.cases.map(draft => ({
+    case_fingerprint: tasks.fingerprint(draft), verification: { status: 'passed' }, assurance_review: { summary: 'Ready.' }
+  }));
+  const models = t.mock.method(builder, 'previewAutomationDraft', async input => {
+    if (input.draft.client_id === fixture.draft.client_id) throw Object.assign(new Error('Browser proposal exhausted during this case.'),
+      { code: 'AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED', statusCode: 422, section_order: 1, effect_dispatched: true, outcome_unknown: false });
+    return { steps: resolveAutomationDraftSteps(input.draft, input.draft.steps).steps, validation: { status: 'passed' } };
+  });
+  const receipts = t.mock.method(journal, 'invoke', async (input, dispatch) => ({
+    ...await dispatch(), operation_receipt: { id: `effect-${input.run.iteration_path.at(-1)}`, state: 'response_received' }
+  }));
+  const runCase = (draft, index) => tasks.execute({
+    run: { ...fixture.run, iteration_index: index, iteration_path: ['each-story', 0, 'each-test-case', index] },
+    node: fixture.node, user: { id: 'actor' }, signal: new AbortController().signal,
+    onProgress: async () => {}, context: { input: [fixture.packet], item: draft }
+  });
+  const first = (await runCase(fixture.draft, 0)).__workflow_result.output;
+  const [failure] = first.data[0].automation_failures;
+  assert.equal(first.verification.status, 'needs_input');
+  assert.equal(failure.client_id, fixture.draft.client_id);
+  assert.equal(failure.code, 'AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED');
+  assert.equal(failure.operation_id, 'effect-0');
+  assert.equal(failure.retryable, false);
+  const second = (await runCase(sibling, 1)).__workflow_result.output;
+  assert.equal(second.verification.status, 'passed');
+  assert.equal(second.data[0].automation[0].client_id, sibling.client_id);
+  assert.equal(models.mock.callCount(), 2);
+  assert.equal(receipts.mock.callCount(), 2);
+});
+
 test('a provider outage after an acknowledged browser action stops the Sprint and keeps the original operation receipt',async t=>{
   const fixture=progressFixture(t,[step('Click Search','web')]);
   fixture.node.data.automationBrowserMode='perform_steps';
@@ -476,6 +511,63 @@ test('manual workflow retains achievable sections and the exact input gap for an
   assert.doesNotMatch(JSON.stringify(output), /fixture value|MUST_NOT_EXPORT_PARTIAL/);
 });
 
+test('manual workflow Build can use a selected node dataset without changing the source case or replacing environment inputs', async t => {
+  let allowDataView = true, dataSetApp = 'app';
+  t.mock.method(permissions, 'hasPermission', async (_actor, code) => code !== 'data.view' || allowDataView);
+  t.mock.method(flags, 'areEnabled', async () => true);
+  const saved = { id:'manual-case', title:'Create a project', revision:1, automated:'no', app_type_id:'app', app_type_kind:'web',
+    authoring_mode:'structured', parameter_values:{ project_name:'[Required: Test Data]', description:'' } };
+  t.mock.method(require('@hellotest/testing/backend/services/testCase.service'), 'getTestCase', async () => saved);
+  t.mock.method(require('@hellotest/testing/backend/services/testCaseScope.service'), 'resolveTestCaseProjectIds', async () => ['project']);
+  t.mock.method(require('@hellotest/testing/backend/services/testStep.service'), 'getTestSteps', async () => [
+    { ...step('Sign in using @r.username and @r.password', 'web'), id:'sign-in', step_order:1 },
+    { ...step('Enter @t.project_name and leave @t.description blank', 'web'), id:'create', step_order:2 }
+  ]);
+  const environmentRevision = '2026-12-04T00:00:00.000Z';
+  const dataRevision = '2026-12-04T00:01:00.000Z';
+  t.mock.method(require('@hellotest/testing/backend/services/testEnvironment.service'), 'getTestEnvironment', async id => ({
+    id, project_id:'project', app_type_id:'app', base_url:'https://projects.example/', updated_at:environmentRevision,
+    variables:[{ key:'username', value:'ENVIRONMENT_USER' }, { key:'password', is_secret:true, has_stored_value:true }] }));
+  const dataSet = t.mock.method(require('@hellotest/testing/backend/services/testDataSet.service'), 'getTestDataSet', async id => ({
+    id, project_id:'project', app_type_id:dataSetApp, mode:'table', updated_at:dataRevision,
+    rows:[{ 't.project_name':'ROW_PROJECT_TEMPLATE-{{randomString:12}}', 't.description':'ROW_DESCRIPTION', username:'ROW_USER', password:'ROW_PASSWORD' }] }));
+  const build = t.mock.method(builder, 'previewAutomationDraft', async input => {
+    assert.equal(input.test_data_set_id, 'node-set');
+    assert.equal(input.expected_test_data_set_revision, dataRevision);
+    assert.equal(input.expected_test_environment_revision, environmentRevision);
+    assert.deepEqual(input.draft.test_data_set_ids, ['node-set']);
+    assert.deepEqual([...input.draft.test_data_options.environment_parameter_names].sort(), ['r.password','r.username']);
+    assert.equal(input.draft.parameter_values.description, '');
+    assert.doesNotMatch(JSON.stringify(input.draft), /ROW_PROJECT_TEMPLATE|ROW_DESCRIPTION|ROW_USER|ROW_PASSWORD|ENVIRONMENT_USER/);
+    return { steps:resolveAutomationDraftSteps(input.draft,input.draft.steps).steps, validation:{status:'passed'} };
+  });
+  const options = {
+    run:{ id:'run', project_id:'project', app_type_id:'app', input_payload:{manual_test_case_id:'manual-case'} },
+    node:{ id:'build', data:{ kind:'artifactTask', artifactTask:'automation-engineer', automationSource:'manual_case',
+      automationBrowserMode:'offline', testEnvironmentId:'linked-env', testDataSource:'dataset', testDataSetId:'node-set' } },
+    user:{id:'actor'}, context:{input:{}}, onProgress:async()=>{}
+  };
+  const result = (await tasks.execute(options)).__workflow_result.output;
+  assert.equal(result.verification.status, 'passed');
+  assert.equal(result.data.test_data.dataset_selection, 'workflow_node');
+  assert.equal(result.data.test_data.parameter_sources['t.project_name'].source, 'test_data_set');
+  assert.equal(result.data.test_data.parameter_sources['t.description'].source, 'case');
+  assert.equal(result.data.test_data.parameter_sources['r.username'].source, 'test_environment');
+  assert.equal(result.data.test_data.parameter_sources['r.password'].source, 'test_environment');
+  assert.equal(saved.test_data_set_ids, undefined);
+  assert.deepEqual(saved.parameter_values, {project_name:'[Required: Test Data]',description:''});
+  saved.test_data_set_ids = ['other-set'];
+  await assert.rejects(tasks.execute(options), { code:'TEST_DATA_SOURCE_CONFLICT' });
+  assert.equal(dataSet.mock.callCount(), 1, 'A conflicting case link does not load either data set');
+  delete saved.test_data_set_ids;
+  dataSetApp = 'other-app';
+  await assert.rejects(tasks.execute(options), { statusCode:403 });
+  allowDataView = false;
+  await assert.rejects(tasks.execute(options), { statusCode:403 });
+  assert.equal(dataSet.mock.callCount(), 2, 'A permission failure precedes reading the dataset');
+  assert.equal(build.mock.callCount(), 1);
+});
+
 test('Sprint case loops retain native API drafting progress without publishing pending requests or verification', async t => {
   const fixture = progressFixture(t, [step('GET https://catalog.example/products/one', 'api'), step('Resolve the current inventory endpoint', 'api')]);
   const events = [];
@@ -632,6 +724,48 @@ function progressFixture(t, steps) {
     loop_owner: 'each-test-case', iteration_index: 0, iteration_path: ['each-story', 0, 'each-test-case', 0] },
   node: { id: 'automation', data: { kind: 'artifactTask', artifactTask: 'automation-engineer', automationBrowserMode: 'read_only', automationStartUrl: 'https://catalog.example/' } } };
 }
+
+test('Sprint v9 links the exact assessed case, prepared data and protected environment to the interactive Build', async t => {
+  const fixture = progressFixture(t, [
+    step('Open /sign-in', 'web'), step('Fill Username with @t.username', 'web'), step('Fill Password with @r.password', 'web'),
+    step('Fill Search with @t.item', 'web')
+  ]);
+  fixture.run.workflow_snapshot = { settings: { template_id: 'sprint-automator', template_version: 9 } };
+  fixture.draft.parameter_values.username = '[Required: Test Data]';
+  fixture.packet.case_assurance[0].case_fingerprint = tasks.fingerprint(fixture.draft);
+  fixture.packet.test_data_by_case = { case: { source: 'synthetic', status: 'ready', parameter_values: { 't.item': 'Notebook' },
+    parameter_sources: { 't.username': { source: 'test_environment' }, 'r.password': { source: 'test_environment' }, 't.item': { source: 'synthetic' } } } };
+  Object.assign(fixture.node.data, { testEnvironmentId: 'linked-qa', automationBrowserMode: 'perform_steps', automationStartUrl: 'https://fallback.example/' });
+  t.mock.method(require('@hellotest/testing/backend/services/testEnvironment.service'), 'getTestEnvironment', async () => ({
+    id: 'linked-qa', project_id: 'project', app_type_id: 'app', base_url: 'https://catalog.example/',
+    updated_at: '2026-04-01T00:00:00Z',
+    variables: [{ key: 'username', value: 'protected-fixture-user' }, { key: 'password', is_secret: true, has_stored_value: true }]
+  }));
+  t.mock.method(journal, 'invoke', async ({input}, dispatch) => {
+    assert.equal(input.test_environment_id, 'linked-qa');
+    assert.equal(input.test_environment_revision, '2026-04-01T00:00:00Z');
+    return dispatch();
+  });
+  const build = t.mock.method(builder, 'previewAutomationDraft', async input => {
+    assert.equal(input.allow_browser_actions, true);
+    assert.equal(input.test_environment_id, 'linked-qa');
+    assert.equal(input.draft.automation_start_url, 'https://catalog.example/');
+    assert.match(input.draft.steps[1].action, /@r\.username/);
+    assert.equal(input.draft.parameter_values['t.item'], 'Notebook');
+    assert.deepEqual(input.draft.test_data_options.environment_parameter_names, ['r.password', 'r.username']);
+    assert.deepEqual(input.sprint_case_input, { case_client_id: 'case', data_source: 'synthetic', parameter_sources:[
+      {reference:'@r.username', source:'linked_environment'}, {reference:'@r.password', source:'linked_environment'},
+      {reference:'@t.item', source:'prepared_case_data'}
+    ] });
+    assert.doesNotMatch(JSON.stringify(input), /protected-fixture-user|fallback\.example/);
+    return { steps: input.draft.steps, validation: { status: 'passed' }, verification_status: 'unverified' };
+  });
+  const result = await tasks.execute({ run:fixture.run, node:fixture.node, user:{id:'actor'}, signal:new AbortController().signal,
+    context:{input:[fixture.packet],item:fixture.draft},onProgress:async()=>{} });
+  assert.equal(build.mock.callCount(), 1);
+  assert.equal(result.__workflow_result.output.data[0].automation[0].test_environment_id, 'linked-qa');
+  assert.doesNotMatch(JSON.stringify(result), /protected-fixture-user/);
+});
 
 test('a mixed-runtime draft surfaces unsupported verification at the build node and workflow output', async t => {
   const fixture = progressFixture(t, [step('Open the catalog', 'web'), step('GET https://catalog.example/products/one', 'api')]);

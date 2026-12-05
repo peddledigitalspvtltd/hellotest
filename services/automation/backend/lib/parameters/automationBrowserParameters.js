@@ -1,5 +1,5 @@
 const {parse}=require('acorn');
-const {normalizeParameterKey,normalizeParameterLayer,resolveParameterLayers}=require('@hellotest/platform/backend/src/utils/stepParameterResolution');
+const {normalizeParameterKey,normalizeParameterLayer,resolveParameterLayers,dataSetParameterValues}=require('@hellotest/platform/backend/src/utils/stepParameterResolution');
 const {materializeParameterValues,materializeDataSetSnapshot,materializeVariableSnapshot,freezeReferencedParameterGenerators,referencedParameterGeneratorTemplates,safeAutomationSampleTemplate,isSafeSyntheticAlias,hasGeneratorTemplate}=require('@hellotest/platform/backend/src/utils/testDataGenerators');
 const {composeScopedTestData,normalizeDataOptions}=require('@hellotest/platform/backend/src/utils/scopedTestData');
 const {normalizeApiRequest,apiCaptureNames}=require('@hellotest/platform/backend/src/utils/testStepAutomation');
@@ -68,10 +68,15 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
  const caseSnapshot=materialize?materializeParameterValues(frozen.parameter_values,now):frozen.parameter_values;
  const options=normalizeDataOptions(caseOptions,'sections');
  const suiteParameterSnapshot=materialize?materializeParameterValues(suiteTemplates,now):suiteTemplates;
- const composed=composeScopedTestData({hierarchical:true,caseData:dataSet?(materialize?materializeDataSetSnapshot(dataSet,now):dataSet):null,suiteData:suiteDataSet?(materialize?materializeDataSetSnapshot(suiteDataSet,now):suiteDataSet):null,caseOptions:options,suiteOptions});
+ const caseDataSetSnapshot=materialize?materializeDataSetSnapshot(dataSet,now):dataSet;
+ const suiteDataSetSnapshot=materialize?materializeDataSetSnapshot(suiteDataSet,now):suiteDataSet;
+ const composeDataSet=caseData=>composeScopedTestData({hierarchical:true,caseData,suiteData:suiteDataSetSnapshot,caseOptions:options,suiteOptions});
+ const composed=composeDataSet(caseDataSetSnapshot);
  const environmentSnapshot=materialize?materializeVariableSnapshot(environment,now):environment,configurationSnapshot=materialize?materializeVariableSnapshot(configuration,now):configuration;
- const values=resolveParameterLayers({caseValues:caseSnapshot,suiteValues:suiteParameterSnapshot,environmentVariables:environmentSnapshot?.variables||[],configurationVariables:configurationSnapshot?.variables||[],dataSet:composed.snapshot,dataPolicy:composed.snapshot?.data_scope_policy||{version:2,case:options,suite:normalizeDataOptions(suiteOptions)}});
- Object.assign(values,reviewedValues);
+ const resolveScopedInputs=({snapshot})=>({...resolveParameterLayers({caseValues:caseSnapshot,suiteValues:suiteParameterSnapshot,
+  environmentVariables:environmentSnapshot?.variables||[],configurationVariables:configurationSnapshot?.variables||[],
+  dataSet:snapshot,dataPolicy:snapshot?.data_scope_policy||{version:2,case:options,suite:normalizeDataOptions(suiteOptions)}}),...reviewedValues});
+ const values=resolveScopedInputs(composed);
  const unresolvedBindings=new Set(Object.entries(values).filter(([,value])=>isUnresolvedBuildValue(value)).map(([name])=>name));
  for(const name of unresolvedBindings)delete values[name];
  const defaultedCaseValues={},unscopedBindings=new Map(),syntheticNames=new Set();
@@ -158,6 +163,22 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
  const projectManualCases=source=>source.map(item=>({...item,title:projectText(item.title),description:projectText(item.description),gherkin_document:projectText(item.gherkin_document),steps:projectSteps(item.steps||[])}));
  const projectCase=item=>({...item,title:projectText(item.title),description:projectText(item.description),gherkin_document:projectText(item.gherkin_document),preconditions:typeof item.preconditions==='string'?projectText(item.preconditions):item.preconditions,parameter_values:promptValues});
  const publicValues=Object.fromEntries(Object.entries(values).filter(([key])=>!sensitiveNames.has(key)&&!deferredNames.has(key)));
+ // Workflow preview masks the selected fixture from the model. An exact
+ // read-only browser assertion can still compare an approved non-secret
+ // fixture label. Mutation targets and navigation keep the public-value rule.
+ const verificationFixtureText=(snapshot,effective)=>{
+  const keys=new Set([...(composed.snapshot?.sensitive_names||[]),...(options.environment_parameter_names||[]),
+   ...[...(environmentSnapshot?.variables||[]),...(configurationSnapshot?.variables||[])].filter(row=>row.is_secret).map(row=>row.key),
+   ...(snapshot?.mode==='key_value'?(snapshot.rows||[]).filter(row=>row?.is_secret).map(row=>row.key):[])]
+   .map(key=>normalizeParameterKey(key)));
+  const secretValues=new Set(Object.entries(effective).filter(([key])=>keys.has(key)||SENSITIVE_PARAMETER.test(key)).map(([,value])=>value));
+  const selected=dataSetParameterValues(snapshot);
+  return key=>{
+   const value=selected[key];
+   return /^[tr]\./.test(key)&&Object.hasOwn(selected,key)&&Object.hasOwn(effective,key)&&effective[key]===value
+    && !keys.has(key)&&!SENSITIVE_PARAMETER.test(key)&&!secretValues.has(value)&&!hasGeneratorTemplate(value)?value:undefined;
+  };
+ };
  const generatedCaseValues=materialize?Object.fromEntries(Object.entries(caseSnapshot).filter(([key,value])=>!sensitiveNames.has(key)&&values[key]===value&&(hasGeneratorTemplate(caseTemplates[key])||Object.hasOwn(frozen.parameter_template_values||{},key)))):{};
  const registerStepReferences=sourceSteps=>{
   const synthetic=addSyntheticSamples(sourceSteps);
@@ -199,6 +220,7 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
  const redact=value=>typeof value==='string'?redactString(value):Array.isArray(value)?value.map(redact):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([key,item])=>[key,protocol.has(key)?item:redact(item)])):value;
  return {
   promptValues,projectText,projectPrivateText,projectSteps,projectManualCases,projectCase,projectBuildContext,publicParameterValues:publicValues,registerStepReferences,
+  resolveVerificationFixtureText:verificationFixtureText(caseDataSetSnapshot,values),
   inputSourceKey,defaultedCaseValues,reviewedCaseValues,referencedParameterNames:parameterNames,test_suite_id:testSuiteId,
   canonicalArguments(name,args,{navigationActions=[]}={}){
    if(!['browser_fill','browser_select_option','browser_press_key','browser_assert','browser_navigate'].includes(name))return args;
@@ -222,6 +244,20 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
   // Availability is derived after the same authorized precedence/generator
   // handling as browser input. It can be shared with the model without values.
   get availableParameterNames(){return Object.keys(values).sort();},
+  forFreshDataSetVerification(){
+   if(!materialize||!caseDataSetSnapshot?.generated_field_count)return this;
+   // Use the same authorized dataset revision and normal precedence. Keep
+   // other sources, including environment credentials, at their Build values.
+   const freshDataSet=materializeDataSetSnapshot(dataSet),candidate=resolveScopedInputs(composeDataSet(freshDataSet));
+   const verificationValues={...values,...candidate};
+   const verification=createBrowserParameterResolver({testCase,caseValues:verificationValues,steps,materialize:false,
+    privateParameterNames:[...sensitiveNames]});
+   verification.resolveVerificationFixtureText=verificationFixtureText(freshDataSet,verificationValues);
+   const redactVerification=verification.redactResult;
+   // A later repair snapshot can still contain records from authoring.
+   verification.redactResult=result=>this.redactResult(redactVerification(result));
+   return verification;
+  },
  get syntheticTestData(){return [...syntheticNames].filter(name=>!sensitiveNames.has(name)).sort().map(parameter=>({parameter,source:'safe_synthetic_alias'}));},
   get emptyParameterNames(){return Object.keys(values).filter(key=>values[key]==='').sort();},
   // An empty secret is safe to embed and must replay as the reviewed blank,
@@ -287,7 +323,7 @@ function createBrowserParameterResolver({caseValues={},suiteValues={},suiteDataS
   redactError(error){const seen=new Set();let current=error;while(current&&typeof current==='object'&&!seen.has(current)){seen.add(current);current.message=redactString(String(current.message||'Browser tool failed'));if(typeof current.stack==='string')current.stack=redactString(current.stack);current=current.cause;}return error;}
  };
 }
-async function loadBrowserParameterResolver({testCase,projectId,userId,caseValues,steps=[],test_environment_id,test_configuration_id,test_data_set_id,test_suite_id,caseDataSetId,allowUnselectedSuite=false,materialize=true,buildParameterValues={},defaultMissingInputs=false,privateParameterNames=[],parameterOverrides=[],protectSelectedDataSet=false,expectedSelectedDataSetRevision,lock=false}){
+async function loadBrowserParameterResolver({testCase,projectId,userId,caseValues,steps=[],test_environment_id,test_configuration_id,test_data_set_id,test_suite_id,caseDataSetId,allowUnselectedSuite=false,materialize=true,buildParameterValues={},defaultMissingInputs=false,privateParameterNames=[],parameterOverrides=[],protectSelectedDataSet=false,expectedSelectedDataSetRevision,expectedEnvironmentRevision,lock=false}){
  const selected=[['test_environments',test_environment_id,'environment.view'],['test_configurations',test_configuration_id,'configuration.view'],['test_data_sets',test_data_set_id || caseDataSetId,'data.view']];
  const permissions=['data.view','testcase.view','suite.view',...selected.filter(([,id])=>id).map(([, ,permission])=>permission)];
  const access=await getOptionalEvidenceAccess({id:userId},projectId,permissions);
@@ -300,6 +336,7 @@ async function loadBrowserParameterResolver({testCase,projectId,userId,caseValue
   if(test_environment_id){
    const environment=await db.prepare(`SELECT * FROM test_environments WHERE id=? AND project_id=? AND (app_type_id IS NULL OR app_type_id=?)${lock?' FOR SHARE':''}`).get(test_environment_id,projectId,testCase.app_type_id);
    if(!environment)throw Object.assign(new Error('The selected Test Environment is unavailable in this application.'),{statusCode:404});
+   require('../build/automationBuildEnvironment').assertBuildEnvironmentRevision(environment, expectedEnvironmentRevision);
    return Object.assign(createBrowserParameterResolver({environment,testCase,steps,materialize,privateParameterNames}),{required_permissions:requiredPermissions});
   }
   return Object.assign(createBrowserParameterResolver({materialize:false}),{required_permissions:requiredPermissions});
@@ -321,6 +358,7 @@ async function loadBrowserParameterResolver({testCase,projectId,userId,caseValue
   if(!resource)throw Object.assign(new Error('Selected browser test data is unavailable in this application.'),{statusCode:404});
   resources.push(resource);
  }
+ require('../build/automationBuildEnvironment').assertBuildEnvironmentRevision(resources[0], expectedEnvironmentRevision);
  const caseOptions=normalizeDataOptions(testCase.test_data_options||{},'sections');
  caseOptions.parameter_overrides=[...new Set([...(caseOptions.parameter_overrides||[]),...parameterOverrides])];
  if(expectedSelectedDataSetRevision&&(!resources[2]?.updated_at||new Date(expectedSelectedDataSetRevision).getTime()!==new Date(resources[2].updated_at).getTime())){

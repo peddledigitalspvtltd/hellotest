@@ -1,6 +1,6 @@
 import type { AgenticWorkflowEdge, AgenticWorkflowNodeData } from "@hellotest/platform/frontend/src/types";
 import { specialistDefaults } from "./specialistProfiles";
-import { nativeTaskDefaults } from "./nativeTaskProfiles";
+import { DEFAULT_SPRINT_CASES_PER_STORY, SPRINT_JOURNEY_TEMPLATE_VERSION, nativeTaskDefaults, sprintCaseGenerationGuidance } from "./nativeTaskProfiles";
 import { buildNodeDefaults, createFlowEdge, createWorkflowDraft, layoutWorkflow, type WorkflowDraft, type WorkflowNodeKind } from "./workflowGraph";
 
 export type WorkflowTemplate = {
@@ -10,7 +10,7 @@ export type WorkflowTemplate = {
 };
 
 export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
-  { id: "sprint-automator", name: "Sprint Automator", description: "Turn Sprint Stories into assessed Test Cases, test data, and automation drafts." },
+  { id: "sprint-automator", name: "Sprint Automator", description: "Generate end-to-end Test Cases for each Sprint Story, prepare their data, and build automation for each case." },
   { id: "spec-to-script", name: "SpecToScript", description: "Use Sprint Stories and optional repository evidence to build linked manual cases, API coverage, and automation drafts." },
 ];
 
@@ -52,11 +52,13 @@ export function draftFromTemplate(template: WorkflowTemplate): { draft: Workflow
     }],
     ["story-assurance", "artifactTask", { label: "AI Story Assurance", artifactTask: "story-assurance" }],
     ["test-case-generation", "artifactTask", { label: withSource ? "Generate Manual and API Test Cases" : "AI Test Case Generator", artifactTask: "test-case-generation",
-      ...(withSource ? { generationInstructions: "Create readable manual cases grounded in the Story. Include API cases when the Story calls for a documented API behavior. Use relevant approved source evidence to ground the exact routes, assertions, and object references. Identify unresolved contracts and fixtures." } : {}) }],
+      ...(withSource ? { generationInstructions: "Create readable manual cases grounded in the Story. Include API cases when the Story calls for a documented API behavior. Use relevant approved source evidence to ground the exact routes, assertions, and object references. Identify unresolved contracts and fixtures." }
+        : { ...sprintCaseGenerationGuidance, maxCasesPerStory: DEFAULT_SPRINT_CASES_PER_STORY }) }],
     ["each-test-case", "loop", { label: "For each Test Case", loopItemFailure: "continue", loopSourceKey: "input.0.cases", loopMaxIterations: "10", loopBatchSize: "1", loopAction: "workflow", timeoutMs: "3600000", outputKey: "case_automation" }],
     ["test-case-assurance", "artifactTask", { label: "AI Test Case Quality Assurance", artifactTask: "test-case-assurance" }],
     ["test-data-generator", "artifactTask", { label: "AI Test Data Generator", artifactTask: "test-data-generator", testDataSource: "synthetic", testDataSetId: "" }],
-    ["automation-engineer", "artifactTask", { label: "Automation Build Agent", artifactTask: "automation-engineer", automationSource: "sprint", ...(withSource ? { automationBrowserMode: "read_only" } : {}) }],
+    ["automation-engineer", "artifactTask", { label: "Automation Build Agent", artifactTask: "automation-engineer", automationSource: "sprint",
+      automationBrowserMode: withSource ? "read_only" : "perform_steps" }],
     ["sprint-output", "output", { label: "Sprint results and Library cases" }],
   ];
   draft.nodes = definitions.map(([id, kind, data], index) => ({
@@ -89,7 +91,7 @@ export function draftFromTemplate(template: WorkflowTemplate): { draft: Workflow
   draft.description = template.description;
   draft.nodes = layoutWorkflow(draft.nodes, draft.edges);
   draft.settings = {
-    execution_mode: "review", maxDurationMs: 3600000, template_id: template.id, template_version: withSource ? 1 : 6,
+    execution_mode: "review", maxDurationMs: 3600000, template_id: template.id, template_version: withSource ? 1 : SPRINT_JOURNEY_TEMPLATE_VERSION,
     library_publication_mode: "automatic", requires_human_review: false, processing_mode: withSource ? "parallel" : "sequential",
     ...(withSource ? {
       max_parallel_nodes: 3,

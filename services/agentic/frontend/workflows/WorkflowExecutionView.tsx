@@ -13,6 +13,7 @@ import { WorkflowReviewSummary } from "../agents/WorkflowReviewSummary";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 import { WorkflowNodeInspector } from "./WorkflowNodeInspector";
 import { decorateFlowEdge } from "./workflowGraph";
+import { findReviewIteration } from "./workflowRunIterations";
 import { collectSprintDrafts, savedSprintCaseIds } from './sprintDraftResults';
 import "./WorkflowStudio.css";
 
@@ -58,8 +59,9 @@ export function WorkflowExecutionView({
   presentation?: "history" | "live";
 }) {
   const [tab, setTab] = useState<"steps" | "results" | "summary" | "logs">("steps"),
-    [selectedId, setSelectedId] = useState(""),
+    [selection, setSelection] = useState<{ nodeId: string; iteration: string }>(),
     [expanded, setExpanded] = useState(false);
+  const selectedId = selection?.nodeId;
   const [stepsOpen, setStepsOpen] = useState(() => presentation !== "live" && (typeof window === "undefined" || window.matchMedia("(min-width: 1151px)").matches));
   const [detailsOpen, setDetailsOpen] = useState(() => presentation !== "live" && (typeof window === "undefined" || window.matchMedia("(min-width: 801px)").matches));
   const [following, setFollowing] = useState(presentation === "live");
@@ -71,8 +73,9 @@ export function WorkflowExecutionView({
   const [exportNotice, setExportNotice] = useState("");
   // Mount review on demand, then retain its open details and accepted receipts between tabs.
   const [openedResultsRunId, setOpenedResultsRunId] = useState("");
+  const openSprintResults = () => { setOpenedResultsRunId(run.id); setTab("results"); };
   const active = ["running", "queued"].includes(run.status);
-  useEffect(() => { setSelectedId(""); setExpanded(false); setTab("steps"); setFollowing(presentation === "live"); }, [run.id, presentation]);
+  useEffect(() => { setSelection(undefined); setExpanded(false); setTab("steps"); setFollowing(presentation === "live"); }, [run.id, presentation]);
   useEffect(() => setExportNotice(""), [run.id]);
   useEffect(() => {
     if (presentation === "live") {
@@ -132,14 +135,22 @@ export function WorkflowExecutionView({
     const output = item.output as Record<string, unknown> | undefined;
     return (output?.verification as Record<string, unknown> | undefined)?.status === "needs_input";
   })?.node_id;
+  const manualNode = selectedId ? nodeById.get(selectedId) : undefined;
+  const reviewIteration = useMemo(() => run.status === "needs_review" && !manualNode
+    ? findReviewIteration(nodes, resultById)
+    : undefined, [run.status, manualNode, nodes, resultById]);
   const selected =
-    nodeById.get(selectedId) ||
+    manualNode ||
+    (reviewIteration ? nodeById.get(reviewIteration.nodeId) : undefined) ||
     nodes.find((node) => ["failed", "interrupted", "cancelled"].includes(String(node.data.runStatus))) ||
     runningNode ||
     (typeof inputRequiredNode === "string" ? nodeById.get(inputRequiredNode) : undefined) ||
     nodes.find((node) => automationNodes.has(node.id) && node.data.automationSource === 'manual_case' && node.data.runStatus === 'completed') ||
     nodes.find((node) => node.data.kind === "output" && node.data.runStatus === "completed") ||
     nodes[0];
+  const selectedIteration = manualNode && selection
+    ? selection.iteration
+    : reviewIteration ? String(reviewIteration.index) : "latest";
   const result = selected ? resultById.get(selected.id) : undefined;
   const selectedIndex = nodes.findIndex(node => node.id === selected?.id);
   const completedCount = run.node_results.filter(item => item.status === "completed").length;
@@ -162,7 +173,12 @@ export function WorkflowExecutionView({
   };
   const processedSteps = run.summary_only || !run.node_results.length ? undefined
     : run.node_results.filter(item => ["completed", "failed", "skipped", "cancelled", "interrupted"].includes(String(item.status))).length;
-  const selectNode = (id: string) => { setSelectedId(id); setDetailsOpen(true); setTab("steps"); setFollowing(false); };
+  const selectNode = (id: string) => {
+    setSelection({ nodeId: id, iteration: id === selected?.id ? selectedIteration : "latest" });
+    setDetailsOpen(true);
+    setTab("steps");
+    setFollowing(false);
+  };
   const hideDetails = () => { setDetailsOpen(false); detailsToggleRef.current?.focus(); };
   const runtime = run.workflow_snapshot.runtime_contract as
     | Record<string, unknown>
@@ -208,7 +224,7 @@ export function WorkflowExecutionView({
           >
             {presentation === "live" ? "Execution canvas" : "Steps & data"}
           </button>
-          {hasSprintResults && <button type="button" aria-pressed={tab === "results"} onClick={() => { setOpenedResultsRunId(run.id); setTab("results"); }}>Results</button>}
+          {hasSprintResults && <button type="button" aria-pressed={tab === "results"} onClick={openSprintResults}>Results</button>}
           <button
             type="button"
             aria-pressed={tab === "summary"}
@@ -362,6 +378,13 @@ export function WorkflowExecutionView({
                 ),
               )}
               result={result}
+              iterationSelection={{
+                value: selectedIteration,
+                onChange: iteration => {
+                  setSelection({ nodeId: selected.id, iteration });
+                  setFollowing(false);
+                },
+              }}
               run={run}
               editable={false}
               canRun={false}
@@ -381,6 +404,7 @@ export function WorkflowExecutionView({
               collapsible
               onOpenReview={onOpenReview}
               onOpenSource={onOpenSource}
+              onOpenSprintResults={hasSprintResults ? openSprintResults : undefined}
             />
             {canRun && ["failed","interrupted","cancelled","needs_review"].includes(run.status) && onResumed && (runtime?.orchestrator === "local"
               ? <p className="studio-caption">Checkpoint resume requires the durable Temporal worker. Previously saved results are available in this execution.</p>

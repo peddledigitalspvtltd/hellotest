@@ -242,7 +242,7 @@ const readReviewResponse = async (response) => {
   }
 };
 
-async function reviewArtifact({ artifactType, savedArtifact, proposedChange, baseline, linkedEvidence = [], evidenceBoundary, user, projectId, integrationId, promptGuidance, additionalContext, reviewPurpose = 'assurance', assessAutomationReadiness = false, signal }) {
+async function reviewArtifact({ artifactType, savedArtifact, proposedChange, baseline, linkedEvidence = [], evidenceBoundary, user, projectId, integrationId, promptGuidance, additionalContext, reviewPurpose = 'assurance', assessAutomationReadiness = false, automationInputEvidence, signal }) {
   if (signal?.aborted) throw Object.assign(new Error('Workflow cancelled.'), { statusCode: 499, publicMessage: 'Workflow cancelled.' });
   const featureKey = reviewPurpose === 'change-impact'
     ? (artifactType === 'story' ? 'ai.requirement.change_impact' : 'ai.test_case.change_impact')
@@ -285,6 +285,11 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
     content: artifactType === 'story' ? storyAiSnapshot(savedArtifact) : testCaseAiSnapshot(savedArtifact) });
   if (reviewedContext) sources.push({ ref: "review:context", type: "reviewed-context", content: reviewedContext });
   const readinessRequested = artifactType === 'test-case' && assessAutomationReadiness === true;
+  const workflowInputEvidence = readinessRequested && automationInputEvidence ? [
+    'Use the host-checked workflow configuration for input availability. A configured Web Start URL can come from the workflow or reviewed evidence outside the case text. An environment parameter listed as configured has a supplied value. Report any distinct missing routes, fixtures or credentials. Configuration alone establishes neither business behavior nor successful execution.',
+    ...(automationInputEvidence.test_data_plan ? ['The host-checked Test Data plan describes the exact case and the authorized downstream sources. A binding from test_data_set, test_environment, case, case_instruction or case_template is supplied by that source, even when the draft shows a Test Data placeholder. A fresh_sample generator is configured to produce a fresh value for each run. Accept it for a new identity that needs a fresh sample while keeping any existing-record, exact-value and application-wide uniqueness requirements explicit. A pending_synthetic binding is eligible for later preparation. An unresolved binding with a missing_reason still needs input. If the selected Story explicitly establishes a named built-in or preconfigured choice and the authored journey selects it in the application, treat availability as a runtime prerequisite to check. Ask for input only when its identity or an actual required setup action is missing. Treat authored context as a requirement, and do not claim it establishes current environment state. Preserve the distinction between expected result logic and Test Data availability.'] : []),
+    JSON.stringify({ checked_automation_inputs: automationInputEvidence })
+  ] : [];
   const stepReferences = artifactType === 'test-case' ? snapshot.steps.map((step, index) => ({ ref: `step:${index + 1}`, step_order: step.step_order,
     ...(text(draft.steps?.[index]?.id, 255) ? { step_id: text(draft.steps[index].id, 255) } : {}) })) : storyScenarios.references.map(({ text, ...location }) => location);
   const stepRefs = [...new Set(stepReferences.map(step => step.ref))];
@@ -327,7 +332,7 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
       evidence_boundary: { linked_records_available: linkedEvidence.length, linked_records_included: Math.min(linkedEvidence.length, linkedLimit),
         omitted_linked_records: Math.max(0, linkedEvidence.length - linkedLimit), content_scope: 'bounded_supplied_only',
         ...object(evidenceBoundary) } }),
-    ...(readinessRequested ? [aiInstructionBlock(featureKey, 'artifactAssurance.automationReadiness'),
+    ...(readinessRequested ? [aiInstructionBlock(featureKey, 'artifactAssurance.automationReadiness'), ...workflowInputEvidence,
       JSON.stringify({ automation_readiness_contract: readinessContract(sources.map(source => source.ref), stepRefs), product_evidence_refs: [...productRefs], step_references: stepReferences })] : [])
   ].join("\n");
   const executionPolicy = object(require('@hellotest/platform/backend/src/utils/aiExecutionConfiguration').current()?.config?.agent_execution);
@@ -388,7 +393,7 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
         JSON.stringify({ review_validation_error: { code: error.code || 'AI_INVALID_JSON', message: text(error.message, 500) },
           review_contract: outputContract, step_references: stepReferences, validation_errors:error.validation_errors || [] }),
         [aiInstructionBlock(featureKey, "artifactAssurance.service.repairPrompt.segment.13"),String(JSON.stringify(text(originalContent || error?.message, 16_000))),""].join(''),
-        ...(readinessRequested ? [aiInstructionBlock(featureKey, 'artifactAssurance.automationReadiness'),
+        ...(readinessRequested ? [aiInstructionBlock(featureKey, 'artifactAssurance.automationReadiness'), ...workflowInputEvidence,
           JSON.stringify({ automation_readiness_contract: readinessContract([...allowedRefs], stepRefs), product_evidence_refs: [...productRefs], step_references: stepReferences })] : [])
       ].join("\n");
       const repairedResult = await readReviewResponse(await request([

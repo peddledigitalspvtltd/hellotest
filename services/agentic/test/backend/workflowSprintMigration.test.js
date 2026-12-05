@@ -1,6 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { upgradeSprintWorkflow, upgradeLegacySprintWorkflow, upgradeSprintCaseLoop, upgradeSprintPerCaseAssurance } = require('../../backend/workflows/sprintWorkflowMigration');
+const { canonicalConnectedSprintNodes, upgradeSprintWorkflow, upgradeLegacySprintWorkflow, upgradeSprintCaseLoop, upgradeSprintPerCaseAssurance } = require('../../backend/workflows/sprintWorkflowMigration');
+const generationProfile = require('../../shared/workflowNativeTasks.json')['test-case-generation'];
+const { generationOptions } = require('../../backend/workflows/generationNodeOptions');
 const { loopBodies, validateWorkflowGraph } = require('@hellotest/platform/backend/src/utils/agenticWorkflowGraph');
 function legacy() {
   const tasks = ['story-assurance', 'test-case-generation', 'test-case-assurance', 'automation-engineer'];
@@ -69,4 +71,109 @@ test('customized graphs and explicit publication settings are preserved', () => 
     const definition = legacy(); change(definition);
     assert.equal(upgradeSprintWorkflow(definition), definition);
   }
+});
+
+function stockV6() {
+  const workflow = upgradeSprintWorkflow(legacy());
+  workflow.settings.template_version = 6;
+  workflow.nodes.find(node => node.id === 'sprint-stories').data.apiResource = 'workspaceSprintStories';
+  const generator = workflow.nodes.find(node => node.id === 'test-case-generation');
+  Object.assign(generator.data, {
+    task: generationProfile.task, instructions: generationProfile.instructions, guardrails: generationProfile.guardrails,
+    summary: generationProfile.description, maxCasesPerStory: 1, authoringMode: 'gherkin', outputKey: 'my_cases'
+  });
+  return { workflow, generator };
+}
+
+test('stock v6 gets evidence-ranked coverage and the connected Sprint revision without changing its cap, format or earlier snapshot', () => {
+  const { workflow, generator } = stockV6();
+  const frozenRun = { workflow_snapshot: structuredClone(workflow) };
+  const next = upgradeSprintWorkflow(workflow);
+  assert.equal(next.settings.template_version, 9);
+  assert.equal(next.edges, workflow.edges);
+  assert.equal(upgradeSprintWorkflow(next), next);
+  const migrated = next.nodes.find(node => node.id === generator.id);
+  assert.deepEqual(migrated.data, { ...generator.data, ...generationProfile.sprintJourneyCoverage });
+  assert.deepEqual(generationOptions(migrated.data, { generation_instructions: 'Only verify the documented access denial' }), {
+    maxCases: 1, authoringMode: 'gherkin', instructions: 'Only verify the documented access denial'
+  });
+  assert.deepEqual(workflow, frozenRun.workflow_snapshot);
+  assert.equal(workflow.settings.template_version, 6);
+});
+
+test('v7 upgrades its connected Sprint revision and keeps saved settings and accepted snapshots', () => {
+  const { workflow, generator } = stockV6();
+  workflow.settings.template_version = 7;
+  Object.assign(generator.data, generationProfile.sprintCoverage, {
+    task: 'Exercise the documented validation journeys',
+    generationInstructions: 'Keep the supported outcomes',
+    summary: ''
+  });
+  const data = workflow.nodes.find(node => node.id === 'test-data-generator').data;
+  Object.assign(data, { testDataSource: 'dataset', testDataSetId: 'selected-approved-data' });
+  const automation = workflow.nodes.find(node => node.id === 'automation-engineer').data;
+  Object.assign(automation, { testEnvironmentId: 'selected-test-environment', automationBrowserMode: 'perform_steps' });
+  workflow.nodes.find(node => node.id === 'each-story').data.loopItemFailure = 'stop';
+  const accepted = structuredClone(workflow);
+
+  const upgraded = upgradeSprintWorkflow(workflow);
+  assert.equal(upgraded.settings.template_version, 9);
+  const changed = upgraded.nodes.find(node => node.id === generator.id);
+  assert.deepEqual(changed.data, { ...generator.data, instructions: generationProfile.sprintJourneyCoverage.instructions });
+  for (const node of upgraded.nodes.filter(node => node !== changed)) {
+    assert.equal(node, workflow.nodes.find(original => original.id === node.id));
+  }
+  assert.equal(upgraded.edges, workflow.edges);
+  assert.ok(canonicalConnectedSprintNodes(upgraded));
+  assert.equal(upgradeSprintWorkflow(upgraded), upgraded);
+  assert.deepEqual(workflow, accepted);
+});
+
+test('v8 advances to the one-case default only when the operator supplied no limit', () => {
+  const { workflow, generator } = stockV6();
+  workflow.settings.template_version = 8;
+  Object.assign(generator.data, generationProfile.sprintConnectedCoverage);
+  delete generator.data.maxCasesPerStory;
+  const browser = workflow.nodes.find(node => node.id === 'automation-engineer');
+  browser.data.automationBrowserMode = 'read_only';
+  const next = upgradeSprintWorkflow(workflow);
+  assert.equal(next.settings.template_version, 9);
+  assert.ok(canonicalConnectedSprintNodes(workflow));
+  assert.ok(canonicalConnectedSprintNodes(next));
+  assert.equal(next.nodes.find(node => node.id === browser.id).data.automationBrowserMode, 'read_only');
+  const upgradedGenerator = next.nodes.find(node => node.id === generator.id);
+  assert.equal(generationOptions(generator.data, {}, workflow).maxCases, 5);
+  assert.equal(generationOptions(upgradedGenerator.data, {}, next).maxCases, 1);
+  assert.equal(generationOptions(upgradedGenerator.data, { max_cases_per_story: 7 }, next).maxCases, 7);
+  generator.data.maxCasesPerStory = 5;
+  assert.equal(upgradeSprintWorkflow(workflow).nodes.find(node => node.id === generator.id).data.maxCasesPerStory, 5);
+});
+
+test('v7 keeps rewired, disabled or differently batched Sprint definitions on their saved revision', () => {
+  for (const customize of [
+    workflow => { workflow.edges.find(edge => edge.source === 'each-test-case' && edge.sourceHandle === 'done').targetHandle = 'input'; },
+    workflow => { workflow.nodes.find(node => node.id === 'test-data-generator').data.disabled = true; },
+    workflow => { workflow.nodes.find(node => node.id === 'each-story').data.loopBatchSize = '2'; },
+    workflow => { workflow.nodes.find(node => node.id === 'each-test-case').data.loopSourceKey = 'request.cases'; }
+  ]) {
+    const { workflow } = stockV6();
+    workflow.settings.template_version = 7;
+    customize(workflow);
+    assert.equal(upgradeSprintWorkflow(workflow), workflow);
+  }
+});
+
+test('v6 leaves edited Generator guidance and custom topology alone', () => {
+  const edits = {
+    task: 'Generate two positive Search cases', instructions: '', guardrails: 'Require an exact Web contract',
+    prompt: 'Keep the original happy paths', generationInstructions: 'Focus on NFR scenarios', reviewCriteria: 'Require coverage of rejected input'
+  };
+  for (const [field, value] of Object.entries(edits)) {
+    const { workflow, generator } = stockV6();
+    generator.data[field] = value;
+    assert.equal(upgradeSprintWorkflow(workflow), workflow, `Preserve explicit ${field}`);
+  }
+  const { workflow } = stockV6();
+  workflow.edges.find(edge => edge.source === 'each-test-case' && edge.sourceHandle === 'done').targetHandle = 'alternate';
+  assert.equal(upgradeSprintWorkflow(workflow), workflow);
 });

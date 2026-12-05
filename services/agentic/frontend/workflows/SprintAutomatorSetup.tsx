@@ -6,19 +6,23 @@ import { agenticApi } from "../api.client";
 import { SprintRepositorySetup } from "./SprintRepositorySetup";
 import { useWorkflowSearch } from './useWorkflowSearch';
 import { workflowAutomationSettings } from './workflowAutomationSettings';
+import { sprintCaseLimitDefault } from './sprintAutomatorInput';
 import "./SprintAutomatorSetup.css";
 
 type Props = {
   projectId: string;
+  appTypeId: string;
   input: string;
   onInput: (input: string) => void;
   editable: boolean;
   canRun?: boolean;
   busy: boolean;
   canViewSprints: boolean;
+  canViewTestData: boolean;
   repositorySource?: { canViewConnections: boolean };
   onConfigureAutomation?: () => void;
-  runPlan?: { nodes: AgenticWorkflowNode[]; publication?: unknown };
+  onConfigureTestData?: () => void;
+  runPlan?: { nodes: AgenticWorkflowNode[]; settings: Record<string, unknown> };
 };
 function configuration(input: string): { value: Record<string, unknown> | null; error: string } {
   try {
@@ -30,13 +34,51 @@ function configuration(input: string): { value: Record<string, unknown> | null; 
   }
 }
 
+function enabledSprintTask(nodes: AgenticWorkflowNode[], task: string) {
+  return nodes.find(({ data }) => data.kind === "artifactTask" && data.artifactTask === task && !data.disabled)?.data;
+}
+
+function automationGuidance(plan: NonNullable<Props["runPlan"]>, input: Record<string, unknown>) {
+  const automation = enabledSprintTask(plan.nodes, "automation-engineer");
+  if (!automation) return "";
+  const { apiOnly, verificationRequested } = workflowAutomationSettings(automation);
+  if (apiOnly) return "API cases use the requests and test data supplied by the plan.";
+  if (automation.testEnvironmentId) return "The selected Test Environment supplies the application URL and protects available login inputs.";
+  if (verificationRequested) return "Select a Test Environment to replay the generated Web test.";
+  const startUrl = Object.prototype.hasOwnProperty.call(automation, "automationStartUrl") ? automation.automationStartUrl : input.automation_start_url;
+  return typeof startUrl === "string" && startUrl.trim()
+    ? "The fallback Start URL is set. Select a Test Environment if the cases need protected inputs."
+    : "Choose a Test Environment or enter a fallback Start URL for Web cases.";
+}
+
+function SprintTestDataGuidance({ node, projectId, appTypeId, canViewTestData, onConfigure }: {
+  node: AgenticWorkflowNode['data']; projectId: string; appTypeId: string; canViewTestData: boolean; onConfigure?: () => void;
+}) {
+  const usesDataSet = node.testDataSource === 'dataset';
+  const dataSetId = usesDataSet ? String(node.testDataSetId || '') : '';
+  const selected = useQuery({
+    queryKey: ['workflow-test-data-sets', projectId, appTypeId],
+    queryFn: ({ signal }) => agenticApi.workflowTestDataSets.list({ project_id: projectId, ...(appTypeId ? { app_type_id: appTypeId } : {}) }, { signal }),
+    enabled: Boolean(projectId && canViewTestData && dataSetId), retry: false, staleTime: 30000,
+    select: sets => sets.find(set => set.id === dataSetId)?.name ?? null,
+  });
+  const label = !usesDataSet ? 'Authored and synthetic case data'
+    : !dataSetId ? 'Choose a Test Data Set'
+    : canViewTestData && selected.data ? selected.data
+    : canViewTestData && selected.isSuccess ? 'Selected Test Data Set unavailable' : 'Test Data Set selected';
+  return <p><strong>Test data</strong> · {label}{onConfigure && <> <button type="button" onClick={onConfigure}>Configure Test Data Generator</button></>}</p>;
+}
+
 function SprintRunPlan({ plan, input }: { plan: NonNullable<Props["runPlan"]>; input: Record<string, unknown> }) {
-  const { nodes, publication } = plan;
-  const enabledTask = (task: string) => nodes.find(({ data }) => data.kind === "artifactTask" && data.artifactTask === task && !data.disabled)?.data;
-  const generation = enabledTask("test-case-generation");
-  const automation = enabledTask("automation-engineer");
+  const { nodes, settings } = plan;
+  const generation = enabledSprintTask(nodes, "test-case-generation");
+  const testData = enabledSprintTask(nodes, "test-data-generator");
+  const automation = enabledSprintTask(nodes, "automation-engineer");
+  const loops = ["each-story", "each-test-case"].map(id => nodes.find(node => node.id === id && node.data.kind === "loop"
+    && node.data.loopAction === "workflow" && !node.data.disabled)?.data);
+  const continueOnItemFailure = loops.every(loop => loop?.loopItemFailure === "continue");
   const limitValue = generation && Object.prototype.hasOwnProperty.call(generation, "maxCasesPerStory")
-    ? generation.maxCasesPerStory : input.max_cases_per_story ?? 5;
+    ? generation.maxCasesPerStory : input.max_cases_per_story ?? sprintCaseLimitDefault(settings);
   const limit = typeof limitValue === "number" || typeof limitValue === "string" ? Number(limitValue) : NaN;
   const { apiOnly, browserMode, canVerifyWeb, verificationMode, verificationRequested } = workflowAutomationSettings(automation);
   return (
@@ -45,15 +87,19 @@ function SprintRunPlan({ plan, input }: { plan: NonNullable<Props["runPlan"]>; i
       <dl>
         {generation && <div><dt>Test Cases</dt><dd>{Number.isInteger(limit) && limit >= 1 && limit <= 10
           ? `Up to ${limit} per Story` : "Set a limit of 1–10 per Story in the Test Case Generator"}</dd></div>}
+        {testData && <div><dt>Test data</dt><dd>{testData.testDataSource === "dataset"
+          ? testData.testDataSetId ? "Map the selected Test Data Set to each case's required inputs." : "Select a Test Data Set on the Test Data Generator."
+          : "Fill each case's eligible missing inputs with synthetic values."}</dd></div>}
+        {continueOnItemFailure && <div><dt>Iteration</dt><dd>Process all cases in each Story and continue after an individual case or Story failure.</dd></div>}
         {generation && <div><dt>API evidence</dt><dd>Attach an OpenAPI or Postman export, HAR capture, or cURL file to a Story to ground its API cases.</dd></div>}
         {automation && <>
-          <div><dt>Browser during build</dt><dd>{apiOnly ? "API-only build" : browserMode === "perform_steps" ? "Perform authored actions in the test application" : browserMode === "offline" ? "Generate without opening the application" : "Inspect the starting page"}</dd></div>
+          <div><dt>Browser during build</dt><dd>{apiOnly ? "API-only build" : browserMode === "perform_steps" ? "Run the case's actions in the test application. This can submit forms or create records." : browserMode === "offline" ? "Generate without opening the application" : "Inspect the starting page"}</dd></div>
           <div><dt>Execution evidence</dt><dd>{verificationRequested && !apiOnly
             ? canVerifyWeb ? `Replay supported web cases in fresh Chromium with ${verificationMode === "verify_cli" ? "Playwright Test CLI" : "HelloTest"}`
               : "To replay generated web tests, set Perform the test steps and select a Test Environment on the automation node."
             : "Generated automation remains unverified until a Test Run passes"}</dd></div>
         </>}
-        <div><dt>Library</dt><dd>{publication === "automatic" ? "Save eligible drafts for review" : "Approve draft acceptance from the run results"}</dd></div>
+        <div><dt>Library</dt><dd>{settings.library_publication_mode === "automatic" ? "Save eligible drafts for review" : "Approve draft acceptance from the run results"}</dd></div>
       </dl>
     </details>
   );
@@ -69,6 +115,8 @@ export function SprintAutomatorSetup(props: Props) {
   const [active, setActive] = useState(0);
   const [selection, setSelection] = useState({ id: "", label: "" });
   const parsed = configuration(props.input);
+  const automationHint = props.runPlan && parsed.value ? automationGuidance(props.runPlan, parsed.value) : "";
+  const testData = props.runPlan && parsed.value ? enabledSprintTask(props.runPlan.nodes, 'test-data-generator') : undefined;
   const sprintId = typeof parsed.value?.sprint_id === "string" ? parsed.value.sprint_id : "";
   const disabled = (!props.editable && !props.canRun) || props.busy || !parsed.value || !props.projectId || !props.canViewSprints;
   useEffect(() => { setOpen(false); setSearch(""); setSelection({ id: "", label: "" }); }, [props.projectId]);
@@ -130,7 +178,11 @@ export function SprintAutomatorSetup(props: Props) {
     {!props.projectId ? <p role="status">Choose a project to load Sprints.</p> : !props.canViewSprints ? <p role="status">Sprint access is required to browse this project's Sprints.</p> : null}
     {props.repositorySource && parsed.value && <SprintRepositorySetup projectId={props.projectId} input={parsed.value} onInput={props.onInput}
       disabled={disabled} canViewConnections={props.repositorySource.canViewConnections} />}
-    {props.onConfigureAutomation && <p className="sprint-automation-guidance">Choose a Test Environment for the application URL and protected inputs. <button type="button" onClick={props.onConfigureAutomation}>Configure Automation Build Agent</button></p>}
+    {(testData || props.onConfigureAutomation && automationHint) && <div className="sprint-task-guidance">
+      {testData && <SprintTestDataGuidance node={testData} projectId={props.projectId} appTypeId={props.appTypeId}
+        canViewTestData={props.canViewTestData} onConfigure={props.onConfigureTestData} />}
+      {props.onConfigureAutomation && automationHint && <p>{automationHint} <button type="button" onClick={props.onConfigureAutomation}>Configure Automation Build Agent</button></p>}
+    </div>}
     {parsed.value && props.runPlan && <SprintRunPlan plan={props.runPlan} input={parsed.value} />}
   </section>;
 }

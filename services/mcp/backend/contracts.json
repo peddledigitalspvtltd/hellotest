@@ -1657,6 +1657,34 @@
         "additionalProperties": true
       }
     },
+    "POST /automation/codegen/preview": {
+      "body": {
+        "type": "object",
+        "properties": {
+          "app_type_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "automation_case_type": {
+            "type": "string",
+            "enum": [
+              "web",
+              "unified"
+            ]
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "app_type_id",
+          "automation_case_type",
+          "source"
+        ],
+        "additionalProperties": true
+      }
+    },
     "POST /comments": {
       "body": {
         "type": "object",

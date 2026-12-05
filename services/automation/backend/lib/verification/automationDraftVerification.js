@@ -16,7 +16,8 @@ async function verifyDraft({ steps, resolver, startUrl, engine, signal, assertAc
   try {
     prepared = prepareVerificationSections(steps, resolver);
   } catch (error) {
-    if (error.code === 'AUTOMATION_VERIFICATION_EXPECTED_RESULT_UNCOVERED') return reportBlocked(error.code, error.message);
+    if (['AUTOMATION_VERIFICATION_EXPECTED_RESULT_UNCOVERED', 'AUTOMATION_VERIFICATION_UNSUPPORTED', 'AUTOMATION_VERIFICATION_DATA_MISSING', 'AUTOMATION_PARAMETER_MISSING'].includes(error.code))
+      return reportBlocked(error.code, error.message);
     return reportBlocked(error.code || 'AUTOMATION_VERIFICATION_UNSUPPORTED', 'Use the full case runner to verify this draft’s source and execution options.');
   }
   let dispatched = false, result;

@@ -49,7 +49,8 @@ async function loadSource({run,node,user,access,automationSteps}) {
 async function prepareInputs({run,node,user,access,draft,resolved,briefRuntime,signal,authoredIntentMode = 'inspect'}) {
   const configured = testData.configuredInputs(resolved);
   const dataSteps = briefRuntime ? [{step_order:1,step_type:briefRuntime,action:draft.description}] : draft.steps;
-  const preparedData = await testData.prepareCase({run,node,user,access,draft,steps:dataSteps,configured,signal,authoredIntentMode});
+  const protectedEnvironmentNames = new Set((resolved.environmentCredentialParameterNames || []).flatMap(name => [name, `t.${name.slice(2)}`]));
+  const preparedData = await testData.prepareCase({run,node,user,access,draft,steps:dataSteps,configured,protectedEnvironmentNames,signal,authoredIntentMode});
   const bound = testData.automationDraftWithData({...draft,steps:dataSteps},preparedData,{omitUnresolvedAiTemplates:true});
   const supplied = inputs.caseInputs(bound,bound.steps,resolved);
   const inputSteps = supplied.draft.steps;
@@ -63,7 +64,7 @@ async function execute({run,node,user,signal,onProgress,access,automationSteps,f
   const {source,draft,appTypeKind,startUrlFallback,nativeSteps,briefRuntime,inspectBrowser,interactive,verificationMode,verificationDriver,requestedVerification} = loaded;
   const sourceFingerprint = fingerprint(draft);
   const manualCase = {id:source.id, display_id:source.display_id, title:source.title, revision:source.revision, source_fingerprint:sourceFingerprint};
-  const resolved = await inputs.resolveNodeInputs({run,node,user,access,startUrlFallback});
+  const resolved = await inputs.resolveNodeInputs({run,node,user,access,startUrlFallback,signal});
   const prepared = await prepareInputs({run,node,user,access,draft,resolved,briefRuntime,signal});
   const { supplied } = prepared;
   let { preparedData } = prepared;
@@ -92,6 +93,7 @@ async function execute({run,node,user,signal,onProgress,access,automationSteps,f
   try {
     generated = await generateCase({run,node,user,signal,interactive,briefRuntime,requestedVerification,identity:{manual_test_case_id:source.id,source_fingerprint:sourceFingerprint,browser_mode:resolved.browserMode,
       ...(briefRuntime ? {brief_runtime:briefRuntime} : {}),
+      ...(resolved.environmentRevision ? {test_environment_revision:resolved.environmentRevision} : {}),
       ...(preparedData.test_data_set_revision ? {test_data_set_revision:preparedData.test_data_set_revision} : {})},
       iterationPath:['manual_case',source.id],supplied,inputGaps:findDeferredGaps(prepared),
       ...(preparedData.pending_authored_intents?.length ? { prepareBuildInputs: async () => {
@@ -102,7 +104,8 @@ async function execute({run,node,user,signal,onProgress,access,automationSteps,f
         integration_id:node.data.llmIntegrationId || run.input_payload.integration_id || undefined,
         inspect_browser:inspectBrowser,allow_browser_actions:interactive,verification_mode:verificationMode,verification_driver:verificationDriver,
         test_environment_id:resolved.testEnvironmentId || undefined,test_data_set_id:preparedData.test_data_set_id,
-        expected_test_data_set_revision:preparedData.test_data_set_revision,additional_context:briefRuntime ? undefined : taskGuidance(node),
+        expected_test_environment_revision:resolved.environmentRevision,expected_test_data_set_revision:preparedData.test_data_set_revision,
+        additional_context:briefRuntime ? undefined : taskGuidance(node),
         onProgress:publishProgress
       }});
   } catch (error) {

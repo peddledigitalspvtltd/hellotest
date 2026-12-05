@@ -218,4 +218,4 @@ function validateNativeArtifactOutput(id, parsed, { testCaseTypes } = {}) {
   }
   return parsed;
 }
-module.exports = { caseOutputSchema, stepOutputSchema, nativeArtifactContract, normalizeNativeArtifactOutput, validateNativeArtifactOutput, validateCaseParameterBindings, validGherkinCase, normalizeGeneratedCaseParameterValues };
+module.exports = { caseOutputSchema, stepOutputSchema, nativeArtifactContract, normalizeNativeArtifactOutput, validateNativeArtifactOutput, validateCaseParameterBindings, validGherkinCase, normalizeGeneratedCaseParameterValues, referencedCaseParameters: references };

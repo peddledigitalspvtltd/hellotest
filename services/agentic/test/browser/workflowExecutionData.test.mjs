@@ -11,6 +11,7 @@ const setup=`
 window.enablePreviewFixture();
 const savedNodes=['request','records','skipped','large','finish','iterations'].map((id,index)=>({id,type:'agenticStep',position:{x:index*280,y:120},data:{kind:id==='request'?'trigger':id==='finish'?'output':'editFields',label:{request:'Manual request',records:'Read recorded data',skipped:'Skipped node',large:'Large recorded output',finish:'Explicit null output',iterations:'Repeated batch step'}[id]}}));
 savedNodes.push({id:'running-automation',type:'agenticStep',position:{x:1680,y:120},data:{kind:'artifactTask',artifactTask:'automation-engineer',label:'Build running automation'}});
+savedNodes.push({id:'generator-audit',type:'agenticStep',position:{x:1960,y:120},data:{kind:'artifactTask',artifactTask:'test-case-generation',label:'Generate Test Cases'}});
 window.recordedInput={story_id:'recorded-story',enabled:false,count:0,items:[{id:'recorded-item',value:null}]};
 window.recordedOutput={status:200,records:[{id:'recorded-item',passed:false}],literal:'<script>window.untrustedExecuted=true</script>'};
 window.largeRecordedOutput={start:'RECORDED_START',body:'x'.repeat(120000),end:'RECORDED_END'};
@@ -20,42 +21,78 @@ window.ioRun.status='running';
 Object.assign(window.ioRun.node_results.find(item=>item.node_id==='running-automation'),{status:'running',attempts:1,
  progress:{percent:6,current_case:1,total_cases:1,automation_progress:{total:1,processed:0,active_case_index:0,active_step_order:2,completed_sections:1,total_sections:17,active_message:'Playwright MCP: navigate.'},automation_checkpoint:{source:'PRIVATE_BUILD_CHECKPOINT'}},
  execution_context:{source:'PRIVATE_EXECUTION_CONTEXT'}});
+Object.assign(window.ioRun.node_results.find(item=>item.node_id==='generator-audit'),{logs:[],iterations:[
+ {batch_index:0,iteration_path:['request',0],input_item_count:1,status:'completed',attempts:1,output:{data:[]},logs:[
+ {level:'warning',event:'model_transport_retry',message:'A buffered Test Case design retry was scheduled.'},
+ {level:'warning',event:'test_case_generation_incomplete',message:'The model provider timed out during this Story’s Test Case design.'}]}]});
 window.recordedNodeFailure={code:'LLM_JSON_INSTRUCTION_REQUIRED',category:'provider_request',message:'The model messages did not include a JSON instruction.',status_code:400,upstream_status_code:400,retryable:false,provider_error:{code:null,type:'invalid_request_error',param:'messages',request_id:'req-workflow-browser-fixture'},origin:{node_id:'iterations',node_name:'Repeated batch step',loop_node_id:'request',batch_index:0,iteration_path:['request',0,'records',1]}};
 const repeated=window.ioRun.node_results.find(item=>item.node_id==='iterations');
 Object.assign(repeated,{output:{latest:true},input:{input:{current:'latest'}},logs:[{message:'Latest batch event'}],iterations:[
  {batch_index:0,iteration_path:['request',0,'records',1],input_start_index:0,input_item_count:1,status:'failed',attempts:1,input:{input:window.iterationInput},output:null,error:'Batch one validation failed',error_details:window.recordedNodeFailure,logs:[{level:'error',message:'First batch error event'}]},
  {batch_index:1,iteration_path:['request',0,'records',2],input_start_index:1,input_item_count:1,status:'skipped',attempts:0,input:null,skip_reason:'Not selected in batch two',logs:[{level:'info',message:'Second batch skipped event'}]}
 ]});
+const reviewBatch = params.get('reviewBatch');
+if (reviewBatch) {
+  window.ioRun.status = 'needs_review';
+  window.ioRun.node_results.find(item => item.node_id === 'running-automation').status = 'completed';
+  window.ioRun.node_results.find(item => item.node_id === 'finish').output = {verification:{status:'needs_input'}};
+  if (reviewBatch === 'input') {
+    window.ioRun.node_results.find(item => item.node_id === 'finish').output.sprint_coverage = {
+      stories_selected:2,stories_processed:2,stories_with_cases:2,cases_generated:4,
+      cases_assessed:4,cases_data_ready:3,cases_data_needing_input:1,cases_build_reached:4
+    };
+    const { error, error_details, ...firstBatch } = repeated.iterations[0];
+    repeated.iterations[0] = {
+      ...firstBatch,
+      status: 'completed',
+      output: {verification:{status:'needs_input',required_parameters:['checkout account']}},
+    };
+  }
+}
 api.agenticWorkflows.getRun=async()=>structuredClone(window.ioRun);
 api.agenticWorkflows.listRuns=async()=>[structuredClone(window.ioRun)];
+api.agenticWorkflows.nodeModelCalls=async()=>({items:[],summary:{calls:0},next_cursor:null});
+window.refreshExecutionFixture = () => client.invalidateQueries({queryKey:['agentic-workflow-run']});
 Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.copiedJson=text;}}});
 `;
 const fixture=base.replace('function RouteObserver()',setup+'\nfunction RouteObserver()');
 
-test('execution dialog shows actual read-only node JSON, bounds large records and fits desktop/mobile', {timeout:90000}, async()=>{
+test('execution dialog inspects recorded node data and opens review runs on an actionable batch', {timeout:90000}, async()=>{
   const name='workflow-io-'+randomUUID(),html=new URL(name+'.html',root),tsx=new URL(name+'.tsx',root);
   const screenshots='/tmp/hellotest-workflow-execution';let browser,page;
+  const errors=[];
   try {
     await mkdir(screenshots,{recursive:true});
     await writeFile(html,`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/${name}.tsx"></script></body></html>`);
     await writeFile(tsx,fixture);
     browser=await chromium.launch({headless:true,...(process.env.CHROME_EXECUTABLE?{executablePath:process.env.CHROME_EXECUTABLE}:{})});
     page=await browser.newPage({viewport:{width:1512,height:1050}});page.setDefaultTimeout(15000);page.setDefaultNavigationTimeout(45000);
-    const errors=[];page.on('pageerror',error=>errors.push(error.message));
+    page.on('pageerror',error=>errors.push(error.message));
     await page.route('**/api/**',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({message:'No live requests in execution fixture'})}));
-    await page.goto(`${process.env.VITE_TEST_URL||'http://127.0.0.1:5197'}/${name}.html?route=${encodeURIComponent('/agentic-workflows?view=runs&workflow_run=execution-io-fixture')}`);
+    const executionUrl = `${process.env.VITE_TEST_URL||'http://127.0.0.1:5197'}/${name}.html?route=${encodeURIComponent('/agentic-workflows?view=runs&workflow_run=execution-io-fixture')}`;
+    await page.goto(executionUrl);
     const dialog=page.getByRole('dialog',{name:'Workflow execution details',exact:true});await dialog.waitFor();
     const width=(await dialog.boundingBox()).width;assert.ok(width>=1200 && width<=1360,'execution dialog stays comfortably bounded on desktop');
     const select=label=>dialog.locator('.studio-execution-steps button').filter({hasText:label}).click();
-    await select('Build running automation');
+    await dialog.getByRole('button',{name:/Build running automation/,pressed:true}).waitFor();
     const liveOutput=dialog.getByRole('region',{name:'Node output',exact:true});
-    await liveOutput.getByText('Automation progress',{exact:true}).waitFor();
-    assert.match(await liveOutput.innerText(),/Case 1 of 1/);assert.match(await liveOutput.innerText(),/Section 2 of 17 · 1 completed/);assert.match(await liveOutput.innerText(),/Playwright MCP: navigate\./);
-    assert.equal(await liveOutput.getByRole('progressbar',{name:'Automation generation progress',exact:true}).getAttribute('value'),'6');
+    await dialog.getByText('Agent activity history',{exact:true}).waitFor();
+    await liveOutput.getByText('Completed automation code appears here when this case finishes.',{exact:true}).waitFor();
     assert.equal(await liveOutput.getByRole('textbox',{name:'Node output JSON',exact:true}).count(),0,'Active progress cannot become completed automation code');
-    assert.match(await liveOutput.innerText(),/Completed automation code appears here when this case finishes/);
-    assert.doesNotMatch(await liveOutput.innerText(),/PRIVATE_BUILD_CHECKPOINT|PRIVATE_EXECUTION_CONTEXT/);
+    assert.doesNotMatch(await liveOutput.innerText(),/Playwright MCP: navigate\.|PRIVATE_BUILD_CHECKPOINT|PRIVATE_EXECUTION_CONTEXT/);
+    assert.equal(await dialog.getByRole('button',{name:'Logs',exact:true}).count(),0,'Automation Build keeps its script-only inspector');
+    assert.equal(await dialog.getByRole('button',{name:'Model calls',exact:true}).count(),0);
+    await select('Generate Test Cases');
+    await dialog.getByLabel('Loop batch result',{exact:true}).selectOption('0');
+    await dialog.getByRole('button',{name:'Logs',exact:true}).click();
+    await dialog.getByText('A buffered Test Case design retry was scheduled.',{exact:true}).waitFor();
+    await dialog.getByText('The model provider timed out during this Story’s Test Case design.',{exact:true}).waitFor();
+    const modelCalls=dialog.getByRole('button',{name:'Model calls',exact:true});
+    assert.equal(await modelCalls.count(),1);
+    await modelCalls.click();
+    await dialog.getByText(/Model calls show this node across all recorded batches/).waitFor();
     await select('Read recorded data');
+    await dialog.getByRole('button',{name:'Output',exact:true}).click();
     const output=page.getByRole('textbox',{name:'Node output JSON',exact:true});
     assert.deepEqual(JSON.parse(await output.inputValue()),await page.evaluate(()=>window.recordedOutput));
     assert.equal(await output.evaluate(element=>element.readOnly),true);
@@ -135,9 +172,37 @@ test('execution dialog shows actual read-only node JSON, bounds large records an
     const publicLogs = JSON.parse(await page.getByRole('textbox',{name:'Execution log JSON',exact:true}).inputValue());
     assert.equal(publicLogs.length,6);
     assert.doesNotMatch(JSON.stringify(publicLogs),/Recorded event for running-automation/,'Automation generation exposes its bounded progress instead of raw build logs');
+
+    await page.goto(executionUrl + '&reviewBatch=failure');
+    const repeatedStep = dialog.getByRole('button',{name:/Repeated batch step/});
+    await repeatedStep.and(dialog.getByRole('button',{pressed:true})).waitFor();
+    assert.equal(await batch.inputValue(),'0','Review opens on the recorded failure even when the latest batch passed');
+    await dialog.getByRole('alert').filter({hasText:'Batch one validation failed'}).waitFor();
+
+    await batch.selectOption('latest');
+    await page.evaluate(async () => {
+      window.ioRun.node_results.find(item => item.node_id === 'iterations').output = {latest:'refreshed'};
+      await window.refreshExecutionFixture();
+    });
+    await dialog.getByRole('button',{name:'Review summary',exact:true}).click();
+    await dialog.getByRole('button',{name:'Steps & data',exact:true}).click();
+    assert.equal(await batch.inputValue(),'latest','An explicit batch selection survives refresh and switching views');
+    assert.deepEqual(JSON.parse(await output.inputValue()),{latest:'refreshed'});
+    await select('Read recorded data');
+    assert.deepEqual(JSON.parse(await output.inputValue()),await page.evaluate(()=>window.recordedOutput),'A manual step selection replaces automatic review focus');
+
+    await page.goto(executionUrl + '&reviewBatch=input');
+    await repeatedStep.and(dialog.getByRole('button',{pressed:true})).waitFor();
+    assert.equal(await batch.inputValue(),'0','Review opens the earlier batch that needs input instead of its aggregate');
+    assert.match(await batch.locator('option:checked').textContent(),/needs input/);
+    assert.deepEqual(JSON.parse(await output.inputValue()),{verification:{status:'needs_input',required_parameters:['checkout account']}});
+    await select('Explicit null output');
+    const coverage = dialog.getByRole('region',{name:'Sprint coverage'});
+    await coverage.getByText(/2 of 2 Stories processed/).waitFor();
+    assert.match(await coverage.innerText(),/4 cases generated.*3 with data ready.*1 need data input.*4 reached Automation Build/);
     assert.deepEqual(errors,[]);
   } catch(error) {
-    if(page){await page.screenshot({path:screenshots+'/failure.png',fullPage:true}).catch(()=>{});await writeFile(screenshots+'/failure.txt',await page.locator('body').innerText().catch(()=>''));}
+    if(page){await page.screenshot({path:screenshots+'/failure.png',fullPage:true}).catch(()=>{});await writeFile(screenshots+'/failure.txt',[...errors,await page.locator('body').innerText().catch(()=>'')].join('\n'));}
     throw error;
   } finally {await browser?.close();await Promise.allSettled([unlink(html),unlink(tsx)]);}
 });

@@ -54,6 +54,19 @@ test('case execution metadata preserves only a valid opaque default Test Environ
   }
 });
 
+test('protected linked-environment bindings stay authoritative across data layers and captures', () => {
+  const { resolveParameterLayers } = require('../src/utils/stepParameterResolution');
+  const caseOptions = normalizeDataOptions({ test_environment_id: 'environment', environment_parameter_names: ['r.username', 'r.password'] });
+  const snapshot = composeScopedTestData({ hierarchical: true, caseOptions,
+    caseData: data('case', [{ 'r.username': 'dataset-user', 'r.password': 'dataset-password', item: 'Sample item' }]) }).snapshot;
+  const values = resolveParameterLayers({ dataSet: snapshot, environmentVariables: [{ key: 'username', value: 'linked-fixture-user' }],
+    configurationVariables: [{ key: 'username', value: 'configuration-user' }], runValues: { 'r.username': 'run-user', 'r.password': 'run-password' },
+    capturedValues: { 'r.username': 'capture-user' } });
+  assert.deepEqual(values, { 'r.username': 'linked-fixture-user', 'r.item': 'Sample item' });
+  assert.equal(normalizeDataOptions({ environment_parameter_names: ['r.username'] }).environment_parameter_names, undefined);
+  assert.throws(() => normalizeDataOptions({ test_environment_id: 'environment', environment_parameter_names: ['t.username'] }), /bounded Run parameter/);
+});
+
 test('case protection applies only to shared steps and retains the case iteration count', () => {
   const { resolveParameterLayers } = require('../src/utils/stepParameterResolution');
   const sharedNames = sharedParameterNames([{ group_kind: 'reusable', action: 'Given <login>', shared_parameter_values: { 'r.login': 'group' } }]);

@@ -3,13 +3,14 @@ import type { AgenticWorkflowRun, AiArtifactAssuranceReview } from "@hellotest/p
 import { ArtifactAssuranceWorkspace } from "@hellotest/ai/frontend/components/ArtifactAssuranceWorkspace";
 import { useCapabilityAccess } from "@hellotest/platform/frontend/src/platform/hooks/useCapabilityAccess";
 import { agenticApi } from "../api.client";
-import { automationExecutionIssue, automationVerificationId, incompleteAutomation, savedSprintCaseIds, sprintTaskRecords, workflowPublicationReceipts, type SprintDraftResult } from "./sprintDraftResults";
+import { automationBuildObserved, automationExecutionIssue, automationNeedsReconciliation, automationVerificationId, incompleteAutomation, savedSprintCaseIds, sprintTaskRecords, workflowPublicationReceipts, type SprintDraftResult } from "./sprintDraftResults";
 import { WorkflowLibraryReviewActions } from "./WorkflowLibraryReviewActions";
 import { WorkflowDataView } from "./WorkflowDataView";
 import { WorkflowAutomationSections } from "./WorkflowAutomationSections";
 import { WorkflowTestDataDetails } from './WorkflowTestDataResult';
-import { WorkflowFailureDetails, WorkflowFailureResolution } from "./WorkflowFailureDetails";
+import { WorkflowFailureDetails } from "./WorkflowFailureDetails";
 import { WorkflowSprintOutcome } from "./WorkflowSprintOutcome";
+import { WorkflowManualCaseJourney } from './WorkflowSprintStageResult';
 import { AutomationReconciliationNotice, AutomationRequiredInputs, AutomationVerificationStatus } from './WorkflowAutomationEvidence';
 
 const EMPTY_ACCEPTED_CASES: Record<string, string> = {};
@@ -83,9 +84,14 @@ export const WorkflowSprintDrafts = memo(function WorkflowSprintDrafts({ run, dr
         const required = packet.automation_input_required?.[caseIndex];
         const failure = packet.automation_failures?.[caseIndex];
         const executionIssue = automationExecutionIssue(automation);
+        const replayPassed = Boolean(automationVerificationId(automation));
+        const canReviewBuild = ['completed', 'needs_review'].includes(run.status)
+          && Boolean(failure || required || incompleteAutomation(automation) || automation?.live_validation?.status === 'blocked')
+          && !automationNeedsReconciliation(automation) && !failure?.reconciliation_required && !failure?.outcome_unknown && !required?.review_prior_actions
+          && can('testcase.create') && can('automation.view') && can('automation.build') && can('automation.ai');
         return <article key={`${packet.story_id}:${caseIndex}`}>
-        <h4 id={caseId(storyIndex, caseIndex)} tabIndex={-1}>{draft.title}</h4><p>{draft.description}</p>
-        {draft.gherkin_document ? <pre>{draft.gherkin_document}</pre> : <ol>{draft.steps?.map((step, index) => <li key={index}><strong>{String(step.action || "")}</strong><p>Expected: {String(step.expected_result || "")}</p></li>)}</ol>}
+        <h4 id={caseId(storyIndex, caseIndex)} tabIndex={-1}>{draft.title}</h4>
+        <WorkflowManualCaseJourney draft={draft}/>
         {draft.parameter_values && Object.keys(draft.parameter_values).length > 0 && <details><summary>Test data and parameters</summary><WorkflowDataView value={draft.parameter_values} defaultMode="json" jsonLabel="Test Case parameters JSON" copyJsonLabel="Copy Test Case parameters JSON" /></details>}
         {data && <details><summary>Prepared data · {data.source === "dataset" ? data.test_data_set_name || "Test Data Set" : "Case data and synthetic samples"} · {data.status === 'ready' ? 'Ready' : 'Needs input'}</summary>
           <WorkflowTestDataDetails data={data} />
@@ -96,12 +102,13 @@ export const WorkflowSprintDrafts = memo(function WorkflowSprintDrafts({ run, dr
         {required && <div className="studio-notice"><strong>Automation needs input</strong><AutomationRequiredInputs input={required} /></div>}
         {failure && <div role="status" className="studio-notice">
           <strong>Automation generation failed</strong><p>{failure.message}</p>
-          <WorkflowFailureResolution value={failure.resolution}/>
+          <WorkflowFailureDetails value={failure}/>
           {failure.reconciliation_required || failure.outcome_unknown ? <AutomationReconciliationNotice />
             : <p>Completed drafts are retained. Review this case’s inputs and instructions before retrying.</p>}
         </div>}
         {automation && <details><summary>{incompleteAutomation(automation) ? executionIssue : executionIssue ? `Draft generated · ${executionIssue} · unverified`
-          : automationVerificationId(automation) ? "Generated draft · Verified in an isolated browser check" : "Generated draft · Unverified"}</summary>
+          : automationVerificationId(automation) ? "Generated draft · Verified in an isolated browser check"
+            : automationBuildObserved(automation) ? "Generated draft · Browser actions observed · Replay pending" : "Generated draft · Unverified"}</summary>
           <AutomationVerificationStatus draft={automation} showStatus={false} />
           {can("automation.code.view") && <WorkflowAutomationSections draft={automation} />}
         </details>}
@@ -111,7 +118,12 @@ export const WorkflowSprintDrafts = memo(function WorkflowSprintDrafts({ run, dr
           const receipt = publicationByCase.get(publicationTarget(packet.story_id, caseIndex, kind))?.find(item => !item.client_id || item.client_id === draft.client_id);
           if (!receipt && (kind === "manual" ? !assurance || !manualTargets[caseIndex] : !automation || !automationTargets[caseIndex])) return null;
           const savedId = receipt?.id || saved[key];
-          return savedId ? <p role="status" key={key}>Saved AI generated {kind === "manual" ? "Test Case · Pending review" : "automation · Draft · Unverified"} · <a href={`/${kind === "automation" ? "automation" : "test-cases"}?case=${encodeURIComponent(savedId)}`}>Open Library</a></p>
+          const savedStatus = kind === "manual" ? "Test Case · Pending review" : replayPassed
+            ? "automation · Pending review · Build replay passed"
+            : receipt?.build_verification_status ? "automation · Pending review · Test Run needed" : "automation · Draft · Unverified";
+          return savedId ? <p role="status" key={key}>Saved AI generated {savedStatus} · <a href={`/${kind === "automation" ? "automation" : "test-cases"}?case=${encodeURIComponent(savedId)}`}>Open Library</a>
+            {kind === 'manual' && canReviewBuild && <> · <a href={`/automation?create=1&manual=${encodeURIComponent(savedId)}`}>Review a build for this case</a></>}
+          </p>
             : <button type="button" className="ghost-button" key={key} disabled={Boolean(busy) || !can("testcase.create") || !["completed", "needs_review"].includes(run.status)} onClick={() => void accept(storyIndex, caseIndex, kind)}>{busy === key ? "Saving…" : `Accept ${kind === "manual" ? "Test Case" : "automation"} into Library`}</button>;
         })}
       </article>;

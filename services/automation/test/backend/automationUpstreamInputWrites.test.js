@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {auditAuthoredInputWrites} = require("../../backend/lib/upstream/automationUpstreamInputWrites");
+const {auditAuthoredInputWrites, authoredFixedInputs, mismatchedFixedInput} = require("../../backend/lib/upstream/automationUpstreamInputWrites");
 const {buildWithUpstreamPlaywright} = require("../../backend/lib/upstream/automationUpstreamEngineer");
 const {inspectExecutablePlan} = require('../../backend/services/automationReadiness.service');
 const step = {id: 'joined', step_order: 1, step_type: 'web', action: 'Fill Joined Date input with @r.employee_joined_date',
@@ -88,6 +88,68 @@ test('a prerequisite before a data write keeps the later exact input and does no
  const passed=auditAuthoredInputWrites({step:{action},source:correct});
  assert.deepEqual(passed.missing_parameter_references,[]);
  assert.equal(passed.missing_fixed_literal_count,0);
+});
+
+test('a project-details scope prefix preserves both fixed fields in a native fill batch and the source audit',()=>{
+ const action='In the Project details, enter @t.project_name in Project name, retain the Private — only you project type, and enter @t.project_description in Project description';
+ const values={'@t.project_name':'Fixture Project','@t.project_description':'Fixture description'};
+ const inputs=authoredFixedInputs(action);
+ assert.deepEqual(inputs.map(input=>[input.kind,input.expression]),[['text','@t.project_name'],['text','@t.project_description']]);
+ const proposal={inputs,name:'browser_fill_form',targets:[],resolve:expression=>values[expression],args:{fields:[
+   {name:'Project name',ref:'e1',type:'textbox',value:values['@t.project_name']},
+   {name:'Project description',ref:'e2',type:'textbox',value:values['@t.project_description']}
+ ]}};
+ assert.equal(mismatchedFixedInput(proposal),null);
+ proposal.args.fields[0].value='Different project';
+ assert.deepEqual(mismatchedFixedInput(proposal),{kind:'text'});
+ const name='await page.getByRole("textbox",{name:"Project name",exact:true}).fill(params["t.project_name"]);';
+ const description='await page.getByRole("textbox",{name:"Project description",exact:true}).fill(params["t.project_description"]);';
+ assert.deepEqual(auditAuthoredInputWrites({step:{action},source:description}).missing_parameter_references,['@t.project_name']);
+ assert.deepEqual(auditAuthoredInputWrites({step:{action},source:`${name}\n${description}`}).missing_parameter_references,[]);
+ const conditional='In the absence of the Project details, enter @t.project_name in Project name';
+ assert.deepEqual(authoredFixedInputs(conditional),[]);
+ assert.deepEqual(auditAuthoredInputWrites({step:{action:conditional}}).required_parameter_references,[]);
+});
+
+test('set field entries retain all three bindings across a nested editor scope',()=>{
+ const action='Complete the form entries: set Project name to @t.project_name, Project description to @t.project_description, and in the application editor set App Name to @t.app_name (retain platform Web).';
+ const name='await page.getByRole("textbox",{name:"Project name",exact:true}).fill(params["t.project_name"]);';
+ const expected=['@t.project_name','@t.project_description','@t.app_name'];
+ const asserted='await expect(page.getByLabel("Project description")).toHaveText(params["t.project_description"]);';
+ const namedForm=action.replace('the form entries','the creation form');
+ const incomplete=auditAuthoredInputWrites({step:{action},source:`${name}\n${asserted}`});
+ assert.deepEqual(incomplete.required_parameter_references,expected);
+ assert.deepEqual(incomplete.missing_parameter_references,expected.slice(1));
+ const incompleteNamedForm=auditAuthoredInputWrites({step:{action:namedForm},source:`${name}\n${asserted}`});
+ assert.deepEqual(incompleteNamedForm.required_parameter_references,expected);
+ assert.deepEqual(incompleteNamedForm.missing_parameter_references,expected.slice(1));
+ const description='await page.getByRole("textbox",{name:"Project description",exact:true}).fill(params["t.project_description"]);';
+ const app='const editor=page.getByRole("region",{name:"Applications",exact:true}); await editor.getByLabel("App Name",{exact:true}).fill(params["t.app_name"]);';
+ assert.deepEqual(auditAuthoredInputWrites({step:{action},source:[name,description,app].join('\n')}).missing_parameter_references,[]);
+
+ const values={'@t.project_name':'Project fixture','@t.project_description':'Description fixture','@t.app_name':'App fixture'};
+ const inputs=authoredFixedInputs(action);
+ const targets=inputs.map((input,index)=>({role:'textbox',name:input.target,ref:`e${index+1}`}));
+ const fields=targets.map((target,index)=>({name:target.name,ref:target.ref,type:'textbox',value:values[expected[index]]}));
+ const check=()=>mismatchedFixedInput({inputs,name:'browser_fill_form',targets,args:{fields},resolve:key=>values[key]});
+ assert.equal(check(),null);
+ assert.deepEqual(authoredFixedInputs(namedForm),inputs);
+ assert.deepEqual(mismatchedFixedInput({inputs:authoredFixedInputs(namedForm),name:'browser_type',targets,
+  args:{ref:targets[1].ref,text:'[private parameter value]'},resolve:key=>values[key]}),{kind:'text'});
+ [fields[0].value,fields[1].value]=[fields[1].value,fields[0].value];
+ assert.deepEqual(check(),{kind:'text'},'observed field names prevent swaps between two individually configured values');
+});
+
+test('set field entries distinguish bracketed value bindings from target labels and conditional control prose',()=>{
+ const action='Complete the form entries: set "First, middle" to @t.[full,name], and within the nested editor, set the input labeled @r.field_name to @t.notes.';
+ const required=auditAuthoredInputWrites({step:{action}}).required_parameter_references;
+ assert.deepEqual(required,['@t.[full,name]','@t.notes']);
+ for(const usage of [
+  'Set the Role combobox to @t.role.',
+  'Set Department to @t.department if present.',
+  'In the absence of the form, set Project name to @t.project_name.',
+  'Set the name to @t.project_name, and only if authorized set Department to @t.department.'
+ ]) assert.deepEqual(auditAuthoredInputWrites({step:{action:usage}}).required_parameter_references,[],usage);
 });
 
 function fixture({actor, emitFill = fill, generated = [goto, fill, assertion].join('\n'), interactive = true} = {}) {

@@ -18,6 +18,7 @@ api.agenticWorkflows.update = async (id, payload) => {window.previewWorkflow={..
 window.manualCaseSearches = [];
 api.workflowManualCases.list = async ({search}) => { window.manualCaseSearches.push(search || ''); return {items:[{id:'manual-catalog',display_id:'TC-21',title:'Search Catalog'}]}; };
 api.workflowTestEnvironments.list = async () => [{id:'qa-test',name:'Catalog QA',base_url:'https://qa.example.test/',variables:[]}];
+api.workflowTestDataSets.list = async () => [{id:'catalog-data',name:'Catalog search fixtures',app_type_id:'app'}];
 `;
 
 async function assertCompactToast(page, message) {
@@ -29,7 +30,7 @@ async function assertCompactToast(page, message) {
   assert.ok(box.y < 140 && width - box.x - box.width < 40, 'Confirmation sits in the top-right corner');
 }
 
-test('Automation Build Agent binds a saved case, browser mode and Test Environment', {timeout:90000}, async () => {
+test('Automation Build Agent binds a saved case, Test Data Set, browser mode and Test Environment', {timeout:90000}, async () => {
   const name = 'manual-automation-config-' + randomUUID(), html = new URL(name + '.html',root), tsx = new URL(name + '.tsx',root);
   let browser;
   try {
@@ -50,17 +51,18 @@ test('Automation Build Agent binds a saved case, browser mode and Test Environme
     await page.getByRole('button',{name:'Hide inspector',exact:true}).click();
     assert.equal(await page.locator('.studio-workspace').evaluate(element=>element.classList.contains('has-inspector')),false);
     await page.getByRole('button',{name:'Show inspector',exact:true}).click();
-    await page.getByText(/expected results, authored values \(including explicit blanks\), and linked Test Data Set/).waitFor();
+    await page.getByText(/expected results, and authored values \(including explicit blanks\)/).waitFor();
     await page.getByRole('searchbox',{name:'Find a manual Test Case',exact:true}).pressSequentially('Search');
     await page.waitForFunction(() => window.manualCaseSearches.includes('Search'));
     assert.deepEqual(await page.evaluate(() => window.manualCaseSearches.filter(Boolean)), ['Search'], 'Rapid input starts one settled search');
     await page.getByRole('combobox',{name:'Manual Test Case',exact:true}).selectOption('manual-catalog');
+    await page.getByRole('combobox',{name:'Test Data Set',exact:true}).selectOption('catalog-data');
     await page.getByRole('combobox',{name:'Test Environment',exact:true}).selectOption('qa-test');
     await page.getByRole('combobox',{name:'Browser generation',exact:true}).selectOption('perform_steps');
     const verificationMode = page.getByRole('combobox',{name:'After generating',exact:true});
     assert.equal(await verificationMode.locator('option[value="verify_cli"]').isEnabled(), true);
     await verificationMode.selectOption('verify_cli');
-    await page.getByText(/Playwright Test CLI runs the generated browser test in fresh Chromium.*Authored actions run again/).waitFor();
+    await page.getByText(/Playwright Test CLI runs the generated browser test in fresh Chromium.*repeats its actions/).waitFor();
     await verificationMode.selectOption('verify_repair');
     await page.getByText(/one correction from the failure snapshot/).waitFor();
     await page.getByRole('button',{name:'Create Workflow',exact:true}).click();
@@ -68,6 +70,7 @@ test('Automation Build Agent binds a saved case, browser mode and Test Environme
     await assertCompactToast(page, 'Workflow created.');
     const data=await page.evaluate(()=>window.previewWorkflow.nodes.find(node=>node.data.label==='Web Automation Agent').data);
     assert.equal(data.automationSource,'manual_case');assert.equal(data.automationManualCaseId,'manual-catalog');
+    assert.equal(data.testDataSource,'dataset');assert.equal(data.testDataSetId,'catalog-data');
     assert.equal(data.testEnvironmentId,'qa-test');assert.equal(data.automationVerificationMode,'verify_repair');
     const librarySearch = page.getByRole('searchbox', { name: 'Search nodes', exact: true }).or(page.getByRole('textbox', { name: 'Search nodes', exact: true }));
     await page.getByRole('button', { name: 'Add node', exact: true }).click();
@@ -131,9 +134,10 @@ test('Sprint workflows save editable per-node guidance and preserve an explicitl
     for (const id of Object.keys(profiles)) {
       await page.locator(`.react-flow__node[data-id="${id}"]`).click();
       if (id === 'automation-engineer') await page.getByText('Build instructions and guardrails',{exact:true}).click();
-      assert.equal(await page.getByLabel('Task', { exact: true }).inputValue(), profiles[id].task);
-      assert.equal(await page.getByLabel('Instructions', { exact: true }).inputValue(), profiles[id].instructions);
-      assert.equal(await page.getByLabel('Guardrails', { exact: true }).inputValue(), profiles[id].guardrails);
+      const defaults = id === 'test-case-generation' ? { ...profiles[id], ...profiles[id].sprintJourneyCoverage } : profiles[id];
+      assert.equal(await page.getByLabel('Task', { exact: true }).inputValue(), defaults.task);
+      assert.equal(await page.getByLabel('Instructions', { exact: true }).inputValue(), defaults.instructions);
+      assert.equal(await page.getByLabel('Guardrails', { exact: true }).inputValue(), defaults.guardrails);
       await page.getByLabel('Task', { exact: true }).fill('Custom task for ' + id);
       await page.getByLabel('Instructions', { exact: true }).fill('Custom instructions for ' + id);
       await page.getByLabel('Guardrails', { exact: true }).fill('Custom guardrails for ' + id);

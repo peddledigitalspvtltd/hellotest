@@ -141,6 +141,7 @@ test('nested connected loops collect each inner result into its outer item and r
   assert.deepEqual(result(saved, 'finish').output.data, [{ group: 'a', values: [{ value: 1 }, { value: 2 }, { value: 3 }] }, { group: 'b', values: [{ value: 4 }] }]);
   assert.deepEqual(result(saved, 'worker').iterations.map(item => item.iteration_path), [['outer', 0, 'inner', 0], ['outer', 0, 'inner', 1], ['outer', 1, 'inner', 0]]);
   assert.equal(result(saved, 'inner').iterations.length, 2);
+  assert.deepEqual(result(saved, 'inner').iterations.map(item => [item.output.processed, item.progress.completed_batches, item.progress.total_batches]), [[3, 2, 2], [1, 1, 1]]);
   assert.equal(result(saved, 'group').iterations.length, 2);
 });
 

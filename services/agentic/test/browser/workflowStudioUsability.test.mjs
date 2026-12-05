@@ -97,6 +97,7 @@ test('workflow edits are recoverable, invalid JSON cannot execute, and narrow sc
     });
     await page.evaluate(() => window.refreshHistory());
     await page.getByRole('button', {name:'Back to workflows',exact:true}).click();
+    await page.getByRole('dialog', {name:'Discard workflow changes?',exact:true}).getByRole('button', {name:'Discard changes',exact:true}).click();
     await page.locator('.agentic-workflow-card').filter({hasText:'History workflow'}).click();
     await page.getByRole('button', {name:/Executions/}).click();
     await page.locator('.studio-history-row').filter({hasText:'History workflow'}).click();

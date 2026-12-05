@@ -21,7 +21,7 @@ const completion = value => ({choices:[{finish_reason:'stop',message:{content:JS
 const review = ref => ({summary:'The supplied case traces to the invoice Story.',dimensions:[{id:'scenario-coverage',explanation:'The invoice read is observable.',evidence:[ref],recommendation:'Preserve the recorded amount assertion.'}],
   insights:[{id:'assertion-gap',priority:'medium',kind:'artifact_quality',title:'Name the exact amount field',explanation:'The outcome omits its exact field.',evidence:[ref],affected_fields:['steps'],step_refs:['step:1'],recommendation:'Name the returned amount field and compare its saved value.'}],limitations:[]});
 
-async function fixture(t, respond, {artifact=draft,linked=[story],official=false}={}) {
+async function fixture(t, respond, {artifact=draft,linked=[story],official=false,automationInputEvidence}={}) {
   const calls=[];
   const server=http.createServer(async(req,res)=>{
     try {
@@ -47,19 +47,24 @@ async function fixture(t, respond, {artifact=draft,linked=[story],official=false
     task:'Assess every generated Test Case.',instructions:'Return a complete assessment for each case.',
     aiConfiguration:{context:{mode:'none',required:false,token_budget:1000,max_items:4,focus:''}}
   }},{revision:'fixture-v1'},()=>traces.run({project_id:'project',actor_id:'actor',run_id:'run',node_id:'test-case-assurance',mcp_context_depth:1,mcp_context:'supplied_native_evidence'},()=>
-    assurance.reviewArtifact({artifactType:'test-case',savedArtifact:artifact,linkedEvidence:linked,assessAutomationReadiness:true,projectId:'project',user:{id:'actor'}})));
+    assurance.reviewArtifact({artifactType:'test-case',savedArtifact:artifact,linkedEvidence:linked,assessAutomationReadiness:true,automationInputEvidence,projectId:'project',user:{id:'actor'}})));
   return {calls,run};
 }
 
 test('real node/provider transport repairs the exact invalid finding enum once with the full output budget',async t=>{
+  const configuredInputs = { web_start_url: 'configured', environment: 'available', configured_environment_parameters: ['r.password'], test_data_plan: { source: 'dataset',
+    bindings: [{ parameter: 't.user_email', step_orders: [1], source: 'test_data_set', generator: 'fresh_sample' },
+      { parameter: 't.existing_role', step_orders: [1], source: 'unresolved', missing_reason: 'reviewed_fixture_required' }] } };
   const f=await fixture(t,(payload,index)=>{
     const scope=packets(payload).find(value=>value.native_review_scope)?.native_review_scope;
     assert.equal(scope.artifact_count,1);assert.equal(scope.host_owns_case_and_story_iteration,true);
     assert.equal(scope.response_shape,'one_unwrapped_review_object');
     assert.equal(scope.target_ref,'draft:test-case:case');
+    assert.deepEqual(packets(payload).find(value=>value.checked_automation_inputs)?.checked_automation_inputs, configuredInputs);
+    assert.match(payload.messages.find(message=>message.role==='user').content, /configured to produce a fresh value for each run/);
     const result=review(scope.target_ref);if(index===1)result.insights[0].kind='data-reliability';
     return result;
-  });
+  }, { automationInputEvidence: configuredInputs });
   const result=await f.run();
   assert.equal(f.calls.length,2);assert.equal(result.response_repaired,true);
   assert.equal(result.assurance_review.insights[0].kind,'artifact_quality');

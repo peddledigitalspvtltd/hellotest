@@ -5,7 +5,9 @@ const tasks = require('./artifactTasks');
 const { fail } = require('./connections');
 const { normalizeDataOptions } = require('@hellotest/platform/backend/src/utils/scopedTestData');
 const { manualCaseSource } = require('./automationNodeInputs');
-const { incompleteAutomation, needsExecutionReview } = require('./automationResult');
+const { incompleteAutomation, needsExecutionReview, pendingVerificationReason } = require('./automationResult');
+const { canonicalConnectedSprintNodes } = require('./sprintWorkflowMigration');
+const { pinnedGenerationOptions, sprintJourneyWorkflow } = require('./generationNodeOptions');
 
 const manualAcceptanceSlot = (nodeId, path, sourceId) => `manual-case:${tasks.fingerprint([nodeId,path || [],sourceId])}`;
 const manualAcceptanceDigest = (source, automation, appTypeId) => tasks.fingerprint({source,automation,app_type_id:appTypeId});
@@ -63,7 +65,7 @@ async function dataOptionsForDraft({ run, user, draft, automated }) {
   if (environmentIds.length > 1) throw fail('The recorded automation has conflicting Test Environment references. Rebuild this draft before acceptance.', 409);
   if (environmentIds.length) options.test_environment_id = environmentIds[0];
   const hasOptions = Object.values(options).some(value => value != null && (!Array.isArray(value) || value.length > 0));
-  if (hasOptions || automationDataSetIds(automated).length) await tasks.access(user, run.project_id, ['data.view']);
+  if (hasOptions || automationDataSetIds(automated ?? draft).length) await tasks.access(user, run.project_id, ['data.view']);
   if (!hasOptions) return undefined;
   const normalized = normalizeDataOptions(options);
   if (normalized.test_environment_id) await require('./automationNodeInputs').selectedEnvironment({ run, node: { data: { testEnvironmentId: normalized.test_environment_id } }, user, access: tasks.access });
@@ -165,8 +167,9 @@ async function accept(app, req, run) {
     const manualReceipt = kind === 'automation' ? await db.prepare('SELECT request_hash,receipt FROM workflow_draft_acceptances WHERE run_id=? AND story_id=? AND case_index=? AND kind=? AND project_id=?').get(run.id, packet.story_id, caseIndex, 'manual', run.project_id) : null;
     const dataOptions = await dataOptionsForDraft({ run, user: req.user, draft, automated: kind === 'automation' ? automated : null });
     const payload = { app_type_id: run.app_type_id, title: draft.title, description: draft.description, priority: draft.priority, test_case_type: draft.test_case_type, status: 'draft', requirement_ids: [story.id], authoring_mode: draft.authoring_mode, gherkin_document: draft.gherkin_document, parameter_values: draft.parameter_values || {}, steps: draft.steps, ai_generation_source: 'interactive', ai_generation_review_status: 'pending', review_status: 'pending', reviewer_id: req.user.id,
+      test_data_set_ids: automationDataSetIds(kind === 'automation' ? automated : draft),
       ...(dataOptions ? { test_data_options: dataOptions } : {}),
-      ...(kind === 'automation' ? { automated: 'yes', automation_status: 'incomplete', automation_case_type: resolveAutomationCaseType(automated,{steps:automated.steps}), automation_start_url: automated.automation_start_url || automated.start_url || undefined, steps: automated.steps, parameter_values: automated.parameter_values || draft.parameter_values || {}, test_data_set_ids: automationDataSetIds(automated), ...(manualReceipt?.receipt?.id ? { manual_test_case_ids: [manualReceipt.receipt.id] } : {}) } : {}) };
+      ...(kind === 'automation' ? { automated: 'yes', automation_status: 'incomplete', automation_case_type: resolveAutomationCaseType(automated,{steps:automated.steps}), automation_start_url: automated.automation_start_url || automated.start_url || undefined, steps: automated.steps, parameter_values: automated.parameter_values || draft.parameter_values || {}, ...(manualReceipt?.receipt?.id ? { manual_test_case_ids: [manualReceipt.receipt.id] } : {}) } : {}) };
     const response = await app.inject({ method: 'POST', url: '/test-cases', headers: { authorization: `Bearer ${createToken(req.user)}` }, payload });
     let body; try { body = response.json(); } catch { throw fail('The Test Case service returned an invalid receipt.', 502); }
     if (response.statusCode >= 400) throw fail(body.publicMessage || body.error || body.message || 'The Test Case could not be accepted.', response.statusCode);
@@ -190,7 +193,7 @@ async function currentActor(user, run) {
   return { id: actor.id, role: actor.is_workspace_admin ? 'admin' : 'member' };
 }
 
-async function publishCase({ run, nodeId, packet, draft, caseIndex, kind, automated, user, signal }) {
+async function publishCase({ run, nodeId, packet, draft, caseIndex, kind, automated, pendingVerification, user, signal }) {
   assertPublicationActive(signal);
   const digest = tasks.fingerprint({ draft, automated: kind === 'automation' ? automated : null, app_type_id: run.app_type_id });
   return db.transaction(async () => {
@@ -225,6 +228,9 @@ async function publishCase({ run, nodeId, packet, draft, caseIndex, kind, automa
       .get(run.id, story.id, caseIndex, run.project_id) : null;
     if (kind === 'automation' && !manual?.receipt?.id) throw fail('Publish the generated manual case before its automation.', 409);
     const dataOptions = await dataOptionsForDraft({ run, user: actor, draft, automated: kind === 'automation' ? automated : null });
+    // The Test Case service derives executable-plan readiness from the normalized
+    // saved instructions. Review and execution evidence keep their own states.
+    const useNativePlanReadiness = kind === 'automation' && canonicalConnectedSprintNodes(run.workflow_snapshot);
     // Automatic publication saves authored data for later review. It never
     // records a reviewer decision or claims the generated automation was run.
     const payload = { app_type_id: run.app_type_id, title: draft.title, description: draft.description,
@@ -232,12 +238,13 @@ async function publishCase({ run, nodeId, packet, draft, caseIndex, kind, automa
       authoring_mode: draft.authoring_mode, gherkin_document: draft.gherkin_document, parameter_values: draft.parameter_values || {},
       steps: draft.steps, ai_generation_source: 'interactive', ai_generation_review_status: 'pending',
       review_status: 'pending', reviewer_id: actor.id, author_id: actor.id, created_by: actor.id, updated_by: actor.id,
+      test_data_set_ids: automationDataSetIds(kind === 'automation' ? automated : draft),
       source_idempotency_key: `workflow-draft:${key}`,
       ...(dataOptions ? { test_data_options: dataOptions } : {}),
-      ...(kind === 'automation' ? { automated: 'yes', automation_status: 'incomplete', automation_case_type: resolveAutomationCaseType(automated,{steps:automated.steps}),
+      ...(kind === 'automation' ? { automated: 'yes', ...(useNativePlanReadiness ? {} : { automation_status: 'incomplete' }),
+        automation_case_type: resolveAutomationCaseType(automated,{steps:automated.steps}),
         automation_start_url: automated.automation_start_url || automated.start_url || undefined,
         steps: automated.steps, parameter_values: automated.parameter_values || draft.parameter_values || {},
-        test_data_set_ids: automationDataSetIds(automated),
         manual_test_case_ids: [manual.receipt.id] } : {}) };
     assertPublicationActive(signal);
     const saved = await require('@hellotest/testing/backend/services/testCase.service').createTestCase(payload);
@@ -246,7 +253,8 @@ async function publishCase({ run, nodeId, packet, draft, caseIndex, kind, automa
       workflow_run_id: run.id, workflow_node_id: nodeId,
       title: draft.title, kind, saved: true, publication_mode: 'automatic', ai_generation_source: 'interactive',
       ai_generation_review_status: 'pending', review_status: 'pending', requires_review: true,
-      verification_status: kind === 'automation' ? 'unverified' : 'pending_review', requires_test_run: kind === 'automation' };
+      verification_status: kind === 'automation' ? 'unverified' : 'pending_review', requires_test_run: kind === 'automation',
+      ...(pendingVerification ? { build_verification_status: pendingVerification } : {}) };
     await db.prepare('INSERT INTO workflow_draft_acceptances(run_id,node_id,story_id,case_index,kind,project_id,actor_id,request_hash,receipt) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(run.id, nodeId, story.id, caseIndex, kind, run.project_id, actor.id, digest, receipt);
     return receipt;
@@ -272,6 +280,8 @@ async function publishNodeArtifacts({ run, node, user, signal }) {
   const packets = (result.execution_context || result.output).data;
   if (!Array.isArray(packets) || packets.length > tasks.MAX_STORIES) throw fail('The native publication checkpoint is invalid.', 409);
   const receipts = [], seen = new Set();
+  const saveCompleteDraftsForVerification = sprintJourneyWorkflow(stored.workflow_snapshot);
+  const maxCases = pinnedGenerationOptions(stored).maxCases;
   const summary = status => ({ mode: 'automatic', status, receipts,
     manual_cases_saved: receipts.filter(item => item.kind === 'manual').length,
     automation_cases_saved: receipts.filter(item => item.kind === 'automation').length,
@@ -282,11 +292,12 @@ async function publishNodeArtifacts({ run, node, user, signal }) {
     seen.add(packet.story_id);
     if (task === 'test-case-generation' && packet.test_case_generation?.verification?.status === 'needs_input'
       && Array.isArray(packet.cases) && packet.cases.length === 0) continue;
-    tasks._internals.assertDrafts(packet.cases, packet.story_id, require('./generationNodeOptions').pinnedGenerationOptions(stored).maxCases);
+    tasks._internals.assertDrafts(packet.cases, packet.story_id, maxCases);
     if (packet.test_case_generation?.verification?.status !== 'passed'
       || tasks.fingerprint(packet.test_case_generation.cases) !== tasks.fingerprint(packet.cases)) throw fail('The generated cases changed after native validation.', 409);
     for (const [caseIndex, draft] of packet.cases.entries()) {
       const automated = packet.automation?.[caseIndex] || packet.automation_by_case?.[draft.client_id];
+      let pendingVerification;
       if (task === 'automation-engineer') {
         if (automated == null) continue;
         if (incompleteAutomation(automated)) continue;
@@ -297,10 +308,13 @@ async function publishNodeArtifacts({ run, node, user, signal }) {
           || !['unverified','verified'].includes(automated.verification_status) || !Array.isArray(automated.steps) || !automated.steps.length) {
           throw fail('Automatic automation publication requires an assessed and validated native draft.', 409);
         }
-        if (needsExecutionReview(automated)) continue;
+        if (needsExecutionReview(automated)) {
+          pendingVerification = saveCompleteDraftsForVerification && pendingVerificationReason(automated);
+          if (!pendingVerification) continue;
+        }
       }
       receipts.push(await publishCase({ run: stored, nodeId, packet, draft, caseIndex,
-        kind: task === 'test-case-generation' ? 'manual' : 'automation', automated, user, signal }));
+        kind: task === 'test-case-generation' ? 'manual' : 'automation', automated, pendingVerification, user, signal }));
     }
   }
   } catch (error) {

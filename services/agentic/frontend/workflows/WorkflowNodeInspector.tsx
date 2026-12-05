@@ -33,7 +33,10 @@ import { WorkflowFailureDetails, WorkflowFailureResolution } from './WorkflowFai
 import { WorkflowAutomationResult, WorkflowSprintAutomationResult } from './WorkflowAutomationResult';
 import { AutomationReconciliationNotice } from './WorkflowAutomationEvidence';
 import { WorkflowTestDataResult } from './WorkflowTestDataResult';
+import { recordedSprintSubject, WorkflowSprintStageResult, type SprintStage } from './WorkflowSprintStageResult';
+import { automationBuildProgress } from './sprintDraftResults';
 import { EXECUTABLE_NODE_KINDS } from "./WorkflowCanvas";
+import { iterationReviewStatus, recordedIterations } from "./workflowRunIterations";
 import {
   nodeKindLabels,
   legacyNodeKinds,
@@ -47,10 +50,19 @@ const mergeInputLabels: Record<string, string> = {
   available: "Available", empty: "Empty", inactive: "Branch not taken", failed: "Failed", blocked: "Blocked by upstream failure",
 };
 
+function RecordedSprintOutput({ output }: { output: Record<string, unknown> }) {
+  const [opened, setOpened] = useState(false);
+  return <details onToggle={event => { if (event.currentTarget.open) setOpened(true); }}>
+    <summary>Recorded output JSON</summary>
+    {opened && <WorkflowDataView value={output} defaultMode="json" jsonLabel="Node output JSON" copyJsonLabel="Copy output JSON" />}
+  </details>;
+}
+
 export type WorkflowNodeInspectorProps = {
   node: AgenticWorkflowNode;
   incoming: AgenticWorkflowNode[];
   result?: Record<string, unknown>;
+  iterationSelection?: { value: string; onChange: (value: string) => void };
   run?: AgenticWorkflowRun | null;
   workflowInput?: string;
   editable: boolean;
@@ -71,6 +83,7 @@ export type WorkflowNodeInspectorProps = {
   onExpand: () => void;
   onOpenReview?: (agent: string, session: string) => void;
   onOpenSource?: (agent: string, run: string) => void;
+  onOpenSprintResults?: () => void;
   onTestApi?: () => void;
   testingApi?: boolean;
 };
@@ -78,8 +91,9 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
   const { node, result: recordedResult, run, editable, expanded, incoming } = props;
   const repositoryCatalog=useQuery({queryKey:["repository-agent-catalog"],queryFn:({signal})=>agenticApi.repositoryAgents.catalog({signal}),enabled:node.data.kind === "repositoryAgent",staleTime:60000,retry:1});
   const repositoryUnavailable=repositoryCatalog.data?.capabilities?.repository_analysis===false || repositoryCatalog.data?.runtime.available===false;
-  const [iteration, setIteration] = useState("latest");
-  const iterations = Array.isArray(recordedResult?.iterations) ? recordedResult.iterations.filter((value): value is Record<string, unknown> => Boolean(value && typeof value === "object" && !Array.isArray(value))) : [];
+  const [localIteration, setLocalIteration] = useState("latest");
+  const { value: iteration, onChange: selectIteration } = props.iterationSelection ?? { value: localIteration, onChange: setLocalIteration };
+  const iterations = recordedIterations(recordedResult);
   const snapshot = iteration === "latest" ? undefined : iterations[Number(iteration)];
   // A skipped batch may omit output, and null is recorded data. Never inherit
   // missing fields from the latest batch while inspecting a prior snapshot.
@@ -90,7 +104,7 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
     const saved = (Array.isArray(savedNodes) ? savedNodes as AgenticWorkflowNode[] : []).find(item => item.id === part);
     return String(saved?.data.label || part);
   }).join(" / ") : "";
-  useEffect(() => setIteration("latest"), [node.id, run?.id]);
+  useEffect(() => setLocalIteration("latest"), [node.id, run?.id]);
   let triggerInput = run?.input_payload;
   if (!triggerInput && props.workflowInput) {
     try { const parsed: unknown = JSON.parse(props.workflowInput); if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) triggerInput = parsed as Record<string, unknown>; } catch { /* Keep the user's invalid trigger text in its editor. */ }
@@ -127,11 +141,12 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
     : kind === "dataOperation" && node.data.dataOperation === "switch" ? "Input follows Fallback when connected, otherwise the first connected output."
     : "Connected input passes through this node during execution.";
   const automationAgent = kind === 'artifactTask' && node.data.artifactTask === 'automation-engineer';
+  const buildPosition = automationAgent && result?.status === 'running' ? automationBuildProgress(result.progress).detail : '';
   const specialist = ["agent", "llmAgent", "customAI"].includes(kind) || (kind === "loop" && node.data.loopAction === "customAI");
   const canRetry = specialist || (["apiTool", "apiAgent", "webAgent"].includes(kind) && ["GET", "HEAD"].includes(kind === "webAgent" ? "GET" : String(node.data.apiMethod || "GET").trim().toUpperCase()));
   const recordedInput = result && Object.prototype.hasOwnProperty.call(result, "input") ? result.input : result?.input_context;
   const inputContext = recordedInput && typeof recordedInput === "object" && !Array.isArray(recordedInput) ? recordedInput as Record<string, unknown> : undefined;
-  const progress = result?.progress as { percent?: number } | undefined;
+  const progress = result?.progress as { percent?: number; total_items?: number; current_item?: number } | undefined;
   const output = result?.output as Record<string, unknown> | undefined;
   const failure = result?.error_details as AgenticWorkflowFailureDetails | undefined;
   const titledResult = kind === "output" && typeof output?.title === "string" ? output.title : '';
@@ -141,14 +156,28 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
   const qualityAgentId = kind === 'qualityAgent' && typeof output?.agent_id === 'string' ? output.agent_id : '';
   const qualityRunId = qualityAgentId.startsWith('browser-') && typeof output?.quality_run_id === 'string' ? output.quality_run_id : '';
   const automationCounts = output?.automation_counts as {verified:number;unverified:number;failed:number;needs_input:number;partial?:number} | undefined;
+  const sprintCoverage = output?.sprint_coverage as { stories_processed: number; stories_selected: number; stories_with_cases: number;
+    cases_generated: number; cases_assessed: number; cases_data_ready: number; cases_data_needing_input: number; cases_build_reached: number } | undefined;
   const executionReviewCount = typeof output?.automation_execution_review_count === 'number' ? output.automation_execution_review_count : 0;
   const batchFailures = Array.isArray(output?.iteration_failures) ? output.iteration_failures : [];
   const template = (run?.workflow_snapshot.settings as {template_id?: string} | undefined)?.template_id;
+  const sprintRun = template === 'sprint-automator' || template === 'spec-to-script';
+  const sprintStage: SprintStage | undefined = !sprintRun ? undefined
+    : kind === 'apiTool' && node.data.apiResource === 'workspaceSprintStories' ? 'sprint-stories'
+    : kind === 'artifactTask' && (node.data.artifactTask === 'story-assurance' || node.data.artifactTask === 'test-case-generation' || node.data.artifactTask === 'test-case-assurance')
+      ? node.data.artifactTask : undefined;
+  const structuredSprintData = sprintRun && kind === 'artifactTask' && node.data.artifactTask === 'test-data-generator' && Array.isArray(output?.data);
+  const sprintLoop = sprintRun && isWorkflowLoop(node) && (node.id === 'each-story' || node.id === 'each-test-case');
+  const loopItemSingular = node.id === 'each-story' ? 'Story' : 'Test Case';
+  const loopItemPlural = node.id === 'each-story' ? 'Stories' : 'Test Cases';
+  const sprintTrigger = sprintRun && kind === 'trigger';
+  const structuredSprintOutput = output && (sprintStage || structuredSprintData || sprintLoop || sprintTrigger);
   const artifactOutput = automationAgent || kind === 'output' && Boolean(automationCounts)
     && (template === 'manual-test-automation' || template === 'sprint-automator' || template === 'spec-to-script');
   const agentOutput = (nodeKinds.kinds[kind as WorkflowNodeKind] as { agent_output?: string } | undefined)?.agent_output;
   const finalOnly = agentOutput === 'final' || agentOutput === 'loop-review' && node.data.loopAction === 'customAI';
-  const availableTabs: (typeof tab)[] = artifactOutput ? ["parameters", "output"] : finalOnly
+  const caseGenerationRun = Boolean(run) && kind === 'artifactTask' && node.data.artifactTask === 'test-case-generation';
+  const availableTabs: (typeof tab)[] = artifactOutput ? ["parameters", "output"] : finalOnly && !caseGenerationRun
     ? ["parameters", "input", "output"] : ["parameters", "input", "output", "logs", "model calls"];
   const selectedTab = availableTabs.includes(tab) ? tab : "output";
   const splitData = expanded && !artifactOutput && !["logs", "model calls"].includes(selectedTab) && (!run || editable || selectedTab !== "parameters");
@@ -216,11 +245,18 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
           {result.started_at ? ` · ${executionDuration(result.started_at, result.completed_at)}` : ""}
         </p>
       )}
+      {buildPosition && <p role="status">{buildPosition}</p>}
       {result?.error ? <p role="alert" className="studio-notice">{typeof result.error === "string" ? result.error : JSON.stringify(result.error)}</p> : null}
       {artifactOutput ? <WorkflowFailureResolution value={failure?.resolution} /> : <WorkflowFailureDetails value={result?.error_details} />}
       {automationAgent && (failure?.reconciliation_required || failure?.outcome_unknown) && (failure.code === 'AGENT_LIBRARY_PUBLICATION_OUTCOME_UNKNOWN'
         ? <p className="studio-notice" role="status">Check the Test Automation Library for the saved case before rerunning the workflow.</p>
         : <AutomationReconciliationNotice />)}
+      {kind === "output" && sprintCoverage && <section aria-label="Sprint coverage">
+        <h4>Sprint coverage</h4>
+        <p>{sprintCoverage.stories_processed} of {sprintCoverage.stories_selected} Stories processed · {sprintCoverage.stories_with_cases} with Test Cases</p>
+        <p>{sprintCoverage.cases_generated} cases generated · {sprintCoverage.cases_assessed} with completed assurance · {sprintCoverage.cases_data_ready} with data ready{sprintCoverage.cases_data_needing_input ? ` · ${sprintCoverage.cases_data_needing_input} need data input` : ""} · {sprintCoverage.cases_build_reached} reached Automation Build</p>
+        {props.onOpenSprintResults && <button type="button" className="ghost-button" onClick={props.onOpenSprintResults}>Review per-case results</button>}
+      </section>}
       {automationCounts && <p role="status">{automationCounts.verified} verified · {automationCounts.unverified} generated, unverified{automationCounts.partial ? ` · ${automationCounts.partial} partial` : ''} · {automationCounts.failed} failed · {automationCounts.needs_input} need input</p>}
       {executionReviewCount > 0 && <p role="status">{executionReviewCount} generated {executionReviewCount === 1 ? 'draft needs' : 'drafts need'} execution review.</p>}
       {run && automationAgent && output?.data != null && (Array.isArray(output.data)
@@ -230,7 +266,14 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
           iterationPath={Array.isArray(result?.iteration_path) ? result.iteration_path : undefined}
           scriptOnly={output.format === 'automation-scripts-v1'}
           canAccept={result?.status==='completed' && ['completed','needs_review'].includes(run.status)}/>)}
+      {sprintStage && <WorkflowSprintStageResult stage={sprintStage} value={output?.data} />}
       {kind === 'artifactTask' && node.data.artifactTask === 'test-data-generator' && <WorkflowTestDataResult value={output?.data} />}
+      {sprintTrigger && output && <p>Started the workflow with the selected Sprint.</p>}
+      {sprintLoop && (output || progress?.total_items != null) && <p role="status">
+        {typeof output?.processed === 'number' ? `${output.processed} ${output.processed === 1 ? loopItemSingular : loopItemPlural} processed`
+          : progress?.current_item ? `Processing ${loopItemSingular} ${progress.current_item} of ${progress.total_items}` : `${progress?.total_items} ${progress?.total_items === 1 ? loopItemSingular : loopItemPlural} selected`}
+        {typeof output?.total_batches === 'number' && ` · ${output.total_batches} ${output.total_batches === 1 ? 'batch' : 'batches'}`}
+      </p>}
       {batchFailures.length > 0 && <section aria-label="Failed loop batches"><h4>Failed loop batches</h4><ol>{batchFailures.map((failure,index)=><li key={index}>
         <strong>{failure.origin?.node_name || failure.failed_node_id} · Batch {Number(failure.batch_index)+1}</strong>
         <p>{failure.message}</p>{artifactOutput ? <WorkflowFailureResolution value={failure.resolution}/> : <WorkflowFailureDetails value={failure}/>}
@@ -249,7 +292,9 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
       {titledResult && <h4>{titledResult}</h4>}
       {result?.status === 'running' && !automationAgent && <progress max={100} value={progress?.percent} aria-label="Workflow step progress" />}
       {artifactOutput ? !output && !result?.error && <p>{result?.status === 'running' ? 'Completed automation code appears here when this case finishes.'
-        : result?.status === 'skipped' ? String(result.skip_reason || 'This step was not reached.') : 'No automation draft was recorded.'}</p> : presentedResult ? <>
+        : result?.status === 'skipped' ? String(result.skip_reason || 'This step was not reached.') : 'No automation draft was recorded.'}</p>
+        : structuredSprintOutput ? <RecordedSprintOutput key={`${node.id}:${iteration}`} output={output}/>
+        : presentedResult ? <>
           <WorkflowDataView key={`${node.id}-result`} value={output.data} jsonLabel="Result data JSON" />
           <details><summary>Execution details</summary><WorkflowDataView value={output} defaultMode="json" jsonLabel="Node output JSON" copyJsonLabel="Copy output JSON" /></details>
         </> : <WorkflowDataView
@@ -627,13 +672,16 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
           )}
         </header>
         {iterations.length > 0 && <div className="studio-iteration-selector">
-          <label><span>Loop batch result</span><select aria-label="Loop batch result" value={snapshot ? iteration : "latest"} onChange={event => setIteration(event.target.value)}>
+          <label><span>Loop batch result</span><select aria-label="Loop batch result" value={snapshot ? iteration : "latest"} onChange={event => selectIteration(event.target.value)}>
             <option value="latest">Latest recorded result</option>
             {iterations.map((item, index) => {
               const batch = Number.isInteger(item.batch_index) ? Number(item.batch_index) + 1 : index + 1;
               const start = Number(item.input_start_index), count = Number(item.input_item_count);
               const range = Number.isInteger(start) && Number.isInteger(count) && count > 0 ? ` · items ${start + 1}–${start + count}` : "";
-              return <option key={index} value={index}>{`Batch ${batch} · ${String(item.status || "recorded").replace(/_/g, " ")}${range}${iterationPath(item.iteration_path) ? ` · ${iterationPath(item.iteration_path)}` : ""}`}</option>;
+              const status = iterationReviewStatus(item) || item.status || "recorded";
+              const path = iterationPath(item.iteration_path);
+              const subject = sprintRun ? recordedSprintSubject(item) : undefined;
+              return <option key={index} value={index}>{`Batch ${batch}${subject ? ` · ${subject}` : ""} · ${String(status).replace(/_/g, " ")}${range}${path ? ` · ${path}` : ""}`}</option>;
             })}
           </select></label>
           <p className="studio-caption">{snapshot ? `${iterationPath(snapshot.iteration_path) || "Recorded batch"}.` : `${iterations.length} recorded batch results. Latest follows the current node result.`}</p>

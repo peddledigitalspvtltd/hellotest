@@ -1,6 +1,7 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const {buildWithUpstreamPlaywright,projectWorkflowBrief,projectNativePageResult,projectNativeModelContext}=require("../../backend/lib/upstream/automationUpstreamEngineer");
+const {nativeSnapshotTargets,rankNativeNextActions}=require('../../backend/lib/upstream/automationUpstreamNextActions');
 const {assertInputBudget}=require('@hellotest/platform/backend/src/utils/llmRequestPolicy');
 
 const story={ref:'requirement:story',story_revision:'revision',content:{title:'Amazon guest product journey',description:'Product code 9000017248, Parker Vector roller ball pen.',
@@ -46,6 +47,85 @@ test('latest evidence and its separately retained page snapshot both use bounded
  assert.equal(result.latest_observation.result.content[0].text,'Search textbox [ref=e9001]');
  assert.equal(result.observations[0].result.isError,false);
  assert.equal(result.delivery.omitted_page_text_is_unknown,true);
+});
+
+test('compaction retains the known parent scopes of a selected control on a large page',()=>{
+ const noise=Array.from({length:200},(_,index)=>`- button "Edit record ${index}" [ref=e${index+100}]`).join('\n');
+ const body=`### Snapshot\n${noise}\n- dialog "Billing" [ref=e900]:\n  - region "Current terms" [ref=e901]:\n    - textbox "Account code" [ref=e902]`;
+ const result=projectNativePageResult({isError:false,content:[{type:'text',text:body}]},{
+  step:{action:'Enter the Account code',expected_result:'The Account code textbox keeps the configured value.'},maxBytes:3000});
+ const text=result.content.map(block=>block.text).join('\n');
+ assert.match(text,/dialog "Billing" \[ref=e900\]:\n  - region "Current terms" \[ref=e901\]:\n    - textbox "Account code" \[ref=e902\]/);
+ assert.ok(Buffer.byteLength(JSON.stringify(result))<3000);
+});
+
+test('an explicit current inventory keeps old discovery facts and exposes only the current native body refs',()=>{
+ const read=(tool,id,text)=>({tool,arguments:'{}',evidence_id:id,result:{isError:false,content:[{type:'text',text}]}});
+ const old=read('browser_find','native-1','### Result\n- row "Earlier matching order" [ref=e11]');
+ const snapshot=read('browser_click','native-2','### Snapshot\n- dialog "Order details" [ref=e21]:\n  - button "Save" [ref=e22]');
+ const readBeforeAction=read('browser_find','native-3','### Result\n- row "Matching order" [ref=e31]');
+ const current=read('browser_find','native-4','### Result\n- button "Save" [ref=e41]');
+ const latest=read('browser_verify_element_visible','native-5','Done');
+ readBeforeAction.arguments='{"text":"Matching order"}';current.arguments='{"text":"Save"}';
+ const input=[old,snapshot,readBeforeAction,current,latest];
+ const packet=projectNativeModelContext(input,{latest,snapshot,step,targetObservation:current});
+ assert.match(JSON.stringify(packet.current_page_snapshot),/Order details/);
+ assert.match(JSON.stringify(packet.observations),/Matching order/);
+ assert.deepEqual((JSON.stringify(packet).match(/\[ref=(?:f\d+)?e\d+\]/g)||[]),['[ref=e41]']);
+ assert.equal(packet.observations.find(item=>item.evidence_id==='native-4').reference_scope,'current_observation');
+ assert.doesNotMatch(JSON.stringify(projectNativeModelContext(input,{latest,snapshot,step,targetObservation:undefined})),/\[ref=/);
+});
+
+test('the actor sends one native-code copy for its latest receipt and bounds redundant read history',()=>{
+ const code='await expect(page.getByRole("status")).toHaveText("Saved");';
+ const same=Array.from({length:10},(_,index)=>({tool:'browser_verify_text_visible',arguments:'{"text":"Saved"}',code,evidence_id:`native-${index}`,
+  result:native(code,'Done')}));
+ const large=Array.from({length:8},(_,index)=>({tool:'browser_find',arguments:JSON.stringify({text:'lookup '+index+'商品'.repeat(9000)}),code:'',evidence_id:`large-${index}`,
+  result:{isError:true,content:[{type:'text',text:'browser evidence '.repeat(1500)}]}}));
+ const repeated=projectNativeModelContext(same,{step});
+ assert.equal(repeated.observations.length,1);
+ assert.equal(repeated.observations[0].evidence_id,'native-8');
+ assert.equal(repeated.latest_observation.code,undefined);
+ assert.match(repeated.latest_observation.result.content[0].text,/toHaveText/);
+ const bounded=projectNativeModelContext([...same,...large],{step});
+ assert.ok(Buffer.byteLength(JSON.stringify(bounded.observations))<=12000);
+ assert.ok(Buffer.byteLength(JSON.stringify(bounded))<32000);
+});
+
+test('ranked intents advance exact Set fields from writing to verification while omitting stale and competing refs',()=>{
+ const field=(ref,name)=>({ref,role:'textbox',name,context:[{role:'dialog',name:'New project'}]});
+ const project=field('e1','Project name'),description=field('e2','Project description'),application=field('e3','App Name');
+ const catalog=new Map(['browser_fill_form','browser_type','browser_verify_value','browser_verify_element_visible','browser_click'].map(name=>[name,{}]));
+ const testStep={action:'Complete the creation form: set Project name to @t.project_name, Project description to @t.project_description, and in the application editor set App Name to @t.app_name.',expected_result:'All three fields match.'};
+ const rank=overrides=>rankNativeNextActions({step:testStep,targets:[project,description,application],catalog,...overrides});
+ assert.deepEqual(rank({confirmedFields:[{control:'Project name',reference:'@t.project_name'}],
+  confirmedActions:[{name:'browser_fill_form',targets:[project,description]}]}),[
+  {ref:'e2',role:'textbox',name:'Project description',tool_hint:'browser_verify_value',parameter_reference:'@t.project_description'},
+  {ref:'e3',role:'textbox',name:'App Name',tool_hint:'browser_fill_form',parameter_reference:'@t.app_name'}
+ ]);
+ const unsafe=rank({targets:[...rank().map(node=>field(node.ref,node.name)), field('missing','App Name')],
+  fullTargets:[project,description,application,field('f1e3','App Name')]});
+ assert.deepEqual(unsafe.map(item=>item.ref),['e1','e2']);
+ const button={ref:'e4',name:'Save',role:'button',context:[]},nextAuthoredAction={target:'Save',exact_name:true,role:'button',tool:'browser_click'};
+ assert.deepEqual(rank({targets:[button],fullTargets:[button,{...button,ref:'e5'}],nextAuthoredAction}),[]);
+ assert.deepEqual(rank({targets:[],fullTargets:[button],nextAuthoredAction}),[]);
+ const web={ref:'e5',role:'button',name:'Select platform type for application 1: Web',context:[]};
+ assert.deepEqual(rank({step:{...testStep,expected_result:'Project name, Project description and App Name match, with the Web application row present.'},
+  targets:[project,description,application,web],verificationOnly:true,confirmedFields:[
+   {control:project.name,reference:'@t.project_name'},{control:description.name,reference:'@t.project_description'},{control:application.name,reference:'@t.app_name'}
+  ]}).map(candidate=>candidate.ref),['e5']);
+});
+
+test('current target ranking retains the authored dialog through nested form, group and row scopes',()=>{
+ const current=[
+  '- dialog "Billing":', '  - form "Payments":', '    - group "Details":', '      - table "History":',
+  '        - row "Current":', '          - button "Save" [ref=e1]',
+  '- dialog "Shipping":', '  - button "Save" [ref=e2]'
+ ];
+ const targets=nativeSnapshotTargets({content:[{type:'text',text:`### Snapshot\n${current.join('\n')}`}]});
+ const rank=rankNativeNextActions({targets,fullTargets:targets,step:{action:'Click the Save button in the Billing dialog'},
+  nextAuthoredAction:{tool:'browser_click',role:'button',target:'Save',exact_name:true,context:{role:'dialog',name:'Billing'}},catalog:new Map([['browser_click',{}]])});
+ assert.deepEqual(rank,[{ref:'e1',role:'button',name:'Save',tool_hint:'browser_click'}]);
 });
 
 async function actorFixture({click=false}={}){

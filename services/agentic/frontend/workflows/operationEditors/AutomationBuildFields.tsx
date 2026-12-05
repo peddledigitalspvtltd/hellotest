@@ -8,6 +8,7 @@ import { workflowAutomationSettings } from '../workflowAutomationSettings';
 import type { WorkflowOperationEditorProps } from './operationEditorTypes';
 import { workflowFieldInputs } from './shared/fieldInputs';
 import { useWorkflowTestEnvironments } from './shared/useWorkflowTestEnvironments';
+import { WorkflowTestDataSetPicker } from './shared/WorkflowTestDataSetPicker';
 
 function ManualCaseFields({ data, projectId, appTypeId, triggerInput, onChange }: WorkflowOperationEditorProps) {
   const [caseSearch, setCaseSearch] = useState('');
@@ -55,8 +56,11 @@ export function AutomationBuildFields(props: WorkflowOperationEditorProps) {
           : "Uses the case’s saved steps to build Playwright source, API requests, or both."}</p>
       {select('automationSource','Test Case source', [['manual_case','Saved manual Test Case'],['sprint','Upstream Sprint Test Case']], 'sprint')}
       {manualSource && <ManualCaseFields {...props} />}
+      {manualSource && <WorkflowTestDataSetPicker projectId={projectId} appTypeId={appTypeId}
+        value={data.testDataSource === 'dataset' ? String(data.testDataSetId || '') : ''} placeholder="Use the Test Case's linked data"
+        onChange={testDataSetId => onChange({ testDataSource: testDataSetId ? 'dataset' : 'synthetic', testDataSetId })} />}
       <p className="studio-caption">{manualSource
-        ? "Uses the saved actions, expected results, authored values (including explicit blanks), and linked Test Data Set. Output identifies missing required inputs by case section."
+        ? "Uses the saved actions, expected results, and authored values (including explicit blanks). Select a Test Data Set to supply missing inputs. If the case already links a set, choose the same one."
         : "Uses the upstream Test Case’s actions, expected results, and prepared data. Output identifies missing required inputs by case section."}</p>
     </div>
     <div className="studio-parameter-group">
@@ -98,8 +102,8 @@ export function AutomationBuildFields(props: WorkflowOperationEditorProps) {
         <option value="verify_cli" disabled={!canVerifyWeb}>Run with Playwright Test CLI</option>
       </select></label>
       {canVerifyWeb && verifiesAfterBuild && <p className="studio-caption">{verificationMode === "verify_cli"
-        ? "Playwright Test CLI runs the generated browser test in fresh Chromium with the same data. Authored actions run again."
-        : "HelloTest runs the generated browser test in fresh Chromium with the same data. Authored actions run again."} API and mixed cases need a Test Run.</p>}
+        ? "Playwright Test CLI runs the generated browser test in fresh Chromium."
+        : "HelloTest runs the generated browser test in fresh Chromium."} The test uses the case’s data sources and repeats its actions. API and mixed cases need a Test Run.</p>}
       {canVerifyWeb && verificationMode === "verify_repair" && <p className="studio-caption">If a locator fails before any interaction, the agent can propose one correction from the failure snapshot and keep it only after a passing replay.</p>}
       {!canVerifyWeb && <p className={verifiesAfterBuild ? "studio-notice" : "studio-caption"} role={verifiesAfterBuild ? "alert" : undefined}>Web verification requires Perform the test steps and a Test Environment.{verifiesAfterBuild && " Update the saved settings before running this node."}</p>}
     </div>}

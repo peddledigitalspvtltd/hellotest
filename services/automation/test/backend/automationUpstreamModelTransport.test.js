@@ -27,6 +27,11 @@ const tools = [
 const accepted = (content = {done: true}, extra = {}) => new Response(JSON.stringify({choices: [{finish_reason: 'stop',
   message: {content: JSON.stringify(content)}, ...extra}]}), {headers: {'content-type': 'application/json'}});
 const connectionReset = extra => Object.assign(new Error('Fixture connection reset before receiving response headers'), {code: 'ECONNRESET', ...extra});
+const browserCompletionFactory = ports => {
+  const body = fs.readFileSync(require.resolve('../../backend/services/builder/programGeneration'), 'utf8');
+  const declaration = body.slice(body.indexOf('function browserModelCompletion'), body.indexOf('async function generateWebProgram'));
+  return new Function('require','ports',declaration+'\nreturn browserModelCompletion;')(require,ports);
+};
 
 function setup(t, fetch) {
   resetServiceResilienceState();
@@ -146,10 +151,7 @@ test('the production browser completion reports safe per-section provider retrie
   if(attempts===2)return new Response('PRIVATE_PROVIDER_MESSAGE',{status:503});
   return accepted({done:true});
  });
- const file=require.resolve('../../backend/services/builder/programGeneration');
- const body=fs.readFileSync(file,'utf8');
- const declaration=body.slice(body.indexOf('function browserModelCompletion'),body.indexOf('async function generateWebProgram'));
- const factory=new Function('require','ports',declaration+'\nreturn browserModelCompletion;')(require,{requestChatCompletion:actual});
+ const factory=browserCompletionFactory({requestChatCompletion:actual});
  const progress=[];
  const complete=factory({integration,featureKey,resolver:{redactUpstream:value=>value},assertAccess:async()=>{},onProgress:async event=>progress.push(event)});
  assert.deepEqual(JSON.parse(await complete({phase:'upstream_source',step:{id:'section-2'},prompt:'Return the corrected section source.'})),{done:true});
@@ -203,6 +205,124 @@ test('transport attempts share the original total deadline instead of starting a
   assert.equal(calls, 1, 'an expired total deadline prevents another dispatch');
 });
 
+test('a timeout retry keeps the confirmed browser action and requests another proposal within the same budget', async t => {
+  t.mock.timers.enable({apis:['setTimeout','Date'],now:1000});
+  const startUrl = 'https://app.test/start';
+  const goto = `await page.goto(${JSON.stringify(startUrl)});`;
+  const click = 'await page.getByRole("button", {name:"Browse",exact:true}).click();';
+  const assertion = 'await expect(page.getByRole("heading", {name:"Catalog",exact:true})).toBeVisible();';
+  let actorCalls = 0, firstDispatch;
+  const started = new Promise(resolve => { firstDispatch = resolve; });
+  const events = [], browserCalls = [];
+  const complete = setup(t, async (_url, init) => {
+    if (!JSON.parse(init.body).tools) return accepted({automation_code:[goto,click,assertion].join('\n')});
+    if (++actorCalls === 1) return accepted(null,{finish_reason:'tool_calls',message:{content:null,tool_calls:[
+      {type:'function',function:{name:'browser_click',arguments:'{"ref":"e16"}'}}
+    ]}});
+    if (actorCalls === 2) {
+      firstDispatch();
+      return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), {once:true}));
+    }
+    return accepted();
+  });
+  const result = buildWithUpstreamPlaywright({startUrl,interactive:true,validate:inspectExecutablePlan,
+    steps:[{id:'browse',step_order:1,step_type:'web',action:'Open the available catalog',expected_result:'Catalog is available to browse.'}],
+    browser:{tools,call:async name=>{
+      browserCalls.push(name);
+      const [code,snapshot] = name==='browser_navigate' ? [goto,'- button "Browse" [ref=e16]'] : [click,'- heading "Catalog" [ref=e17]'];
+      return {content:[{type:'text',text:`### Ran Playwright code\n\x60\x60\x60js\n${code}\n\x60\x60\x60\n### Snapshot\n${snapshot}`}]};
+    },close:async()=>{}},
+    complete:({phase,prompt,nativeTools})=>complete({upstreamPhase:phase,prompt,nativeTools,
+      browserActor:phase==='upstream_browser_actor',timeoutMs:6000,onTransportEvent:event=>events.push(event)})
+  });
+  await started;
+  assert.deepEqual(browserCalls,['browser_navigate','browser_click']);
+  t.mock.timers.tick(3999);
+  assert.equal(actorCalls,2);
+  t.mock.timers.tick(1);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(1);
+  const built = await result;
+  assert.equal(actorCalls,3);
+  assert.deepEqual(browserCalls,['browser_navigate','browser_click']);
+  assert.equal(built.updates[0].automation_code,'// @hellotest-parameter-bindings expressions-v1\n'+[goto,click,assertion].join('\n'));
+  assert.ok(events.some(event=>event.event==='dependency.request_retry'&&event.error_type==='DEPENDENCY_TIMEOUT'));
+});
+
+test('a timeout after accepted model headers never regenerates the provider response', async t => {
+  t.mock.timers.enable({apis:['setTimeout','Date'],now:1000});
+  let calls = 0, acceptedHeaders;
+  const started = new Promise(resolve => { acceptedHeaders = resolve; });
+  const complete = setup(t, async (_url, init) => {
+    calls++;
+    const body = new ReadableStream({start(controller){
+      init.signal.addEventListener('abort', () => controller.error(init.signal.reason), {once:true});
+      acceptedHeaders();
+    }});
+    return new Response(body, {status:200});
+  });
+  const failed = assert.rejects(complete({upstreamPhase:'upstream_source', timeoutMs:6000}),
+    value=>value.code==='DEPENDENCY_TIMEOUT'&&value.generation_received===true);
+  await started;
+  t.mock.timers.tick(4000);
+  await failed;
+  assert.equal(calls, 1);
+});
+
+test('browser completion respects both its configured proposal limit and the remaining case deadline', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const requests = [];
+  const factory = browserCompletionFactory({
+    LLM_TIMEOUT_MS:60_000, requestChatCompletion: async request=>{requests.push(request);return '{}';}
+  });
+  const complete = factory({integration,featureKey,resolver:{redactUpstream:value=>value},assertAccess:async()=>{now+=500;}});
+  await complete({phase:'upstream_browser_actor',timeoutMs:300_000,prompt:'Current authored section'});
+  await complete({phase:'upstream_source',timeoutMs:20_000,prompt:'Save current section'});
+  await complete({phase:'verification_repair',timeoutMs:300_000,prompt:'Review the failed locator'});
+  assert.deepEqual(requests.map(request=>[request.timeoutMs,request.maxAttempts]),[[59_500,undefined],[19_500,undefined],[29_500,1]]);
+  await assert.rejects(complete({phase:'upstream_browser_actor',timeoutMs:400,prompt:'Current authored section'}),
+    {code:'DEADLINE_EXCEEDED',dependency:'llm-provider'});
+  assert.equal(requests.length,3);
+});
+
+test('the browser actor HTTP request keeps a stable host prefix while current evidence and intents change', async t => {
+  const requests = [];
+  const actual = setup(t, async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    return accepted();
+  });
+  const complete = browserCompletionFactory({requestChatCompletion:actual})({
+    integration, featureKey, resolver:{redactUpstream:value=>value}, assertAccess:async()=>{}
+  });
+  for (const [id, title] of [['first','Create Member'],['next','Open Profile']]) {
+    const prompt = JSON.stringify({
+      role:'Follow the current authored section',
+      runtime_contract:'Confirm actual browser evidence before finishing',
+      completion:'Return a tool call or terminal JSON',
+      current_section:{id,action:title,expected_result:`${title} appears`},
+      available_tools:tools.map(tool=>tool.name),
+      latest_observation:{role:`untrusted page label ${title}`},
+      host_feedback:{message:`possible current selector for ${title}`}
+    });
+    await complete({phase:'upstream_browser_actor',step:{id},prompt,nativeTools:tools,timeoutMs:5000});
+  }
+  const contract = request => request.messages.find(message=>message.role==='system'&&message.content.includes('Host browser decision contract'));
+  assert.deepEqual(contract(requests[0]),contract(requests[1]));
+  assert.match(contract(requests[0]).content,/Confirm actual browser evidence/);
+  assert.doesNotMatch(contract(requests[0]).content,/Create Member|Open Profile|untrusted page label|possible current selector/);
+  for (const [index, title] of ['Create Member','Open Profile'].entries()) {
+    const {messages,tools:publishedTools} = requests[index];
+    const content = JSON.parse(messages.at(-1).content);
+    assert.equal(content.current_section.action,title);
+    assert.equal(content.latest_observation.role,`untrusted page label ${title}`);
+    assert.equal(content.host_feedback.message,`possible current selector for ${title}`);
+    assert.equal(content.role,undefined);
+    assert.equal(content.available_tools,undefined);
+    assert.deepEqual(publishedTools.map(tool=>tool.function.name),tools.map(tool=>tool.name));
+  }
+});
+
 test('the actual configured source HTTP request fits 96KB after twenty native calls without losing the Story, guidance or iframe facts',async t=>{
  const startUrl='https://app.test/product',goto=`await page.goto(${JSON.stringify(startUrl)});`;
  const nativeAssertion='await expect(page.getByText("Product information")).toBeVisible();';
@@ -224,6 +344,7 @@ test('the actual configured source HTTP request fits 96KB after twenty native ca
    actorTurns++;
    assert.equal(packet.planner_budget.section_tool_calls.used,actorTurns);
    assert.equal(packet.planner_budget.section_tool_calls.remaining,20-actorTurns);
+   assert.equal(packet.planner_budget.max_tools_per_batch,Math.min(6,20-actorTurns));
    if(actorTurns===20)return accepted({done:true});
    return accepted(null,{finish_reason:'tool_calls',message:{content:null,tool_calls:[{id:`verify-${actorTurns}`,type:'function',function:{name:'browser_verify_text_visible',arguments:JSON.stringify({text:`Product information ${actorTurns}`})}}]}});
   }

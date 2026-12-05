@@ -47,7 +47,7 @@ function validReceipt(value: any, request: AutomationVerificationRequest, seal: 
     || result.completed_operations > operations.length || result.completed_interactions > result.completed_operations
     || result.assertion_count > result.completed_operations) return false;
   const prefix = operations.slice(0, result.completed_operations);
-  if (result.completed_interactions !== prefix.filter(operation => !["browser_assert", "browser_navigate"].includes(operation.name)).length
+  if (result.completed_interactions !== prefix.filter(operation => !["browser_assert", "browser_navigate", "browser_wait_for_url", "browser_wait_for_locator"].includes(operation.name)).length
     || result.assertion_count !== prefix.filter(operation => operation.name === "browser_assert").length) return false;
   if (result.status === "passed") return result.verification_status === "verified" && !result.failure
     && result.completed_operations === operations.length;

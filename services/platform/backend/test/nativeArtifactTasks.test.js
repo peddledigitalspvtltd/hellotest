@@ -52,6 +52,111 @@ test('case-scoped Automation Engineer reports incomplete assurance as input and 
  assert.equal(build.mock.callCount(),0);
 });
 
+test('connected Sprint drafts from the pinned Story when advisory assurance times out', async t => {
+  setup(t);
+  const pipeline = { ...run(), workflow_snapshot: { settings: { template_id: 'sprint-automator', template_version: 8 } } };
+  const timeout = Object.assign(new Error('Provider response was unavailable'), {
+    code: 'LLM_TIMEOUT', statusCode: 504, upstreamStatusCode: 504, effect_dispatched: false
+  });
+  let readAttempts = 0;
+  const storyReads = t.mock.method(stories, 'getRequirement', async () => {
+    if (++readAttempts === 1) throw Object.assign(new Error('Temporary database connection shortage'), { code: '53300' });
+    return structuredClone(story);
+  });
+  const assuranceCall = t.mock.method(assurance, 'reviewArtifact', async () => { throw timeout; });
+  const generated = t.mock.method(design, 'previewRequirementsTestCases', async ({ requirements, additional_context }) => {
+    assert.deepEqual(requirements, [story]);
+    assert.match(additional_context, /one complete journey per case/);
+    assert.match(additional_context, /parameter_values with the exact placeholder/);
+    assert.match(additional_context, /\[Required: Test Data\]/);
+    assert.match(additional_context, /"story_assurance_status":"needs_input"/);
+    return { cases: [draft()] };
+  });
+  const invoke = (task, input, selected = pipeline) => tasks.execute({ run: selected, node: { id: task, data: { artifactTask: task } },
+    user: { id: 'actor' }, signal: new AbortController().signal, onProgress: async () => {}, context: { input } });
+  const reviewed = (await invoke('story-assurance', [packet()])).__workflow_result;
+  assert.equal(storyReads.mock.callCount(), 2);
+  assert.equal(assuranceCall.mock.callCount(), 1);
+  assert.equal(reviewed.output.verification.status, 'needs_input');
+  assert.equal(reviewed.context.data[0].story_assurance.advisory, true);
+  assert.equal(reviewed.context.data[0].story_assurance.failure.code, 'LLM_TIMEOUT');
+  const designed = (await invoke('test-case-generation', reviewed.context.data)).__workflow_result;
+  assert.equal(generated.mock.callCount(), 1);
+  assert.equal(designed.output.verification.status, 'passed');
+  assert.equal(designed.context.data[0].cases[0].client_id, 'draft-1');
+  assert.match(designed.context.data[0].test_case_generation.verification.limitations.at(-1), /Story assurance needs review/);
+  await assert.rejects(invoke('story-assurance', [packet()], run()), { code: 'LLM_TIMEOUT' });
+});
+
+test('connected Sprint still prepares case data when Case Assurance times out and reserves Build for assessed cases', async t => {
+  setup(t);
+  const current = { ...draft(), steps: [{ ...draft().steps[0], action: 'Write @t.invoice_label', expected_result: 'The invoice label is saved.' }] };
+  const scoped = { ...run(), loop_owner: 'each-test-case', iteration_index: 0,
+    workflow_snapshot: { settings: { template_id: 'sprint-automator', template_version: 8 } } };
+  t.mock.method(assurance, 'reviewArtifact', async () => { throw Object.assign(new Error('Provider response was unavailable'), {
+    code: 'LLM_TIMEOUT', statusCode: 504, upstreamStatusCode: 504, effect_dispatched: false
+  }); });
+  const generateData = t.mock.method(require('../../../ai/backend/services/aiTestDataGeneration.service'), 'preview', async () => ({ suggestions: [{ value: 'Invoice for QA' }] }));
+  const build = t.mock.method(automation, 'previewAutomationDraft', async () => { throw new Error('Build must wait for the assessment.'); });
+  const invoke = async (task, input) => (await tasks.execute({ run: scoped, node: { id: task, data: { artifactTask: task } },
+    user: { id: 'actor' }, signal: new AbortController().signal, onProgress: async () => {}, context: { input, item: current } })).__workflow_result;
+  const assessed = await invoke('test-case-assurance', [{ ...packet(), story, cases: [current] }]);
+  assert.equal(assessed.output.verification.status, 'needs_input');
+  assert.equal(assessed.context.data[0].case_assurance_failures[0].code, 'LLM_TIMEOUT');
+  const prepared = await invoke('test-data-generator', assessed.context.data);
+  assert.equal(generateData.mock.callCount(), 1);
+  assert.equal(prepared.output.data[0].test_data.parameter_values['t.invoice_label'], 'Invoice for QA');
+  const result = await invoke('automation-engineer', prepared.context.data);
+  assert.equal(result.output.data[0].automation_input_required[0].code, 'LLM_TIMEOUT');
+  assert.equal(result.context.data[0].test_data_by_case[current.client_id].status, 'ready');
+  assert.equal(build.mock.callCount(), 0);
+});
+
+test('connected Sprint reports selected dataset gaps and model failure for individual cases before finishing later siblings', async t => {
+  setup(t);
+  const cases = [draft(), ...[2, 3, 4].map(index => ({ ...draft(), client_id: `draft-${index}` }))];
+  const source = { ...packet(), story, cases, case_assurance: cases.map(item => ({ ...review('Assessed'), case_fingerprint: tasks.fingerprint(item) })),
+    test_data_by_case: { 'draft-1': { status: 'needs_input', source: 'dataset', test_data_set_id: 'selected-data', missing_parameters: ['t.invoice_id'],
+      missing_parameter_details: [{ parameter: 't.invoice_id', reason: 'dataset_binding_missing', step_orders: [1] }] } } };
+  const invoked = [];
+  const build = t.mock.method(automation, 'previewAutomationDraft', async input => {
+    const clientId = input.draft.client_id;
+    invoked.push(clientId);
+    if (clientId === 'draft-2') throw Object.assign(new Error('Provider response was unavailable'), {
+      code: 'LLM_TIMEOUT', statusCode: 504, upstreamStatusCode: 504, effect_dispatched: false
+    });
+    if (clientId === 'draft-3') throw Object.assign(new Error('The authored expected outcome was omitted.'), {
+      code: 'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE', statusCode: 422
+    });
+    return { steps: input.draft.steps, validation: { status: 'passed' }, verification_status: 'unverified' };
+  });
+  const scoped = { ...run(), loop_owner: 'each-test-case', workflow_snapshot: { settings: { template_id: 'sprint-automator', template_version: 8 } } };
+  const node = { id: 'automation-engineer', data: { artifactTask: 'automation-engineer' } };
+  const results = [];
+  for (const [iteration_index, item] of cases.entries()) {
+    results.push((await tasks.execute({ run: { ...scoped, iteration_index }, node, user: { id: 'actor' }, signal: new AbortController().signal,
+      context: { input: [source], item }, onProgress: async () => {} })).__workflow_result.output.data[0]);
+  }
+  assert.equal(build.mock.callCount(), 3);
+  assert.deepEqual(invoked, ['draft-2', 'draft-3', 'draft-4']);
+  assert.equal(results[0].automation_input_required[0].code, 'AUTOMATION_DEPENDENCY_MISSING');
+  assert.deepEqual(results[0].automation_input_required[0].required_parameters, ['@t.invoice_id']);
+  assert.equal(results[1].automation_failures[0].code, 'LLM_TIMEOUT');
+  assert.equal(results[2].automation_failures[0].code, 'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE');
+  assert.equal(results[3].automation[0].client_id, 'draft-4');
+
+  const liveCase = { ...cases[0], steps: [{ action: 'Sign in using @r.admin_password', expected_result: 'The dashboard appears.', step_type: 'web' }] };
+  const prepared = { status: 'needs_input', source: 'synthetic', missing_parameters: ['r.admin_password'] };
+  const livePacket = { ...source, cases: [liveCase], case_assurance: [{ ...review('Assessed'), case_fingerprint: tasks.fingerprint(liveCase) }],
+    test_data_by_case: { [liveCase.client_id]: prepared } };
+  const interactive = await tasks.execute({ run: { ...scoped, iteration_index: 0 },
+    node: { ...node, data: { ...node.data, automationBrowserMode: 'perform_steps' } }, user: { id: 'actor' },
+    signal: new AbortController().signal, context: { item: liveCase, input: [livePacket] },
+    onProgress: async () => {} });
+  assert.equal(interactive.__workflow_result.output.data[0].automation_input_required[0].code, 'AUTOMATION_DEPENDENCY_MISSING');
+  assert.equal(build.mock.callCount(), 3, 'Known missing test data blocks the interactive attempt before dispatch.');
+});
+
 test('case-scoped Automation Engineer uses protected environment bindings and preserves execution defaults', async t => {
  setup(t);
  t.mock.method(require('../public/applicationAccess'), 'getAppType', async () => ({ id: 'app', project_id: 'project', type: 'api' }));
@@ -114,6 +219,44 @@ test('per-case assurance requests include only the current draft and its selecte
  assert.deepEqual(result.data[0].case_assurance.map(item=>item.client_id),cases.map(item=>item.client_id));
 });
 
+test('case assurance uses executable Gherkin input evidence and can review an unexpanded outline', async t => {
+  setup(t);
+  const node = { id: 'test-case-assurance', data: { kind: 'artifactTask', artifactTask: 'test-case-assurance' } };
+  const build = { id: 'automation', data: { kind: 'artifactTask', artifactTask: 'automation-engineer', testEnvironmentId: 'test-env' } };
+  const workflow_snapshot = { settings: { template_id: 'sprint-automator' }, nodes: [node, build], edges: [{ source: node.id, target: build.id }] };
+  t.mock.method(require('../../../testing/backend/services/testEnvironment.service'), 'getTestEnvironment', async () => ({
+    project_id: 'project', app_type_id: 'app', variables: [{ key: 'existing account', value: 'PRIVATE_ACCOUNT' }]
+  }));
+  const check = t.mock.method(assurance, 'reviewArtifact', async () => review('Reviewed the authored Case'));
+  const background = [
+    'Feature: Read an invoice',
+    '  Background:',
+    '    Given I open https://fixture.example.test/',
+  ];
+  const gherkinDraft = { ...draft(), authoring_mode: 'gherkin', steps: [], gherkin_document: [...background,
+    '  Scenario: Read the saved invoice',
+    '    When I sign in as @r.[existing account]',
+    '    Then the saved amount is displayed',
+  ].join('\n') };
+  const invalidOutline = { ...gherkinDraft, client_id: 'outline-without-examples', gherkin_document: [...background,
+    '  Scenario Outline: Read the saved invoice',
+    '    When I sign in as @r.[existing account] and open <invoice>',
+    '    Then the saved amount is displayed',
+  ].join('\n') };
+  const source = { ...packet(), cases: [gherkinDraft, invalidOutline] };
+  const result = await tasks.execute({ run: { ...run(), workflow_snapshot, loop_owner: 'each-test-case', iteration_index: 0 },
+    user: { id: 'actor' }, node, sources: [], signal: new AbortController().signal,
+    context: { input: [source], item: gherkinDraft }, onProgress: async () => {} });
+  assert.equal(result.__workflow_result.output.verification.status, 'passed');
+  await tasks.execute({ run: { ...run(), workflow_snapshot }, user: { id: 'actor' }, node, sources: [],
+    signal: new AbortController().signal, context: { input: [{ ...source, cases: [invalidOutline] }] }, onProgress: async () => {} });
+  const evidence = check.mock.calls.map(call => call.arguments[0].automationInputEvidence);
+  assert.deepEqual(evidence, [
+    { environment: 'available', web_start_url: 'configured', configured_environment_parameters: ['r.existing account'] },
+    { environment: 'available', web_start_url: 'not_configured', configured_environment_parameters: ['r.existing account'] },
+  ]);
+});
+
 test('native task chain preserves per-Story findings, guidance, exact scope and node model override', async t => {
   setup(t);
   const generated=[],reviewed=[],built=[];
@@ -165,6 +308,32 @@ test('every native task passes saved task, instructions and guardrails to its ac
     assert.doesNotMatch(text,/Retired prompt/);
   }
   assert.equal(builds[0].inspect_browser,false,'Native API generation does not request a browser inspection.');
+});
+
+test('Sprint Generator passes its evidence policy, case cap, and explicit coverage guidance to case design', async t => {
+  setup(t);
+  const profile = require('../../../agentic/shared/workflowNativeTasks.json')['test-case-generation'];
+  const executionConfiguration = require('../src/utils/aiExecutionConfiguration');
+  const { runNode } = require('../../../agentic/backend/workflows/nodeAiConfiguration');
+  const requests = [];
+  t.mock.method(assurance, 'reviewArtifact', async () => review('Documented invoice behavior'));
+  t.mock.method(design, 'previewRequirementsTestCases', async input => {
+    requests.push({ ...input, policy: executionConfiguration.current().config.prompt });
+    return { cases: [draft()] };
+  });
+  const reviewed = await execute('story-assurance', [packet()]);
+  for (const [maxCasesPerStory, generationInstructions] of [[1, ''], [3, 'Cover the documented access denial first.']]) {
+    const data = { kind: 'artifactTask', artifactTask: 'test-case-generation', ...profile.sprintCoverage,
+      guardrails: profile.guardrails, maxCasesPerStory, generationInstructions };
+    const generated = await runNode({ id: 'test-case-generation', data }, { revision: 7 },
+      () => execute('test-case-generation', reviewed.data, { data }));
+    assert.equal(generated.data[0].test_case_generation.verification.status, 'passed');
+  }
+  assert.deepEqual(requests.map(request => request.max_cases), [1, 3]);
+  assert.match(requests[0].policy, /case limit of one, cover the primary documented successful journey/);
+  assert.match(requests[1].policy, /rejection, validation boundaries and permission or access outcomes/);
+  assert.match(requests[1].additional_context, /^Cover the documented access denial first\./);
+  assert.doesNotMatch(requests[1].additional_context, /Trigger case objective|Default to positive end-to-end coverage/);
 });
 
 test('a configured automation node supplies its guidance once while retaining complete Story context',async t=>{

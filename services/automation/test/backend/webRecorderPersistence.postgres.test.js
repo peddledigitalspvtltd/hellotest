@@ -251,5 +251,42 @@ test('Confirm receipt', async ({ page }) => {
       assert.deepEqual(after.slice(before.length).map(row => row.id), saved.ids);
       assert.deepEqual(after.slice(before.length).map(row => row.automation_code), preview.sections.map(section => section.automation_code));
     });
+
+    await t.test('draft Codegen preview creates one case and its exact translated source through the standard case API', async () => {
+      const server = require('fastify')();
+      server.decorate('authenticate', async request => { request.user = { id: author }; });
+      server.decorate('requirePermission', (_permission, { projectId }) => async () => assert.equal(projectId, project));
+      await server.register(require('../../../platform/backend/src/plugins/validator'));
+      await server.register(require('../../../platform/backend/src/plugins/errorHandler'));
+      await server.register(require('../../backend/routes/automationActivity.routes'));
+      await server.register(require('../../../testing/backend/routes/testCases.routes'));
+      const caseCount = async () => (await db.prepare('SELECT count(*)::int AS count FROM test_cases WHERE app_type_id = ?').get(app)).count;
+      try {
+        const before = await caseCount();
+        const previewResponse = await server.inject({ method: 'POST', url: '/automation/codegen/preview', payload: {
+          app_type_id: app, automation_case_type: 'web', source: `import { test, expect } from '@playwright/test';
+            test('Review new order', async ({page}) => {
+              await page.goto('https://fixture.test/checkout');
+              await page.getByTestId('save').click();
+              await expect(page.getByRole('status')).toHaveText('Saved');
+            });`
+        } });
+        assert.equal(previewResponse.statusCode, 200, previewResponse.body);
+        const preview = previewResponse.json();
+        assert.equal(preview.ready, true);
+        assert.equal(await caseCount(), before);
+        const payload = { app_type_id: app, title: preview.title, automated: 'yes', automation_case_type: 'web',
+          automation_start_url: preview.start_url, steps: preview.sections };
+        const invalid = await server.inject({ method: 'POST', url: '/test-cases', payload: { ...payload, automation_case_type: 'api' } });
+        assert.equal(invalid.statusCode, 422, invalid.body);
+        assert.equal(await caseCount(), before);
+        const created = await server.inject({ method: 'POST', url: '/test-cases', payload });
+        assert.equal(created.statusCode, 200, created.body);
+        const saved = await read(created.json().id);
+        assert.deepEqual(saved.map(({ step_type, step_order, action, expected_result, automation_code }) => ({ step_type, step_order, action, expected_result, automation_code })),
+          preview.sections.map(({ step_type, step_order, action, expected_result, automation_code }) => ({ step_type, step_order, action, expected_result: expected_result || null, automation_code })));
+        assert.equal(await caseCount(), before + 1);
+      } finally { await server.close(); }
+    });
   } finally { await Promise.all([db.close(), obs.close()]); }
 });

@@ -448,7 +448,7 @@ export function AgenticWorkflowsPage() {
       if (!projectId) {
         throw new Error("Select a project first.");
       }
-      const migrated = migrateSprintConfiguration(nextDraft.nodes, safeJsonParse(nextDraft.initialInput ?? runInput));
+      const migrated = migrateSprintConfiguration(nextDraft.nodes, safeJsonParse(nextDraft.initialInput ?? runInput), nextDraft.settings);
       const directLlmNodes = migrated.nodes.map(normalizeWorkflowNodeDirectLlm);
       const settings = isSprintAutomator(directLlmNodes)
         ? { ...nextDraft.settings, template_id: nextDraft.settings.template_id || "sprint-automator", sprint_input_defaults: sprintInputDefaults(safeJsonParse(nextDraft.initialInput ?? runInput)) }
@@ -700,7 +700,7 @@ export function AgenticWorkflowsPage() {
     setSelectedRunId("");
     setReviewReadiness(null); setReviewStartError(""); reviewRequest.current = null;
     const initialInput = inputOverride ?? (inspection ? inspection.input_payload : isSprintAutomator(nextDraft.nodes) ? safeJsonParse(restoredSprintInput(nextDraft.settings)) : safeJsonParse(DEFAULT_RUN_INPUT));
-    const migrated = migrateSprintConfiguration(nextDraft.nodes, initialInput);
+    const migrated = migrateSprintConfiguration(nextDraft.nodes, initialInput, nextDraft.settings);
     const nextInput = prettyJson(migrated.input);
     const nextNodes = migrated.nodes.map(node => ({ ...node, type: node.type || "agenticStep" }));
     const nextEdges = nextDraft.edges.map(decorateFlowEdge);
@@ -1412,10 +1412,11 @@ export function AgenticWorkflowsPage() {
         editable={canManageAgenticWorkflows} canRun={canRunAgenticWorkflows}
         busy={saveMutation.isPending || checkingReview || executeReviewMutation.isPending || runMutation.isPending}
         error={reviewStartError} input={runInput} onInput={setRunInput}
-        inputSetup={isSprintAutomator(nodes) ? <SprintAutomatorSetup projectId={projectId} input={runInput} onInput={setRunInput}
+        inputSetup={isSprintAutomator(nodes) ? <SprintAutomatorSetup projectId={projectId} appTypeId={appTypeId} input={runInput} onInput={setRunInput}
           editable={canManageAgenticWorkflows} canRun={canRunAgenticWorkflows} busy={saveMutation.isPending || checkingReview || executeReviewMutation.isPending}
           repositorySource={draft.settings.template_id === "spec-to-script" ? { canViewConnections: can("integration.view") } : undefined}
-          runPlan={{ nodes, publication: draft.settings.library_publication_mode }}
+          runPlan={{ nodes, settings: draft.settings }}
+          canViewTestData={can('data.view')} onConfigureTestData={() => { const testData = nodes.find(node => node.data.kind === 'artifactTask' && node.data.artifactTask === 'test-data-generator' && !node.data.disabled); if (testData) setSelectedNodeId(testData.id); }}
           canViewSprints={can("requirement_iteration.view")} onConfigureAutomation={() => { const automation = nodes.find(node => node.data.kind === "artifactTask" && node.data.artifactTask === "automation-engineer"); if (automation) setSelectedNodeId(automation.id); }} /> : undefined}
         onDraft={patch => setDraft(current => current ? { ...current, ...patch } : null)}
         onBack={closeDraft} onSave={() => void checkReviewReadiness()} onPreview={() => void runCurrentDraft()}

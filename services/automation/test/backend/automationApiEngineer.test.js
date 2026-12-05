@@ -25,7 +25,7 @@ function loadBuilder({response,providerMessage,dbWrites=[],requests=[],denied=fa
   if(id.endsWith('/testStepAutomation'))return utils;
   if(id.endsWith('/stepParameterResolution'))return original(id);
   if(id.endsWith('/automationActorModelPolicy'))return original(id);
-  if(id.endsWith('/llmTraceContext'))return original(id);
+  if(id.endsWith('/llmTraceContext')||id.endsWith('/postgresConnectionRetry'))return original(id);
   if(id.endsWith('/automationCaseType')||id.endsWith('/automationRuntimeSpecialist')||id.endsWith('/automationApiParameterContract')||id.endsWith('/automationApiIntent')||id.endsWith('/automationExpectedResultTemplate')||id.endsWith('/automationJsonOutputRetry'))return original(id);
   if(id.endsWith('/optionalEvidenceAccess.service'))return {getOptionalEvidenceAccess:async(_,__,keys)=>{
     const allowed = !(typeof denied === 'function' ? denied() : denied);
@@ -298,13 +298,39 @@ test('an explicitly API-only case in a Unified application dispatches only the A
 
 test('selected Test Environment replaces a stale draft URL and keeps only its reference in execution provenance',async()=>{
  const environmentFixture={id:'environment',project_id:'project',app_type_id:'app',base_url:'https://qa.fixture.test/login',variables:[{key:'password',value:'PRIVATE_ENV_FIXTURE',is_secret:true}]};
- const requests=[],builder=loadBuilder({requests,environmentFixture,response:{summary:'Verify the selected environment login',steps:[{step_id:'draft-step-1',step_type:'web',automation_code:'await page.goto("https://qa.fixture.test/login"); await expect(page.getByRole("heading", {name:"Login"})).toBeVisible();'}]}});
+ const requests=[],builder=loadBuilder({requests,environmentFixture,response:{summary:'Verify the selected environment login',steps:[{step_id:'draft-step-1',step_type:'web',automation_code:'await page.goto("https://qa.fixture.test/login"); await expect(page.getByRole("heading", {name:"Login", exact:true})).toBeVisible();'}]}});
  const result=await builder.previewAutomationDraft({draft:{title:'Login',automation_start_url:'https://stale.fixture.test/login',steps:[{step_type:'web',action:'Open login',expected_result:'Login heading is visible'}]},test_environment_id:'environment',project_id:'project',app_type_id:'app',user_id:'actor'});
  assert.equal(result.automation_start_url,environmentFixture.base_url);
  assert.equal(result.test_environment_id,'environment');assert.deepEqual(result.execution_context,{test_environment_id:'environment'});
  assert.match(JSON.stringify(requests),/qa\.fixture\.test/);assert.doesNotMatch(JSON.stringify({requests,result}),/PRIVATE_ENV_FIXTURE/);
  const moved=loadBuilder({environmentFixture:{...environmentFixture,project_id:'other'},response:{}});
  await assert.rejects(moved.previewAutomationDraft({draft:{steps:[{step_type:'web',action:'Open login',expected_result:'Ready'}]},test_environment_id:'environment',project_id:'project',app_type_id:'app',user_id:'actor'}),error=>error.statusCode===403);
+});
+
+test('Sprint browser handoff exposes the exact case and protected environment references to the model',async()=>{
+ const username='protected-environment-login',password='protected-environment-password';
+ const environmentFixture={id:'environment',project_id:'project',app_type_id:'app',base_url:'https://qa.fixture.test/login',
+  updated_at:'2026-04-01T00:00:00Z',variables:[{key:'username',value:username},{key:'password',value:password,is_secret:true}]};
+ const requests=[], calls=[];
+ const builder=loadBuilder({requests,environmentFixture,upstreamFixture:{
+  connectUpstreamPlaywright:async options=>{calls.push(options);return {tools:nativeReadOnlyTools,
+   call:async()=>({content:[{type:'text',text:'### Snapshot\n- heading "Login" [ref=e1]\n- textbox "Username" [ref=e2]'}]}), close:async()=>{}};}
+ },response:(_,request)=>readOnlyUpstreamResponse(request,{source:'await page.getByLabel("Username").fill(params["r.username"]); await expect(page.getByRole("heading", {name:"Login", exact:true})).toBeVisible();'})});
+ const input={draft:{title:'Prepare sign-in',description:'Use the linked sign-in account.',test_data_options:{test_environment_id:'environment',
+  private_parameter_names:['r.username','r.password'],environment_parameter_names:['r.username']},
+  steps:[{step_type:'web',action:'Fill Username using @r.username',expected_result:'Login heading is visible'}]},
+  sprint_case_input:{case_client_id:'exact-case',data_source:'synthetic',parameter_sources:[
+   {reference:'@r.username',source:'linked_environment'},{reference:'@r.password',source:'linked_environment'}
+  ]},inspect_browser:true,test_environment_id:'environment',expected_test_environment_revision:environmentFixture.updated_at,project_id:'project',app_type_id:'app',user_id:'actor'};
+ const result=await builder.previewAutomationDraft(input);
+ const actor=JSON.parse(requests[0].messages.at(-1).content);
+ assert.deepEqual(actor.context.environment,{id:'environment',base_url:environmentFixture.base_url});
+ assert.equal(actor.context.sprint_case.case_client_id,'exact-case');
+ assert.deepEqual(actor.context.sprint_case.parameter_bindings,[{reference:'@r.username',source:'linked_environment',available:true,protected:true}]);
+ assert.equal(calls[0].startUrl,environmentFixture.base_url);
+ assert.doesNotMatch(JSON.stringify({requests,result}),/protected-environment-(?:login|password)/);
+ await assert.rejects(builder.previewAutomationDraft({...input,expected_test_environment_revision:'2026-03-31T00:00:00Z'}),{code:'AUTOMATION_ENVIRONMENT_CHANGED'});
+ assert.equal(calls.length,1,'A changed environment is rejected before opening another browser.');
 });
 
 test('workflow dataset selections reach the scoped resolver without copying protected values into the prompt or source',async()=>{
@@ -357,6 +383,21 @@ test('workflow previews return validated native API drafts without writes or tar
  const result=await builder.previewAutomationDraft({draft:{title:'Create order',parameter_values:{'t.api_token':'never-send-draft-token'},steps:[{action:'POST https://api.fixture/orders',expected_result:'201 Created; capture $.id as @r.order_id'}]},additional_context:'Use @t.api_token; private literal never-send-draft-token',project_id:'project',app_type_id:'app',user_id:'actor'});
  assert.equal(result.steps[0].step_type,'api');assert.equal(result.validation.status,'passed');assert.equal(result.verification_status,'unverified');assert.equal(result.draft.automation_status,'incomplete');assert.deepEqual(result.side_effects,{cases_saved:0,target_requests:0,browser_actions:0});assert.deepEqual(writes,[]);assert.equal(requests.length,2);assert.match(JSON.stringify(requests[0]),/native api_request/);assert.doesNotMatch(JSON.stringify(requests),/never-send-draft-token/);assert.match(JSON.stringify(requests[1]),/unavailable test parameters: @r.api_token/);assert.equal(result.steps[0].api_request.auth.credential_reference,'@t.api_token');
  await assert.rejects(loadBuilder({denied:true}).previewAutomationDraft({draft:{steps:[{action:'POST /orders'}]},project_id:'project',app_type_id:'app',user_id:'actor'}),{statusCode:403});
+});
+
+test('preview retries a transient authority read without replaying an automation request', async () => {
+ const requests=[];
+ let checks=0;
+ const builder=loadBuilder({requests,denied:()=>{
+  if(++checks===2)throw Object.assign(new Error('Connection terminated due to connection timeout'),{code:'08006'});
+  return false;
+ },response:{summary:'Read the order',steps:[{step_id:'draft-step-1',step_type:'api',api_request:{method:'GET',url:'https://api.fixture/orders/1',validations:[{kind:'status',expected:'200'}]}}]}});
+ const draft={title:'Read an order',steps:[{action:'GET https://api.fixture/orders/1',expected_result:'HTTP 200'}]};
+ const result=await builder.previewAutomationDraft({draft,project_id:'project',app_type_id:'app',user_id:'actor'});
+ assert.equal(result.validation.status,'passed');
+ assert.ok(checks>=3);
+ assert.equal(requests.length,1);
+ assert.equal(result.side_effects.target_requests,0);
 });
 
 test('native API completion corrects conditional auth and validation fields while preserving the complete evidenced response contract',async()=>{
@@ -638,7 +679,7 @@ for (const mustRequestLocator of [false, true]) test(`Web preview retains valida
     actorSections.push(packet.current_section.id);
     return actorSections.length===1?{tool:{name:'browser_click',arguments:{target:'e1'}}}:{done:true};
    }
-   if(packet.step.id==='open')return {automation_code:[navigation,open,'await expect(page.getByRole("heading",{name:"Invoice details"})).toBeVisible();'].join('\n')};
+   if(packet.step.id==='open')return {automation_code:[navigation,open,'await expect(page.getByRole("heading",{name:"Invoice details",exact:true})).toBeVisible();'].join('\n')};
    assert.equal(packet.authoring_only,true);
    assert.deepEqual(packet.live_validation.required_parameters,['t.account']);
    if(mustRequestLocator)return {input_required:{reason:'Identify the authorized account field in the verification form.',required_context:['Verification form locator'],required_parameters:['t.account']}};
@@ -933,9 +974,9 @@ test('mixed API planning passes earlier capture references to the current sectio
 
 test('a generated action without its authored expected-result assertion cannot become a validated workflow draft',async()=>{
  const requests=[];
- const builder=loadBuilder({requests,response:attempt=>({summary:'Inspect invoice',steps:[{step_id:'draft-step-1',step_type:'web',automation_code:attempt===1?'await page.getByRole("button", {name:"Invoice"}).click();':'await page.getByRole("button", {name:"Invoice"}).click(); await expect(page.getByRole("heading", {name:"Invoice"})).toBeVisible();'}]})});
+ const builder=loadBuilder({requests,response:attempt=>({summary:'Inspect invoice',steps:[{step_id:'draft-step-1',step_type:'web',automation_code:attempt===1?'await page.getByRole("button", {name:"Invoice"}).click();':'await page.getByRole("button", {name:"Invoice"}).click(); await expect(page.getByRole("heading", {name:"Invoice", exact:true})).toBeVisible();'}]})});
  const result=await builder.previewAutomationDraft({draft:{title:'Invoice',automation_start_url:'https://ui.fixture/invoice',steps:[{action:'Open Invoice',expected_result:'Invoice heading visible'}]},project_id:'project',app_type_id:'app',user_id:'actor'});
- assert.equal(requests.length,2);assert.match(JSON.stringify(requests[1]),/needs an executable assertion/);
+ assert.equal(requests.filter(request => !instructionMappingResponse(request)).length,2);assert.match(JSON.stringify(requests[1]),/needs an executable assertion/);
  assert.ok(result.steps[0].automation_instructions,'Corrected complete source is mapped without another provider call.');
  assert.match(result.steps[0].automation_code,/toBeVisible/);assert.equal(result.validation.status,'passed');
 });

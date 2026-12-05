@@ -10,21 +10,23 @@ const { storyAiSnapshot } = require('@hellotest/platform/backend/src/utils/aiArt
 const { normalizeParameterKey, normalizeParameterLayer } = require('@hellotest/platform/backend/src/utils/stepParameterResolution');
 const { normalizeApiRequest, apiCaptureNames } = require('@hellotest/platform/backend/src/utils/testStepAutomation');
 const { resolveAutomationDraftSteps } = require('@hellotest/platform/backend/src/utils/automationCaseType');
-const { referenceKey, parameterReference, createBrowserParameterResolver } = require('@hellotest/automation/parameters');
+const { referenceKey, parameterReference, referencedParameterNames, createBrowserParameterResolver } = require('@hellotest/automation/parameters');
 const { UPSTREAM_BUILD_ENGINE } = require('@hellotest/automation/build-options');
 const { fail } = require('./connections');
 const { safeMessage, failureInfo, unavailableModel, withArtifact } = require('./runtimeEvents');
+const { withDatabaseConnectionRetry } = require('./workflowDatabaseRetry');
 const automationInputs = require('./automationNodeInputs');
 const { executionEvidence, needsExecutionReview, preservesSections, partialAutomation, incompleteAutomation, mergeSyntheticInputs } = require('./automationResult');
-const { createBuildProgress, createAutomationCheckpointReporter } = require('./automationBuildProgress');
+const { createBuildProgress, createAutomationCheckpointReporter, projectBuildPosition } = require('./automationBuildProgress');
 const testData = require('./testDataGenerator');
-const { generationOptions,pinnedGenerationOptions } = require('./generationNodeOptions');
+const { generationOptions,pinnedGenerationOptions,sprintJourneyWorkflow } = require('./generationNodeOptions');
 const modelTrace = require('@hellotest/platform/backend/src/utils/llmTraceContext');
 const executionConfiguration = require('@hellotest/platform/backend/src/utils/aiExecutionConfiguration');
 const TASK_DEFAULTS = require('../../shared/workflowNativeTasks.json');
 const TASKS = new Set(['story-assurance', 'test-case-generation', 'test-case-assurance', 'test-data-generator', 'automation-engineer']);
 const taskUsageKey = task => TASK_DEFAULTS[task]?.featureKey;
 const MAX_STORIES = 100;
+const SPRINT_CASE_DATA_GUIDANCE = 'Write one complete journey per case, with setup, ordered actions and observable expected results through its final business outcome. Preserve exact inputs supplied by the Story, including intentional blanks. For an ordinary value that the Story leaves open, use @t.name in the relevant step and declare its raw name in parameter_values with the exact placeholder "[Required: Test Data]". The connected Test Data step resolves the placeholder using the selected dataset or a safe synthetic value. Preserve runtime fixture references and never invent credentials or existing records.';
 const assertActive = signal => { if (signal?.aborted) throw fail('Workflow cancelled.', 499); };
 // JSONB does not preserve object insertion order. Persisted drafts and freshly
 // generated drafts must produce the same lineage/acceptance digest.
@@ -87,20 +89,20 @@ function checkInput(run, { generationNode } = {}) {
     const integration = run.input_payload.integration_id;
     if (typeof integration !== 'string' || !integration.trim() || integration !== integration.trim() || integration.length > 255 || /[\u0000-\u001f\u007f]/.test(integration)) throw fail('Supply integration_id as a model connection ID of 1–255 visible characters without surrounding whitespace, or omit it to use the configured model.', 422);
   }
-  if (generationNode) generationOptions(generationNode.data,run.input_payload);
+  if (generationNode) generationOptions(generationNode.data,run.input_payload,run.workflow_snapshot);
   else pinnedGenerationOptions(run);
   if (run.input_payload.app_type_id && run.input_payload.app_type_id !== run.app_type_id) throw fail('The trigger application must match the workflow application.', 403);
   if (run.input_payload.automation_start_url != null) automationInputs.validateNodeOptions({automationStartUrl:run.input_payload.automation_start_url});
 }
-async function loadStory(run, user, packet) {
+async function loadStory(run, user, packet, signal) {
   await access(user, run.project_id, ['requirement.view']);
-  const story = await requirements.getRequirement(packet.story_id || packet.story?.id || packet.id);
+  const story = await withDatabaseConnectionRetry(() => requirements.getRequirement(packet.story_id || packet.story?.id || packet.id), signal);
   const sprintId = run.input_payload.sprint_id;
   const scopeError = () => fail('A returned Story does not belong to the selected project and Sprint.', 403);
   if (!sprintId || sprintId === 'all' || story.project_id !== run.project_id) throw scopeError();
   if (story.iteration_id !== sprintId) {
     const legacyMembership = !story.iteration_id && story.sprint
-      && await requirementCatalog.containsSprintStory({ projectId: run.project_id, sprintId, storyId: story.id });
+      && await withDatabaseConnectionRetry(() => requirementCatalog.containsSprintStory({ projectId: run.project_id, sprintId, storyId: story.id }), signal);
     if (!legacyMembership) throw scopeError();
   }
   if (packet.story_revision && packet.story_revision !== revision(story)) throw fail('A Story changed during this workflow. Start a new run to use its current acceptance criteria.', 409);
@@ -155,6 +157,21 @@ async function automationSteps(draft) {
   }
   return result.map(step => ({ ...step, step_type: 'manual', automation_code: null, api_request: null }));
 }
+async function caseAssuranceInputEvidence({ run, node, user, story, draft, signal }) {
+  let steps;
+  let unexpandedSteps;
+  try { steps = await automationSteps(draft); }
+  catch (failure) {
+    if (failure?.statusCode !== 422) throw failure;
+    // Manual quality review still needs to run when Gherkin cannot expand.
+    steps = [];
+    const { parseSharedStepGherkin } = await import('@hellotest/testing/shared/gherkin');
+    unexpandedSteps = parseSharedStepGherkin(draft.gherkin_document).map(step => ({
+      action: [step.text, step.argument].filter(Boolean).join('\n')
+    }));
+  }
+  return automationInputs.caseAssuranceInputs({ run, node, user, access, story, draft, steps, unexpandedSteps, signal });
+}
 function caseBaseline(core, draft) {
   return core.buildTestCaseAssuranceAnalysis({ title: draft.title || '', description: draft.description || '', steps: authoredSteps(draft), requirementCount: list(draft.requirement_ids).length, parameterValues: draft.parameter_values || {}, labels: list(draft.labels), reviewStatus: 'pending', finalizedRunCount: 0, passRate: null, suiteCount: 0, externalReferenceCount: list(draft.external_references).length });
 }
@@ -173,6 +190,11 @@ function recoverableArtifactFailure(error) {
   return !error?.outcome_unknown && !error?.transactionOutcomeUnknown && error?.name !== 'AbortError'
     && ![401, 403, 408, 409, 429, 499].includes(error?.statusCode)
     && RECOVERABLE_ARTIFACT_CODES.has(error?.code);
+}
+function boundedProposalFailure(error) {
+  return !error?.effect_dispatched && !error?.outcome_unknown && !error?.transactionOutcomeUnknown && error?.name !== 'AbortError'
+    && ![401, 403, 429, 499].includes(error?.statusCode)
+    && (unavailableModel(error) || error?.code === 'AI_BUDGET_EXCEEDED');
 }
 function artifactFailureSummary(error, fallback) {
   return safeMessage(error?.publicMessage || error?.message || fallback, fallback).slice(0, 600);
@@ -197,7 +219,9 @@ function taskContext(node, run, packet, story, {includeStoryContent=true}={}) {
     selected_story: { ref: `requirement:${story.id}`, story_revision:revision(story), ...(includeStoryContent?{content:storyAiSnapshot(story)}:{content_source:'native_artifact_input'}) },
     supplied_context: String(node.data.contextInstructions || '').trim(),
     ...(packet.story_assurance ? { story_assurance: packet.story_assurance.assurance_review, story_assurance_limitations: packet.story_assurance.analysis?.limitations || [] } : {}),
-    content_provenance: { selected_story: 'authorized_current_record', supplied_context: 'user_supplied', upstream_reviews: 'model_generated', scope_owner: 'workflow_runtime' }
+    ...(packet.story_assurance?.advisory ? { story_assurance_status: 'needs_input' } : {}),
+    content_provenance: { selected_story: 'authorized_current_record', supplied_context: 'user_supplied',
+      upstream_reviews: packet.story_assurance?.advisory ? 'review_unavailable' : 'model_generated', scope_owner: 'workflow_runtime' }
   };
 }
 async function supportingStoryContext(run, node, user, story, signal) {
@@ -230,6 +254,8 @@ const automationInputMessages = {
   AUTOMATION_NODE_RUNTIME_MISMATCH: 'This case uses a different runtime from the selected Automation Agent.',
   AUTOMATION_START_URL_REQUIRED: 'Supply a Test Environment or Start URL before generating browser automation.',
   AUTOMATION_TEST_DATA_CHANGED: 'The selected Test Data Set changed after case preparation. Prepare test data again before generating automation.',
+  AUTOMATION_ENVIRONMENT_UNAVAILABLE: 'The selected Test Environment is no longer available. Choose another environment before generating automation.',
+  AUTOMATION_ENVIRONMENT_CHANGED: 'The linked Test Environment changed before this case could build. Review its URL and input bindings before rebuilding.',
   AUTOMATION_START_URL_INVALID: 'Use a complete HTTP or HTTPS Start URL without credentials or parameter placeholders.'
 };
 function automationBlockedSteps(error) {
@@ -237,6 +263,7 @@ function automationBlockedSteps(error) {
   const texts = values => [...new Set(list(values).map(clean).filter(Boolean))].slice(0, 10);
   return list(error.blocked_steps).slice(0, 20).filter(item => item && typeof item === 'object').map(item => ({
     ...(typeof item.step_id === 'string' && /^[\w:-]{1,255}$/.test(item.step_id) ? { step_id: item.step_id } : {}),
+    ...(Number.isSafeInteger(item.step_order) && item.step_order > 0 && item.step_order <= 200 ? { step_order: item.step_order } : {}),
     reason: clean(item.reason) || automationInputMessages[error.code],
     required_context: texts(item.required_context), required_parameters: texts(item.required_parameters)
   }));
@@ -256,6 +283,11 @@ const caseFailureCodes = new Set([
   'AUTOMATION_BUILD_INCOMPLETE', 'AUTOMATION_UPSTREAM_BUILD_INCOMPLETE', 'AUTOMATION_UPSTREAM_SOURCE_INVALID',
   'AUTOMATION_UPSTREAM_AUTHORED_INPUT_UNCONFIRMED', 'AUTOMATION_UPSTREAM_AUTHORED_ACTION_UNCONFIRMED',
   'AUTOMATION_UPSTREAM_AUTHORED_INPUT_REQUIRED', 'AUTOMATION_UPSTREAM_SOURCE_CHANGED',
+  'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE',
+  'AUTOMATION_UPSTREAM_MODEL_PROPOSAL_EXHAUSTED', 'AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED',
+  'AUTOMATION_UPSTREAM_SELECTOR_RECOVERY_STALLED', 'AUTOMATION_UPSTREAM_READ_STALLED',
+  'AUTOMATION_UPSTREAM_ACTION_REPLAY_STALLED', 'AUTOMATION_BROWSER_TOOL_BUDGET_EXHAUSTED',
+  'AUTOMATION_UPSTREAM_AUTHORED_NAVIGATION_SOURCE_INCOMPLETE', 'AUTOMATION_UPSTREAM_NAVIGATION_DENIED',
   'AUTOMATION_UPSTREAM_RUNTIME_UNSUPPORTED', 'AUTOMATION_UPSTREAM_API_INVALID',
   'AUTOMATION_GENERATED_SOURCE_INVALID', 'AUTOMATION_PRIVATE_VALUE_IN_SOURCE', 'AI_INPUT_BUDGET_EXCEEDED',
   'AUTOMATION_UNGROUNDED_API_TARGET', 'AUTOMATION_UNGROUNDED_NAVIGATION', 'AUTOMATION_PARAMETER_INVALID',
@@ -272,14 +304,19 @@ function automationCaseFailureCode(error) {
   if (caseModelResponseCodes.has(error?.code)) return error.code;
   return caseFailureCodes.has(error?.code) && error.statusCode !== 429 && !(error.statusCode >= 500) ? error.code : null;
 }
-function automationCaseFailure(error, draft, storyId, caseIndex) {
-  const code=automationCaseFailureCode(error);
-  if (!code) return null;
+function automationCaseFailure(error, draft, storyId, caseIndex, { allowProposalFailure = false, allowBrowserEntryFailure = false } = {}) {
+  const caseCode = automationCaseFailureCode(error);
+  if (!caseCode && !(allowProposalFailure && boundedProposalFailure(error))
+    && !(allowBrowserEntryFailure && automationInputs.sprintBrowserEntryUnavailable(error))) return null;
   const detail = failureInfo(error);
+  const code = caseCode || detail.code;
   return { case_index:caseIndex,client_id:draft.client_id,case_fingerprint:fingerprint(draft),story_id:storyId,
     code,status:'failed',message:detail.message,retryable:false,
+    ...(detail.dependency ? { dependency: detail.dependency } : {}),
+    ...(detail.model_execution ? { model_execution: detail.model_execution } : {}),
     ...(detail.resolution ? { resolution:detail.resolution } : {}),
     ...(detail.section_order ? { section_order:detail.section_order } : {}),
+    ...(detail.validation_errors ? { validation_errors:detail.validation_errors } : {}),
     ...(detail.validation_feedback ? { validation_feedback:detail.validation_feedback } : {}),
     ...(detail.completed_sections == null ? {} : { completed_sections:detail.completed_sections,total_sections:detail.total_sections }) };
 }
@@ -288,9 +325,9 @@ const acknowledgedCaseError = caseFailure => Object.assign(new Error(caseFailure
   operation_id:caseFailure.operation_id,effect_dispatched:true
 });
 function recordedCaseFailure(detail, draft, storyId, caseIndex) {
-  const {code,message,resolution,section_order,validation_feedback,completed_sections,total_sections,operation_id} = detail;
+  const {code,message,resolution,section_order,validation_errors,validation_feedback,completed_sections,total_sections,operation_id} = detail;
   return {case_index:caseIndex,client_id:draft.client_id,case_fingerprint:fingerprint(draft),story_id:storyId,status:'failed',retryable:false,
-    code,message,resolution,section_order,validation_feedback,completed_sections,total_sections,operation_id};
+    code,message,resolution,section_order,validation_errors,validation_feedback,completed_sections,total_sections,operation_id};
 }
 function manualAutomationBuildIssue(error, draft, sourceId, recordedFailure) {
   const gap = automationInputGap(recordedFailure ? acknowledgedCaseError(recordedFailure) : error, draft, sourceId, 0);
@@ -423,6 +460,26 @@ function caseScopedRow(packet, draft, caseIndex, fields = {}) {
   return { story_id: packet.story_id, story_revision: packet.story_revision, story: packet.story,
     case_index: caseIndex, client_id: draft.client_id, title: draft.title, ...fields };
 }
+function sprintCaseBuildInput(draft, supplied, prepared) {
+  const sources = new Map();
+  const testDataBindings = prepared?.parameter_bindings || {};
+  const environmentAliases = supplied.publicInputs.test_environment_parameter_bindings || {};
+  const referenced = new Set(referencedParameterNames(supplied.draft.steps));
+  for (const [name, provenance] of Object.entries(prepared?.parameter_sources || {})) {
+    const key = environmentAliases[name] || testDataBindings[name] || name;
+    if (!referenced.has(key)) continue;
+    const source = provenance?.source;
+    const label = source === 'test_environment' ? 'linked_environment' : source === 'test_data_set' ? 'selected_dataset' : source === 'prior_step_capture' ? 'prior_step_capture'
+      : source === 'automation_node' ? 'workflow_binding' : ['case', 'case_instruction', 'case_template'].includes(source)
+        ? 'manual_case' : 'prepared_case_data';
+    sources.set(key, label);
+  }
+  for (const name of supplied.draft.test_data_options?.environment_parameter_names || []) if (referenced.has(name)) {
+    sources.set(name, 'linked_environment');
+  }
+  return { case_client_id: draft.client_id, data_source: prepared?.source || 'manual_case',
+    parameter_sources: [...sources].map(([name, source]) => ({ reference: parameterReference(name), source })) };
+}
 async function executeCaseScoped({ run, node, user, signal, onProgress, context, task, agentPresentation }) {
   const items = context.input;
   if (!Array.isArray(items) || items.length !== 1 || !items[0] || typeof items[0] !== 'object' || Array.isArray(items[0])) {
@@ -433,11 +490,13 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
   if (packet.cases?.[caseIndex]?.client_id !== draft.client_id || fingerprint(packet.cases[caseIndex]) !== caseFingerprint) {
     throw fail('The selected Test Case does not match its revision-pinned Story packet. Reconnect the For each Test Case input.', 409);
   }
-  const story = await loadStory(run, user, packet);
+  const story = await loadStory(run, user, packet, signal);
   const storyRevision = revision(story);
   if (packet.story_revision !== storyRevision) throw fail('A Story changed during this workflow. Start a new run to use its current acceptance criteria.', 409);
   const assessed = packet.case_assurance?.[caseIndex];
-  const caseVerified = assessed?.verification?.status === 'passed' && assessed.case_fingerprint === caseFingerprint;
+  const pipeline = automationInputs.connectedSprintPipeline(run);
+  const assuranceMatches = assessed?.case_fingerprint === caseFingerprint;
+  const caseVerified = assuranceMatches && assessed.verification?.status === 'passed';
   const integrationId = node.data.llmIntegrationId || run.input_payload.integration_id || undefined;
   if (task === 'test-case-assurance') {
     const supportingContext = await supportingStoryContext(run, node, user, story, signal);
@@ -448,17 +507,20 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
       review = await assurance.reviewArtifact({ artifactType: 'test-case', assessAutomationReadiness: true,
         savedArtifact: { ...draft, id: `workflow:${run.id}:${story.id}:${caseIndex}` }, baseline,
         linkedEvidence: [{ ...story, kind: 'requirement' }], user, projectId: run.project_id, integrationId, signal,
+        automationInputEvidence: await caseAssuranceInputEvidence({ run, node, user, story, draft, signal }),
         promptGuidance: executionConfiguration.current() ? undefined : taskGuidance(node) || undefined,
         additionalContext: JSON.stringify({ ...taskContext(node, run, packet, story, { includeStoryContent: false }), ...supportingContext }) });
       assertActive(signal);
       assertReview(review, 'Test Case assurance');
     } catch (failure) {
       assertActive(signal);
-      if (!recoverableArtifactFailure(failure)) throw failure;
-      const message = artifactFailureSummary(failure, 'Test Case assurance needs another review.');
+      const unavailable = pipeline && boundedProposalFailure(failure);
+      if (!unavailable && !recoverableArtifactFailure(failure)) throw failure;
+      const message = unavailable ? failureInfo(failure).message : artifactFailureSummary(failure, 'Test Case assurance needs another review.');
       review = { baseline, analysis: baseline, assurance_review: { summary: message }, comparison: comparison(baseline),
         verification: { status: 'needs_input', checks: ['case_identity', 'case_fingerprint'], limitations: [message] },
-        failure: { code: failure.code || 'TEST_CASE_ASSURANCE_INCOMPLETE', message } };
+        failure: unavailable ? { ...failureInfo(failure), effect_dispatched: false } : { code: failure.code || 'TEST_CASE_ASSURANCE_INCOMPLETE', message },
+        ...(pipeline ? { advisory: true } : {}) };
     }
     const result = { client_id: draft.client_id, case_fingerprint: caseFingerprint, ...review, baseline,
       analysis: review.analysis || core.mergeAssuranceReview(baseline, review.assurance_review), comparison: review.comparison || comparison(baseline) };
@@ -480,17 +542,19 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
     const options = testData.validateNodeOptions(node.data);
     await access(user, run.project_id, options.source === 'dataset' ? ['data.view'] : ['data.ai']);
     let prepared;
-    if (!caseVerified) prepared = { status: 'needs_input', source: options.source,
+    if (!caseVerified && !(pipeline && assuranceMatches && assessed.advisory === true && assessed.verification?.status === 'needs_input')) {
+      prepared = { status: 'needs_input', source: options.source,
       message: 'Test Case assurance did not complete for this exact case. Review or reassess it before generating data.',
       parameter_values: {}, private_parameter_names: [], requires_human_review: true };
-    else {
+    } else {
       try {
         const steps = await automationSteps(draft);
         prepared = await testData.prepareCase({ run, node, user, access, story, draft, steps, promptInstruction: taskGuidance(node), signal });
         assertActive(signal);
       } catch (failure) {
         assertActive(signal);
-        if (![400, 422].includes(failure?.statusCode) || failure?.outcome_unknown || failure?.name === 'AbortError') throw failure;
+        const environmentUnavailable = pipeline && failure?.code === 'AUTOMATION_ENVIRONMENT_UNAVAILABLE';
+        if (!environmentUnavailable && ![400, 422].includes(failure?.statusCode) || failure?.outcome_unknown || failure?.transactionOutcomeUnknown || failure?.name === 'AbortError') throw failure;
         prepared = { status: 'needs_input', source: options.source, parameter_values: {}, private_parameter_names: [],
           failure: { code: failure.code || 'TEST_DATA_CASE_INPUT_INVALID', message: artifactFailureSummary(failure, 'The selected case needs valid steps and bounded parameters before data preparation.') },
           requires_human_review: true };
@@ -541,11 +605,27 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
     await onProgress({ percent: 100, current_item: 1, total_items: 1, completed_items: [row] });
     return { __workflow_result: { output: { ...metadata, data: [row] }, context: { ...metadata, data: [nextPacket] } } };
   }
-  const inputs = await automationInputs.resolveCaseNodeInputs({ run, node, user, access, story, steps });
-  const { supplied, testDataResult, availableNames } = await automationDataInputs({ run, node, user, signal, draft, steps, inputs,
-    prepared: packet.test_data_by_case?.[draft.client_id] });
-  const inputGap = hardAutomationInputGap(testDataResult,supplied,supplied.draft.steps,draft,story.id,caseIndex,availableNames)
-    || (readinessPolicy === 'require-ready' ? assuranceAutomationInputGap(assessed, draft, story.id, caseIndex) : null);
+  let inputs, supplied, availableNames, inputGap;
+  let testDataResult = packet.test_data_by_case?.[draft.client_id];
+  const structuredHandoff = sprintJourneyWorkflow(run.workflow_snapshot);
+  try {
+    inputs = await automationInputs.resolveCaseNodeInputs({ run, node, user, access, story, steps, signal });
+    ({ supplied, testDataResult, availableNames } = await automationDataInputs({ run, node, user, signal, draft, steps, inputs,
+      prepared: testDataResult }));
+    const requiredDataGap = pipeline && (testDataResult?.source === 'dataset' || inputs.browserMode === 'perform_steps')
+      && dataPreparationGap(testDataResult, draft, story.id, caseIndex);
+    const missingEnvironmentUrl = structuredHandoff && inputs.browserMode === 'perform_steps' && inputs.testEnvironmentId
+      && !inputs.environmentStartUrl && supplied.draft.steps.some(step => step.step_type === 'web');
+    const environmentUrlGap = missingEnvironmentUrl && automationInputGap({ code: 'AUTOMATION_START_URL_REQUIRED', statusCode: 422,
+      blocked_steps: [{ reason: 'Set the base URL on the linked Test Environment before performing this case’s browser actions.',
+        required_context: ['Linked Test Environment base URL'] }] }, draft, story.id, caseIndex);
+    inputGap = environmentUrlGap || requiredDataGap || hardAutomationInputGap(testDataResult,supplied,supplied.draft.steps,draft,story.id,caseIndex,availableNames)
+      || (readinessPolicy === 'require-ready' ? assuranceAutomationInputGap(assessed, draft, story.id, caseIndex) : null);
+  } catch (error) {
+    assertActive(signal);
+    if (pipeline) inputGap = automationInputGap(error, draft, story.id, caseIndex);
+    if (!inputGap) throw error;
+  }
   if (inputGap) {
     const gap = { ...inputGap, case_fingerprint: caseFingerprint };
     const nextPacket = { ...packet, automation_input_required_by_case: { ...(packet.automation_input_required_by_case || {}), [draft.client_id]: gap } };
@@ -563,16 +643,24 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
     test_data: testDataResult ? { source: testDataResult.source, test_data_set_id: testDataResult.test_data_set_id,
       parameter_sources: testDataResult.parameter_sources, private_parameter_names: testDataResult.private_parameter_names,
       missing_parameters: testDataResult.missing_parameters } : null })].filter(Boolean).join('\n\n');
-  const app = await apps.getAppType(run.app_type_id);
+  const app = await withDatabaseConnectionRetry(() => apps.getAppType(run.app_type_id), signal);
+  if (app.project_id !== run.project_id) throw fail('The application must belong to the workflow project.', 403);
   const appTypeKind = app.kind || app.type || 'web';
-  let automation;
+  let automation, planningWithoutActions = false;
   try {
     const runtime = automationInputs.caseRuntime(supplied.draft, appTypeKind, inputs);
+    planningWithoutActions = !runtime.interactive;
     const supportingContext = await supportingStoryContext(run, node, user, story, signal);
     const { nativeSteps } = runtime;
     const buildProgress = createBuildProgress(nativeSteps, supplied.project);
-    const publishProgress = agentPresentation?.progress === false ? undefined : async event => {
+    const scriptOnly = agentPresentation?.progress === false;
+    const publishProgress = scriptOnly && !structuredHandoff ? undefined : async event => {
       const { automation_progress, ...progress } = buildProgress(event);
+      if (scriptOnly) {
+        const position = projectBuildPosition(automation_progress);
+        if (position) await onProgress({ automation_progress: position });
+        return;
+      }
       const row = caseScopedRow(packet, draft, caseIndex, { automation_progress: {
         ...automation_progress, processed: 0, total: 1, active_case_index: caseIndex
       } });
@@ -583,8 +671,12 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
     automation = await generateCase({run,node,user,signal,supplied,interactive:runtime.interactive,requestedVerification:runtime.requestedVerification,
       inputGaps:deferredInputGaps(testDataResult,supplied,supplied.draft.steps,draft,story.id,caseIndex,availableNames),
       identity:{ story_id: story.id, story_revision: storyRevision, case_fingerprint: caseFingerprint, browser_mode: inputs.browserMode,
+        ...(structuredHandoff && inputs.testEnvironmentId ? { test_environment_id: inputs.testEnvironmentId,
+          test_environment_revision: inputs.environmentRevision } : {}),
         ...(testDataResult?.test_data_set_revision ? { test_data_set_revision:testDataResult.test_data_set_revision } : {}) },
       iterationPath:['automation',story.id,caseIndex],builderInput:{test_environment_id: inputs.testEnvironmentId || undefined,
+        ...(structuredHandoff ? { sprint_case_input: sprintCaseBuildInput(draft, supplied, testDataResult),
+          expected_test_environment_revision: inputs.environmentRevision } : {}),
         test_data_set_id: testDataResult?.test_data_set_id || undefined, expected_test_data_set_revision: testDataResult?.test_data_set_revision, app_type_kind: appTypeKind,
         additional_context: automationContext, supporting_evidence: supportingContext, integration_id: integrationId, project_id: run.project_id, app_type_id: run.app_type_id,
         user_id: user.id, inspect_browser: runtime.inspectBrowser, allow_browser_actions: runtime.interactive,
@@ -595,7 +687,9 @@ async function executeCaseScoped({ run, node, user, signal, onProgress, context,
     assertActive(signal);
     error = supplied.redactError(error);
     const gap = automationInputGap(error, draft, story.id, caseIndex);
-    const failure = !gap && (error.case_failure ? recordedCaseFailure(error.case_failure,draft,story.id,caseIndex) : automationCaseFailure(error, draft, story.id, caseIndex));
+    const failure = !gap && (error.case_failure ? recordedCaseFailure(error.case_failure,draft,story.id,caseIndex)
+      : automationCaseFailure(error, draft, story.id, caseIndex, { allowProposalFailure: pipeline && planningWithoutActions,
+        allowBrowserEntryFailure: structuredHandoff }));
     if (!gap && !failure) throw error;
     const nextPacket = { ...packet,
       ...(gap ? { automation_input_required_by_case: { ...(packet.automation_input_required_by_case || {}), [draft.client_id]: { ...gap, case_fingerprint: caseFingerprint } } }
@@ -653,11 +747,24 @@ function dataPreparationGap(prepared, draft, storyId, caseIndex) {
   const reason = hasConflictingIntent ? 'A selected Test Data Set column conflicts with the authored AI data request. Choose which source to use for that parameter.'
     : prepared.source === 'dataset' ? 'The selected Test Data Set does not supply these required parameters in every row.'
     : 'The authored case needs reviewed test data for these parameters.';
-  return automationInputGap({ code: 'AUTOMATION_DEPENDENCY_MISSING', statusCode: 422, blocked_steps: [{
-    reason: prepared.failure?.message || reason,
-    required_parameters: required,
-    required_context: ['Review the Test Data result for parameter sources and affected steps.'],
-  }] }, draft, storyId, caseIndex);
+  const byStep = new Map();
+  for (const detail of list(prepared.missing_parameter_details)) {
+    const reference = parameterReference(detail.parameter);
+    if (!required.includes(reference)) continue;
+    for (const order of list(detail.step_orders)) {
+      if (!Number.isSafeInteger(order) || order < 1 || order > 200) continue;
+      if (!byStep.has(order)) byStep.set(order, []);
+      byStep.get(order).push(reference);
+    }
+  }
+  const details = [...byStep].sort(([first], [second]) => first - second).slice(0, 18);
+  const covered = new Set(details.flatMap(([, parameters]) => parameters));
+  const remaining = required.filter(reference => !covered.has(reference));
+  const context = ['Review the Test Data result for parameter sources and affected steps.'];
+  const blocked = details.map(([step_order, required_parameters]) => ({ step_order, reason, required_parameters, required_context: context }));
+  if (!blocked.length || remaining.length || prepared.failure) blocked.push({ reason: prepared.failure?.message || reason,
+    required_parameters: remaining, required_context: context });
+  return automationInputGap({ code: 'AUTOMATION_DEPENDENCY_MISSING', statusCode: 422, blocked_steps: blocked }, draft, storyId, caseIndex);
 }
 
 function hardAutomationInputGap(prepared, supplied, steps, draft, storyId, caseIndex, availableNames) {
@@ -763,6 +870,7 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
   if (task === 'automation-engineer') automationInputs.validateNodeOptions(node.data);
   if (task === 'test-data-generator') testData.validateNodeOptions(node.data);
   const readinessPolicy = node.data.readinessPolicy ?? TASK_DEFAULTS['automation-engineer'].readinessPolicy ?? 'verify-inputs';
+  const pipeline = automationInputs.connectedSprintPipeline(run);
   if (task === 'automation-engineer' && !['verify-inputs','require-ready'].includes(readinessPolicy)) throw fail('Choose verify-inputs or require-ready for automation readiness.');
   if (['test-case-assurance', 'test-data-generator', 'automation-engineer'].includes(task) && caseLoopItem(run, context)) {
     try { return await executeCaseScoped({ run, node, user, signal, onProgress, context, task, agentPresentation }); }
@@ -772,7 +880,7 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
   if (task === 'test-data-generator') throw fail('Place Test Data Generator inside the For each Test Case loop so each result stays bound to one assessed case.', 422);
   const packets = context.input;
   if (!Array.isArray(packets) || packets.length > MAX_STORIES) throw fail('Connect For each Story output; native artifact tasks accept up to 100 Story packets.');
-  const app = await apps.getAppType(run.app_type_id);
+  const app = await withDatabaseConnectionRetry(() => apps.getAppType(run.app_type_id), signal);
   if (app.project_id !== run.project_id) throw fail('The application must belong to the workflow project.', 403);
   const core = task.endsWith('-assurance') ? await metrics() : null;
   const results = [];
@@ -789,7 +897,7 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
     assertActive(signal);
     const packet = packets[index];
     if (!packet || typeof packet !== 'object' || Array.isArray(packet)) throw fail('Each native task input must be a recorded Story packet.', 422);
-    const story = await loadStory(run, user, packet);
+    const story = await loadStory(run, user, packet, signal);
     assertActive(signal);
     if (seenStories.has(story.id)) throw fail('The native task input contains a duplicate Story. Use the complete For each Story output once.', 409);
     seenStories.add(story.id);
@@ -801,7 +909,10 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
     if (task === 'test-case-generation') for (const key of ['case_assurance', 'automation', 'automation_input_required', 'automation_failures', 'automation_progress', 'test_data_by_case', 'automation_by_case', 'automation_failures_by_case', 'automation_input_required_by_case']) delete output[key];
     if (task === 'test-case-assurance') for (const key of ['automation', 'automation_input_required', 'automation_failures', 'automation_progress', 'test_data_by_case', 'automation_by_case', 'automation_failures_by_case', 'automation_input_required_by_case']) delete output[key];
     const integrationId = node.data.llmIntegrationId || run.input_payload.integration_id || undefined;
-    let supportingContext = task === 'automation-engineer' || task === 'test-case-generation' && packet.story_assurance?.verification?.status !== 'passed'
+    const storyAssessed = packet.story_assurance?.verification?.status === 'passed';
+    const storyAssuranceAdvisory = pipeline && packet.story_assurance?.advisory === true && packet.story_assurance.verification?.status === 'needs_input'
+      && packet.story_assurance.story_id === story.id && packet.story_assurance.story_revision === output.story_revision;
+    let supportingContext = task === 'automation-engineer' || task === 'test-case-generation' && !storyAssessed && !storyAssuranceAdvisory
       ? undefined : await supportingStoryContext(run, node, user, story, signal);
     if (task !== 'automation-engineer') await onProgress({ percent: Math.round(index * 100 / Math.max(1, packets.length)), current_item: index + 1, total_items: packets.length, completed_items: results.map(packet=>taskResult(task,packet)) });
     // This stage already owns a freshly authorized, revision-pinned Story and
@@ -824,51 +935,85 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
         output.story_assurance = { ...review, story_id: story.id, story_revision: revision(story), baseline, analysis: core.mergeAssuranceReview(baseline, review.assurance_review), comparison: comparison(baseline) };
       } catch (failure) {
         assertActive(signal);
-        if (!recoverableArtifactFailure(failure)) throw failure;
-        const message = artifactFailureSummary(failure, 'Story assurance needs another review.');
+        const unavailable = pipeline && boundedProposalFailure(failure);
+        if (!unavailable && !recoverableArtifactFailure(failure)) throw failure;
+        const message = unavailable ? failureInfo(failure).message : artifactFailureSummary(failure, 'Story assurance needs another review.');
         output.story_assurance = { story_id: story.id, story_revision: revision(story), baseline, analysis: baseline,
           assurance_review: { summary: message }, comparison: comparison(baseline),
           verification: { status: 'needs_input', checks: ['story_identity', 'story_revision'], limitations: [message] },
-          failure: { code: failure.code || 'STORY_ASSURANCE_INCOMPLETE', message } };
+          failure: unavailable ? { ...failureInfo(failure), effect_dispatched: false } : { code: failure.code || 'STORY_ASSURANCE_INCOMPLETE', message },
+          ...(pipeline ? { advisory: true } : {}) };
       }
     } else if (task === 'test-case-generation') {
       await access(user, run.project_id, ['testcase.ai']);
-      const generation = generationOptions(node.data,run.input_payload);
-      if (packet.story_assurance?.verification?.status !== 'passed') {
+      const generation = generationOptions(node.data,run.input_payload,run.workflow_snapshot);
+      const storyJourney = sprintJourneyWorkflow(run.workflow_snapshot);
+      if (!storyAssessed && !storyAssuranceAdvisory) {
         output.cases = [];
         output.test_case_generation = { cases: [], failure: { code: 'STORY_ASSURANCE_INCOMPLETE', message: 'Test Case generation was skipped because Story assurance did not complete for this Story.' },
           verification: { status: 'needs_input', checks: ['selected_story_identity', 'story_revision'],
           limitations: ['Test Case generation was skipped because Story assurance did not complete for this Story.'] } };
       } else {
-        assertReview(packet.story_assurance, 'Story assurance');
+        if (storyAssessed) assertReview(packet.story_assurance, 'Story assurance');
         if (packet.story_assurance.story_id && packet.story_assurance.story_id !== story.id || packet.story_assurance.story_revision && packet.story_assurance.story_revision !== revision(story)) throw fail('Story assurance belongs to a different Story revision.', 409);
         const modelRetries = [];
         const onModelTransport = event => {
-          if (event.event === 'dependency.request_retry' && modelRetries.length < 2) modelRetries.push({
+          if (event.event === 'dependency.request_retry' && modelRetries.length < 8) modelRetries.push({
             event: 'model_transport_retry', level: 'warning', story_id: story.id, attempt: event.attempt,
-            dependency: 'llm-provider', code: event.error_type, retry_delay_ms: event.delay_ms,
-            message: 'Retrying the buffered Test Case design request within its existing deadline.'
+            dependency: 'llm-provider', code: event.error_type, status_code: event.status_code, retry_delay_ms: event.delay_ms,
+            message: 'A retry was scheduled for the buffered Test Case design request within its existing deadline.'
           });
         };
+        let terminalModelFailure;
         try {
-          const custom = [generation.instructions, executionConfiguration.current() ? '' : taskGuidance(node)].filter(value => typeof value === 'string' && value.trim()).join('\n\n');
+          const configuredGuidance = executionConfiguration.current() ? '' : taskGuidance(node);
+          const journeyGuidance = TASK_DEFAULTS['test-case-generation'].sprintJourneyCoverage.instructions;
+          const boundaryGuidance = storyJourney ? journeyGuidance : pipeline ? SPRINT_CASE_DATA_GUIDANCE : '';
+          const custom = [generation.instructions, configuredGuidance, configuredGuidance.includes(boundaryGuidance) ? '' : boundaryGuidance]
+            .filter(value => typeof value === 'string' && value.trim()).join('\n\n');
           const contextPack = `${custom}\n\n[HELLOTEST_SMART_CONTEXT_START]\n${JSON.stringify(taskContext(node, run, packet, story,{includeStoryContent:false}))}\n[HELLOTEST_SMART_CONTEXT_END]`;
-          output.test_case_generation = await design.previewRequirementsTestCases({ requirements: [story], appType: app, integration_id: integrationId, user_id: user.id, max_cases: generation.maxCases, additional_context: contextPack, supporting_evidence: supportingContext, authoring_mode: generation.authoringMode, evidence_scope: { sprint_id: run.input_payload.sprint_id, story_id: story.id }, onModelTransport, signal });
+          const inputSources = storyJourney ? await testData.sprintGenerationInputCatalog({ run, node, user, access, signal }) : {};
+          output.test_case_generation = await design.previewRequirementsTestCases({ requirements: [story], appType: app, integration_id: integrationId, user_id: user.id, max_cases: generation.maxCases, additional_context: contextPack,
+            supporting_evidence: supportingContext, authoring_mode: generation.authoringMode, evidence_scope: { sprint_id: run.input_payload.sprint_id, story_id: story.id },
+            ...(storyJourney ? { sprint_story_journey: true, sprint_input_catalog: inputSources.catalog } : {}), onModelTransport, signal });
           assertActive(signal);
+          assertDrafts(output.test_case_generation.cases, story.id, generation.maxCases);
+          if (inputSources.testDataSetId) {
+            output.test_case_generation.cases = output.test_case_generation.cases.map(draft => ({
+              ...draft, test_data_set_ids: [inputSources.testDataSetId]
+            }));
+          }
           output.cases = output.test_case_generation.cases;
-          assertDrafts(output.cases, story.id, generation.maxCases);
-          output.test_case_generation.verification = { status: 'passed', checks: ['native_case_contract', 'selected_story_traceability'], limitations: ['Draft schema validation does not establish complete coverage or observed product behavior.'] };
+          output.test_case_generation.verification = { status: 'passed', checks: ['native_case_contract', 'selected_story_traceability',
+            ...(storyJourney ? ['story_outcome_evidence'] : [])], limitations: [
+            'Draft schema validation does not establish complete coverage or observed product behavior.',
+            ...(storyAssuranceAdvisory ? ['Story assurance needs review. Drafts were generated from the pinned Story and its acceptance criteria.'] : [])] };
         } catch (failure) {
           assertActive(signal);
           const modelUnavailable = unavailableModel(failure);
-          if (!modelUnavailable && !recoverableArtifactFailure(failure)) throw failure;
-          const message = artifactFailureSummary(failure, 'Test Case generation needs another review.');
+          const timedOut = modelUnavailable && ['DEPENDENCY_TIMEOUT', 'LLM_TIMEOUT'].includes(failure.code);
+          const phase = ['authoring_validation', 'draft_generation'].includes(failure.model_request_phase) ? failure.model_request_phase : undefined;
+          const budgetExhausted = phase && ['AI_BUDGET_EXCEEDED', 'DEADLINE_EXCEEDED'].includes(failure.code)
+            && !failure.outcome_unknown && !failure.transactionOutcomeUnknown && !failure.effect_dispatched;
+          if (!modelUnavailable && !budgetExhausted && !recoverableArtifactFailure(failure)) throw failure;
+          const message = timedOut ? 'The model provider timed out during this Story’s Test Case design. No Test Cases were generated. Check Model calls before retrying this Story.'
+            : budgetExhausted ? 'This Story reached its Test Case design model allowance. Check Model calls and the node’s time or request limit.'
+              : artifactFailureSummary(failure, 'Test Case generation needs another review.');
           output.cases = [];
           output.test_case_generation = { cases: [], failure: { code: failure.code || 'TEST_CASE_GENERATION_INCOMPLETE', message },
             verification: { status: 'needs_input', checks: ['story_assurance', 'selected_story_traceability'], limitations: [message] } };
-          if (modelUnavailable) output.test_case_generation.failure = { ...failureInfo(failure), effect_dispatched: false };
+          if (modelUnavailable || budgetExhausted) output.test_case_generation.failure = { ...failureInfo(failure), effect_dispatched: false };
+          if (timedOut || budgetExhausted) {
+            output.test_case_generation.outcome = timedOut ? 'model_timed_out' : 'model_budget_exhausted';
+            terminalModelFailure = { code: failure.code, dependency: 'llm-provider', ...(phase ? { model_request_phase: phase } : {}), message };
+            Object.assign(output.test_case_generation.failure, terminalModelFailure);
+          }
         } finally {
-          if (!signal?.aborted) for (const retry of modelRetries) await onEvent(retry);
+          if (!signal?.aborted) {
+            for (const retry of modelRetries) await onEvent(retry);
+            if (terminalModelFailure) await onEvent({ event: 'test_case_generation_incomplete', level: 'warning', story_id: story.id,
+              transport_retries: modelRetries.length, ...terminalModelFailure });
+          }
         }
         if (modelRetries.length) output.test_case_generation.model_transport_retries = modelRetries.length;
       }
@@ -883,7 +1028,12 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
         const draft = packet.cases[caseIndex];
         const baseline = caseBaseline(core, draft);
         try {
-          const review = await assurance.reviewArtifact({ artifactType: 'test-case', assessAutomationReadiness: true, savedArtifact: { ...draft, id: `workflow:${run.id}:${story.id}:${caseIndex}` }, baseline, linkedEvidence: [{ ...story, kind: 'requirement' }], user, projectId: run.project_id, integrationId, signal, promptGuidance: executionConfiguration.current() ? undefined : taskGuidance(node) || undefined, additionalContext: JSON.stringify({ ...taskContext(node, run, packet, story,{includeStoryContent:false}), ...supportingContext }) });
+          const review = await assurance.reviewArtifact({ artifactType: 'test-case', assessAutomationReadiness: true,
+            savedArtifact: { ...draft, id: `workflow:${run.id}:${story.id}:${caseIndex}` }, baseline, linkedEvidence: [{ ...story, kind: 'requirement' }],
+            user, projectId: run.project_id, integrationId, signal,
+            automationInputEvidence: await caseAssuranceInputEvidence({ run, node, user, story, draft, signal }),
+            promptGuidance: executionConfiguration.current() ? undefined : taskGuidance(node) || undefined,
+            additionalContext: JSON.stringify({ ...taskContext(node, run, packet, story,{includeStoryContent:false}), ...supportingContext }) });
           assertActive(signal);
           assertReview(review, 'Test Case assurance');
           output.case_assurance.push({ client_id: draft.client_id, case_fingerprint: fingerprint(draft), ...review, baseline, analysis: core.mergeAssuranceReview(baseline, review.assurance_review), comparison: comparison(baseline) });
@@ -935,7 +1085,7 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
           await checkpoint.completed(output,index,caseIndex,packet.cases.length);
           continue;
         }
-        const inputs = await automationInputs.resolveCaseNodeInputs({run,node,user,access,story,steps});
+        const inputs = await automationInputs.resolveCaseNodeInputs({run,node,user,access,story,steps,signal});
         const previouslyBuilt = previous?.automation?.[caseIndex];
         if (previouslyBuilt?.case_fingerprint === currentFingerprint && (previouslyBuilt.validation?.status === 'passed' || incompleteAutomation(previouslyBuilt))
           && ['unverified','verified'].includes(previouslyBuilt.verification_status) && list(previouslyBuilt.steps).length) {
@@ -1013,9 +1163,11 @@ async function execute({ run, node, user, signal, onProgress, onEvent = async ()
   const inputGaps = results.flatMap(packet => list(packet.automation_input_required));
   const failedCases = results.flatMap(packet=>list(packet.automation_failures));
   const stageFailures = results.flatMap(packet => [
-    ...(packet.story_assurance?.verification?.status === 'needs_input' ? [{ story_id: packet.story_id, stage: 'story-assurance' }] : []),
-    ...(packet.test_case_generation?.verification?.status === 'needs_input' ? [{ story_id: packet.story_id, stage: 'test-case-generation' }] : []),
-    ...list(packet.case_assurance_failures)
+    ...((!pipeline || task === 'story-assurance') && packet.story_assurance?.verification?.status === 'needs_input'
+      ? [{ story_id: packet.story_id, stage: 'story-assurance' }] : []),
+    ...((!pipeline || task === 'test-case-generation') && packet.test_case_generation?.verification?.status === 'needs_input'
+      ? [{ story_id: packet.story_id, stage: 'test-case-generation' }] : []),
+    ...(!pipeline || task === 'test-case-assurance' ? list(packet.case_assurance_failures) : [])
   ]);
   const unverifiedExecutions = results.flatMap(packet=>list(packet.automation)).filter(item=>item && needsExecutionReview(item));
   const partialCases = unverifiedExecutions.filter(item=>item.completion_status === 'partial');

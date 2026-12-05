@@ -131,6 +131,86 @@ test('planner and worker accept equivalent native locator defaults and reject ch
   assert.throws(() => validateAutomationVerificationRequest(request), { code: 'AUTOMATION_VERIFICATION_CONTRACT_INVALID' });
  }
 });
+
+test('planner and worker agree on bounded native syntax and reject forged commands before launching', () => {
+ const { prepareVerificationSections } = require('../../../services/automation/backend/lib/verification/automationVerificationSections.js');
+ const request=input();
+ const source=`const dialog = page.getByRole('dialog', {name:'Create Project', exact:true});
+ await dialog.getByRole('button', {name:'Create', exact:true}).click();
+ await page.waitForURL(${JSON.stringify(request.start_url)}, {waitUntil:'commit'});
+ await expect(dialog.getByText('Web', {exact:true}).filter({visible:true})).toBeVisible();`;
+ const prepared=automation_code=>prepareVerificationSections([{id:'one',step_type:'web',automation_code}],{}).sections.map(({step_id,automation_code,operations})=>({step_id,automation_code,operations}));
+ request.sections=prepared(source);
+ assert.equal(request.sections[0].operations[1].name,'browser_wait_for_url');
+ assert.doesNotThrow(()=>validateAutomationVerificationRequest(request));
+ const forged=structuredClone(request);
+ forged.sections[0].operations[0].arguments.playwright_source='await page.evaluate(() => globalThis.process.exit());';
+ assert.throws(()=>validateAutomationVerificationRequest(forged),{code:'AUTOMATION_VERIFICATION_CONTRACT_INVALID'});
+ const crossOrigin=structuredClone(request);
+ crossOrigin.sections=prepared(source.replace(JSON.stringify(request.start_url),'"https://other.example/"'));
+ assert.throws(()=>validateAutomationVerificationRequest(crossOrigin),{code:'AUTOMATION_VERIFICATION_CONTRACT_INVALID'});
+ for(const unsafe of [source+'\nawait page.evaluate(() => true);',source.replace('visible:true','visible:(() => true)()'),
+  source.replace("dialog.getByText('Web', {exact:true})","dialog.locator(params['t.unapproved_selector'])")])
+  assert.throws(()=>prepared(unsafe),{code:'AUTOMATION_VERIFICATION_UNSUPPORTED'});
+});
+
+test('explicit locator and route readiness stays read-only and matches only bounded ordered fragments', () => {
+ const { compileNativePlaywrightPlan, matchesNativePlaywrightRoute } = require('../../../services/automation/backend/lib/verification/automationNativePlaywrightPlan.generated.js');
+ const { prepareVerificationSections, validateVerificationReceipt } = require('../../../services/automation/backend/lib/verification/automationVerificationPipeline.js');
+ const source = String.raw`await page.getByRole('button', {name:'Create role'}).waitFor({state:'visible'});
+ await page.waitForURL(/\/people\?view=roles.*roleId=.*/, {waitUntil:'commit'});
+ await expect(page.getByRole('heading')).toBeVisible();`;
+ const compiled = compileNativePlaywrightPlan(source);
+ assert.deepEqual(compiled.operations.map(operation => operation.name), ['browser_wait_for_locator','browser_wait_for_url','browser_assert']);
+ const {url_pattern:pattern}=compiled.operations[1].arguments;
+ assert.ok(matchesNativePlaywrightRoute(pattern, 'http://fixture.example/people?view=roles&count=2&roleId=42'));
+ assert.equal(matchesNativePlaywrightRoute(pattern, 'http://fixture.example/people?roleId=42&view=roles'),false);
+ const anchored=compileNativePlaywrightPlan(String.raw`await page.waitForURL(/^http:\/\/fixture\.example\/people.*roleId=42$/);`).operations[0].arguments.url_pattern;
+ assert.ok(matchesNativePlaywrightRoute(anchored,'http://fixture.example/people?roleId=42'));
+ assert.equal(matchesNativePlaywrightRoute(anchored,'http://fixture.example/people?roleId=42&extra=yes'),false);
+ assert.equal(matchesNativePlaywrightRoute(anchored,'http://other.example/people?roleId=42'),false);
+ for(const pattern of ['/x(.*)+y/','/x.*.*y/','/x.*y|other/','/x[a-z]*y/','/x.*y/g','/.*/'])
+  assert.equal(compileNativePlaywrightPlan(`await page.waitForURL(${pattern});`),null);
+ const verification = input();
+ const authored={id:'one',step_type:'web',automation_code:source,expected_result:'Role heading visible'};
+ verification.sections = prepareVerificationSections([authored],{}).sections.map(({step_id,automation_code,operations}) => ({step_id,automation_code,operations}));
+ verification.replay_policy = {mode:'read_only'};
+ assert.doesNotThrow(()=>validateAutomationVerificationRequest(verification));
+ assert.doesNotThrow(()=>validateVerificationReceipt({schema_version:1,verification_id:verification.verification_id,browser:'chromium',
+  status:'passed',verification_status:'verified',replay_safe:true,completed_operations:3,completed_interactions:0,assertion_count:1,duration_ms:100},
+  verification.verification_id,verification.sections));
+ assert.throws(()=>prepareVerificationSections([{...authored,automation_code:source.split('\n').slice(0,2).join('\n')}],{}),{code:'AUTOMATION_VERIFICATION_EXPECTED_RESULT_UNCOVERED'});
+});
+
+test('closed replay checks native attributes and anchored digit-run role names without guessing UI state', () => {
+ const { compileNativePlaywrightPlan } = require('../../../services/automation/backend/lib/verification/automationNativePlaywrightPlan.generated.js');
+ const source = String.raw`const control = page.getByRole('button', { name: /^Select platform type for application \d+: / });
+ await expect(control).toHaveCount(1);
+ await expect(control).toHaveAttribute('aria-pressed', 'true', { timeout: 2500 });`;
+ const plan=compileNativePlaywrightPlan(source);
+ assert.deepEqual(plan.operations.map(operation=>operation.arguments.assertion),['count','attribute']);
+ assert.match(plan.operations[1].arguments.playwright_source,/toHaveAttribute\("aria-pressed", "true", \{ timeout: 2500 \}\)/);
+ assert.equal(compileNativePlaywrightPlan(source.replace("'aria-pressed'","params['t.attribute']")),null);
+ assert.equal(compileNativePlaywrightPlan(source.replace('^Select', 'Select')),null);
+ assert.equal(compileNativePlaywrightPlan(source.replace(': /',String.raw`\d+: /`)),null);
+ assert.equal(compileNativePlaywrightPlan(source.replace('toHaveAttribute','toHaveJSProperty')),null);
+});
+
+test('closed replay retains native locator filters and confines repeated fixture text to its exact lookup', () => {
+ const {compileNativePlaywrightPlan}=require('../../../services/automation/backend/lib/verification/automationNativePlaywrightPlan.generated.js');
+ const source=`const applications = page.getByRole('region', {name:'Applications', exact:true});
+ const row = applications.locator('.row', {has: page.getByText(params['t.app'], {exact:true}), hasText:'Web'});
+ await expect(row.getByText(params['t.app'], {exact:true}).filter({hasText:params['t.app']})).toBeVisible();`;
+ const plan=compileNativePlaywrightPlan(source);
+ assert.deepEqual(plan.fixtureTextParameterKeys,['t.app']);
+ assert.deepEqual(plan.publicParameterKeys,[]);
+ assert.match(plan.operations[0].arguments.playwright_source,/locator\("\.row", \{ has: page\.getByText/);
+ assert.match(plan.operations[0].arguments.playwright_source,/filter\(\{ hasText: params\["t.app"\] \}\)/);
+ for(const unsafe of [source.replace("hasText:params['t.app']","hasText:params['t.other']"),
+  source.replace("hasText:params['t.app']","hasNotText:params['t.app']"),
+  source.replace("locator('.row',","locator(params['t.selector'],"),
+  source.replace("hasText:'Web'","hasText:params['t.app']")]) assert.equal(compileNativePlaywrightPlan(unsafe),null);
+});
 test('verification endpoint enforces host authentication and closed contract before launching',async t=>{
  let launches=0;const app=Fastify();await registerAutomationVerification(app,async(request,reply)=>{if(request.headers.authorization!=='host')return reply.code(401).send({code:'UNAUTHORIZED'});},{launchBrowser:async()=>{launches++;throw Error('unexpected launch');}});t.after(()=>app.close());
  assert.equal((await app.inject({method:'POST',url:'/api/v1/automation/verify',payload:input()})).statusCode,401);

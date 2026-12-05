@@ -152,6 +152,42 @@ for(const generation_scope of ['upstream_browser_actor','upstream_source','upstr
  }
 });
 
+test('a native workflow draft retains its model phase and section inside the authorized trace',async()=>{
+ const f=fixture(),events=[];
+ const scope={project_id:'project',actor_id:'actor',run_id:'sprint-run',node_id:'automation-engineer',
+  workflow_case_draft_id:'case-draft-14',generation_scope:'upstream_source',generation_section_ids:['section-14'],
+  on_llm_trace:record=>events.push(record)};
+ await context.run(scope,async()=>{
+  const trace=await f.capture.begin({url:'https://llm.test',init:{body:'{"messages":[{"role":"user","content":"PRIVATE_DRAFT_STEPS"}]}'},options:{}});
+  await f.capture.finish(trace,{response:Response.json({choices:[{message:{content:'Saved'}}]})});
+ });
+ assert.deepEqual(f.writes[0].values.slice(5,7),['sprint-run','automation-engineer']);
+ for(const capture of [f.writes[0].values[17],f.writes[1].values[8]]){
+  assert.equal(capture.workflow_case_draft_id,'case-draft-14');
+  assert.equal(capture.test_case_id,undefined);
+  assert.equal(capture.generation_scope,'upstream_source');
+  assert.deepEqual(capture.generation_section_ids,['section-14']);
+  assert.doesNotMatch(JSON.stringify(capture),/PRIVATE_DRAFT_STEPS|messages/);
+ }
+ assert.equal(events.length,2);
+ assert.ok(events.every(event=>event.workflow_case_draft_id===undefined));
+});
+
+test('incomplete workflow scope and model payload fields cannot authorize draft trace correlation',async()=>{
+ const valid={project_id:'project',actor_id:'actor',run_id:'sprint-run',node_id:'automation-engineer',
+  workflow_case_draft_id:'case-draft-14',generation_scope:'upstream_source',generation_section_ids:['section-14']};
+ for(const missing of ['project_id','actor_id','run_id','node_id','workflow_case_draft_id']){
+  const f=fixture();
+  await context.run({...valid,[missing]:undefined},()=>f.capture.begin({
+   url:'https://llm.test',init:{body:JSON.stringify(valid)},options:{}
+  }));
+  const capture=f.writes[0].values[17];
+  assert.equal(capture.workflow_case_draft_id,undefined);
+  assert.equal(capture.generation_scope,undefined);
+  assert.equal(capture.generation_section_ids,undefined);
+ }
+});
+
 test('native trace correlation remains bounded and cannot be supplied by model payload text or an unscoped section',async()=>{
  for(const scoped of [{generation_scope:'upstream_source'},{test_case_id:'case',generation_scope:'invented_source_scope'},{test_case_id:'x'.repeat(201),generation_scope:'upstream_source'}]){
   const f=fixture();
@@ -299,4 +335,30 @@ test('an explicit empty proposal reports missing evidence without a paid artifac
  t.mock.method(globalThis,'fetch',async()=>{calls++;return Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify({testCases:[],gaps:['No acceptance outcome is supplied.']})}}]});});
  await assert.rejects(f.client.fetchLlmWithRetry('https://empty-evidence.invalid/chat/completions',{method:'POST',body:JSON.stringify({model:'fixture',messages:[{role:'user',content:'Use only the supplied evidence.'}]})},{maxAttempts:1}),{code:'AI_NATIVE_CONTRACT_INVALID',empty_artifact_collection:true});
  assert.equal(calls,1);
+});
+
+test('an unrelated Sprint success result gets one native correction within the existing call budget', async t => {
+  const definition = require('../../shared/aiFeatureCatalog.json').find(item => item.id === 'ai.test_case.design');
+  const { createSprintCaseJourney } = require('../../../manual/backend/services/sprintCaseJourney');
+  const journey = createSprintCaseJourney({ ref: 'R1', title: 'Approve invoice',
+    acceptance_criteria: ['The invoice status is Approved.'], gherkin_scenarios: [] }, 1, 'structured');
+  const f = fixture({ apply: async (init, options) => ({ init, options, profile: { ...definition, config: definition.defaults } }), validateResponse: async () => {} });
+  const good = { title: 'Approve invoice', description: 'Approve the submitted invoice.', priority: 2, test_case_type: 'functional',
+    requirement_refs: ['R1'], parameter_values: {}, story_outcome: { evidence_ref: 'AC1', source_excerpt: 'invoice status is Approved' },
+    steps: [{ action: 'Approve the invoice', expected_result: 'The invoice status is Approved.' }] };
+  const unrelated = { ...good, steps: [{ action: 'Open Setup', expected_result: 'The operation succeeds.' }] };
+  let calls = 0, dispatches = 0;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    calls++;
+    if (calls > 1) assert.match(init.body, /finish_with_an_observable_outcome_using_the_cited_business_terms/);
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ testCases: [calls === 1 ? unrelated : good] }) } }] });
+  });
+  const result = await f.client.fetchLlmWithRetry('https://story-case-fixture.invalid/chat/completions', {
+    method: 'POST', body: JSON.stringify({ model: 'fixture', messages: [{ role: 'user', content: 'Draft the selected invoice Story and return JSON.' }] })
+  }, { maxAttempts: 1, bufferedProposal: true, validateNativeArtifact: journey.validate, beforeDispatch: () => {
+    assert.ok(++dispatches <= 2);
+  } });
+  assert.deepEqual(JSON.parse((await result.json()).choices[0].message.content), { testCases: [good] });
+  assert.equal(calls, 2);
+  assert.equal(dispatches, 2);
 });

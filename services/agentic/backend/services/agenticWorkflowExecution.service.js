@@ -25,6 +25,8 @@ const agentInvocation = require("../agents/agentInvocation");
 const { contextFor, appendInputs, mergeInputs, mergeExecutionContext } = operations._internals;
 const { inputValue } = require('../workflows/nodes/shared/values');
 const events = require("../workflows/runtimeEvents");
+const { withDatabaseConnectionRetry } = require('../workflows/workflowDatabaseRetry');
+const { projectBuildPosition } = require('../workflows/automationBuildProgress');
 const MODE = "review";
 const MAX_DURATION_MS = 180_000;
 const MAX_INPUT_BYTES = 16_384;
@@ -307,9 +309,12 @@ function readiness(workflow, targetNodeId = "") {
       ...(inactive.has(node.id) ? { disabled: true } : {}) })) };
 }
 
-async function requireRunAccess(user, projectId, { allowDisabled = false } = {}) {
-  if (!user?.id || !await permissions.hasPermission(user, "agentic_workflow.run", projectId)) throw error("Permission required: agentic_workflow.run", 403);
-  if (!allowDisabled && !await flags.areEnabled(flags.getFeatureKeysForPermission("agentic_workflow.run"), { user })) throw error("Agent workflows are disabled for this workspace.", 403);
+async function requireRunAccess(user, projectId, { allowDisabled = false, signal } = {}) {
+  if (!user?.id) throw error("Permission required: agentic_workflow.run", 403);
+  await withDatabaseConnectionRetry(async () => {
+    if (!await permissions.hasPermission(user, "agentic_workflow.run", projectId)) throw error("Permission required: agentic_workflow.run", 403);
+    if (!allowDisabled && !await flags.areEnabled(flags.getFeatureKeysForPermission("agentic_workflow.run"), { user })) throw error("Agent workflows are disabled for this workspace.", 403);
+  }, signal);
 }
 
 async function checkReadiness(workflow,targetNodeId='',user,inputPayload) {
@@ -344,7 +349,12 @@ async function reconcile(run, { publicationRows } = {}) {
   if (publicationRecoveryNeeded(run)) {
     return await store.mergePublication(run.id,null,null,{ rows:publicationRows,run }) || run;
   }
-  if (run.status !== 'running') return run;
+  if (run.status !== 'running') {
+    const previous = run.output_payload?.summary;
+    if (typeof previous !== 'string' || !/automation Test Cases? pending review and unverified\./.test(previous)) return run;
+    const summary = terminalSummary(run, run.status, run.node_results || [], previous);
+    return summary === previous ? run : { ...run, output_payload: { ...run.output_payload, summary } };
+  }
   if (run.workflow_snapshot.runtime_contract?.orchestrator === "temporal") return run;
   const local = active.get(run.id);
   if (local?.queued) return { ...run, output_payload: { ...run.output_payload, execution_state: 'queued', queue_position: localQueue.position(run.id), summary: `Queued for a development worker slot (position ${localQueue.position(run.id)}).` } };
@@ -463,32 +473,41 @@ function canContinueBatch(node, signal, failure, details) {
     && ([400,404,409,422].includes(failure.statusCode) || details.category === 'validation');
 }
 
-async function persistProgress(update, signal) {
-  for (let attempt = 0;; attempt++) {
-    signal?.throwIfAborted();
-    try { return await update(); }
-    catch (failure) {
-      if (attempt >= 2 || !events.databaseConnectionFailure(failure)) throw failure;
-      await require('node:timers/promises').setTimeout(150 * (attempt + 1), undefined, { signal });
-    }
-  }
-}
+const persistProgress = withDatabaseConnectionRetry;
 
 function terminalSummary(run, status, nodes, fallback) {
+  const snapshots = nodes.flatMap(node => [...array(node.iterations), node]);
   const saved = new Map();
-  for (const node of nodes.flatMap(node => [...array(node.iterations), node])) for (const receipt of array(node.output?.library_publication?.receipts)) {
+  for (const node of snapshots) for (const receipt of array(node.output?.library_publication?.receipts)) {
     if (receipt.saved === true && text(receipt.id) && ['manual', 'automation'].includes(receipt.kind)) saved.set(`${receipt.kind}:${receipt.id}`, receipt);
   }
   if (!saved.size) return fallback;
   const count = kind => [...saved.values()].filter(receipt => receipt.kind === kind).length;
   const manual = count('manual'), automation = count('automation');
+  const sprintResult = snapshots.find(node => node.node_id === 'sprint-output' && node.output?.sprint_coverage);
+  const verified = sprintResult?.output?.automation_counts?.verified;
   const messages = [];
   if (manual) messages.push(`Saved ${manual} manual Test Case${manual === 1 ? '' : 's'} pending review.`);
-  if (automation) messages.push(`Saved ${automation} automation Test Case${automation === 1 ? '' : 's'} pending review and unverified.`);
+  let remainingSummary = fallback;
+  if (automation) {
+    const publication = `Saved ${automation} automation Test Case${automation === 1 ? '' : 's'} pending review`;
+    const oldPrefix = [...messages, `${publication} and unverified.`].join(' ');
+    if (typeof fallback === 'string' && fallback.startsWith(oldPrefix)) remainingSummary = fallback.slice(oldPrefix.length).trim();
+    messages.push(`${publication}.`);
+  }
+  if (Number.isSafeInteger(verified) && verified > 0) messages.push(`${verified} automation Test Case${verified === 1 ? '' : 's'} passed isolated replay.`);
   if (typeof fallback === 'string' && fallback.startsWith(messages.join(' '))) return fallback;
-  if (status === 'needs_review') messages.push(nodes.flatMap(node => [...array(node.iterations), node]).some(node => node.output?.verification?.status === 'needs_input')
-    ? 'Additional automation inputs are still needed.' : 'The remaining workflow findings need attention.');
-  else if (status !== 'completed' || run.workflow_snapshot?.runtime_contract?.target_node_id) messages.push(fallback);
+  if (status === 'needs_review') {
+    const currentSprint = require('../workflows/generationNodeOptions').sprintJourneyWorkflow(run.workflow_snapshot);
+    const needsInputs = snapshots.some(node => currentSprint
+      ? node.output?.outcome === 'automation_input_required' || node.output?.input_required_count > 0
+      : node.output?.verification?.status === 'needs_input');
+    const needsReplay = [...saved.values()].some(receipt => receipt.build_verification_status && receipt.requires_test_run);
+    if (needsInputs) messages.push('Additional automation inputs are still needed.');
+    if (needsReplay) messages.push('Complete scripts await Test Engine verification.');
+    if (!needsInputs && !needsReplay) messages.push('The remaining workflow findings need attention.');
+  }
+  else if (status !== 'completed' || run.workflow_snapshot?.runtime_contract?.target_node_id) messages.push(remainingSummary);
   return messages.filter(Boolean).join(' ');
 }
 
@@ -530,7 +549,7 @@ async function executeRegisteredNodeTask(run,node,user,signal,onAttempt,onProgre
   return execution.bounded(async nodeSignal=>{
     const retries=!['loop','customAI'].includes(kind)&&events.canRetry(kind,data)?Number(data.retryCount||0):0;
     for(let attempt=0;;attempt++){
-      await requireRunAccess(user,run.project_id);
+      await requireRunAccess(user,run.project_id,{ signal: nodeSignal });
       if(kind!=='loop'||data.loopAction!=='customAI')await onAttempt(attempt+1);
       try{return await registered.implementation.execute({...context,signal:nodeSignal,review:(itemRun,itemNode)=>executeNode(itemRun,itemNode,user,nodeSignal,attempt=>onAttempt(attempt,{item_index:itemRun.iteration_index}),onProgress,event=>onEvent({...event,item_index:itemRun.iteration_index}))});}
       catch(failure){if(nodeSignal.aborted||attempt>=retries||!events.retryable(failure))throw failure;
@@ -588,7 +607,7 @@ function bypassStep(run, node, result) {
 }
 
 async function runStep(run, node, user, signal, persist, shouldRun) {
-  await requireRunAccess(user, run.project_id);
+  await requireRunAccess(user, run.project_id, { signal });
   if (signal.aborted) throw execution.abortError();
   const result = run.node_results.find(item => item.node_id === node.id);
   const kind = kindOf(node);
@@ -643,6 +662,8 @@ async function runStep(run, node, user, signal, persist, shouldRun) {
   events.log(result, { event: "node_started", message: "Started the node with its connected input." });
   await persist();
   const agentPresentation = agentInvocation.forWorkflowNode(kindOf(node), node.data);
+  const showSprintBuildPosition = run.workflow_snapshot?.settings?.template_id === 'sprint-automator'
+    && run.workflow_snapshot.settings.template_version >= 9 && node.data?.artifactTask === 'automation-engineer';
   try {
     const returned = await executeNode(run, node, user, signal,
       async (attempt, detail = {}) => {
@@ -653,9 +674,12 @@ async function runStep(run, node, user, signal, persist, shouldRun) {
       async progress => {
         if (!agentPresentation.progress) {
           // Automation replays consume this revision-bound server checkpoint.
-          // Exclude draft packets, per-section status and model chatter.
-          if (progress.automation_checkpoint) {
-            result.progress = { automation_checkpoint: progress.automation_checkpoint };
+          // Sprint only adds a bounded position for the current case.
+          const position = showSprintBuildPosition ? projectBuildPosition(progress.automation_progress) : undefined;
+          if (progress.automation_checkpoint || (position && !isDeepStrictEqual(position, result.progress?.build_position))) {
+            result.progress = { ...result.progress,
+              ...(progress.automation_checkpoint ? { automation_checkpoint: progress.automation_checkpoint } : {}),
+              ...(position ? { build_position: position } : {}) };
             await persist();
           }
           return;
@@ -664,7 +688,12 @@ async function runStep(run, node, user, signal, persist, shouldRun) {
         if (progress.automation_startup_retry === true) events.log(result,{event:'browser_startup_retry',level:'warning',message:'Reconnecting Playwright MCP once before opening the application.'});
         result.progress = progress; await persist();
       },
-      async event => { if (agentPresentation.diagnostics) { events.log(result, event); await persist(); } }, { persist });
+      async event => {
+        if (agentPresentation.diagnostics || agentInvocation.isWorkflowAuditEvent(kindOf(node), node.data, event)) {
+          events.log(result, event);
+          await persist();
+        }
+      }, { persist });
     // Native artifact work keeps its revision-bound lineage in the recorded
     // execution checkpoint. The public node output contains only that node's
     // result; downstream native tasks explicitly hydrate the internal context.
@@ -721,7 +750,7 @@ async function runStep(run, node, user, signal, persist, shouldRun) {
       try { await execution.run({signal:undefined},()=>store.mergePublication(run.id,node.id,publication.status)); }
       catch (failure) { recordFailure(run,'publication_metadata',failure,node.id); }
     };
-    await requireRunAccess(user, run.project_id);
+    await requireRunAccess(user, run.project_id, { signal });
     if (signal.aborted) throw execution.abortError();
     try {
       recordPublication(await require('../workflows/acceptDraft').publishNodeArtifacts({ run, node, user, signal }));
@@ -789,7 +818,12 @@ async function executeLoopBody(run, node, user, signal, persist = async () => {}
   const collected = [...(previous?.data || [])], paired_items = [...(previous?.paired_items || [])];
   const iteration_failures = [...(previous?.iteration_failures || [])];
   const completedStoryIds = [...(previous?.completed_story_ids || [])];
+  let processedBatches = previous?.next_batch ?? 0;
+  let processedItems = Math.min(items.length, processedBatches * size);
   let limited = false;
+  const continueOnEvidenceGap = node.data.loopItemFailure === 'continue'
+    && ['each-story', 'each-test-case'].includes(node.id)
+    && Boolean(require('../workflows/sprintWorkflowMigration').canonicalConnectedSprintNodes(run.workflow_snapshot));
   let lineageComplete = previous?.lineage_complete ?? true;
   let collectedLineage = previous?.lineage || null;
   const budget = run.loop_budget || (run.loop_budget = { batches: 0, node_executions: 0 });
@@ -835,7 +869,14 @@ async function executeLoopBody(run, node, user, signal, persist = async () => {}
       const pending = new Set(directIds);
       let batchFailed = false;
       let batchComplete = false;
+      let batchNeedsEvidence = false;
       let bodyFailure;
+      const recordBatchIssue = (step, details) => {
+        iteration_failures.push({ loop_node_id: node.id, batch_index: batchIndex, iteration_path: child.iteration_path,
+          input_start_index: batchIndex * size, input_item_count: batch.length, failed_node_id: step.id, ...details });
+        events.log(loopResult, { event: 'loop_batch_failed', level: 'warning', code: details.code,
+          message: `Batch ${batchIndex + 1} needs review. The loop will process the next batch.` });
+      };
       await onProgress({ percent: Math.round(batchIndex / batches * 100), current_item: batchIndex * size + 1, total_items: items.length, current_batch: batchIndex + 1, total_batches: batches, batch_size: batch.length });
       try {
         while (pending.size) {
@@ -853,14 +894,18 @@ async function executeLoopBody(run, node, user, signal, persist = async () => {}
             stopped.completed_at = new Date().toISOString(); stopped.duration_ms = events.duration(stopped);
             events.log(stopped, { event: 'node_' + stopped.status, level: 'error', ...stopped.error_details });
             if (!canContinueBatch(node,loopSignal,failure,stopped.error_details)) throw failure;
-            iteration_failures.push({loop_node_id:node.id,batch_index:batchIndex,iteration_path:child.iteration_path,
-              input_start_index:batchIndex * size,input_item_count:batch.length,failed_node_id:step.id,...stopped.error_details});
-            events.log(loopResult,{event:'loop_batch_failed',level:'warning',message:`Batch ${batchIndex + 1} failed. The loop will process the next batch.`,code:stopped.error_details.code});
+            recordBatchIssue(step, stopped.error_details);
             batchFailed = true;
             break;
           }
           pending.delete(step.id);
-          if (outcome?.needsReview) { limited = true; break; }
+          if (outcome?.needsReview) {
+            batchNeedsEvidence = true;
+            if (continueOnEvidenceGap) recordBatchIssue(step, { code: 'WORKFLOW_ITEM_EVIDENCE_INSUFFICIENT', category: 'validation',
+              message: `${nodeName(step)} needs additional evidence for this batch.`, retryable: false });
+            else limited = true;
+            break;
+          }
         }
         const returnEdges = run.workflow_snapshot.edges.filter(edge => edge.target === node.id && scheduling.isReturn(edge));
         const nativeSources = [];
@@ -885,7 +930,7 @@ async function executeLoopBody(run, node, user, signal, persist = async () => {}
       } finally {
         for (const id of bodyIds) {
           const result = run.node_results.find(item => item.node_id === id);
-          if (result.status === 'queued') { result.status = 'skipped'; result.skip_reason = limited ? 'An earlier body step needs evidence.' : 'This batch stopped before the step ran.'; }
+          if (result.status === 'queued') { result.status = 'skipped'; result.skip_reason = batchNeedsEvidence ? 'An earlier body step needs evidence.' : 'This batch stopped before the step ran.'; }
           if (!directIds.includes(id)) continue;
           const { iterations, ...snapshot } = result;
           iterations.push({ ...structuredClone(snapshot), batch_index: batchIndex, iteration_path: child.iteration_path, input_start_index: batchIndex * size, input_item_count: batch.length });
@@ -907,6 +952,8 @@ async function executeLoopBody(run, node, user, signal, persist = async () => {}
           recordFailure(run, 'loop_progress', failure, node.id);
         }
       }
+      processedBatches++;
+      processedItems += batch.length;
       if (limited) break;
     }
   }, { timeoutMs: Number(node.data.timeoutMs) || MAX_DURATION_MS, signal });
@@ -916,8 +963,9 @@ async function executeLoopBody(run, node, user, signal, persist = async () => {}
   }
   delete loopResult.execution_context;
   if (lineageComplete && collectedLineage) loopResult.execution_context = collectedLineage;
-  await onProgress({ percent: limited ? loopResult.progress?.percent || 0 : 100, total_items: items.length, total_batches: batches, completed_batches: run.node_results.find(result => bodyIds.includes(result.node_id))?.iterations?.length || 0 });
-  return { data: collected, paired_items, loop_mode: 'workflow', processed: limited ? Math.min(items.length, (run.node_results.find(result => bodyIds.includes(result.node_id))?.iterations?.length || 0) * size) : items.length,
+  await onProgress({ percent: batches ? Math.round(processedBatches / batches * 100) : 100, total_items: items.length,
+    total_batches: batches, completed_batches: processedBatches });
+  return { data: collected, paired_items, loop_mode: 'workflow', processed: processedItems,
     total_batches: batches, execution_usage: { batches: budget.batches - budgetStart.batches, node_executions: budget.node_executions - budgetStart.node_executions },
     ...(iteration_failures.length ? {iteration_failures,verification:{status:'needs_input'}} : {}),
     ...(limited ? { readiness: { status: 'insufficient_evidence' } } : {}) };
@@ -960,7 +1008,7 @@ async function perform(run, user, controller) {
       const pending = new Set(run.workflow_snapshot.execution_order.filter(id => !bodyIds.has(id)));
       const plan = processing(run.workflow_snapshot);
       while (pending.size) {
-        await requireRunAccess(user, run.project_id);
+        await requireRunAccess(user, run.project_id, { signal });
         if (signal.aborted) throw execution.abortError();
         const batch = scheduling.readyBatch({ nodes: run.workflow_snapshot.execution_order.map(id => run.workflow_snapshot.nodes.find(node => node.id === id)), edges: run.workflow_snapshot.edges, results: run.node_results, pending, maxParallel: plan.max_parallel_nodes });
         if (!batch.length) throw error('No workflow node can run because its dependencies have not finished.', 409);

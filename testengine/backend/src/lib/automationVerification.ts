@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, chmod, rm } from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { parse } from "acorn";
 import type { FastifyInstance, preHandlerHookHandler } from "fastify";
 import { chromium, type Browser, type BrowserContext, type Page, type FrameLocator } from "playwright";
@@ -16,6 +17,7 @@ import { compileRecordedProgram, parameterKey, parameterTemplateParts, hasInvali
 import { normalizeScopedParameterKey } from "./stepParameterReferences.js";
 import { nativeAutomationAssertionTimeoutMs, validAutomationAssertionTimeoutMs } from "./automationAssertionPolicy.js";
 import { validAutomationNavigationTimeoutMs } from "./automationNavigationPolicy.js";
+import { compileNativePlaywrightPlan, matchesNativePlaywrightRoute } from "./automationNativePlaywrightPlan.js";
 
 type Operation = { name: string; arguments: Record<string, any>; navigation_intent?: "reload" };
 type Section = { step_id: string; automation_code: string; operations: Operation[] };
@@ -40,7 +42,7 @@ type Dependencies = {
   artifactRoot?: string;
 };
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const READ_ONLY = new Set(["browser_navigate", "browser_assert"]);
+const READ_ONLY = new Set(["browser_navigate", "browser_wait_for_url", "browser_wait_for_locator", "browser_assert"]);
 const ACTION_TIMEOUT_MS = 8_000;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const record = (value: unknown): value is Record<string, any> => Boolean(value) && typeof value === "object" && !Array.isArray(value)
@@ -118,15 +120,28 @@ export function validateAutomationVerificationRequest(input: unknown): Automatio
       if (flags.has("skip") || flags.has("optional")) throw invalid();
       ids.add(section.step_id); count += section.operations.length; bytes += section.automation_code.length;
       if (count > 250 || bytes > 256_000) throw invalid();
+      const native = section.operations.some(operation => record(operation?.arguments) && Object.hasOwn(operation.arguments, "playwright_source"))
+        ? compileNativePlaywrightPlan(section.automation_code) : undefined;
+      if (native === null || native && !isDeepStrictEqual(native.operations, section.operations)) throw invalid();
       for (const operation of section.operations) {
         if (!record(operation) || !exactKeys(operation, ["name", "arguments", "navigation_intent"], ["name", "arguments"])
           || !string(operation.name, 64) || !record(operation.arguments)
           || operation.navigation_intent !== undefined && (operation.name !== "browser_navigate" || operation.navigation_intent !== "reload")) throw invalid();
-        if (operation.name === "browser_navigate") {
-          const target=new URL(input.parameters[parameterKey(operation.arguments.url)||""]??operation.arguments.url);
+        if (operation.name === "browser_navigate" || native && operation.name === "browser_wait_for_url" && !operation.arguments.url_pattern) {
+          const args = operation.arguments;
+          const url = input.parameters[(native ? args.url_parameter : parameterKey(args.url)) || ""] ?? args.url;
+          if (operation.name === "browser_wait_for_url" && /[*{}]/.test(url)) throw invalid();
+          const target = new URL(url);
           if(!['http:','https:'].includes(target.protocol)||target.username||target.password||target.origin!==origin)throw invalid();
         }
-        if (operation.name === "browser_assert" && operation.arguments.assertion === "url" && new URL(input.parameters[parameterKey(operation.arguments.value) || ""] ?? operation.arguments.value).origin !== origin) throw invalid();
+        if (!native && operation.name === "browser_assert" && operation.arguments.assertion === "url" && new URL(input.parameters[parameterKey(operation.arguments.value) || ""] ?? operation.arguments.value).origin !== origin) throw invalid();
+      }
+      if (native) {
+        const textKeys = [...native.publicParameterKeys, ...native.fixtureTextParameterKeys];
+        if ([...native.parameterKeys, ...textKeys].some(key => !Object.hasOwn(input.parameters, key))
+          || textKeys.some(key => !input.parameters[key].trim() || input.parameters[key].length > 2_000)) throw invalid();
+        assertions += native.operations.filter(operation => operation.name === "browser_assert").length;
+        continue;
       }
       const compiled = compileRecordedProgram(section.operations);
       assertions += compiled?.assertion_count || 0;
@@ -210,7 +225,7 @@ export async function runAutomationVerification(input: AutomationVerificationReq
     if (request.navigation_timeout_ms !== undefined) page.setDefaultNavigationTimeout(Math.min(request.navigation_timeout_ms, remaining()));
     context.on("page", candidate => { if (candidate !== page) void candidate.close(); });
     const parameters = Object.freeze(Object.assign(Object.create(null), request.parameters)) as Record<string, string>;
-    const bindingsForSection = (section: Section, assertionTimeout: number, literalRoleName: boolean) => createPlaywrightCodeBindings(page!, { parameterExpressions: usesExpressionParameterBindings(section.automation_code), literalRoleName, assertionTimeout, afterNavigation, beforeFrameAction: pageReadiness.beforeFrameAction, resolveLocator: value => value, resolveUrl: value => value,
+    const bindingsForSection = (section: Section, assertionTimeout: number, literalRoleName: boolean, native: boolean) => createPlaywrightCodeBindings(page!, { parameterExpressions: native || usesExpressionParameterBindings(section.automation_code), literalRoleName, assertionTimeout, afterNavigation, beforeFrameAction: pageReadiness.beforeFrameAction, resolveLocator: value => value, resolveUrl: value => value,
       interpolate: value => {
         const key = parameterKey(value);
         if (key) return parameters[key];
@@ -232,13 +247,18 @@ export async function runAutomationVerification(input: AutomationVerificationReq
       for (let index = 0; index < section.operations.length; index++) {
         if (cancelled || timedOut || remaining() <= 1) throw invalid();
         const operation = section.operations[index]; active = { section, operation, index }; actionStarted = false;
-        const operationDeadline = Math.min(deadline, Date.now() + (operation.name === "browser_assert"
-          ? nativeAutomationAssertionTimeoutMs(operation.arguments.assertion, request.assertion_timeout_ms) : ACTION_TIMEOUT_MS));
+        const waitsForUrl = operation.name === "browser_wait_for_url";
+        const waitsForLocator = operation.name === "browser_wait_for_locator";
+        const operationBudget = operation.name === "browser_assert" || waitsForLocator
+          ? operation.arguments.timeout_ms ?? nativeAutomationAssertionTimeoutMs(operation.arguments.assertion ?? operation.arguments.state, request.assertion_timeout_ms)
+          : waitsForUrl ? operation.arguments.timeout_ms ?? request.navigation_timeout_ms ?? 15_000 : ACTION_TIMEOUT_MS;
+        const operationDeadline = Math.min(deadline, Date.now() + operationBudget);
         const remainingOperation = () => Math.max(1, operationDeadline - Date.now());
-        page.setDefaultNavigationTimeout(Math.min(operation.name === 'browser_navigate' ? request.navigation_timeout_ms ?? 15_000 : 15_000, remaining()));
+        page.setDefaultNavigationTimeout(Math.min(operation.name === 'browser_navigate' || waitsForUrl ? request.navigation_timeout_ms ?? 15_000 : 15_000, remaining()));
         if (!READ_ONLY.has(operation.name)) await pageReadiness.beforeAction(remainingOperation());
         if (cancelled || timedOut || Date.now() >= operationDeadline) throw invalid();
-        const compiled = compileRecordedProgram([operation]);
+        const native = typeof operation.arguments.playwright_source === "string";
+        const source = native ? operation.arguments.playwright_source : compileRecordedProgram([operation])!.source;
         const roleName = recordedRoleNameParameter(operation.arguments.locator);
         // Each statement is rendered by the same atomically checked grammar.
         // Tracking its boundary distinguishes a failed read from an unknown
@@ -265,9 +285,23 @@ export async function runAutomationVerification(input: AutomationVerificationReq
         if (Date.now() >= deadline) timedOut = true;
         if (cancelled || timedOut || Date.now() >= operationDeadline) throw invalid();
         page.setDefaultTimeout(remainingOperation());
-        const bindings = bindingsForSection(section, remainingOperation(), Boolean(roleName));
+        const bindings = bindingsForSection(section, remainingOperation(), Boolean(roleName), native);
+        if (native && operation.arguments.playwright_locator) {
+          // The exact locator was emitted by the closed compiler. Count it
+          // before dispatch so a lookup failure cannot be an unknown mutation.
+          const locator = await new AsyncFunction("page", "params", `"use strict"; return ${operation.arguments.playwright_locator};`)(bindings.page, parameters);
+          try { await bindings.expect(locator).toHaveCount(1); }
+          catch (error) {
+            if (cancelled || timedOut) throw error;
+            throw Object.assign(new Error(), { code: "AUTOMATION_VERIFICATION_LOCATOR_UNRESOLVED" });
+          }
+          if (cancelled || timedOut || Date.now() >= operationDeadline) throw invalid();
+          page.setDefaultTimeout(remainingOperation());
+        }
         actionStarted = !READ_ONLY.has(operation.name);
-        await new AsyncFunction("page", "expect", "params", `"use strict";\n${compiled!.source}`)(bindings.page, bindings.expect, parameters);
+        const pattern = native && operation.arguments.url_pattern;
+        const reviewedRoute = pattern ? (url: URL) => url.origin === origin && matchesNativePlaywrightRoute(pattern, url.href) : undefined;
+        await new AsyncFunction("page", "expect", "params", "reviewedRoute", `"use strict";\n${source}`)(bindings.page, bindings.expect, parameters, reviewedRoute);
         actionStarted = false;
         if (new URL(page.url()).origin !== origin) throw Object.assign(new Error(), { code: "AUTOMATION_VERIFICATION_ORIGIN_CHANGED" });
         result.completed_operations++;

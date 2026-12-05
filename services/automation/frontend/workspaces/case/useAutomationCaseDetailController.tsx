@@ -200,16 +200,12 @@ export function useAutomationCaseDetailController(defaultTab?: Parameters<typeof
         setSaveAutomationGroupAsShared(mode === "shared");
         setSectionGroupDialog({ mode, stepIds, groupId });
     };
-    const requestAutomationRun = (mode: "local" | "remote", caseIds: string[]) => {
+    const requestAutomationRun = async (mode: "local" | "remote", caseIds: string[]) => {
         if (recorderSession || startRecorder.isPending || finishRecorder.isPending) {
             showError(new Error("Finish the recording before running the saved plan."), "Recording in progress.");
             return;
         }
         if (activeCase && caseIds.includes(activeCase.id)) {
-            if (activeCase.automation_status === "incomplete") {
-                showError(new Error("Complete the automation plan and review its executable instructions before starting a run."), "Automation plan is incomplete.");
-                return;
-            }
             if (dataActions.saveAutomationDataSettings.isPending || dataActions.saveAutomationHooks.isPending || dataActions.saveAutomationParameters.isPending || dataActions.updateAutomationCase.isPending) {
                 showError(new Error("Wait for the case save to finish before reviewing a run."), "Case save in progress");
                 return;
@@ -218,6 +214,19 @@ export function useAutomationCaseDetailController(defaultTab?: Parameters<typeof
                 services.selectAutomationWorkspaceTab(dataActions.hookSettingsChanged ? "hooks" : "data");
                 showError(new Error(dataActions.hookSettingsChanged ? "Save Before / After cases before running." : "Save the changed data settings and Test Params before running."), "Unsaved case settings");
                 return;
+            }
+            if (activeCase.automation_status === "incomplete") {
+                const latest = await model.selectedAutomationCaseDetailQuery.refetch();
+                const selection = currentAutomationSelectionRef.current;
+                if (selection.projectId !== projectId || selection.selectedCaseId !== activeCase.id) return;
+                if (latest.isError || !latest.data || latest.data.id !== activeCase.id || latest.data.app_type_id !== appTypeId) {
+                    showError(latest.error, "Could not confirm the saved automation plan. Retry to review the run.");
+                    return;
+                }
+                if (latest.data.automation_status !== "ready") {
+                    showError(new Error("Complete the automation plan and review its executable instructions before starting a run."), "Automation plan is incomplete.");
+                    return;
+                }
             }
         }
         const targets = [...new Set(caseIds)].filter(id => automatedCases.some(testCase => testCase.id === id));

@@ -11,14 +11,19 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
   const nativeTasks = require('../../../../agentic/backend/workflows/artifactTasks');
   const settings = require('../../../../agentic/backend/workflows/connectionSettings');
   const calls = [], failures = [];
-  let blockAutomation = false;
+  let ambiguousResponse = false;
   let incompleteReadiness = false;
   let expectAutomaticPublication = false;
   let multiCaseMode = false;
   let connectedMode = false, connectedGenerated = 0;
+  let connectedDataSetMode = false;
   let assuranceFailureMode = '';
   const assuranceAttempts = new Map();
   const providerCredential = 'disposable-native-provider-credential';
+  const invoiceExpectedResult = 'Response status equals 200 and JSON field $.amount equals 10';
+  const invoiceOutcomeEvidence = { evidence_ref: 'AC1', source_excerpt: 'JSON field $.amount' };
+  const withInvoiceAmount = name => `Response status equals 200 and JSON field $.amount equals @t.${name}`;
+  const fixtureAmounts = ['860027.13', '590045.39'];
   const provider = http.createServer(async (req, res) => {
     try {
       let raw = '';
@@ -45,22 +50,62 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
         result = { decision:'accept', explanation:'The supplied objective authors invoice Test Cases.', suggestions:[] };
       } else if (design) {
         kind = 'test-case-generation';
-        if (connectedMode) connectedGenerated++;
         assert.equal(design.stories.length, 1);
         const source = design.stories[0], color = source.title.includes('blue') ? 'blue' : 'red';
         if (multiCaseMode) assert.equal(design.application_contract.max_cases,3,'The saved generation node limit overrides the legacy trigger limit');
-        result = { testCases:Array.from({length:multiCaseMode?3:1},(_,index)=>({ title:`Read ${color} invoice${multiCaseMode?` variant ${index+1}`:''}`, description:`Read the saved ${color} invoice and compare its response.`, priority:2, test_case_type:'functional', authoring_mode:'structured', requirement_refs:[source.ref], parameter_values:{}, steps:[{step_type:'api',action:`GET https://invoices.example/pipeline-${color}`,expected_result:'Response status equals 200 and amount equals 10'}] })) };
+        const expectedResult = ambiguousResponse && color === 'blue' ? 'Response status equals 200 and amount equals 10' : invoiceExpectedResult;
+        const caseCount = connectedDataSetMode ? 2 : multiCaseMode ? 3 : 1;
+        const firstStory = connectedGenerated === 0;
+        if (connectedMode) connectedGenerated += caseCount;
+        if (connectedDataSetMode) {
+          assert.equal(design.application_contract.max_cases, caseCount);
+          assert.match(text, /\[Required: Test Data\]/, 'Case authoring directs the model to declare unresolved dataset-backed case parameters.');
+          assert.ok(design.application_contract.output_schema.properties.testCases.items.required.includes('story_outcome'));
+          assert.equal(design.story_journey.selected_story, source.ref);
+          assert.deepEqual(design.story_journey.evidence.find(item => item.ref === invoiceOutcomeEvidence.evidence_ref),
+            { ref: invoiceOutcomeEvidence.evidence_ref, excerpt: invoiceExpectedResult });
+          assert.deepEqual(design.story_journey.configured_input_references, { runtime_parameters: [], dataset_parameters: [
+            { reference: '@r.expected_invoice_amount', binding: 'configured' },
+            { reference: '@r.reviewed_invoice_amount', binding: 'configured' }
+          ] });
+        }
+        result = { testCases: Array.from({ length: caseCount }, (_, index) => {
+          const missing = connectedDataSetMode && firstStory && index === 0;
+          const amount = missing ? 'missing_invoice_amount' : index === 0 ? 'expected_invoice_amount' : 'reviewed_invoice_amount';
+          return {
+            title: `Read ${color} invoice${caseCount > 1 ? ` variant ${index + 1}` : ''}`,
+            description: `Read the saved ${color} invoice and compare its response.`, priority: 2,
+            test_case_type: 'functional', authoring_mode: 'structured', requirement_refs: [source.ref],
+            ...(connectedDataSetMode ? { story_outcome: invoiceOutcomeEvidence } : {}),
+            parameter_values: connectedDataSetMode ? { [amount]: '[Required: Test Data]' } : {},
+            steps: [{ step_type: 'api', action: `GET https://invoices.example/pipeline-${color}`,
+              expected_result: connectedDataSetMode ? withInvoiceAmount(amount) : expectedResult }]
+          };
+        }) };
       } else if (intent) {
         kind = 'knowledge-intent';
         result = { search_queries:[String(intent.question).slice(0,700)], source_kinds:['requirement'], information_needs:['Recorded invoice acceptance behavior'], stop_if_sufficient:true };
       } else if (/draft-step-1/.test(text) && /native api_request/.test(text)) {
         kind = 'automation';
         const color = text.includes('/pipeline-blue') ? 'blue' : 'red';
-        const variant=multiCaseMode?Number(text.match(/Read (?:red|blue) invoice variant (\d)/)?.[1]):null;
+        const variant = Number(text.match(/Read (?:red|blue) invoice variant (\d)/)?.[1]);
+        let amount = '10';
+        if (connectedDataSetMode) {
+          assert.doesNotMatch(text, /missing_invoice_amount/, 'A missing selected dataset column must block this case before model dispatch.');
+          assert.ok([1, 2].includes(variant), 'Automation sees the exact current case.');
+          amount = variant === 1 ? '@r.expected_invoice_amount' : '@r.reviewed_invoice_amount';
+          const contextLine = contents.flatMap(content => content.split('\n')).find(line => line.startsWith('{') && line.includes('"sprint_case":'));
+          assert.ok(contextLine, 'The Sprint case metadata reaches the actual Build model request.');
+          const context = JSON.parse(contextLine).sprint_case;
+          assert.equal(context.case_client_id, `draft-${variant}`);
+          assert.equal(context.build_mode, 'request_contract');
+          assert.equal(context.data_source, 'dataset');
+          assert.match(context.intent, /exact ordered manual case/);
+          assert.deepEqual(context.parameter_bindings, [{ reference: amount, source: 'selected_dataset', available: true, protected: true }]);
+          assert.ok(fixtureAmounts.every(value => !text.includes(value)), 'Dataset values stay out of the Build request.');
+        }
         result = multiCaseMode && color==='red' && variant===2 ? {summary:'This middle case has incomplete generated instructions.',steps:[]}
-          : blockAutomation && color === 'blue'
-          ? {blocked_steps:[{step_id:'draft-step-1',dependency_type:'external_context',reason:'Authentication request contract is missing.',required_context:['Authorized authentication endpoint and method'],required_parameters:[]}]}
-          : { summary:`Generated the ${color} invoice native API request.`, steps:[{step_id:'draft-step-1',step_type:'api',api_request:{method:'GET',url:`https://invoices.example/pipeline-${color}`,body_mode:'none',headers:[],validations:[{kind:'status',expected:'200'},{kind:'json_path',target:'$.amount',operator:'eq',expected:'10'}]}}], learned_locators:[], manual_coverage:[] };
+          : { summary:`Generated the ${color} invoice native API request.`, steps:[{step_id:'draft-step-1',step_type:'api',api_request:{method:'GET',url:`https://invoices.example/pipeline-${color}`,body_mode:'none',headers:[],validations:[{kind:'status',expected:'200'},{kind:'json_path',target:'$.amount',operator:'eq',expected:amount}]}}], learned_locators:[], manual_coverage:[] };
       } else if (draftRef) {
         kind = draftRef.startsWith('draft:story:') ? 'story-assurance' : 'test-case-assurance';
         const ids = kind === 'story-assurance' ? ['industry-standards','usefulness','design-maturity','market-patterns'] : ['scenario-coverage','execution-clarity','data-reliability','trace-maintainability'];
@@ -101,11 +146,11 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
   await new Promise(resolve => provider.listen(0,'127.0.0.1',resolve));
   let runningId;
   try {
-    await db.prepare("INSERT INTO role_permissions(role_id,permission_id) SELECT member.role_id,permission.id FROM project_members member CROSS JOIN permissions permission WHERE member.project_id=? AND member.user_id=? AND permission.code IN ('automation.ai','automation.build','data.ai','knowledge.view','requirement.view','testcase.view') ON CONFLICT DO NOTHING").run(projectId,user.id);
+    await db.prepare("INSERT INTO role_permissions(role_id,permission_id) SELECT member.role_id,permission.id FROM project_members member CROSS JOIN permissions permission WHERE member.project_id=? AND member.user_id=? AND permission.code IN ('automation.ai','automation.build','data.ai','data.view','knowledge.view','requirement.view','testcase.view') ON CONFLICT DO NOTHING").run(projectId,user.id);
     const integrationId = (await require('../../../../integration/backend/services/integration.service').createIntegration({type:'llm',name:'Disposable native HTTP provider',base_url:`http://127.0.0.1:${provider.address().port}/v1`,api_key:providerCredential,model:'native-http-fixture',config:{project_id:projectId},is_active:true})).id;
     const sprintId=randomUUID(), storyIds=[randomUUID(),randomUUID()];
     await db.prepare("INSERT INTO requirement_iterations(id,project_id,name,state,created_by) VALUES(?,?,?,'active',?)").run(sprintId,projectId,'Native HTTP pipeline Sprint',user.id);
-    for (const [index,color] of ['red','blue'].entries()) await db.prepare('INSERT INTO requirements(id,project_id,title,description,additional_fields,iteration_id,revision) VALUES(?,?,?,?,?,?,1)').run(storyIds[index],projectId,`Read ${color} invoice`,`GET https://invoices.example/pipeline-${color} reads a saved invoice.`,{acceptance_criteria:['Response status equals 200 and amount equals 10']},sprintId);
+    for (const [index,color] of ['red','blue'].entries()) await db.prepare('INSERT INTO requirements(id,project_id,title,description,additional_fields,iteration_id,revision) VALUES(?,?,?,?,?,?,1)').run(storyIds[index],projectId,`Read ${color} invoice`,`GET https://invoices.example/pipeline-${color} reads a saved invoice.`,{acceptance_criteria:[invoiceExpectedResult,'When comparing fixture amounts, use the selected Test Data Set value for JSON field $.amount.']},sprintId);
     await app.listen({port:0,host:'127.0.0.1'});
     const apiKey=await require('../../services/apiKey.service').createApiKey({user_id:user.id,name:'Disposable Sprint Story reader',scope:'read'});
     const saved=await app.inject({method:'POST',url:'/agentic-workflows/admin/connections',headers,payload:{project_id:projectId,name:'Disposable native Story HTTP',kind:'http',url:`http://127.0.0.1:${app.server.address().port}`,methods:['GET'],authType:'header',header:'X-API-Key',secret:apiKey.key,allowPrivateNetwork:true,timeoutMs:70000}});
@@ -127,9 +172,170 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
     const persisted=(await db.prepare('SELECT nodes FROM agentic_workflows WHERE id=?').get(workflow.id)).nodes.find(node=>node.id==='story-assurance').data;
     assert.equal(persisted.instructions,customInstructions);assert.equal(persisted.guardrails,'');
     const input={request_id:randomUUID(),input_payload:{sprint_id:sprintId,integration_id:integrationId,max_cases_per_story:1,generation_instructions:'Draft native invoice Test Cases using the selected Story only.'}};
+    const strictReadinessWorkflow={...workflow,nodes:workflow.nodes.map(node=>node.data.artifactTask==='automation-engineer'?{...node,data:{...node.data,readinessPolicy:'require-ready'}}:node)};
+    const automaticWorkflow = { ...strictReadinessWorkflow, id: randomUUID(), settings: { ...workflow.settings,
+      template_id: 'sprint-automator', library_publication_mode: 'automatic', requires_human_review: false } };
+    // The shipped Sprint template now executes the full native chain per Story.
+    // Verify the same real HTTP/model/database services through explicit Loop,
+    // Continue and Done edges, including receipts from earlier batches.
+    connectedMode = true;
+    expectAutomaticPublication = true;
+    const nodeIds={request:'request',stories:'sprint-stories',each:'each-story',finish:'sprint-output'};
+    const versionTwoTemplate={...automaticWorkflow,id:randomUUID(),settings:{...automaticWorkflow.settings,template_version:2},
+      nodes:automaticWorkflow.nodes.map(node=>({...node,id:nodeIds[node.id]||node.id,
+        ...(node.id==='each'?{data:{...node.data,loopAction:'workflow',loopSourceKey:'input.items',loopBatchSize:'1'}}:{})})),
+      edges:[
+        {source:'request',target:'sprint-stories'}, {source:'sprint-stories',target:'each-story'},
+        {source:'each-story',target:'story-assurance',sourceHandle:'loop'},
+        {source:'story-assurance',target:'test-case-generation'}, {source:'test-case-generation',target:'test-case-assurance'},
+        {source:'test-case-assurance',target:'automation-engineer'},
+        {source:'automation-engineer',target:'each-story',targetHandle:'continue'},
+        {source:'each-story',target:'sprint-output',sourceHandle:'done'}
+      ]};
+    const sprintMigration = require('../../../../agentic/backend/workflows/sprintWorkflowMigration');
+    const connectedWorkflow = sprintMigration.upgradeSprintWorkflow(versionTwoTemplate);
+    assert.equal(connectedWorkflow.nodes.length,10,'A persisted v2 Sprint graph migrates to the nested case loop and Test Data Generator.');
+    const { id: dataSetId } = await require('../../../../testing/backend/services/testDataSet.service').createTestDataSet({
+      project_id: projectId, app_type_id: appId, name: 'Reviewed invoice comparison data', mode: 'table',
+      columns: ['expected_invoice_amount', 'reviewed_invoice_amount'],
+      rows: fixtureAmounts.map(amount => ({ expected_invoice_amount: amount, reviewed_invoice_amount: amount }))
+    });
+    // Run the current first-party Sprint graph with two cases per Story. The
+    // first case has no selected dataset binding; all later cases must run.
+    const dataWorkflow = { ...connectedWorkflow, id: randomUUID(), settings: { ...connectedWorkflow.settings, template_version: 9 },
+      nodes: connectedWorkflow.nodes.map(item => {
+        if (item.id === 'sprint-stories') return { ...item, data: { ...item.data, apiResource: 'workspaceSprintStories', connectionId: '', apiUrl: '', apiPagination: 'cursor' } };
+        if (item.id === 'test-case-generation') return { ...item, data: { ...item.data, maxCasesPerStory: 2 } };
+        if (item.id === 'test-data-generator') return { ...item, data: { ...item.data, testDataSource: 'dataset', testDataSetId: dataSetId } };
+        return item;
+      }) };
+    assert.ok(sprintMigration.canonicalSprintNodes(dataWorkflow, 9, 'workspaceSprintStories'), 'The dataset test uses the canonical Sprint v9 journey.');
+    connectedDataSetMode = true;
+    const connectedInput={...input,request_id:randomUUID()};
+    const connectedCallStart=calls.length;
+    const connectedStart=await runtime.start(dataWorkflow,connectedInput,user);runningId=connectedStart.id;
+    await runtime._internals.active.get(connectedStart.id)?.promise;
+    const connectedRun=await runtime._internals.store.get(connectedStart.id);
+    assert.equal(connectedRun.status,'needs_review',JSON.stringify({output:connectedRun.output_payload,errors:connectedRun.node_results.filter(row=>row.error).map(row=>({id:row.node_id,error:row.error})),failures}));
+    const connectedLoop=connectedRun.node_results.find(row=>row.node_id==='each-story');
+    const nodeResult = id => connectedRun.node_results.find(row => row.node_id === id);
+    const generatedIterations = nodeResult('test-case-generation').iterations;
+    assert.ok(generatedIterations.every(row => row.output?.data?.[0]?.cases?.length === 2), JSON.stringify({
+      failures, generation: generatedIterations.map(row => ({
+        status: row.status, code: row.error_details?.code, error: row.error,
+        caseCount: row.output?.data?.[0]?.cases?.length, failure: row.output?.data?.[0]?.test_case_generation?.failure,
+        verification: row.output?.verification
+      }))
+    }));
+    for (const iteration of generatedIterations) {
+      const [packet] = iteration.output.data;
+      assert.ok(packet.test_case_generation.verification.checks.includes('story_outcome_evidence'));
+      for (const draft of packet.cases) assert.deepEqual(draft.story_outcome, invoiceOutcomeEvidence);
+    }
+    const connectedCallsByStage = calls.slice(connectedCallStart).filter(call=>['story-assurance','test-case-generation','test-case-assurance','automation'].includes(call.kind));
+    assert.deepEqual(connectedCallsByStage.map(call=>call.kind), [
+      'story-assurance','test-case-generation','test-case-assurance','test-case-assurance','automation',
+      'story-assurance','test-case-generation','test-case-assurance','automation','test-case-assurance','automation'
+    ], 'Every Story processes all of its own cases before the next Story starts.');
+    assert.ok(connectedCallsByStage.every(call => fixtureAmounts.every(value => !call.text.includes(value))), 'Selected dataset values stay behind runtime references.');
+    assert.equal(connectedLoop.output.total_batches, 2);
+    assert.equal(connectedLoop.progress.completed_batches, 2);
+    assert.deepEqual([...new Set(connectedLoop.output.data.map(packet => packet.story_id))].sort(), [...storyIds].sort());
+    assert.deepEqual(nodeResult('each-test-case').iterations.map(row => row.progress.completed_batches), [2, 2],
+      'Each inner loop reports the count for its own Story.');
+    for (const task of ['story-assurance','test-case-generation']) {
+      const record = nodeResult(task);
+      assert.equal(record.iterations.length, 2, task);
+      assert.ok(record.iterations.every(iteration => iteration.status === 'completed' && iteration.input.input.length === 1));
+      assert.equal(new Set(record.iterations.map(iteration => iteration.output.data[0].story_id)).size, 2);
+    }
+    const paths = [0, 1].flatMap(storyIndex => [0, 1].map(caseIndex => ['each-story', storyIndex, 'each-test-case', caseIndex]));
+    const caseStages = ['test-case-assurance', 'test-data-generator', 'automation-engineer'];
+    for (const task of caseStages) {
+      assert.deepEqual(nodeResult(task).iterations.map(row => row.iteration_path), paths, task);
+      assert.ok(nodeResult(task).iterations.every(row => row.status === 'completed' && row.input.input.length === 1), task);
+    }
+    const [assessed, prepared, built] = caseStages.map(task => nodeResult(task).iterations.map(iteration => iteration.output.data[0]));
+    const identities = rows => rows.map(row => [row.story_id, row.case_index, row.client_id]);
+    assert.deepEqual(identities(assessed), identities(prepared));
+    assert.deepEqual(identities(prepared), identities(built));
+    assert.equal(new Set(identities(built).map(row => JSON.stringify(row))).size, 4);
+    assert.ok(assessed.every(row => row.case_assurance.verification.status === 'passed'));
+    assert.deepEqual(prepared.map(row => row.test_data.status), ['needs_input', 'ready', 'ready', 'ready']);
+    assert.ok(prepared.every(row => row.test_data.source === 'dataset' && row.test_data.test_data_set_id === dataSetId
+      && row.test_data.dataset_row_count === fixtureAmounts.length));
+    assert.deepEqual(prepared[0].test_data.missing_parameters, ['t.missing_invoice_amount']);
+    assert.deepEqual(prepared.slice(1).map(row => row.test_data.parameter_bindings), [
+      { 't.reviewed_invoice_amount': 'r.reviewed_invoice_amount' },
+      { 't.expected_invoice_amount': 'r.expected_invoice_amount' },
+      { 't.reviewed_invoice_amount': 'r.reviewed_invoice_amount' }
+    ]);
+    const buildIterations = nodeResult('automation-engineer').iterations;
+    assert.ok(buildIterations.every(iteration => iteration.output.format === 'automation-scripts-v1'));
+    assert.ok(built.every(row => !Object.hasOwn(row, 'test_data')));
+    assert.deepEqual(built[0].automation, [null]);
+    assert.equal(buildIterations[0].output.verification.status, 'needs_input');
+    assert.equal(built[0].automation_input_required[0].code, 'AUTOMATION_DEPENDENCY_MISSING');
+    for (const [index, row] of built.slice(1).entries()) {
+      const [script] = row.automation;
+      const [step] = script.steps;
+      const [binding] = Object.values(prepared[index + 1].test_data.parameter_bindings);
+      assert.equal(script.validation.status, 'passed');
+      assert.equal(script.verification_status, 'unverified');
+      assert.equal(typeof script.executable.code, 'string');
+      assert.deepEqual(step.api_request.validations.map(({ kind, target, expected }) => [kind, target || null, expected]), [
+        ['status', null, '200'], ['json_path', '$.amount', `@${binding}`]
+      ]);
+      assert.ok(fixtureAmounts.every(value => !script.executable.code.includes(value)));
+    }
+    const coverage = {
+      stories_selected: 2, stories_processed: 2, stories_with_cases: 2, cases_generated: 4,
+      cases_assessed: 4, cases_data_ready: 3, cases_data_needing_input: 1, cases_build_reached: 4
+    };
+    const sprintOutput = nodeResult('sprint-output').output;
+    const reportedCoverage = sprintOutput.sprint_coverage;
+    assert.deepEqual(Object.fromEntries(Object.keys(coverage).map(key => [key, reportedCoverage[key]])), coverage);
+    assert.deepEqual(identities(sprintOutput.data), identities(built));
+    assert.deepEqual(sprintOutput.automation_counts, { verified: 0, unverified: 3, failed: 0, needs_input: 1 });
+    const publications = await db.prepare(`SELECT tc.automated, tc.automation_status, tc.review_status, tc.ai_generation_review_status,
+      links.manual_test_case_id, data.test_data_set_id
+      FROM test_cases tc LEFT JOIN automation_case_links links ON links.automation_test_case_id=tc.id
+      LEFT JOIN test_case_data_sets data ON data.test_case_id=tc.id WHERE tc.source_idempotency_key LIKE ?`)
+      .all(`workflow-draft:${connectedStart.id}:%`);
+    assert.equal(publications.length, 7);
+    assert.ok(publications.filter(row => row.automated !== 'yes').every(row => row.test_data_set_id === dataSetId),
+      'Saved manual cases retain the reviewed dataset for a later case-scoped build.');
+    const scriptedCases = publications.filter(row => row.automated === 'yes');
+    assert.equal(scriptedCases.length, 3);
+    assert.ok(scriptedCases.every(row => row.manual_test_case_id && row.test_data_set_id === dataSetId),
+      'Published automation keeps both its manual draft and selected Test Data Set.');
+    assert.ok(scriptedCases.every(row => row.automation_status === 'ready' && row.review_status === 'pending'
+      && row.ai_generation_review_status === 'pending'), 'Complete scripts are executable while review remains pending.');
+    assert.match(connectedRun.output_payload.summary,/Saved 4 manual Test Cases/);
+    assert.match(connectedRun.output_payload.summary,/Saved 3 automation Test Cases/);
+    const firstAutomationIteration = buildIterations[0];
+    assert.ok(storyIds.includes(firstAutomationIteration.output?.data?.[0]?.story_id));
+    assert.deepEqual(firstAutomationIteration.iteration_path,['each-story',0,'each-test-case',0]);
+    const acceptedHistory=await app.inject({method:'POST',url:`/agentic-workflow-runs/${connectedStart.id}/drafts/accept`,headers,
+      payload:{node_id:'automation-engineer',story_index:0,case_index:0,kind:'manual',iteration_path:firstAutomationIteration.iteration_path}});
+    assert.equal(acceptedHistory.statusCode,200,acceptedHistory.body);
+    assert.equal(acceptedHistory.json().reused,true);
+    const invalidHistory=await app.inject({method:'POST',url:`/agentic-workflow-runs/${connectedStart.id}/drafts/accept`,headers,
+      payload:{node_id:'automation-engineer',story_index:0,case_index:0,kind:'manual',iteration_path:['foreign-loop',0]}});
+    assert.equal(invalidHistory.statusCode,409,invalidHistory.body);
+    const connectedCalls=calls.length;
+    assert.equal((await runtime.start(dataWorkflow,connectedInput,user)).id,connectedStart.id);
+    assert.equal(calls.length,connectedCalls);
+    console.log(JSON.stringify({ connected_sprint_v9_verified: coverage, manual_cases_saved: 4, ready_automation_cases_saved: 3 }));
+    connectedDataSetMode = false;
+    connectedMode = false;
+    connectedGenerated = 0;
+    expectAutomaticPublication = false;
+
     const readiness=await runtime.checkReadiness(workflow,'',user,input.input_payload);
     assert.equal(readiness.ready,true,JSON.stringify(readiness.blockers));
     const before=(await db.prepare('SELECT count(*)::INTEGER AS count FROM test_cases WHERE app_type_id=?').get(appId)).count;
+    const baselineCallStart = calls.length;
     const started=await runtime.start(workflow,input,user);runningId=started.id;
     await runtime._internals.active.get(started.id)?.promise;
     const completed=await runtime._internals.store.get(started.id);
@@ -144,7 +350,11 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
       assert.equal(packet.automation[0].integration.id,integrationId);
       assert.equal(packet.automation[0].validation.status,'passed');
       assert.equal(packet.automation[0].verification_status,'unverified');
-      assert.equal(packet.automation[0].steps[0].api_request.validations.length,2);
+      const [requestStep] = packet.automation[0].steps;
+      assert.equal(requestStep.expected_result, invoiceExpectedResult);
+      assert.deepEqual(requestStep.api_request.validations.map(({ kind, target, expected }) => [kind, target || null, expected]), [
+        ['status', null, '200'], ['json_path', '$.amount', '10']
+      ]);
       assert.deepEqual(packet.automation[0].side_effects,{cases_saved:0,target_requests:0,browser_actions:0});
       assert.equal(packet.case_assurance[0].case_fingerprint,nativeTasks.fingerprint(packet.cases[0]));
       assert.equal(packet.case_assurance[0].assurance_review.automation_readiness.status,'ready');
@@ -153,8 +363,9 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
     const callCount=calls.length;
     const replay=await runtime.start(workflow,input,user);
     assert.equal(replay.id,started.id);assert.equal(calls.length,callCount,'Replaying the request ID must not dispatch another model call');
-    for(const kind of ['story-assurance','test-case-generation','test-case-assurance','automation']) assert.equal(calls.filter(call=>call.kind===kind).length,2,kind);
-    for(const call of calls.filter(call=>['test-case-generation','test-case-assurance','automation'].includes(call.kind))) assert.equal(storyIds.filter(id=>call.text.includes(id)).length,1,'Every downstream model call is limited to its one selected Story');
+    const baselineCalls = calls.slice(baselineCallStart, callCount);
+    for(const kind of ['story-assurance','test-case-generation','test-case-assurance','automation']) assert.equal(baselineCalls.filter(call=>call.kind===kind).length,2,kind);
+    for(const call of baselineCalls.filter(call=>['test-case-generation','test-case-assurance','automation'].includes(call.kind))) assert.equal(storyIds.filter(id=>call.text.includes(id)).length,1,'Every downstream model call is limited to its one selected Story');
     assert.ok(calls.every(call=>call.model==='native-http-fixture'));
     assert.ok(calls.filter(call=>call.json_mode).every(call=>call.trusted_json_guidance),'Every Sprint JSON-mode adapter retains trusted output guidance when workflow instructions replace feature defaults.');
     assert.ok(calls.every(call=>!call.text.includes(apiKey.key)),'Settings API credentials must never reach the model');
@@ -166,7 +377,9 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
     assert.equal(automated.statusCode,200,automated.body);
     assert.equal(automated.json().verification_status,'unverified');
     assert.equal((await db.prepare('SELECT count(*)::INTEGER AS count FROM automation_case_links WHERE automation_test_case_id=? AND manual_test_case_id=?').get(automated.json().id,manual.json().id)).count,1);
-    blockAutomation = true;
+    // A grounded endpoint alone cannot make an ambiguous manual outcome executable.
+    ambiguousResponse = true;
+    const blockedCallStart = calls.length;
     const beforeBlocked=(await db.prepare('SELECT count(*)::INTEGER AS count FROM test_cases WHERE app_type_id=?').get(appId)).count;
     const blockedStart=await runtime.start(workflow,{...input,request_id:randomUUID()},user);runningId=blockedStart.id;
     await runtime._internals.active.get(blockedStart.id)?.promise;
@@ -174,12 +387,21 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
     assert.equal(blockedRun.status,'needs_review',JSON.stringify(blockedRun.output_payload));
     const blockedNode=blockedRun.node_results.find(row=>row.node_id==='automation-engineer');
     assert.equal(blockedNode.status,'completed');assert.equal(blockedNode.output.verification.status,'needs_input');
-    const blockedIndex=blockedNode.output.data.findIndex(packet=>packet.automation_input_required?.length);
-    assert.ok(blockedIndex>=0);
+    const blockedIndex=blockedNode.output.data.findIndex(packet=>packet.automation[0]?.completion_status==='blocked');
+    assert.ok(blockedIndex>=0, JSON.stringify(blockedNode.output.data));
     const blockedPacket=blockedNode.execution_context.data[blockedIndex];
-    assert.equal(blockedPacket.automation[0],null);
-    assert.equal(blockedPacket.automation_input_required[0].code,'AUTOMATION_DEPENDENCY_MISSING');
-    assert.match(blockedPacket.automation_input_required[0].blocked_steps[0].required_context[0],/authentication endpoint/);
+    const [blockedDraft] = blockedPacket.automation;
+    assert.equal(blockedDraft.validation.status,'blocked');
+    assert.equal(blockedDraft.verification_status,'unverified');
+    assert.deepEqual(blockedDraft.completed_step_ids,[]);
+    assert.deepEqual(blockedDraft.pending_step_ids,['draft-step-1']);
+    assert.equal(blockedDraft.executable,null);
+    assert.match(blockedDraft.blocked_steps[0].required_context[0],/response field/);
+    assert.equal(blockedNode.output.data[blockedIndex].automation[0].blocked_steps[0].step_id,'draft-step-1');
+    assert.equal(blockedNode.output.data.find((_,index)=>index!==blockedIndex).automation[0].validation.status,'passed');
+    const blockedRunAutomationCalls = calls.slice(blockedCallStart).filter(call=>call.kind==='automation');
+    assert.equal(blockedRunAutomationCalls.length,1,'The host blocks ungrounded response assertions before drafting automation.');
+    assert.match(blockedRunAutomationCalls[0].text,/\/pipeline-red/);
     assert.equal(blockedPacket.case_assurance[0].verification.status,'passed');
     assert.equal(blockedPacket.case_assurance[0].case_fingerprint,nativeTasks.fingerprint(blockedPacket.cases[0]));
     assert.equal((await db.prepare('SELECT count(*)::INTEGER AS count FROM test_cases WHERE app_type_id=?').get(appId)).count,beforeBlocked);
@@ -191,7 +413,6 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
     incompleteReadiness = true;
     const beforeReadiness=(await db.prepare('SELECT count(*)::INTEGER AS count FROM test_cases WHERE app_type_id=?').get(appId)).count;
     const automationCalls=calls.filter(call=>call.kind==='automation').length;
-    const strictReadinessWorkflow={...workflow,nodes:workflow.nodes.map(node=>node.data.artifactTask==='automation-engineer'?{...node,data:{...node.data,readinessPolicy:'require-ready'}}:node)};
     const readinessStart=await runtime.start(strictReadinessWorkflow,{...input,request_id:randomUUID()},user);runningId=readinessStart.id;
     await runtime._internals.active.get(readinessStart.id)?.promise;
     const readinessRun=await runtime._internals.store.get(readinessStart.id);
@@ -209,8 +430,6 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
     // Sprint Automator's explicit automatic policy publishes generated cases
     // before downstream work. Other workflows above keep manual acceptance.
     expectAutomaticPublication = true;
-    const automaticWorkflow = { ...strictReadinessWorkflow, id: randomUUID(), settings: { ...workflow.settings,
-      template_id: 'sprint-automator', library_publication_mode: 'automatic', requires_human_review: false } };
     const autoInput = { ...input, request_id: randomUUID() };
     const automationBefore = calls.filter(call=>call.kind==='automation').length;
     const autoBlocked = await runtime.start(automaticWorkflow, autoInput, user); runningId = autoBlocked.id;
@@ -236,7 +455,7 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
     assert.equal(autoCount, 2);
     // A ready native draft can additionally publish its validated, unverified
     // automation while retaining its generated manual case relationship.
-    incompleteReadiness = false; blockAutomation = false;
+    incompleteReadiness = false; ambiguousResponse = false;
     const autoReady = await runtime.start(automaticWorkflow, { ...input, request_id: randomUUID() }, user); runningId = autoReady.id;
     await runtime._internals.active.get(autoReady.id)?.promise;
     const autoReadyRun = await runtime._internals.store.get(autoReady.id);
@@ -284,65 +503,12 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
     const publicationReplay=await require('../../../../agentic/backend/workflows/acceptDraft').publishNodeArtifacts({run:multipleRun,node:{id:'automation-engineer'},user});
     assert.equal(publicationReplay.receipts.length,5);assert.ok(publicationReplay.receipts.every(receipt=>receipt.reused));
     assert.equal((await db.prepare('SELECT COUNT(*)::integer AS count FROM test_cases WHERE source_idempotency_key LIKE ?').get(`workflow-draft:${multipleRun.id}:%`)).count,11);
-    // The shipped Sprint template now executes the full native chain per Story.
-    // Verify the same real HTTP/model/database services through explicit Loop,
-    // Continue and Done edges, including receipts from earlier batches.
-    connectedMode=true;multiCaseMode=false;incompleteReadiness=false;blockAutomation=false;
-    const nodeIds={request:'request',stories:'sprint-stories',each:'each-story',finish:'sprint-output'};
-    const versionTwoTemplate={...automaticWorkflow,id:randomUUID(),settings:{...automaticWorkflow.settings,template_version:2},
-      nodes:automaticWorkflow.nodes.map(node=>({...node,id:nodeIds[node.id]||node.id,
-        ...(node.id==='each'?{data:{...node.data,loopAction:'workflow',loopSourceKey:'input.items',loopBatchSize:'1'}}:{})})),
-      edges:[
-        {source:'request',target:'sprint-stories'}, {source:'sprint-stories',target:'each-story'},
-        {source:'each-story',target:'story-assurance',sourceHandle:'loop'},
-        {source:'story-assurance',target:'test-case-generation'}, {source:'test-case-generation',target:'test-case-assurance'},
-        {source:'test-case-assurance',target:'automation-engineer'},
-        {source:'automation-engineer',target:'each-story',targetHandle:'continue'},
-        {source:'each-story',target:'sprint-output',sourceHandle:'done'}
-      ]};
-    const connectedWorkflow=require('../../../../agentic/backend/workflows/sprintWorkflowMigration').upgradeSprintWorkflow(versionTwoTemplate);
-    assert.equal(connectedWorkflow.nodes.length,10,'A persisted v2 Sprint graph migrates to the nested case loop and Test Data Generator.');
-    const connectedInput={...input,request_id:randomUUID()};
-    const connectedCallStart=calls.length;
-    const connectedStart=await runtime.start(connectedWorkflow,connectedInput,user);runningId=connectedStart.id;
-    await runtime._internals.active.get(connectedStart.id)?.promise;
-    const connectedRun=await runtime._internals.store.get(connectedStart.id);
-    assert.equal(connectedRun.status,'completed',JSON.stringify({output:connectedRun.output_payload,errors:connectedRun.node_results.filter(row=>row.error).map(row=>({id:row.node_id,error:row.error})),failures}));
-    const connectedLoop=connectedRun.node_results.find(row=>row.node_id==='each-story');
-    assert.deepEqual(calls.slice(connectedCallStart).filter(call=>['story-assurance','test-case-generation','test-case-assurance','automation'].includes(call.kind)).map(call=>call.kind),
-      ['story-assurance','test-case-generation','test-case-assurance','automation','story-assurance','test-case-generation','test-case-assurance','automation'],
-      'Every Story completes the entire native chain before the next Story starts');
-    assert.equal(connectedLoop.output.total_batches,2);
-    assert.deepEqual(connectedLoop.output.data.map(packet=>packet.story_id).sort(),[...storyIds].sort());
-    for(const task of ['story-assurance','test-case-generation','test-case-assurance','test-data-generator','automation-engineer']) {
-      const record=connectedRun.node_results.find(row=>row.node_id===task);
-      assert.equal(record.iterations.length,2,task);
-      assert.ok(record.iterations.every(iteration=>iteration.status==='completed' && iteration.input.input.length===1));
-      assert.equal(new Set(record.iterations.map(iteration=>iteration.output.data[0].story_id)).size,2);
-    }
-    const prepared=connectedRun.node_results.find(row=>row.node_id==='test-data-generator').iterations.map(iteration=>iteration.output.data[0]);
-    assert.ok(prepared.every(row=>row.test_data.status==='ready'&&row.test_data.source==='synthetic'));
-    const built=connectedRun.node_results.find(row=>row.node_id==='automation-engineer').iterations.map(iteration=>iteration.output.data[0]);
-    assert.ok(built.every(row=>row.automation[0].validation.status==='passed'&&row.test_data.status==='ready'));
-    assert.equal((await db.prepare('SELECT COUNT(*)::integer AS count FROM test_cases WHERE source_idempotency_key LIKE ?').get(`workflow-draft:${connectedStart.id}:%`)).count,4);
-    assert.match(connectedRun.output_payload.summary,/Saved 2 manual Test Cases/);
-    assert.match(connectedRun.output_payload.summary,/Saved 2 automation Test Cases/);
-    const firstAutomationIteration=connectedRun.node_results.find(row=>row.node_id==='automation-engineer').iterations
-      .find(iteration=>iteration.iteration_path?.[1]===0);
-    assert.ok(storyIds.includes(firstAutomationIteration.output?.data?.[0]?.story_id));
-    assert.deepEqual(firstAutomationIteration.iteration_path,['each-story',0,'each-test-case',0]);
-    const acceptedHistory=await app.inject({method:'POST',url:`/agentic-workflow-runs/${connectedStart.id}/drafts/accept`,headers,
-      payload:{node_id:'automation-engineer',story_index:0,case_index:0,kind:'manual',iteration_path:firstAutomationIteration.iteration_path}});
-    assert.equal(acceptedHistory.statusCode,200,acceptedHistory.body);
-    assert.equal(acceptedHistory.json().reused,true);
-    const invalidHistory=await app.inject({method:'POST',url:`/agentic-workflow-runs/${connectedStart.id}/drafts/accept`,headers,
-      payload:{node_id:'automation-engineer',story_index:0,case_index:0,kind:'manual',iteration_path:['foreign-loop',0]}});
-    assert.equal(invalidHistory.statusCode,409,invalidHistory.body);
-    const connectedCalls=calls.length;
-    assert.equal((await runtime.start(connectedWorkflow,connectedInput,user)).id,connectedStart.id);
-    assert.equal(calls.length,connectedCalls);
     // SpecToScript uses a native workspace Sprint read and waits for the two
     // independent source analyses before entering the existing nested loops.
+    connectedMode = true;
+    multiCaseMode = false;
+    incompleteReadiness = false;
+    ambiguousResponse = false;
     connectedGenerated = 0;
     const specCallStart = calls.length;
     const specWorkflow = { ...connectedWorkflow, id: randomUUID(),
@@ -443,6 +609,8 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
     assert.ok(repairedAssurance.iterations.every(row=>row.output.data[0].case_assurance.response_repaired===true));
     assert.equal(calls.slice(repairCallStart).filter(call=>call.kind==='test-case-assurance').length,4,'Each Story case receives exactly one bounded format repair.');
     assert.ok(repairedAssurance.iterations.every(row=>row.output.data[0].case_assurance.assurance_review.insights[0].kind==='artifact_quality'));
+    assert.ok(repairedRun.node_results.find(row => row.node_id === 'test-data-generator').iterations
+      .every(row => row.output.data[0].test_data.status === 'ready' && row.output.data[0].test_data.source === 'synthetic'));
     assuranceFailureMode='persistent';connectedGenerated=0;
     const failureInput={...input,request_id:randomUUID()},failureCallStart=calls.length;
     const failureStart=await runtime.start(connectedWorkflow,failureInput,user);runningId=failureStart.id;
@@ -474,7 +642,7 @@ module.exports = async function nativePipeline({ app, db, projectId, appId, user
       'Incomplete assurance never publishes automation and keeps manual cases pending review.');
     const callsAtFailure=calls.length;assert.equal((await runtime.start(connectedWorkflow,failureInput,user)).id,failureStart.id);assert.equal(calls.length,callsAtFailure);
     assert.deepEqual(failures, []);
-    return {native_services_real:true,settings_credential_http_real:true,stories:final.data.length,model_provider:'local HTTP response fixture',model_calls:calls.length,request_replay_extra_calls:0,other_workflows_keep_manual_publication:true,native_acceptances:4,automatic_pending_review_manual_cases:17,automatic_unverified_automation_cases:13,known_native_dependency_retains_assessed_manual_draft:true,strict_unknown_and_missing_readiness_extra_automation_calls:0,independent_native_generation_resolves_upstream_readiness:true,readiness_manual_acceptance_preserved:true,blocked_automation_acceptance_rejected:true,all_cases_attempted_after_middle_failure:true,partial_success_library_receipts_idempotent:true,node_generation_limit_overrides_legacy_trigger:true,connected_nested_case_loop_real_pipeline:true,earlier_batch_receipts_and_acceptance_preserved:true,bounded_assurance_repair_in_nested_case_loop:true,incomplete_case_assurance_stays_reviewable_without_stopping_other_stories:true};
+    return {native_services_real:true,settings_credential_http_real:true,stories:final.data.length,model_provider:'local HTTP response fixture',model_calls:calls.length,request_replay_extra_calls:0,other_workflows_keep_manual_publication:true,native_acceptances:4,known_native_dependency_retains_assessed_manual_draft:true,strict_unknown_and_missing_readiness_extra_automation_calls:0,independent_native_generation_resolves_upstream_readiness:true,readiness_manual_acceptance_preserved:true,blocked_automation_acceptance_rejected:true,all_cases_attempted_after_middle_failure:true,partial_success_library_receipts_idempotent:true,node_generation_limit_overrides_legacy_trigger:true,connected_nested_case_loop_real_pipeline:true,connected_sprint_coverage:coverage,earlier_batch_receipts_and_acceptance_preserved:true,bounded_assurance_repair_in_nested_case_loop:true,incomplete_case_assurance_stays_reviewable_without_stopping_other_stories:true};
   } finally {
     const active=runningId&&runtime._internals.active.get(runningId);
     active?.controller.abort();await active?.promise;

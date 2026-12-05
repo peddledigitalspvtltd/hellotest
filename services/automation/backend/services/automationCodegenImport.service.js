@@ -80,4 +80,4 @@ async function append(testCase, source, previewKey) {
   });
 }
 
-module.exports = { loadCase, preview, append };
+module.exports = { loadCase, preview, append, compileForPlan };

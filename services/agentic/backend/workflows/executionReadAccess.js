@@ -1,6 +1,7 @@
 const evidenceAccess = require('@hellotest/platform/backend/services/optionalEvidenceAccess.service');
 const agentInvocation = require('../agents/agentInvocation');
 const { hasCommittedLibraryReceipt } = require('./sprintPipeline');
+const { projectBuildPosition } = require('./automationBuildProgress');
 const requiredPermissions = ['automation.view', 'automation.code.view'];
 const hidden = () => ({ automation_source_hidden: true, required_permissions: requiredPermissions,
   message: 'Automation output requires permission to view automation and generated code.' });
@@ -70,8 +71,11 @@ function omitAgentProgress(result, definitions) {
   const snapshots = [result];
   while (snapshots.length) {
     const snapshot = snapshots.pop();
+    const position = snapshot.status === 'running' ? projectBuildPosition(snapshot.progress?.build_position) : undefined;
     delete snapshot.progress;
-    if (Array.isArray(snapshot.logs)) snapshot.logs = snapshot.logs.filter(event => lifecycleEvents.has(event?.event));
+    if (position) snapshot.progress = { build_position: position };
+    if (Array.isArray(snapshot.logs)) snapshot.logs = snapshot.logs.filter(event => lifecycleEvents.has(event?.event)
+      || agentInvocation.isWorkflowAuditEvent(kind, data, event));
     if (Array.isArray(snapshot.iterations)) snapshots.push(...snapshot.iterations.filter(item => item && typeof item === 'object'));
   }
 }

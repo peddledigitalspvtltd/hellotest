@@ -19,7 +19,6 @@ import { AddIcon, CopyIcon, LayersIcon, MousePointerIcon, PencilIcon, RefreshIco
 import { CatalogActionMenu } from "@hellotest/platform/frontend/src/shared/components/CatalogActionMenu";
 import { hasPermission } from "@hellotest/platform/frontend/src/platform/lib/permissions";
 import { AutomationInstructionPreview } from "../../components/AutomationInstructionPreview";
-import { AutomationCodegenImportDialog } from "../../components/AutomationCodegenImportDialog";
 import { AutomationParameterInput, AutomationReferencedParameters, AutomationRepositoryFieldPicker } from "../../components/AutomationAuthoringInputs";
 import { collectStepParameters } from "@hellotest/platform/frontend/src/shared/lib/stepParameters";
 import { GherkinStepTextField } from "@hellotest/testing/frontend/components/GherkinStepTextField";
@@ -36,7 +35,6 @@ export type AutomationCaseStepsProps = Pick<Controller, "showSuccess" | "refresh
 export function AutomationCaseSteps({ showSuccess, refreshAutomationStepAfterSave, currentAutomationSelectionRef, queryClient, activeAutomationCaseType, activeCase, allowedStepTypes, appTypeId, automatedSteps, automatedStepsQuery, automationDraftStore, automationGherkin, automationStepGroups, automationStepView, canEditAutomationCode, canUpdateAutomationCase, canUseAutomationAi, canUseMobileAppium, canUseRecorder, canViewAutomationCode, canViewTestData, caseDataSetId, dataSettingsChanged, saveAutomationDataSettings, caseDraft, caseSelection, completeAutomationCode, copyAutomationSections, deleteAutomationStep, detectedStepParameters, effectiveCaseDataSetId, expandedAutomationStepIds, exportContextError, exportContextLoading, exportSourceInvalid, exportSourceSnapshot, exportSteps, learningCache, linkedManualCases, mergedParameterValues, openSectionGroupDialog, overrideSharedSteps, pasteAutomationSections, projectId, recorderSession, removeAutomationPlanStep, reorderAutomationStep, rephraseAutomationStep, resolvedParameterValues, retryExportContext, sectionClipboard, selectAutomationWorkspaceTab, selectedAutomationStepIds, session, setApiSourceDrafts, setAutomationStepView, setAutomationStudioStep, selectBuildMethod, setCaseDataSetId, setInputBindingStep, setIsAutomationCodePreviewOpen, setIsParameterDialogOpen, setIsSharedGroupLibraryOpen, setOverrideSharedSteps, setRecordingTargetStepId, setSelectedExecutionDataSetId, setStepCodeDrafts, setStepDrafts, setStepOptionDrafts, showError, startRecorder, syncAutomationStepDrafts, testDataSets, testDataSetsQuery, toggleAutomationStep, ungroupAutomationSteps, updateAutomationStep, updateAutomationStepCode, visibleInstructionIds }: AutomationCaseStepsProps) {
 const [flowExpanded,setFlowExpanded]=useState(() => ({preconditions:automatedSteps.some(isAutomationPrecondition),steps:true,dataSets:false}));
 const [newSection,setNewSection]=useState<NewSectionRequest|null>(null);
-const [codegenCaseId,setCodegenCaseId]=useState<string | null>(null);
 const canManageShared = hasPermission(session, "shared_step.manage", projectId);
 const planRowRendererRef = useRef<(input: AutomationPlanRowInput) => ReactNode>(() => null);
 const renderPlanRow = useCallback((input: AutomationPlanRowInput) => planRowRendererRef.current(input), []);
@@ -179,10 +177,6 @@ return (<><section className="automation-plan-workspace automation-program-works
                       <div className="automation-plan-utilities" role="group" aria-label="Plan tools">
                         {canEditAutomationCode ? <AutomationIconButton label="Shared Section Group" onClick={() => setIsSharedGroupLibraryOpen(true)}><LayersIcon size={17}/></AutomationIconButton> : null}
                         {canEditAutomationCode ? <AutomationIconButton label="Paste sections" disabled={!sectionClipboard || sectionClipboard.appTypeId !== appTypeId || sectionClipboard.projectId !== projectId || pasteAutomationSections.isPending} onClick={() => pasteAutomationSections.mutate(undefined)}><IconClipboard size={17}/></AutomationIconButton> : null}
-                        {canEditAutomationCode && allowedStepTypes.includes("web") && hasPermission(session, "step.manage", projectId) ? (
-                          <button className="ghost-button compact" disabled={Boolean(recorderSession)} type="button"
-                            onClick={() => setCodegenCaseId(activeCase.id)}>Import Playwright Codegen</button>
-                        ) : null}
                         <AutomationIconButton label="Parameters" onClick={() => setIsParameterDialogOpen(true)}><IconBraces size={17}/></AutomationIconButton>
                         {canViewAutomationCode ? <AutomationIconButton label="Full source" disabled={!automatedSteps.length} onClick={() => setIsAutomationCodePreviewOpen(true)}><IconCode size={17}/></AutomationIconButton> : null}
                       </div>
@@ -226,16 +220,5 @@ return (<><section className="automation-plan-workspace automation-program-works
                     </div>
                     </div>
 
-                  </section>{newSection ? <AutomationNewSectionDialog request={newSection} onClose={()=>setNewSection(null)} {...{activeCase,automatedSteps,allowedStepTypes,activeAutomationCaseType,canEditAutomationCode,queryClient,currentAutomationSelectionRef,syncAutomationStepDrafts,caseSelection,refreshAutomationStepAfterSave,showSuccess,showError,detectedStepParameters,mergedParameterValues}}/> : null}
-                    {codegenCaseId === activeCase.id ? <AutomationCodegenImportDialog key={codegenCaseId} caseId={codegenCaseId} repository={learningCache}
-                      onClose={() => setCodegenCaseId(null)} onImported={ids => {
-                        setCodegenCaseId(null);
-                        if (currentAutomationSelectionRef.current.selectedCaseId === activeCase.id) {
-                          setFlowExpanded(current => ({ ...current, steps: true }));
-                          if (ids[0]) caseSelection.expandSteps([ids[0]]);
-                        }
-                        void queryClient.invalidateQueries({ queryKey: ["test-steps"] });
-                        void queryClient.invalidateQueries({ queryKey: ["test-cases"] });
-                        showSuccess("Codegen sections added to the plan.");
-                      }}/>: null}</>);
+                  </section>{newSection ? <AutomationNewSectionDialog request={newSection} onClose={()=>setNewSection(null)} {...{activeCase,automatedSteps,allowedStepTypes,activeAutomationCaseType,canEditAutomationCode,queryClient,currentAutomationSelectionRef,syncAutomationStepDrafts,caseSelection,refreshAutomationStepAfterSave,showSuccess,showError,detectedStepParameters,mergedParameterValues}}/> : null}</>);
 }

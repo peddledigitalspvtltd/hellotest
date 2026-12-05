@@ -11,7 +11,7 @@ async function loadState({testCase,caseId=testCase?.id,projectId=testCase?.proje
  const access=await getOptionalEvidenceAccess({id:userId},projectId,permissions);
  if(!access['automation.build'])throw Object.assign(new Error('Reviewing build parameters requires automation build access.'),{statusCode:403});
  if(test_suite_id&&!access['data.view'])throw Object.assign(new Error('Test data access is required to use selected suite inputs.'),{statusCode:403,code:'AUTOMATION_BUILD_DATA_ACCESS_REQUIRED',nonRetryable:true,failure_stage:'context',automation_stage:'context',generation_provider_requests:0,browser_actions:0});
- if(access['data.view'])testCase=await db.prepare('SELECT tc.*,app.project_id FROM test_cases tc JOIN app_types app ON app.id=tc.app_type_id WHERE tc.id=? AND app.project_id=?').get(testCase.id,projectId);
+ if(access['data.view'])testCase=await db.prepare('SELECT tc.*,app.project_id,app.type AS app_type_kind FROM test_cases tc JOIN app_types app ON app.id=tc.app_type_id WHERE tc.id=? AND app.project_id=?').get(testCase.id,projectId);
  else testCase={id:testCase.id,app_type_id:testCase.app_type_id,automated:testCase.automated,project_id:projectId};
  if(!testCase)throw Object.assign(new Error('The automation case is unavailable in this project.'),{statusCode:404});
  const requestedCaseId=testCase.id;
@@ -36,10 +36,11 @@ async function loadState({testCase,caseId=testCase?.id,projectId=testCase?.proje
  const parameters=await loadAutomationParameterContext({testCase,projectId,userId});
  let resolverCase=testCase;
  if(testCase.automated!=='yes'){
-  const {parameter_overrides:sourcePriority,private_parameter_names:sourcePrivacy,...options}=require('@hellotest/platform/backend/src/utils/automationCaseBlueprint').buildAutomationCaseBlueprint({source:testCase,steps:[]}).test_data_options;
-  // A new target has no authored own keys. Match createTestCase's removal of
-  // stale own-priority markers while its source values remain live defaults.
-  resolverCase={...testCase,automated:'yes',test_data_options:options};
+  const target=require('@hellotest/platform/backend/src/utils/automationCaseBlueprint').buildAutomationCaseBlueprint({source:testCase,steps});
+  const {parameter_overrides:sourcePriority,...options}=target.test_data_options;
+  // Match the persisted clone's platform and privacy options. Only stale own
+  // overrides are removed from a new target. Linked defaults remain live.
+  resolverCase={...testCase,automated:'yes',test_data_options:{...options,automation_case_type:target.automation_case_type}};
  }
  const resolver=await require("../lib/parameters/automationBrowserParameters").loadBrowserParameterResolver({testCase:resolverCase,projectId,userId,caseValues:parameters.runtime_parameter_values,privateParameterNames:parameters.private_parameter_names,parameterOverrides:parameters.parameter_overrides,steps:authoredSteps,test_suite_id,test_environment_id:access['data.view']?test_environment_id:undefined,test_configuration_id:access['data.view']?test_configuration_id:undefined,test_data_set_id:access['data.view']?test_data_set_id:undefined,buildParameterValues:overrides,materialize:false});
  const key=parameterPlanKey({testCase,steps,manualCases,parameterSourceKey:parameters.source_key,inputSourceKey:resolver.inputSourceKey});

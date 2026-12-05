@@ -13,6 +13,7 @@ function load(path, modules = {}) {
 }
 const results = load('../../frontend/workflows/sprintDraftResults.ts');
 const dataView = { WorkflowDataView: ({ value }) => React.createElement('pre', null, JSON.stringify(value)) };
+const failureDetails = load('../../frontend/workflows/WorkflowFailureDetails.tsx', { './WorkflowDataView': dataView });
 const automationSections = load('../../frontend/workflows/WorkflowAutomationSections.tsx', {
   './sprintDraftResults': results,
   './WorkflowCodeView': { WorkflowCodeView: ({ code }) => React.createElement('pre', null, code) },
@@ -26,12 +27,16 @@ const sprintOutcome = load('../../frontend/workflows/WorkflowSprintOutcome.tsx',
   './sprintDraftResults': results,
   './WorkflowSprintOutcome.css': {},
 });
+const sprintStage = load('../../frontend/workflows/WorkflowSprintStageResult.tsx', {
+  './WorkflowSprintStageResult.css': {},
+  './WorkflowFailureDetails': failureDetails,
+});
 const automationEvidence = load('../../frontend/workflows/WorkflowAutomationEvidence.tsx', { './sprintDraftResults': results });
 const automationResult = load('../../frontend/workflows/WorkflowAutomationResult.tsx', {
   './sprintDraftResults': results,
   '@hellotest/platform/frontend/src/platform/hooks/useCapabilityAccess': { useCapabilityAccess: () => ({ can: () => true }) },
   '../api.client': { agenticApi: {} },
-  './WorkflowFailureDetails': { WorkflowFailureResolution: () => null },
+  './WorkflowFailureDetails': failureDetails,
   './WorkflowAutomationSections': automationSections,
   './WorkflowTestDataResult': testData,
   './WorkflowAutomationEvidence': automationEvidence,
@@ -43,11 +48,12 @@ const { WorkflowSprintDrafts } = load('../../frontend/workflows/WorkflowSprintDr
   '@hellotest/ai/frontend/components/ArtifactAssuranceWorkspace': { ArtifactAssuranceWorkspace: () => null },
   '../api.client': { agenticApi: {} },
   './WorkflowLibraryReviewActions': { WorkflowLibraryReviewActions: () => null },
-  './WorkflowFailureDetails': { WorkflowFailureResolution: () => null },
+  './WorkflowFailureDetails': failureDetails,
   './WorkflowDataView': dataView,
   './WorkflowAutomationSections': automationSections,
   './WorkflowTestDataResult': testData,
   './WorkflowSprintOutcome': sprintOutcome,
+  './WorkflowSprintStageResult': sprintStage,
   './WorkflowAutomationEvidence': automationEvidence,
 });
 const { renderToStaticMarkup } = require('react-dom/server');
@@ -77,8 +83,9 @@ test('direct workflow results distinguish isolated verification and show the inp
     missing_parameter_details: [{ parameter: 'email', reason: 'dataset_ai_intent_conflict', step_orders: [1] }] },
   automation_input_required: { message: 'Provide missing test inputs.',
     required_context: ['A test product'], required_parameters: ['@t.itemId'],
-    blocked_steps: [{ reason: 'The request needs an item ID.' }], review_prior_actions: true } });
+    blocked_steps: [{ step_order: 2, reason: 'The request needs an item ID.', required_parameters: ['@t.itemId'] }], review_prior_actions: true } });
   assert.match(blocked, /The request needs an item ID/);
+  assert.match(blocked, /Sections that need input"><li><strong>Section 2/);
   assert.match(blocked, /A test product/);
   assert.match(blocked, /@t.itemId/);
   assert.match(blocked, /Authored AI data request/);
@@ -179,6 +186,20 @@ test('script-only Build views render executable Web or native API artifacts with
   assert.match(api,/\/invoices\/one/);
   assert.match(api,/@r.invoice_id/);
   assert.doesNotMatch(api,/Test data|Automation execution evidence/);
+});
+
+test('script-only Build views show the failed section and its bounded correction details', () => {
+  const markup = renderToStaticMarkup(React.createElement(WorkflowSprintAutomationResult,{
+    projectId:'project',scriptOnly:true,value:[{title:'Create a project',test_data:{status:'ready',source:'dataset'},automation_failures:[{
+      case_index:0,code:'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE',message:'The final check is missing.',
+      section_order:3,completed_sections:2,total_sections:4,
+      validation_feedback:[{step_id:'verify',message:'Assert the exact project confirmation.'}]
+    }]}]
+  }));
+  assert.match(markup,/Automation section<\/dt><dd>3/);
+  assert.match(markup,/Completed automation sections<\/dt><dd>2 of 4/);
+  assert.match(markup,/Assert the exact project confirmation/);
+  assert.doesNotMatch(markup,/Test data|Automation execution evidence/);
 });
 
 test('automation artifacts render mapped web instructions and source, or native API requests without diagnostics', () => {

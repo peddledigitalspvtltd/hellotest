@@ -4,8 +4,10 @@ const { normalizeRichText } = require('@hellotest/platform/backend/src/utils/tes
 const { normalizeParameterKey, normalizeParameterLayer } = require('@hellotest/platform/backend/src/utils/stepParameterResolution');
 const { referenceKey, referencedParameterNames, parameterReference, createBrowserParameterResolver } = require('@hellotest/automation/parameters');
 const { fail } = require('./endpointPolicy');
+const { withDatabaseConnectionRetry } = require('./workflowDatabaseRetry');
 
 const SENSITIVE = /password|passwd|secret|token|credential|api.?key|authorization|cookie|session|csrf|xsrf|private.?key|connection.?string|passcode|(?:^|[._ -])pin(?:$|[._ -])|otp|verification.?code|one.?time.?code/i;
+const environmentLoginName = key => /^(?:r\.)?(?:(?:admin|login|sign[_-]?in|user)[_-])?(?:user[_-]?name|e[_-]?mail|password)$/i.test(key);
 function checkedStartUrl(value) {
   const href = normalizeAutomationStartUrl(value, { required: false });
   if (!href) return null;
@@ -18,6 +20,14 @@ function checkedStartUrl(value) {
   return href;
 }
 const manualCaseSource = data => data?.artifactTask === 'automation-engineer' && data.automationSource === 'manual_case';
+const connectedSprintPipeline = run => run.workflow_snapshot?.settings?.template_id === 'sprint-automator'
+  && Number.isInteger(run.workflow_snapshot.settings.template_version) && run.workflow_snapshot.settings.template_version >= 8;
+const unavailableBrowserEntryCodes = new Set(['AUTOMATION_BROWSER_ENGINE_UNAVAILABLE', 'AUTOMATION_BROWSER_RUNTIME_MISSING',
+  'AUTOMATION_BROWSER_RUNTIME_INITIALIZATION_FAILED', 'AUTOMATION_BROWSER_TARGET_DNS', 'AUTOMATION_BROWSER_ENTRY_UNAVAILABLE',
+  'AUTOMATION_BROWSER_ENTRY_TIMEOUT', 'AUTOMATION_BROWSER_NAVIGATION_HTTP_ERROR', 'BROWSER_TRANSPORT_TIMEOUT']);
+const sprintBrowserEntryUnavailable = error => unavailableBrowserEntryCodes.has(error?.code)
+  && error.failure_stage === 'browser_startup' && error.effect_dispatched === false && error.outcome_unknown === false
+  && !error.transactionOutcomeUnknown && ![401, 403, 499].includes(error.statusCode);
 const validId = value => typeof value === 'string' && /^[\w-]{1,160}$/.test(value);
 function manualCaseId(data, payload) {
   const value = data.automationManualCaseId || payload?.manual_test_case_id;
@@ -72,7 +82,7 @@ function validateNodeOptions(data = {}) {
   if (data.automationPassword != null && data.automationPassword !== '') throw fail('Store the Automation password in a protected credential and select it on the node.', 422);
   if (data.automationUsername != null && (typeof data.automationUsername !== 'string' || data.automationUsername.length > 255 || /[\r\n]/.test(data.automationUsername))) throw fail('Supply an Automation username of up to 255 characters without line breaks.', 422);
   if (data.automationCredentialId && (typeof data.automationCredentialId !== 'string' || !/^[\w-]{1,160}$/.test(data.automationCredentialId))) throw fail('Select a protected Automation credential.', 422);
-  if (data.testEnvironmentId && (typeof data.testEnvironmentId !== 'string' || !/^[\w-]{1,160}$/.test(data.testEnvironmentId))) throw fail('Select a valid Test Environment.', 422);
+  if (data.testEnvironmentId && !validId(data.testEnvironmentId)) throw fail('Select a valid Test Environment.', 422);
   const startUrl = checkedStartUrl(data.automationStartUrl);
   return { startUrl, runtime, browserMode: runtime === 'api' ? 'offline' : browserMode,
     verificationMode: runtime === 'api' ? 'generate_only' : verificationMode, requestedVerification: verificationMode,
@@ -110,11 +120,11 @@ function caseRuntime(draft, appTypeKind, options, { allowBrief = false } = {}) {
 
 // Credential authority is scoped to the application origin and checked again
 // immediately before each case. Only its opaque ID enters a workflow snapshot.
-async function selectedEnvironment({ run, node, user, access, options = validateNodeOptions(node.data) }) {
+async function selectedEnvironment({ run, node, user, access, options = validateNodeOptions(node.data), signal }) {
   if (options.testEnvironmentId) {
     await access(user, run.project_id, ['environment.view']);
     let environment;
-    try { environment = await require('@hellotest/testing/backend/services/testEnvironment.service').getTestEnvironment(options.testEnvironmentId); }
+    try { environment = await withDatabaseConnectionRetry(() => require('@hellotest/testing/backend/services/testEnvironment.service').getTestEnvironment(options.testEnvironmentId), signal); }
     catch (error) {
       if (/^Test environment not found$/i.test(error?.message || '')) throw Object.assign(fail('The selected Test Environment is no longer available. Choose another environment.', 404), { code: 'AUTOMATION_ENVIRONMENT_UNAVAILABLE' });
       throw error;
@@ -129,26 +139,111 @@ async function selectedEnvironment({ run, node, user, access, options = validate
 // Environment reads expose secret-presence metadata, never stored secrets.
 // Keep the names available for preflight while the native builder owns actual
 // protected-value resolution immediately before browser dispatch.
-function environmentParameterNames(environment) {
-  return Object.keys(normalizeParameterLayer(Object.fromEntries((environment?.variables || [])
-    .filter(row => row && (!row.is_secret || row.has_stored_value === true || Boolean(row.value)))
+function configuredEnvironmentVariables(environment, protectLogin) {
+  return (environment?.variables || []).filter(row => {
+    if (typeof row?.key !== 'string' || !row.key.trim()) return false;
+    if (row.is_secret) return row.has_stored_value === true || Boolean(row.value);
+    return !protectLogin || !environmentLoginName(row.key) || Boolean(String(row.value ?? '').trim());
+  });
+}
+function environmentParameterNames(environment, { protectLogin = false } = {}) {
+  return Object.keys(normalizeParameterLayer(Object.fromEntries(configuredEnvironmentVariables(environment, protectLogin)
     .map(row => [row.key, ''])), 'r'));
 }
-function environmentPrivateParameterNames(environment) {
-  return Object.keys(normalizeParameterLayer(Object.fromEntries((environment?.variables || [])
-    .filter(row => row && (row.is_secret || SENSITIVE.test(row.key)) && (!row.is_secret || row.has_stored_value === true || Boolean(row.value)))
+function environmentPrivateParameterNames(environment, { protectLogin = false, includeMissing = false } = {}) {
+  const variables = includeMissing ? (environment?.variables || []) : configuredEnvironmentVariables(environment, protectLogin);
+  return Object.keys(normalizeParameterLayer(Object.fromEntries(variables
+    .filter(row => typeof row?.key === 'string' && (row.is_secret || SENSITIVE.test(row.key) || protectLogin && environmentLoginName(row.key)))
     .map(row => [row.key, ''])), 'r'));
 }
-async function resolveNodeInputs({ run, node, user, access, startUrlFallback }) {
+function downstreamSprintTaskNodes(run, source, task) {
+  const { nodes = [], edges = [] } = run.workflow_snapshot || {};
+  const candidates = nodes.filter(item => item.data?.kind === 'artifactTask' && item.data.artifactTask === task
+    && item.data.disabled !== true && (task !== 'automation-engineer' || item.data.automationSource !== 'manual_case'));
+  if (!edges.length || !source.id) return task === 'automation-engineer' && candidates.length === 1 ? candidates : [];
+  const reachable = new Set([source.id]), queue = [source.id];
+  while (queue.length) {
+    const current = queue.shift();
+    for (const edge of edges) {
+      if (edge.source !== current || edge.targetHandle === 'continue' || reachable.has(edge.target)) continue;
+      reachable.add(edge.target);
+      queue.push(edge.target);
+    }
+  }
+  return candidates.filter(item => reachable.has(item.id));
+}
+const downstreamSprintBuildNodes = (run, source) => downstreamSprintTaskNodes(run, source, 'automation-engineer');
+
+function configuredStartUrl(run, node, nodeStartUrl) {
+  return Object.hasOwn(node.data || {}, 'automationStartUrl') ? nodeStartUrl
+    : checkedStartUrl(run.input_payload?.automation_start_url);
+}
+
+async function caseAssuranceInputs({ run, node, user, access, story, draft, steps, unexpandedSteps, signal }) {
+  const template = run.workflow_snapshot?.settings?.template_id;
+  if (!['sprint-automator', 'spec-to-script'].includes(template)) return undefined;
+  const builds = downstreamSprintBuildNodes(run, node);
+  if (builds.length !== 1) return undefined;
+  const build = builds[0];
+  const { testEnvironmentId } = build.data;
+  if (testEnvironmentId && !validId(testEnvironmentId)) return { environment: 'unavailable', web_start_url: 'unavailable' };
+  let environment;
+  try {
+    environment = await selectedEnvironment({ run, node: build, user, access, options: { testEnvironmentId }, signal });
+  } catch (error) {
+    // Case quality can still be reviewed when the actor cannot read the environment.
+    if (![403, 404].includes(error?.statusCode)) throw error;
+    return { environment: 'unavailable', web_start_url: 'unavailable' };
+  }
+  let webStartUrl;
+  try {
+    const nodeStartUrl = checkedStartUrl(build.data.automationStartUrl);
+    const startUrl = checkedStartUrl(environment?.base_url) || configuredStartUrl(run, build, nodeStartUrl)
+      || authoredBrowserStartUrl(steps) || storyStartUrl(story);
+    webStartUrl = startUrl ? 'configured' : 'not_configured';
+  } catch (error) {
+    if (error?.code !== 'AUTOMATION_START_URL_INVALID') throw error;
+    webStartUrl = 'invalid';
+  }
+  const references = referencedParameterNames(unexpandedSteps ?? steps);
+  const sprintJourney = template === 'sprint-automator' && run.workflow_snapshot.settings.template_version >= 9;
+  const environmentNames = new Set(environmentParameterNames(environment, { protectLogin: sprintJourney }));
+  let testDataPlan;
+  if (sprintJourney && draft && !unexpandedSteps) {
+    const dataNodes = downstreamSprintTaskNodes(run, node, 'test-data-generator')
+      .filter(candidate => downstreamSprintBuildNodes(run, candidate).some(item => item.id === build.id));
+    if (dataNodes.length === 1) {
+      try { testDataPlan = await require('./testDataGenerator').inspectCaseBindings({
+        build, environment, run, node: dataNodes[0], user, access, story, draft, steps, signal
+      }); }
+      catch (error) {
+        if (signal?.aborted || ![403, 404, 422].includes(error?.statusCode)) throw error;
+        testDataPlan = { status: 'unavailable' };
+      }
+    }
+  }
+  return {
+    web_start_url: webStartUrl,
+    environment: environment ? 'available' : 'not_selected',
+    configured_environment_parameters: [...new Set(references.flatMap(name => {
+      const availableName = name.startsWith('t.') ? `r.${name.slice(2)}` : name;
+      return environmentNames.has(availableName) ? [name] : [];
+    }))].sort(),
+    ...(testDataPlan ? { test_data_plan: testDataPlan } : {})
+  };
+}
+
+async function resolveNodeInputs({ run, node, user, access, startUrlFallback, signal }) {
   const options = validateNodeOptions(node.data);
   const values = options.testEnvironmentId ? Object.fromEntries(Object.entries(options.values)
     .filter(([name, value]) => name.startsWith('t.') && !SENSITIVE.test(name) && !referenceKey(value))) : { ...options.values };
   const privateValues = {};
   if (options.testEnvironmentId && Object.keys(values).length) await access(user, run.project_id, ['data.view']);
-  const environment = await selectedEnvironment({ run, node, user, access, options });
-  const configuredStartUrl = Object.hasOwn(node.data || {},'automationStartUrl') ? options.startUrl
-    : checkedStartUrl(run.input_payload?.automation_start_url);
-  const startUrl = checkedStartUrl(environment?.base_url) || configuredStartUrl || checkedStartUrl(startUrlFallback);
+  const environment = await selectedEnvironment({ run, node, user, access, options, signal });
+  const environmentStartUrl = checkedStartUrl(environment?.base_url);
+  const startUrl = environmentStartUrl || configuredStartUrl(run, node, options.startUrl) || checkedStartUrl(startUrlFallback);
+  const sprintJourney = run.workflow_snapshot?.settings?.template_id === 'sprint-automator' && run.workflow_snapshot.settings.template_version >= 9;
+  const protectLogin = sprintJourney || (manualCaseSource(node.data) && node.data.testDataSource === 'dataset');
   if (!options.testEnvironmentId && options.username != null && options.username !== '') values['t.username'] = options.username;
   if (!options.testEnvironmentId && options.credentialId) {
     await access(user, run.project_id, ['automation.build', 'automation.code.view', 'data.view']);
@@ -165,9 +260,13 @@ async function resolveNodeInputs({ run, node, user, access, startUrlFallback }) 
     privateValues['t.password'] = password;
     if (!Object.hasOwn(values, 't.username')) values['t.username'] = credentialUsername;
   }
-  return { startUrl, runtime: options.runtime, browserMode: options.browserMode, verificationMode: options.verificationMode,
+  return { startUrl, environmentStartUrl, runtime: options.runtime, browserMode: options.browserMode, verificationMode: options.verificationMode,
+    environmentRevision: environment?.updated_at instanceof Date ? environment.updated_at.toISOString() : environment?.updated_at,
     requestedVerification: options.requestedVerification, verificationDriver: options.verificationDriver, values, privateValues, credentialId: options.testEnvironmentId ? null : options.credentialId, testEnvironmentId: options.testEnvironmentId,
-    environmentParameterNames: environmentParameterNames(environment), environmentPrivateParameterNames: environmentPrivateParameterNames(environment) };
+    environmentParameterNames: environmentParameterNames(environment, { protectLogin }),
+    environmentPrivateParameterNames: environmentPrivateParameterNames(environment, { protectLogin }),
+    environmentCredentialParameterNames: protectLogin && environment ? [...new Set(['r.username', 'r.password',
+      ...environmentPrivateParameterNames(environment, { protectLogin, includeMissing: true })])] : [] };
 }
 
 function storyStartUrl(story) {
@@ -204,8 +303,8 @@ function authoredBrowserStartUrl(steps = []) {
   return null;
 }
 
-async function resolveCaseNodeInputs({ run, node, user, access, story, steps }) {
-  return resolveNodeInputs({ run, node, user, access, startUrlFallback: authoredBrowserStartUrl(steps) || storyStartUrl(story) });
+async function resolveCaseNodeInputs({ run, node, user, access, story, steps, signal }) {
+  return resolveNodeInputs({ run, node, user, access, startUrlFallback: authoredBrowserStartUrl(steps) || storyStartUrl(story), signal });
 }
 
 // Remap authored reference lexemes once. Parameter values stay literal at run
@@ -260,12 +359,16 @@ function caseInputs(draft, steps, inputs) {
   const resolver = createBrowserParameterResolver({ testCase: boundDraft, caseValues: runtimeValues, environment: environmentMetadata, privateParameterNames: privateNames, steps, materialize: false });
   const normalizedBoundValues = normalizeParameterLayer(parameterValues, 't');
   const privateParameterNames = new Set(resolver.privateParameterNames);
+  const environmentCredentials = new Set(inputs.environmentCredentialParameterNames || []);
+  const environmentBindings = resolver.referencedParameterNames(steps).filter(name =>
+    environmentCredentials.has(name) && !Object.hasOwn(normalizedBoundValues, name));
   // The builder freezes generator samples for the observed execution. The
   // Library draft keeps its public authored values and reusable templates.
   const publicParameterValues = Object.fromEntries(Object.entries(normalizedBoundValues)
     .filter(([key, value]) => value === '' || !privateParameterNames.has(key))
     .map(([key, value]) => [key, resolver.projectPrivateText(value, { preserveReferences: true })]));
   return { draft: { ...boundDraft, parameter_values: parameterValues, test_data_options: { ...(boundDraft.test_data_options || {}), private_parameter_names: privateNames,
+    ...(environmentBindings.length ? { environment_parameter_names: environmentBindings } : {}),
     ...(inputs.testEnvironmentId ? { test_environment_id: inputs.testEnvironmentId } : {}) },
     automation_start_url: inputs.startUrl || draft.automation_start_url || undefined, steps,
     ...(inputs.testEnvironmentId ? { test_environment_id: inputs.testEnvironmentId } : {}) },
@@ -289,4 +392,4 @@ function caseInputs(draft, steps, inputs) {
       ...(inputs.credentialId ? { credential_id: inputs.credentialId, credential_origin: new URL(inputs.startUrl).origin } : {}) }
   };
 }
-module.exports = { validateNodeOptions, caseRuntime, manualCaseSource, checkManualInput, resolveNodeInputs, resolveCaseNodeInputs, selectedEnvironment, environmentParameterNames, storyStartUrl, authoredBrowserStartUrl, caseInputs, bindDraftParameters, parameterData };
+module.exports = { validateNodeOptions, caseRuntime, manualCaseSource, connectedSprintPipeline, sprintBrowserEntryUnavailable, checkManualInput, resolveNodeInputs, resolveCaseNodeInputs, selectedEnvironment, environmentParameterNames, environmentPrivateParameterNames, downstreamSprintTaskNodes, downstreamSprintBuildNodes, caseAssuranceInputs, storyStartUrl, authoredBrowserStartUrl, caseInputs, bindDraftParameters, parameterData };

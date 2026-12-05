@@ -2,6 +2,7 @@ const { sanitizeAiText } = require("@hellotest/platform/backend/src/security/aiT
 const { sanitizeInternalErrorText } = require("@hellotest/platform/backend/src/utils/serviceErrors");
 const { failureResolution } = require('./failureResolutions');
 const { isRetryableGenerationError } = require('@hellotest/contracts/runtime/retry');
+const { isPostgresConnectionFailure: databaseConnectionFailure } = require('@hellotest/platform/backend/src/utils/postgresConnectionRetry');
 const safeMessage = (value, fallback = "This node failed. Review its configuration and connection.") =>
   sanitizeAiText(typeof value === "string" && value ? value : fallback).text.slice(0, 2000);
 const canRetry = (kind, data = {}) => ["agent", "llmAgent", "customAI"].includes(kind)
@@ -19,9 +20,6 @@ const unknownOutcome = failure => Boolean(failure?.outcome_unknown || failure?.t
 const retryable = (failure = {}) => !unknownOutcome(failure) && !failure.generation_received && failure.nonRetryable !== true
   && failure.retryable !== false && !terminalFailures.has(failure.code) && [408, 429, 500, 502, 503, 504].includes(failure.statusCode);
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value) && sanitizeAiText(value).text === value;
-const databaseConnectionFailure = failure => (!failure?.dependency || failure.dependency === 'postgres')
-  && (['08001', '08003', '08006', '53300', '57P01', '57P03'].includes(failure?.code)
-    || /timeout exceeded when trying to connect|Connection terminated due to connection timeout/i.test(failure?.message || ''));
 const unavailableModel = failure => failure && !unknownOutcome(failure) && !failure.effect_dispatched
   && !failure.generation_received && failure.retryable !== false && failure.nonRetryable !== true
   && ((failure.dependency === 'llm-provider' && ![401,403,429,499].includes(failure.upstreamStatus || failure.statusCode)

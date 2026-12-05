@@ -25,7 +25,7 @@
     "ops:status": "node scripts/ops/stack.mjs status",
     "ops:verify": "node scripts/ops/verify.mjs",
     "audit:modules": "node scripts/checks/audit-module-graph.mjs",
-    "test:architecture": "node scripts/checks/sync-capability-metadata.mjs --check && node scripts/build/gherkin-runtime.mjs --check && node scripts/build/generate-evidence-contract-types.mjs --check && node --test scripts/checks/*.test.mjs",
+    "test:architecture": "node scripts/checks/sync-capability-metadata.mjs --check && node scripts/build/gherkin-runtime.mjs --check && node scripts/build/automation-native-playwright-plan.mjs --check && node scripts/build/generate-evidence-contract-types.mjs --check && node --test scripts/checks/*.test.mjs",
     "audit:clones": "node scripts/checks/report-function-clones.mjs",
     "services:up": "node scripts/deploy/capabilities.mjs",
     "check:boundaries": "node scripts/checks/check-service-boundaries.mjs",

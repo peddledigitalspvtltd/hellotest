@@ -3,6 +3,7 @@ function verificationId(draft) {
   if (!incompleteAutomation(draft) && draft?.verification_status === 'verified' && draft.verification?.status === 'passed'
     && draft.live_validation?.status !== 'blocked'
     && draft.verification.outcome_unknown !== true
+    && (!draft.verification.execution_status || draft.verification.execution_status === 'passed')
     && (!draft.execution_evidence || draft.execution_evidence.verification === 'passed')
     && typeof id === 'string' && id.trim()) return id;
 }
@@ -106,4 +107,28 @@ function needsExecutionReview(draft) {
     || ['failed', 'blocked', 'running'].includes(draft.verification?.status);
 }
 
-module.exports = { verificationId, preservesSections, incompleteAutomation, partialAutomation, mergeSyntheticInputs, executionEvidence, needsExecutionReview };
+function pendingVerificationReason(draft) {
+  const verification = draft?.verification;
+  const evidence = draft?.execution_evidence?.verification;
+  const live = draft?.live_validation;
+  if (draft?.validation?.status !== 'passed' || incompleteAutomation(draft)
+    || draft.review_required || draft.outcome_unknown || draft.reconciliation_required
+    || verification?.outcome_unknown || draft.required_inputs?.required_parameters?.length
+    || draft.required_inputs?.required_context?.length || live?.required_parameters?.length || live?.required_context?.length
+    || draft.blocked_steps?.length || !Array.isArray(draft.steps) || !draft.steps.length
+    || !draft.steps.every(step => step?.step_type === 'web' && typeof step.automation_code === 'string' && step.automation_code.trim()
+      || step?.step_type === 'api' && typeof step.api_request?.url === 'string' && step.api_request.url.trim())) return null;
+
+  // Only the closed set of pre-execution dispositions can reach the Library
+  // automatically while awaiting verification. A failed case, an uncertain
+  // action or a bad receipt still needs an explicit review decision.
+  if (evidence === 'live_validation_blocked' && live?.status === 'blocked'
+    && (!verification || verification.status === 'blocked' && verification.attempts === 0
+      && verification.error_code === 'AUTOMATION_LIVE_VALIDATION_BLOCKED')) return 'live_validation_blocked';
+  if (evidence === 'unsupported' && !verification
+    || evidence === 'blocked' && verification?.status === 'blocked' && verification.attempts === 0
+      && verification.error_code === 'AUTOMATION_VERIFICATION_UNSUPPORTED') return 'isolated_verification_unsupported';
+  return null;
+}
+
+module.exports = { verificationId, preservesSections, incompleteAutomation, partialAutomation, mergeSyntheticInputs, executionEvidence, needsExecutionReview, pendingVerificationReason };

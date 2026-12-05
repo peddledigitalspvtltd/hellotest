@@ -1,8 +1,11 @@
 const { Readable } = require('node:stream');
 const activity = require('../services/automationAgentActivity.service');
 const transactions = require('@hellotest/platform/backend/services/workspaceTransaction.service');
+const applications = require('@hellotest/platform/backend/public/applicationAccess');
 const projects = require('@hellotest/platform/backend/public/projectAccess');
 const { activityCursor, streamAutomationActivity } = require("../lib/build/automationActivityStream");
+
+const codegenPermissions = ['testcase.view', 'automation.build', 'automation.code.view', 'step.manage'];
 
 module.exports = async function automationActivityRoutes(fastify) {
   const codegenPlan = async req => {
@@ -11,7 +14,7 @@ module.exports = async function automationActivityRoutes(fastify) {
     const testCase = await service.loadCase(req.params.id);
     if (!testCase) throw Object.assign(new Error('Automation plan not found.'), { statusCode: 404 });
     await projects.getProject(testCase.project_id, req.user.id);
-    for (const code of ['testcase.view', 'automation.build', 'automation.code.view', 'step.manage']) {
+    for (const code of codegenPermissions) {
       await fastify.requirePermission(code, { projectId: testCase.project_id })(req);
     }
     return { service, testCase };
@@ -28,6 +31,22 @@ module.exports = async function automationActivityRoutes(fastify) {
       preview_key: { required: true, type: 'string' }
     }, req.body || {});
     return reply.code(201).send(await service.append(testCase, req.body.source, req.body.preview_key));
+  });
+  fastify.post('/automation/codegen/preview', { bodyLimit: 512 * 1024 }, async (req, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    await fastify.authenticate(req);
+    fastify.validate({
+      app_type_id: { required: true, type: 'string', minLength: 1, maxLength: 255 },
+      automation_case_type: { required: true, type: 'string', enum: ['web', 'unified'] },
+      source: { required: true, type: 'string' }
+    }, req.body || {});
+    const app = await applications.getAppType(req.body.app_type_id);
+    const projectId = app.project_id;
+    await projects.getProject(projectId, req.user.id);
+    for (const code of ['testcase.create', ...codegenPermissions]) {
+      await fastify.requirePermission(code, { projectId })(req);
+    }
+    return require('../services/automationCodegenImport.service').compileForPlan(req.body.source);
   });
   fastify.get('/automation/build-scorecard', async (req, reply) => {
     await fastify.authenticate(req);

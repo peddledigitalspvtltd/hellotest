@@ -48,6 +48,79 @@ test('agent workflow execution publishes its final artifact and saves only durab
   assert.doesNotMatch(JSON.stringify(snapshots), /temporary|automation_startup_retry|completed_items|percent/);
 });
 
+test('Build returns the failing section and safe feedback without its provider payload or prepared data', () => {
+  const { projectAutomationScriptOutput } = require('../../backend/workflows/automationScriptOutput');
+  const safe = {
+    case_index:0,code:'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE',message:'Missing saved outcome.',section_order:3,
+    completed_sections:2,total_sections:4,
+    validation_errors:[{path:'/expected_result/outcome-1',keyword:'authored_outcome',message:'Assert the exact saved outcome.'}],
+    validation_feedback:[{step_id:'confirm',code:'CHECK_REQUIRED',message:'Confirm the saved state.'}],
+    resolution:{cause:'A required check is missing.',action:'Review the expected result.',owner:'Automation owner',retry:'After correcting the case'}
+  };
+  const missingInput = {case_index:1,message:'Provide the test value.',blocked_steps:[{step_id:'fill',step_order:2,required_parameters:['@t.title']}]};
+  const output = projectAutomationScriptOutput({artifact_task:'automation-engineer',data:[{
+    automation:[null],test_data:{value:'PRIVATE_CASE_INPUT'},automation_input_required:[missingInput],
+    automation_failures:[{...safe,raw_model:'RAW_MODEL_OUTPUT',
+      validation_errors:[{...safe.validation_errors[0],provider_payload:'RAW_PROVIDER_BODY'}],
+      validation_feedback:[{...safe.validation_feedback[0],browser_snapshot:'RAW_SNAPSHOT'}],
+      resolution:{...safe.resolution,request:'RAW_REQUEST'}}]
+  }]});
+  assert.deepEqual(output.data[0].automation_failures,[safe]);
+  assert.deepEqual(output.data[0].automation_input_required,[missingInput]);
+  assert.doesNotMatch(JSON.stringify(output),/PRIVATE_CASE_INPUT|RAW_/);
+});
+
+test('Build distinguishes observed browser actions from separate verification without exposing browser evidence', () => {
+  const { projectAutomationScriptOutput } = require('../../backend/workflows/automationScriptOutput');
+  const observed = {grounding:'observed',verification:'not_requested'};
+  const data = [{automation:[{execution_evidence:{...observed,snapshot:'PRIVATE_BROWSER_SNAPSHOT'}},
+    {execution_evidence:{grounding:'PRIVATE_BROWSER_SNAPSHOT',verification:'not_requested'}}]}];
+  const [live, unrecognized] = projectAutomationScriptOutput({artifact_task:'automation-engineer',data}).data[0].automation;
+  assert.deepEqual(live.execution_evidence,observed);
+  assert.equal(live.verification_status,'unverified');
+  assert.equal(unrecognized.execution_evidence,undefined);
+  assert.doesNotMatch(JSON.stringify(live), /PRIVATE_BROWSER_SNAPSHOT/);
+});
+
+test('Build exposes confirmed verification counts and the failing operation without its raw observations', () => {
+  const { projectAutomationScriptOutput } = require('../../backend/workflows/automationScriptOutput');
+  const common = {steps:[{id:'confirm',step_order:1,step_type:'web'}]};
+  const pass = {...common, verification_status:'verified', execution_evidence:{grounding:'observed',verification:'passed'},
+    verification:{status:'passed',verification_id:'receipt',execution_status:'passed',execution_driver:'native',
+      completed_operations:6,assertion_count:2,repair_count:1,source_fingerprint:'PRIVATE_FINGERPRINT'}};
+  const blocked = {...common, verification_status:'unverified', execution_evidence:{grounding:'observed',verification:'blocked'},
+    verification:{status:'blocked',execution_status:'unknown',execution_driver:'native',completed_operations:1,assertion_count:0,
+      outcome_unknown:true,message:'PRIVATE_VERIFIER_MESSAGE',
+      failure:{step_id:'confirm',operation_index:2,action_outcome:'unknown',snapshot:'PRIVATE_SNAPSHOT'}}};
+  const badReceipt = {...pass,execution_evidence:{grounding:'observed',verification:'receipt_mismatch'}};
+  const [verified, unverified, mismatched] = projectAutomationScriptOutput({artifact_task:'automation-engineer',
+    data:[{automation:[pass,blocked,badReceipt]}]}).data[0].automation;
+  assert.deepEqual(verified.verification,{status:'passed',verification_id:'receipt',execution_status:'passed',execution_driver:'native',
+    completed_operations:6,assertion_count:2,repair_count:1});
+  assert.deepEqual(unverified.verification,{status:'blocked',execution_status:'unknown',execution_driver:'native',completed_operations:1,
+    assertion_count:0,outcome_unknown:true,failure:{step_id:'confirm',operation_index:2,action_outcome:'unknown'}});
+  assert.equal(mismatched.verification,undefined);
+  assert.equal(mismatched.verification_status,'unverified');
+  assert.doesNotMatch(JSON.stringify([verified, unverified, mismatched]),/PRIVATE_/);
+});
+
+test('Sprint Build records a section position once without publishing prompts, data or browser activity', async t => {
+  const { run, target, result } = fixture(t, { artifactTask: 'automation-engineer' }, { kind: 'artifactTask' });
+  run.workflow_snapshot.settings = { template_id:'sprint-automator', template_version:9 };
+  const position = { stage:'building', active_step_order:2, total_sections:3 };
+  t.mock.method(artifactTasks, 'execute', async ({ onProgress }) => {
+    const automation_progress = { ...position, active_message:'PRIVATE_MODEL_CONTENT', recent_activity:[{ message:'PRIVATE_BROWSER_CONTENT' }] };
+    await onProgress({ automation_progress, completed_items:[{ data:'PRIVATE_TEST_DATA' }] });
+    await onProgress({ automation_progress: { ...automation_progress, active_message:'another PRIVATE_MODEL_CONTENT' } });
+    const artifact = { artifact_task:'automation-engineer', data:[] };
+    return { __workflow_result:{ output:artifact, context:artifact } };
+  });
+  const persisted=[];
+  await runtime._internals.runStep(run,target,{ id:'actor' },new AbortController().signal,
+    async()=>{ if(result.status==='running' && result.progress) persisted.push(structuredClone(result.progress)); });
+  assert.deepEqual(persisted,[{ build_position:position }]);
+});
+
 test('native automation uses the Studio timeout default when an imported node omits it', async t => {
   const guarded = require('@hellotest/knowledge/backend/services/knowledgeExecution.service');
   const bounded = guarded.bounded;

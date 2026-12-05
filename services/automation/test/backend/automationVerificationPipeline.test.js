@@ -23,6 +23,25 @@ test('closed verification retains an exact accessible-role name from a fixed pub
    assert.throws(()=>prepareVerificationSections([{...authored,automation_code:source}],{publicParameterValues:{'r.heading':'Account access'}}),{code:'AUTOMATION_VERIFICATION_UNSUPPORTED'});
 });
 
+for (const scope of ['t', 'r']) test(`saved-case replay uses reviewed exact ${scope} fixture text without authorizing a click or exposing a secret label`, () => {
+ const {createBrowserParameterResolver}=require('../../backend/lib/parameters/automationBrowserParameters');
+ const recordKey=`${scope}.record_name`, secretKey=`${scope}.secret_label`;
+ const fixture={mode:'key_value',rows:[{key:recordKey,value:'Record {{randomString:16}}',is_secret:false},
+  {key:secretKey,value:'private label',is_secret:true}]};
+ const base=createBrowserParameterResolver({dataSet:fixture,privateParameterNames:[recordKey,secretKey]});
+ const source=`const view = page.getByRole("region", { name: "Record details", exact: true });\nawait expect(view.getByRole("heading", { name: params["${recordKey}"], exact: true })).toBeVisible();`;
+ const step={id:'record',step_type:'web',expected_result:'The named record opens',automation_code:source};
+ const first=prepareVerificationSections([step],base), fresh=prepareVerificationSections([step],base.forFreshDataSetVerification());
+ assert.equal(base.publicParameterValues[recordKey],undefined);
+ assert.notEqual(first.parameters[recordKey],fresh.parameters[recordKey]);
+ assert.deepEqual(first.sections,fresh.sections);
+ for(const altered of [source.replace(recordKey,secretKey),
+  `await page.getByRole("button", {name: params["${recordKey}"], exact: true}).click();\n`+source])
+  assert.throws(()=>prepareVerificationSections([{...step,automation_code:altered}],base),{code:'AUTOMATION_VERIFICATION_DATA_MISSING'});
+ assert.throws(()=>prepareVerificationSections([{...step,automation_code:'await page.waitForURL("http://fixture.example/");'}],base),
+  {code:'AUTOMATION_VERIFICATION_EXPECTED_RESULT_UNCOVERED',step_id:'record'});
+});
+
 test('legacy requests save only; MCP is required and verification needs explicit interaction authorization',()=>{
  assert.equal(UPSTREAM_BROWSER_DRIVER,'playwright_mcp_upstream');assert.equal(UPSTREAM_BUILD_ENGINE,'upstream-playwright-v1');
  assert.deepEqual(normalizeBuildPipelineOptions(),{verification_mode:'generate_only',browser_driver:UPSTREAM_BROWSER_DRIVER,verification_driver:'native'});

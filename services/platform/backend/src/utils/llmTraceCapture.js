@@ -54,7 +54,7 @@ function sanitize(value) {
 }
 const parse = value => { try { return JSON.parse(value); } catch { return { text: String(value || '') }; } };
 const origin = url => { try { return new URL(url).origin; } catch { return null; } };
-function generationCorrelation(scope) {
+function generationCorrelation(scope, { includeWorkflowDraft = false } = {}) {
   const bounded = value => typeof value === 'string' && value.length > 0 && value.length <= 200 ? value : null;
   const result = {};
   if (bounded(scope.generation_job_id)) result.generation_job_id = scope.generation_job_id;
@@ -62,9 +62,15 @@ function generationCorrelation(scope) {
   if (["intake", "context", "guardrails", "specialist", "outcome", "evaluation", "review"].includes(scope.authoring_stage)) result.authoring_stage = scope.authoring_stage;
   if (scope.authoring_schema_version === 1) result.authoring_schema_version = 1;
   if (bounded(scope.test_case_id)) result.test_case_id = scope.test_case_id;
+  // An unsaved case belongs to the workflow's existing run and node. Its
+  // client identity cannot be used as a Library Test Case identifier.
+  const workflowDraft = !result.test_case_id && bounded(scope.project_id) && bounded(scope.actor_id) && bounded(scope.run_id) && bounded(scope.node_id)
+    && typeof scope.workflow_case_draft_id === 'string' && /^[\w:-]{1,160}$/.test(scope.workflow_case_draft_id)
+    ? scope.workflow_case_draft_id : null;
+  if (includeWorkflowDraft && workflowDraft) result.workflow_case_draft_id = workflowDraft;
   if (Number.isSafeInteger(scope.completion_attempt) && scope.completion_attempt > 0 && scope.completion_attempt <= 100) result.completion_attempt = scope.completion_attempt;
   const sectionScopes=['section_attempt','section_semantic_review','section_prerequisite_review','upstream_browser_actor','upstream_prerequisite_review','upstream_source','upstream_instruction_mapping','upstream_api_source'];
-  if (['case_attempt',...sectionScopes,'case_metadata','flow_plan'].includes(scope.generation_scope) && result.test_case_id) {
+  if (['case_attempt',...sectionScopes,'case_metadata','flow_plan'].includes(scope.generation_scope) && (result.test_case_id || workflowDraft)) {
     result.generation_scope = scope.generation_scope;
     if (sectionScopes.includes(scope.generation_scope) && Number.isSafeInteger(scope.section_attempt) && scope.section_attempt > 0 && scope.section_attempt <= 3) result.section_attempt = scope.section_attempt;
     const sections = [...new Set((Array.isArray(scope.generation_section_ids) ? scope.generation_section_ids : []).filter(bounded))];
@@ -101,7 +107,7 @@ async function begin({ url, init, options, correctionOf }) {
   const raw = typeof init.body === 'string' ? init.body : '';
   const parsed = parse(raw);
   const request = sanitize(parsed);
-  const profileCapture = { scope: scope.project_id ? "project" : "instance", request_stage:options.traceStage||'provider_dispatch',request_utf8_bytes:Buffer.byteLength(raw,'utf8'),configuration_source: scope.configuration_source || null, configuration_owner:scope.configuration_owner || null, configuration_scope:scope.configuration_scope ? {id:String(scope.configuration_scope.id || '').slice(0,200),revision:String(scope.configuration_scope.revision ?? '').slice(0,200),feature_id:String(scope.configuration_scope.feature_id || '').slice(0,128)} : null, configuration_version: scope.configuration_version ?? null, configuration_hash: scope.configuration_hash || null, feature_group: scope.feature_group || null, instruction_versions:scope.instruction_versions||null,metric_versions:scope.metric_versions||null, mcp_context: scope.mcp_context || options.mcpContextStatus || null, ...generationCorrelation(scope) };
+  const profileCapture = { scope: scope.project_id ? "project" : "instance", request_stage:options.traceStage||'provider_dispatch',request_utf8_bytes:Buffer.byteLength(raw,'utf8'),configuration_source: scope.configuration_source || null, configuration_owner:scope.configuration_owner || null, configuration_scope:scope.configuration_scope ? {id:String(scope.configuration_scope.id || '').slice(0,200),revision:String(scope.configuration_scope.revision ?? '').slice(0,200),feature_id:String(scope.configuration_scope.feature_id || '').slice(0,128)} : null, configuration_version: scope.configuration_version ?? null, configuration_hash: scope.configuration_hash || null, feature_group: scope.feature_group || null, instruction_versions:scope.instruction_versions||null,metric_versions:scope.metric_versions||null, mcp_context: scope.mcp_context || options.mcpContextStatus || null, ...generationCorrelation(scope, { includeWorkflowDraft: true }) };
   profileCapture.request_structure=require('./aiPromptEnvelope').requestMetrics(parsed,raw);
   const trace = { profileCapture, id: randomUUID(), started: Date.now(), request, scope,model:parsed.model||options.integration?.model||null };
   trace.saved = await write(`INSERT INTO llm_request_traces

@@ -49,6 +49,65 @@ test('a known navigation failure can produce a draft with confirmed prefix and p
  assert.equal(result.browser_evidence.live_validation.status,'blocked');assert.match(result.updates[0].automation_code,/toHaveText/);
 });
 
+test('read-only preview can author a signed-out redirect without reporting a live blocker', async () => {
+ const login = 'https://app.test/login';
+ const loginHeading = 'await expect(page.getByRole("heading", {name:"Sign in",exact:true})).toBeVisible();';
+ const directOpen = 'await page.goto("https://app.test/projects");';
+ const assertRedirect = `await expect(page).toHaveURL(${JSON.stringify(login)});`;
+ const steps = [
+  { id: 'entry', step_order: 1, action: 'Open the sign-in page', expected_result: 'The Sign in heading is visible' },
+  { id: 'protected', step_order: 2, action: 'Navigate directly to https://app.test/projects in the current tab', expected_result: 'The current tab redirects to https://app.test/login' }
+ ];
+ const calls = [], saved = [], events = [];
+ const result = await buildWithUpstreamPlaywright({ steps, startUrl: login, validate: inspectExecutablePlan,
+  browser: { tools, call: async (name, args) => { calls.push([name, args.url]); return native(`await page.goto(${JSON.stringify(login)});`, '- heading "Sign in"'); }, close: async () => {} },
+  onSection: async (update, evidence) => saved.push([update.step.id, evidence.execution_status]),
+  onProgress: async event => events.push(event),
+  complete: async ({ phase, step, prompt, nativeTools }) => {
+   const packet = JSON.parse(prompt);
+   if (phase === 'upstream_browser_actor') {
+    assert.match(packet.role, /Use \{"done":true\} to hand off any navigation/);
+    assert.ok(nativeTools.every(item => item.name !== 'browser_navigate' && item.name !== 'browser_click'));
+    return step.id === 'entry' ? { done: true } : { blocked_reason: 'Navigating to /projects in the current tab is unavailable in read-only preview. The current /login page does not prove a redirect.' };
+   }
+   assert.equal(phase, 'upstream_source');
+   assert.equal(packet.observation_delivery.page_state, 'read_only_start_page');
+   assert.equal(packet.authoring_only, false);
+   return { automation_code: step.id === 'entry' ? `await page.goto(${JSON.stringify(login)});\n${loginHeading}` : `${directOpen}\n${assertRedirect}` };
+  } });
+ assert.deepEqual(calls, [['browser_navigate', login]]);
+ assert.deepEqual(saved, [['entry', 'not_executed'], ['protected', 'not_executed']]);
+ assert.deepEqual(result.browser_evidence.live_validation, { status: 'not_run' });
+ assert.equal(result.side_effects.browser_actions, 0);
+ assert.match(result.updates[1].automation_code, /page\.goto\("https:\/\/app\.test\/projects"\)/);
+ assert.match(result.updates[1].automation_code, /toHaveURL\("https:\/\/app\.test\/login"\)/);
+ assert.ok(events.every(event => event.phase !== 'automation.agent.validation.blocked'));
+});
+
+test('read-only preview retains an evidenced application blocker and configured input gaps', async () => {
+ const step = { id: 'entry', step_order: 1, action: 'Open the product view', expected_result: 'Search is visible' };
+ const source = { automation_code: `${goto}\nawait expect(page.getByRole("textbox",{name:"Search",exact:true})).toBeVisible();` };
+ for (const missingInput of [false, true]) {
+  const result = await buildWithUpstreamPlaywright({ steps: [step], startUrl, validate: inspectExecutablePlan,
+   sectionPreflights: missingInput ? [{ step_id: step.id, dependency_type: 'parameter', reason: 'Configure the product input.', required_parameters: ['t.product'] }] : [],
+   browser: { tools, call: async () => native(goto, '- heading "503 Service Unavailable"'), close: async () => {} },
+   complete: async ({ phase, prompt }) => {
+    const packet = JSON.parse(prompt);
+    if (phase === 'upstream_browser_actor') {
+     assert.equal(missingInput, false);
+     return { section_blocker: { kind: 'application_blocker', reason: 'The entry is a 503 Service Unavailable page.',
+      evidence_ids: [packet.section_blocker_contract.available_evidence[0].id] } };
+    }
+    assert.equal(packet.authoring_only, true);
+    return source;
+   } });
+  const live = result.browser_evidence.live_validation;
+  assert.equal(live.status, 'blocked');
+  assert.equal(live.kind, missingInput ? 'missing_input' : 'application_blocker');
+  assert.equal(live.stopped_at_step_order, 1);
+ }
+});
+
 test('unavailable executable contracts remain explicit input gaps instead of invented credentials or selectors',async()=>{
  const calls=[];
  await assert.rejects(buildWithUpstreamPlaywright({steps:[{id:'fixture',step_order:1,step_type:'web',action:'Open the configured custom tenant',expected_result:'The tenant is available'}],startUrl,interactive:true,validate:inspectExecutablePlan,

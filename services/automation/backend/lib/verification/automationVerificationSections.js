@@ -7,6 +7,7 @@ const {parameterTemplateParts}=require("../parameters/automationParameterTemplat
 const { normalizeLegacyFieldValidationSyntax } = require("../build/automationFieldValidity");
 const { selectionLocatorNameBinding } = require("../build/automationOptionParameterBinding");
 const { verificationFailure: fail } = require("./automationVerificationContract");
+const { compileNativePlaywrightPlan } = require("./automationNativePlaywrightPlan.generated");
 const semanticLocators = new Set(['getByRole', 'getByLabel', 'getByText', 'getByPlaceholder', 'getByTitle', 'getByAltText']);
 
 // Match TestEngine's proof of equivalence. Playwright treats omitted exact as
@@ -51,7 +52,7 @@ function prepareVerificationSections(steps, resolver, { allowLegacyFieldValidati
         const flags = new Set(String(step.automation_code || '').match(/^\s*\/\/\s*@hellotest-options\s+([^\r\n]*)/i)?.[1].split(/\s+/) || []);
         if (step.step_type !== 'web' || typeof step.automation_code !== 'string' || flags.has('skip') || flags.has('optional'))
             throw fail('AUTOMATION_VERIFICATION_UNSUPPORTED', 'This case includes source or execution options that the isolated verifier cannot reproduce faithfully.');
-        const operations = deriveProgramTools({ payload: { steps: [{ step_id: step.id, automation_code: step.automation_code }] }, execution: { required: true, step_id: step.id } });
+        let operations = deriveProgramTools({ payload: { steps: [{ step_id: step.id, automation_code: step.automation_code }] }, execution: { required: true, step_id: step.id } });
         // Preserve the saved representation of whole parameter bindings. Lowering
         // recognizes params["r.name"] as @r.name; restore that expression only when
         // it occurs in this exact statement, then require full AST equivalence.
@@ -80,35 +81,57 @@ function prepareVerificationSections(steps, resolver, { allowLegacyFieldValidati
                 }
         }
         const compiled = operations && compileRecordedProgram(operations);
-        if (!compiled)
-            throw fail('AUTOMATION_VERIFICATION_UNSUPPORTED', 'The saved instructions are outside the closed, faithfully replayable Playwright contract.');
-        const sourceSyntax = ast(step.automation_code);
-        // A retained-requirement read may recognize the one exact older field
-        // reader. The isolated verifier still requires exact current source by
-        // default; this compatibility path never executes or rewrites saved code.
-        const comparableSource = allowLegacyFieldValidationRequirements ? normalizeLegacyFieldValidationSyntax(sourceSyntax) : sourceSyntax;
-        // Both shipped compiler layouts are exact contracts. Accept the previous
-        // inline layout without rewriting saved code; new sections share repeated
-        // locator queries and fixed validation readers. Arbitrary helper/alias
-        // layouts still fail this complete-program AST comparison.
-        const inline = compileRecordedProgram(operations, { layout: 'inline' });
-        if (!isDeepStrictEqual(comparableSource, ast(compiled.source)) && (!inline || !isDeepStrictEqual(comparableSource, ast(inline.source))))
-            throw fail('AUTOMATION_VERIFICATION_UNSUPPORTED', 'The saved instructions are outside the closed, faithfully replayable Playwright contract.');
+        let recorded = false;
+        if (compiled) {
+            const sourceSyntax = ast(step.automation_code);
+            // Retained requirement inspection still uses exact recorded tools.
+            const comparableSource = allowLegacyFieldValidationRequirements ? normalizeLegacyFieldValidationSyntax(sourceSyntax) : sourceSyntax;
+            const inline = compileRecordedProgram(operations, { layout: 'inline' });
+            recorded = isDeepStrictEqual(comparableSource, ast(compiled.source)) || Boolean(inline && isDeepStrictEqual(comparableSource, ast(inline.source)));
+        }
+        const native = !recorded && !sourceOnly ? compileNativePlaywrightPlan(step.automation_code) : null;
+        if (!recorded && !native) {
+            const order = Number(step.step_order);
+            throw Object.assign(fail('AUTOMATION_VERIFICATION_UNSUPPORTED',
+                `Section${Number.isSafeInteger(order) && order > 0 ? ` ${order}` : ''} uses instructions the isolated verifier cannot reproduce. Use the full case runner for this source.`), { step_id: step.id });
+        }
+        if (native) operations = native.operations;
         if (!sourceOnly && typeof step.expected_result === 'string' && step.expected_result.trim()
             && !operations.some(operation => operation.name === 'browser_assert')) {
             const order = Number(step.step_order);
             throw Object.assign(fail('AUTOMATION_VERIFICATION_EXPECTED_RESULT_UNCOVERED',
                 `Section${Number.isSafeInteger(order) && order > 0 ? ` ${order}` : ''} has an authored expected result that needs an executable assertion before isolated verification.`), { step_id: step.id });
         }
-        // Retained-contract inspection proves syntax only, without reading or
-        // materializing data. Execution callers always use the strict default.
-        if (!sourceOnly) for (const operation of operations) {
+        if (native) {
+            for (const key of native.publicParameterKeys) {
+                const values = resolver.publicParameterValues;
+                const value = values && Object.hasOwn(values, key) ? values[key] : undefined;
+                if (typeof value !== 'string' || !value.trim() || value.length > 2_000)
+                    throw fail('AUTOMATION_VERIFICATION_DATA_MISSING', 'A public locator or navigation input is unavailable for isolated verification.');
+                parameters[key] = value;
+            }
+            for (const key of native.fixtureTextParameterKeys) {
+                if (Object.hasOwn(parameters, key)) continue;
+                const values = resolver.publicParameterValues;
+                const value = values && Object.hasOwn(values, key) ? values[key] : resolver.resolveVerificationFixtureText?.(key);
+                if (typeof value !== 'string' || !value.trim() || value.length > 2_000)
+                    throw fail('AUTOMATION_VERIFICATION_DATA_MISSING', 'A reviewed visible record input is unavailable for isolated verification.');
+                parameters[key] = value;
+            }
+            for (const key of native.parameterKeys) {
+                if (Object.hasOwn(parameters, key)) continue;
+                const value = resolver.resolve('browser_assert', { assertion: 'value', value: `params[${JSON.stringify(key)}]` }).value;
+                if (typeof value !== 'string') throw fail('AUTOMATION_VERIFICATION_DATA_MISSING', 'A fixed browser input is unavailable for isolated verification.');
+                parameters[key] = value;
+            }
+        } else if (!sourceOnly) for (const operation of operations) {
             const nameBinding = selectionLocatorNameBinding(operation.arguments.locator) || recordedRoleNameParameter(operation.arguments.locator);
             if (nameBinding) {
                 // Exact accessible names are public inputs. Secret, deferred or
                 // missing values never become selector authority during replay.
                 const publicValues = resolver.publicParameterValues;
-                const resolved = publicValues && Object.hasOwn(publicValues, nameBinding.key) ? publicValues[nameBinding.key] : undefined;
+                const resolved = publicValues && Object.hasOwn(publicValues, nameBinding.key) ? publicValues[nameBinding.key]
+                    : operation.name === 'browser_assert' ? resolver.resolveVerificationFixtureText?.(nameBinding.key) : undefined;
                 if (typeof resolved !== 'string' || !resolved.trim() || resolved.length > 2_000)
                     throw fail('AUTOMATION_VERIFICATION_DATA_MISSING', 'A fixed public accessible-name input is unavailable.');
                 parameters[nameBinding.key] = resolved;

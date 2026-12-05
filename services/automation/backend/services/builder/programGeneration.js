@@ -223,11 +223,32 @@ function projectUpstreamSteps(steps, caseType, resolver) {
 }
 
 function browserModelCompletion({ integration, featureKey, resolver, assertAccess, signal, trace, onProgress = async () => {} }) {
+  // These fields are authored by the host. Keep their order fixed so providers
+  // can reuse the prefix while every proposal still receives fresh evidence.
+  const actorContractKeys = ['role', 'diagnostics_contract', 'runtime_contract', 'completion', 'prerequisite_contract',
+    'choice_control_contract', 'input_action_contract', 'expected_result_contract', 'native_verification_contract',
+    'native_reference_contract', 'browser_context_contract'];
   return async ({ prompt, phase, step, nativeTools, referenceImages, timeoutMs, beforeDispatch }) => {
+    const started = Date.now();
     await assertAccess();
-    const input = resolver.redactUpstream(prompt);
+    signal?.throwIfAborted();
+    let input = resolver.redactUpstream(prompt);
     const actor = phase === 'upstream_browser_actor';
     const repair = phase === 'verification_repair';
+    let browserActorInstructions;
+    if (actor && nativeTools?.length) {
+      let packet;
+      try { packet = JSON.parse(input); } catch { /* Other supported callers can send a plain prompt. */ }
+      if (packet && typeof packet === 'object' && !Array.isArray(packet)) {
+        const contracts = Object.fromEntries(actorContractKeys.filter(key => typeof packet[key] === 'string')
+          .map(key => [key, packet[key]]));
+        for (const key of Object.keys(contracts)) delete packet[key];
+        if (Array.isArray(packet.available_tools) && packet.available_tools.length === nativeTools.length
+          && packet.available_tools.every((name, index) => name === nativeTools[index].name)) delete packet.available_tools;
+        if (Object.keys(contracts).length) browserActorInstructions = `Host browser decision contract\n${JSON.stringify(contracts)}`;
+        input = JSON.stringify(packet);
+      }
+    }
     const content = referenceImages?.length
       ? require('@hellotest/platform/backend/src/utils/aiReferenceImages').imageUserContent(input, referenceImages)
       : undefined;
@@ -235,16 +256,24 @@ function browserModelCompletion({ integration, featureKey, resolver, assertAcces
     const onTransportEvent = event => {
       if (event.event !== 'dependency.request_retry') return;
       const status = Number.isInteger(event.status_code) && event.status_code >= 400 && event.status_code <= 599 ? event.status_code : null;
+      const timedOut = event.error_type === 'DEPENDENCY_TIMEOUT';
       const details = { active_step_id: step?.id, model_phase: phase, attempt: event.attempt + 1,
-        ...(Number.isFinite(event.delay_ms) ? { delay_ms: event.delay_ms } : {}), ...(status ? { http_status: status } : {}) };
+        ...(Number.isFinite(event.delay_ms) ? { delay_ms: event.delay_ms } : {}), ...(status ? { http_status: status } : {}),
+        ...(timedOut ? { error_code: event.error_type } : {}) };
       // The shared provider transport invokes its event hook synchronously.
       // Queue these writes without delaying the bounded retry itself.
       retryProgress = retryProgress.then(() => onProgress({
         phase: 'automation.agent.model.transport.retry', level: 'warning', details,
         message: status ? `The model provider returned HTTP ${status}. Retrying the current model request.`
-          : 'The model provider connection was interrupted. Retrying the current model request.'
+          : timedOut ? 'The model provider timed out before returning a proposal. Retrying within the remaining model allowance.'
+            : 'The model provider connection was interrupted. Retrying the current model request.'
       })).catch(error => require('../../lib/build/automationProgressDiagnostics').reportDiagnosticFailure({operation:'upstream_model_retry_progress',error}));
     };
+    const proposalLimit = Math.min(ports.LLM_TIMEOUT_MS || 90_000, Number.isFinite(timeoutMs) ? timeoutMs : Infinity, repair ? 30_000 : Infinity);
+    const remainingMs = proposalLimit - (Date.now() - started);
+    if (remainingMs <= 0) throw Object.assign(new Error('The model request deadline elapsed before dispatch.'), {
+      code: 'DEADLINE_EXCEEDED', dependency: 'llm-provider', statusCode: 504
+    });
     try { return await require('@hellotest/platform/backend/src/utils/llmTraceContext').run({
       ...trace, generation_scope: phase, generation_section_ids: step?.id ? [step.id] : [],
       automation_case_generation: true, automation_browser_loop: true, mcp_context_depth: 1
@@ -252,8 +281,8 @@ function browserModelCompletion({ integration, featureKey, resolver, assertAcces
       integration, featureKey, prompt: input, content, signal,
       upstreamPhase: phase, browserActor: actor, browserReview: !actor,
       nativeTools: actor ? nativeTools : undefined,
-      ...(Number.isFinite(timeoutMs) ? { timeoutMs: Math.max(1, timeoutMs) } : {}),
-      ...(repair ? { timeoutMs: Math.max(1, Math.min(30_000, timeoutMs || 30_000)), maxAttempts: 1 } : {}),
+      ...(browserActorInstructions ? { browserActorInstructions } : {}),
+      timeoutMs: remainingMs, ...(repair ? { maxAttempts: 1 } : {}),
       beforeDispatch: beforeDispatch || assertAccess, onTransportEvent
     })); }
     finally { await retryProgress; }
@@ -393,10 +422,31 @@ const artifactProgressPhases = new Set([
   'automation.agent.dependencies', 'automation.agent.incomplete', 'automation.agent.section.ready'
 ]);
 
+function sprintCaseModelContext(input, resolver, steps, { hasWeb, inspectBrowser, allowActions }) {
+  if (!input || typeof input.case_client_id !== 'string' || !/^[\w:-]{1,160}$/.test(input.case_client_id)) return undefined;
+  const references = require('../../lib/parameters/automationBrowserParameters');
+  const authored = new Set(resolver.referencedParameterNames(steps));
+  const available = new Set(resolver.availableParameterNames);
+  const privateNames = new Set(resolver.privateParameterNames);
+  const allowedSources = new Set(['manual_case','prepared_case_data','selected_dataset','linked_environment','workflow_binding','prior_step_capture']);
+  const sources = new Map((Array.isArray(input.parameter_sources) ? input.parameter_sources : []).slice(0, 256)
+    .map(row => [references.referenceKey(row?.reference), row?.source])
+    .filter(([name, source]) => authored.has(name) && allowedSources.has(source)));
+  return {
+    case_client_id: input.case_client_id,
+    build_mode: !hasWeb ? 'request_contract' : allowActions ? 'perform_authored_browser_steps' : inspectBrowser ? 'inspect_entry' : 'generate_only',
+    data_source: ['dataset','synthetic'].includes(input.data_source) ? input.data_source : 'manual_case',
+    intent: 'Build the exact ordered manual case, including each expected result and its final business outcome. Use the supplied prepared data and the linked environment references. Authenticate only when the manual case calls for it. Credentials stay bound to their exact scoped references. Report the affected section and missing input when evidence or data is unavailable. Preserve confirmed actions and recover from a fresh observation when it is safe to continue.',
+    parameter_bindings: [...authored].map(name => ({ reference:references.parameterReference(name),
+      ...(sources.has(name) ? { source:sources.get(name) } : {}),
+      available:available.has(name), protected:privateNames.has(name) }))
+  };
+}
+
 /** Develop an unsaved complete case using the same native completion, browser
  * inspection and portable source contracts as the Automation Engineer. No
  * partial section is published; the caller receives one validated whole case. */
-async function previewAutomationDraft({ draft, runtime_parameter_values = {}, test_environment_id, test_data_set_id, expected_test_data_set_revision, project_id, app_type_id, app_type_kind = 'web', user_id, integration_id, additional_context, supporting_evidence, inspect_browser = false, allow_browser_actions = false, browser_driver, verification_mode, verification_driver, retry_browser_startup = false, presentation = 'detailed', signal, onProgress: report = async () => {} } = {}) {
+async function previewAutomationDraft({ draft, runtime_parameter_values = {}, test_environment_id, expected_test_environment_revision, test_data_set_id, expected_test_data_set_revision, project_id, app_type_id, app_type_kind = 'web', user_id, integration_id, additional_context, supporting_evidence, sprint_case_input, inspect_browser = false, allow_browser_actions = false, browser_driver, verification_mode, verification_driver, retry_browser_startup = false, presentation = 'detailed', signal, onProgress: report = async () => {} } = {}) {
   const detailed = presentation !== 'artifact';
   const onProgress = detailed ? report : async event => {
     if (artifactProgressPhases.has(event.phase)) await report(event);
@@ -411,7 +461,10 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     new Error('Verifying a draft requires a selected Test Environment and interactive browser development.'),
     {code:'AUTOMATION_BUILD_OPTIONS_INVALID',statusCode:422});
   const previewPermissions=['automation.ai','automation.build', ...(test_environment_id ? ['environment.view'] : []), ...(selectedDataSetId ? ['data.view'] : []), ...(wantsVerification ? ['automation.run.local','run.create'] : [])];
-  const access = await ports.getOptionalEvidenceAccess({id:user_id}, project_id, previewPermissions);
+  const { withPostgresConnectionRetry } = require('@hellotest/platform/backend/src/utils/postgresConnectionRetry');
+  const readAccess = () => withPostgresConnectionRetry(
+    () => ports.getOptionalEvidenceAccess({ id: user_id }, project_id, previewPermissions), signal, [200, 700, 1_500]);
+  const access = await readAccess();
   if (!access['automation.ai'] || !access['automation.build']) throw Object.assign(new Error('Automation preview requires AI and build access.'), {statusCode:403});
   if (test_environment_id && !access['environment.view']) throw Object.assign(new Error('Viewing the selected Test Environment is required for Automation preview.'), {statusCode:403});
   if (selectedDataSetId && !access['data.view']) throw Object.assign(new Error('Viewing the selected Test Data Set is required for Automation preview.'), {statusCode:403});
@@ -421,6 +474,7 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
   app_type_kind = application.type || app_type_kind;
   const environment = await require("../../lib/build/automationBuildEnvironment").requireBuildEnvironment(test_environment_id, ports.testEnvironmentService.getTestEnvironment);
   if (environment && (environment.project_id !== project_id || environment.app_type_id && environment.app_type_id !== app_type_id)) throw Object.assign(new Error('The selected Test Environment must belong to this project and application.'), {statusCode:403});
+  require('../../lib/build/automationBuildEnvironment').assertBuildEnvironmentRevision(environment, expected_test_environment_revision);
   const source = Array.isArray(draft.steps) ? draft.steps : [];
   const platform = ports.resolveAutomationDraftSteps(draft, source, { appTypeKind:app_type_kind });
   const automationCaseType = platform.automation_case_type;
@@ -447,12 +501,12 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     ? await require("../../lib/parameters/automationBrowserParameters").loadBrowserParameterResolver({testCase:{...draft,project_id,app_type_id,automation_start_url:startUrl},projectId:project_id,userId:user_id,
       caseValues:{...(draft.parameter_values||{}),...runtime_parameter_values},privateParameterNames:[...(draft.test_data_options?.private_parameter_names||[]),...Object.keys(runtime_parameter_values)],
       steps:dataReferenceSteps,test_environment_id,test_data_set_id:selectedDataSetId || undefined,protectSelectedDataSet:true,
+      expectedEnvironmentRevision:expected_test_environment_revision,
       expectedSelectedDataSetRevision:expected_test_data_set_revision,materialize:allow_browser_actions})
     : require("../../lib/parameters/automationBrowserParameters").createBrowserParameterResolver({testCase:draft,caseValues:{...(draft.parameter_values||{}),...runtime_parameter_values},
       privateParameterNames:[...(draft.test_data_options?.private_parameter_names||[]),...Object.keys(runtime_parameter_values)],steps:dataReferenceSteps,materialize:allow_browser_actions});
   const assertAccess = async () => {
-    signal?.throwIfAborted();
-    const current = await ports.getOptionalEvidenceAccess({ id: user_id }, project_id, previewPermissions);
+    const current = await readAccess();
     if (previewPermissions.some(permission => !current[permission])) throw Object.assign(new Error('Automation preview access changed.'), { statusCode: 403 });
   };
   const recoverPartialPreview = async (error, updates) => {
@@ -486,11 +540,19 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
       integration: { id: integration.id, name: integration.name, model: integration.model }
     };
   };
-  const projectedCase = resolver.projectCase({ ...draft, automation_case_type: automationCaseType, project_id, app_type_id, app_type_kind });
+  const sprintInput = sprintCaseModelContext(sprint_case_input, resolver, dataReferenceSteps, {
+    hasWeb, inspectBrowser: inspect_browser, allowActions: allow_browser_actions
+  });
+  // Workflow steps already enter through the scoped authored-step projection.
+  // Duplicating the raw draft here would bypass that field-level projection.
+  const caseMetadata = sprintInput ? { title:draft.title, description:draft.description, preconditions:draft.preconditions,
+    authoring_mode:draft.authoring_mode, priority:draft.priority, test_case_type:draft.test_case_type } : draft;
+  const projectedCase = resolver.projectCase({ ...caseMetadata, automation_case_type: automationCaseType, project_id, app_type_id, app_type_kind });
   const { data_set: dataSet } = resolver.projectBuildContext({});
   const buildContext = {
     generation_mode: 'complete_case_draft',
     verification_status: 'unverified',
+    ...(sprintInput ? { sprint_case:sprintInput } : {}),
     ...(environment && { environment: { id: environment.id, name: resolver.projectPrivateText(environment.name), base_url: startUrl } }),
     ...(dataSet && { data_set: { id: dataSet.id, name: resolver.projectPrivateText(dataSet.name), mode: dataSet.mode, row_count: dataSet.row_count } })
   };
@@ -544,7 +606,8 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     }
     const complete = browserModelCompletion({
       integration, featureKey, resolver, assertAccess, signal, onProgress,
-      trace: { project_id, app_type_id, actor_id: user_id, automation_case_type: automationCaseType, mcp_context: 'supplied_native_evidence' }
+      trace: { project_id, app_type_id, actor_id: user_id, automation_case_type: automationCaseType, mcp_context: 'supplied_native_evidence',
+        ...(sprintInput && sprintInput.case_client_id === draft.client_id ? { workflow_case_draft_id: sprintInput.case_client_id } : {}) }
     });
     build = await generateWebProgram({
       steps, automationCaseType, resolver, engine, nativeContext, complete, startUrl, brief: additional_context,
@@ -575,9 +638,14 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
       automation_instructions: update.automation_instructions, api_request: update.api_request
     }));
     await validateBuild(build);
+    // A saved-case retry uses the same reviewed dataset as a Sprint Build.
+    // Sample its generators again for the fresh replay and keep fixed inputs.
+    const verificationResolver = wantsVerification && selectedDataSetId
+      && build.browser_evidence?.live_validation?.status === 'observed'
+      ? resolver.forFreshDataSetVerification() : resolver;
     const repair = options.verification_mode === 'verify_repair'
       ? require('../../lib/build/automationSavedBuildVerificationHooks').createBuildVerificationRepair({
-        assertAccess, parameterResolver: resolver, featureKey, parseResponse: ports.extractJsonPayload,
+        assertAccess, parameterResolver: verificationResolver, featureKey, parseResponse: ports.extractJsonPayload,
         completeRepair: ({ prompt, timeoutMs, generationScope, sectionId, beforeDispatch }) =>
           complete({ prompt, phase: generationScope, step: { id: sectionId }, timeoutMs, beforeDispatch }),
         getBuild: () => build,
@@ -589,7 +657,7 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
       : undefined;
     const verification = wantsVerification
       ? await require('../../lib/verification/automationDraftVerification').verifyDraft({
-        steps: nativeStepsFor(build), resolver, startUrl, engine, signal, assertAccess, onProgress, repair,
+        steps: nativeStepsFor(build), resolver: verificationResolver, startUrl, engine, signal, assertAccess, onProgress, repair,
         liveValidation: build.browser_evidence?.live_validation, mode: options.verification_mode, executionDriver: options.verification_driver
       })
       : undefined;

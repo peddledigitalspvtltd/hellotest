@@ -148,6 +148,7 @@ exports.fetchLlmWithRetry = async (url, init = {}, options = {}) => {
       let parsed;
       try { parsed = JSON.parse(require('./llmResponse').getCompletionContent(value).trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'')); } catch { parsed = null; }
       const normalized = require('./aiGenerationContracts').validateNativeArtifactOutput(managed.profile.id, parsed, {testCaseTypes:options.nativeArtifactTestCaseTypes});
+      await options.validateNativeArtifact?.(normalized);
       if (normalized === parsed) return candidate;
       // Keep the raw provider response in tracing while passing the canonical
       // application shape to managed schema validation and feature consumers.

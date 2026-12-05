@@ -7228,6 +7228,42 @@ paths:
         "200": { description: The matching reservation was released. A repeat returns the same outcome. }
         "404": { $ref: "#/components/responses/ErrorResponse" }
         "409": { $ref: "#/components/responses/ErrorResponse" }
+  /automation/codegen/preview:
+    post:
+      tags: [Automation]
+      summary: Preview Playwright Codegen source for a new automation case
+      operationId: previewDraftAutomationCodegen
+      description: >-
+        Statically translates one Playwright Test Codegen case or its action statements for a Web or Unified automation case draft in the selected application.
+        The preview performs no browser, application, or model calls and writes no case or repository entries. Use the returned sections when creating the case.
+      x-required-permissions: [testcase.create, testcase.view, automation.build, automation.code.view, step.manage]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/AutomationCodegenPreviewRequest"
+                - type: object
+                  required: [app_type_id, automation_case_type]
+                  properties:
+                    app_type_id: { type: string, minLength: 1, maxLength: 255 }
+                    automation_case_type: { type: string, enum: [web, unified] }
+      responses:
+        "200":
+          description: Translated sections for case creation, or diagnostics with no translated sections.
+          headers:
+            Cache-Control:
+              schema: { type: string, example: "private, no-store" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AutomationCodegenPreview"
+        "400": { $ref: "#/components/responses/ErrorResponse" }
+        "401": { $ref: "#/components/responses/ErrorResponse" }
+        "403": { $ref: "#/components/responses/ErrorResponse" }
+        "404": { $ref: "#/components/responses/ErrorResponse" }
+        "413": { $ref: "#/components/responses/ErrorResponse" }
   /test-cases/{id}/automation/codegen/preview:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -16040,7 +16076,7 @@ components:
         preview_key:
           type: string
           pattern: '^[0-9a-f]{64}$'
-          description: Present only when ready is true. Binds the source and conversion to the saved Plan snapshot.
+          description: Present only for ready saved-Plan previews. Binds the source and conversion to the saved Plan snapshot.
         sections:
           type: array
           maxItems: 100

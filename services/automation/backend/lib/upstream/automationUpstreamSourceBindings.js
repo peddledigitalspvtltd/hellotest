@@ -129,7 +129,7 @@ function bindUpstreamSourceParameters({source,parameterValues={},privateNames=[]
   const fixedAssertionLiteral=(method,node)=>{
     const expected=fixedAssertions[method],literal=string(node);
     if(!expected?.length||literal===null)return false;
-    if(method!=='toHaveURL')return expected.includes(literal);
+    if(!['toHaveURL','goto'].includes(method))return expected.includes(literal);
     try{return expected.includes(new URL(literal).href);}catch{return false;}
   };
   // A field's accessible name identifies the control, even when an authored
@@ -158,7 +158,7 @@ function bindUpstreamSourceParameters({source,parameterValues={},privateNames=[]
       else if(option?.type==='ArrayExpression'){
         for(const item of option.elements)if(item?.type==='ObjectExpression')properties(item,['label','value'],fixedInputLiterals.option);else data(item,0,fixedInputLiterals.option);
       }else data(option,0,fixedInputLiterals.option);
-    }else if(['goto','waitForURL','getByText'].includes(method))data(args[0]);
+    }else if(['goto','waitForURL','getByText'].includes(method)&&!fixedAssertionLiteral(method,args[0]))data(args[0]);
     else if(method==='getByRole'&&!fieldRoles.has(string(args[0])))properties(args[1],['name'],string(args[0])==='option'?fixedInputLiterals.option:[]);
     else if(method==='filter')properties(args[0],['hasText','hasNotText']);
     else if(root(node.callee)==='expect'){

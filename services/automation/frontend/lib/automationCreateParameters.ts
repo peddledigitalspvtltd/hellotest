@@ -8,7 +8,7 @@ import { casePrivateParameterNames, collectPrivateParameterNames } from "@hellot
 export function buildAutomationCreateParameters({ dataSet, sources, draftSteps, suites, suiteIds, draftParameterValues = {}, privateParameterNames = [] }: {
   dataSet?: TestDataSet;
   sources: Array<{ testCase: Pick<TestCase, "parameter_values" | "inherited_parameter_values" | "effective_parameter_values" | "effective_parameter_overrides" | "test_data_options" | "effective_private_parameter_names">; steps: TestStep[] }>;
-  draftSteps: Array<Pick<TestStep, "id" | "action" | "expected_result"> & {api_request?: TestStep["api_request"]}>;
+  draftSteps: Array<Pick<TestStep, "id" | "action" | "expected_result"> & Partial<Pick<TestStep, "automation_code" | "api_request">>>;
   draftParameterValues?: Record<string,string>;
   privateParameterNames?: string[];
   suites: Array<Pick<TestSuite, "id" | "parameter_values">>;
@@ -34,7 +34,7 @@ export function buildAutomationCreateParameters({ dataSet, sources, draftSteps, 
     ...collectSensitiveDataSetParameterNames(dataSet), ...sources.flatMap(({testCase}) => casePrivateParameterNames(testCase)), ...privateParameterNames
   ]);
   const definitions = collectCaseStepParameters({
-    steps: [...sources.flatMap(source => source.steps), ...draftSteps.map(step => ({ ...step, automation_code: null, api_request: step.api_request || null }))],
+    steps: [...sources.flatMap(source => source.steps), ...draftSteps.map(step => ({ ...step, automation_code: step.automation_code || null, api_request: step.api_request || null }))],
     inheritedValues: sourceValues, availableValues: combinedValues, dataSet,
     privateNames: [...sources.flatMap(({ testCase }) => casePrivateParameterNames(testCase)), ...privateParameterNames]
   }).map(parameter => sensitiveNames.has(parameter.name) ? { ...parameter, sensitive: true } : parameter);

@@ -3,8 +3,8 @@ import type { AgenticWorkflowFailureDetails } from '@hellotest/platform/frontend
 import { useCapabilityAccess } from '@hellotest/platform/frontend/src/platform/hooks/useCapabilityAccess';
 import { agenticApi } from '../api.client';
 import { WorkflowAutomationSections } from './WorkflowAutomationSections';
-import { WorkflowFailureResolution } from './WorkflowFailureDetails';
-import { automationExecutionIssue, automationVerificationId, isPreparedCaseData, workflowPublicationReceipts, type AutomationInputRequired, type SprintAutomation, type SprintAutomationRow, type SprintTestData } from './sprintDraftResults';
+import { WorkflowFailureDetails } from './WorkflowFailureDetails';
+import { automationBuildObserved, automationExecutionIssue, automationVerificationId, isPreparedCaseData, workflowPublicationReceipts, type AutomationInputRequired, type SprintAutomation, type SprintAutomationRow, type SprintTestData } from './sprintDraftResults';
 import { AutomationReconciliationNotice, AutomationRequiredInputs, AutomationVerificationStatus } from './WorkflowAutomationEvidence';
 import { WorkflowTestDataDetails } from './WorkflowTestDataResult';
 
@@ -34,10 +34,13 @@ function SprintAutomationCaseData({row, index, clientId}: {row: SprintAutomation
 function ScriptOutcome({draft}: {draft:SprintAutomation}) {
   const issue = automationExecutionIssue(draft);
   return <>
-    <p role="status">{issue || (automationVerificationId(draft) ? 'Verified in an isolated browser check' : 'Generated, unverified')}</p>
+    <p role="status">{issue || (automationVerificationId(draft) ? 'Verified in an isolated browser check'
+      : automationBuildObserved(draft) ? 'Browser actions observed · Replay pending' : 'Generated, unverified')}</p>
     {(draft.blocked_steps?.length || draft.required_inputs?.required_parameters?.length)
       ? <AutomationRequiredInputs input={{...draft.required_inputs,blocked_steps:draft.blocked_steps}} /> : null}
-    {draft.live_validation?.status === 'blocked' && draft.live_validation.reason ? <p>{draft.live_validation.reason}</p> : null}
+    {draft.live_validation?.status === 'blocked' && draft.live_validation.reason ? <p>
+      {draft.live_validation.stopped_at_step_order != null ? `Section ${draft.live_validation.stopped_at_step_order} · ` : ''}{draft.live_validation.reason}
+    </p> : null}
     {draft.side_effects?.browser_effect_dispatched && draft.completion_status === 'partial' ? <AutomationReconciliationNotice /> : null}
   </>;
 }
@@ -67,7 +70,7 @@ export function WorkflowAutomationResult({value,runId,nodeId,projectId,iteration
     {result.manual_case.id && can('testcase.view') && <a href={`/test-cases?case=${encodeURIComponent(result.manual_case.id)}`}>Open manual Test Case</a>}
     {!scriptOnly && result.test_data && <AutomationCaseData data={result.test_data} />}
     {input && <AutomationRequiredInputs input={input} />}
-    {result.automation_failure && <div role="status"><p>{result.automation_failure.message}</p><WorkflowFailureResolution value={result.automation_failure.resolution}/>
+    {result.automation_failure && <div role="status"><p>{result.automation_failure.message}</p><WorkflowFailureDetails value={result.automation_failure}/>
       {(result.automation_failure.reconciliation_required || result.automation_failure.outcome_unknown) && <AutomationReconciliationNotice />}
     </div>}
     {draft && <>
@@ -108,7 +111,7 @@ export function WorkflowSprintAutomationResult({ value, publication, projectId, 
     {row.automation_failures?.map((item, itemIndex) => item && <div role="status" key={itemIndex}>
       <p>{item.message}</p>
       {!scriptOnly && <SprintAutomationCaseData row={row} index={item.case_index} clientId={item.client_id} />}
-      <WorkflowFailureResolution value={item.resolution}/>
+      <WorkflowFailureDetails value={item}/>
       {(item.reconciliation_required || item.outcome_unknown) && <AutomationReconciliationNotice />}
     </div>)}
   </section>)}</>;

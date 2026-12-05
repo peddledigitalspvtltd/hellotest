@@ -105,6 +105,7 @@
     "./backend/src/utils/toolArgumentValidation": "./backend/src/utils/toolArgumentValidation.js",
     "./backend/src/utils/upstreamLlmError": "./backend/src/utils/upstreamLlmError.js",
     "./backend/src/utils/llmCapacityRetry": "./backend/src/utils/llmCapacityRetry.js",
+    "./backend/src/utils/postgresConnectionRetry": "./backend/src/utils/postgresConnectionRetry.js",
     "./backend/workers": "./backend/workers.js",
     "./client": "./frontend/api.client.ts",
     "./frontend/api.client": "./frontend/api.client.ts",

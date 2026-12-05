@@ -2,6 +2,8 @@ import type { AgenticWorkflowNode } from "@hellotest/platform/frontend/src/types
 
 export const SPRINT_INPUT_DEFAULTS = { sprint_id: "" };
 const legacyDefaults = { integration_id: "", max_cases_per_story: 5, authoring_mode: "structured", automation_start_url: "", generation_instructions: "" };
+export const sprintCaseLimitDefault = (settings?: Record<string, unknown>) => settings?.template_id === 'sprint-automator'
+  && Number(settings.template_version) >= 9 ? 1 : legacyDefaults.max_cases_per_story;
 
 export function isSprintAutomator(nodes: AgenticWorkflowNode[]) {
   return nodes.some(node => ["sprintStories", "workspaceSprintStories"].includes(String(node.data.apiResource)))
@@ -37,7 +39,7 @@ export function restoredSprintInput(settings: Record<string, unknown>) {
 }
 
 /** Preserve saved node customizations while moving legacy trigger settings to their owner. */
-export function migrateSprintConfiguration(nodes: AgenticWorkflowNode[], input: Record<string, unknown>) {
+export function migrateSprintConfiguration(nodes: AgenticWorkflowNode[], input: Record<string, unknown>, settings?: Record<string, unknown>) {
   if (!isSprintAutomator(nodes)) return { nodes, input };
   const migrated = nodes.map(node => {
     if (node.data.kind !== "artifactTask") return node;
@@ -46,7 +48,7 @@ export function migrateSprintConfiguration(nodes: AgenticWorkflowNode[], input: 
     // Empty used to mean "inherit trigger model", so retain that effective model.
     if (typeof input.integration_id === "string" && input.integration_id && !data.llmIntegrationId) data.llmIntegrationId = input.integration_id;
     if (data.artifactTask === "test-case-generation") {
-      inherit("maxCasesPerStory", input.max_cases_per_story ?? 5);
+      inherit("maxCasesPerStory", input.max_cases_per_story ?? sprintCaseLimitDefault(settings));
       inherit("authoringMode", input.authoring_mode ?? "structured");
       inherit("generationInstructions", input.generation_instructions ?? "");
     }

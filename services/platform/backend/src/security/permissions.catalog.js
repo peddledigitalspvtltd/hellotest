@@ -607,6 +607,7 @@ const ROUTE_PERMISSION_RULES = [
   ["POST", "/executions/:id/local-dispatch", "automation.run.local"],
   ["POST", "/automation/browser-bridges", "automation.build"],
   ["POST", "/automation/browser-preflight", "automation.build"],
+  ["POST", "/automation/codegen/preview", "automation.build"],
   ["GET", "/automation/build-scorecard", "automation.view"],
   ["PUT", "/executions/:id", "run.update"],
   ["PUT", "/executions/:id/cases/:testCaseId/assignment", "run.update"],

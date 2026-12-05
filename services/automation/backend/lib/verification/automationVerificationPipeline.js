@@ -57,7 +57,7 @@ async function runVerificationPipeline({ mode = 'generate_only', driver = 'mcp',
     try {
         let receipt = await execute({ mode: 'authorized_run', allow_mutations: true });
         if (receipt.status === 'passed' && receipt.verification_status === 'verified') {
-            await report('passed', 'complete', `The exact ${draft ? 'draft' : 'saved'} instructions passed an isolated Chromium run.`);
+            await report('passed', 'complete', `The exact ${draft ? 'draft' : 'saved'} instructions passed an isolated Chromium run with one set of resolved inputs.`);
             return summary;
         }
         if (mode !== 'verify_repair' || !receipt.failure || ['unknown', 'cancelled', 'timed_out'].includes(receipt.status)) {
@@ -69,7 +69,7 @@ async function runVerificationPipeline({ mode = 'generate_only', driver = 'mcp',
         // Never repair an oracle or an unknown mutation. A lookup failed before the
         // interaction is the only first version repair boundary.
         const failedOperation = current.find(section => section.step_id === failure.step_id)?.operations[failure.operation_index - 1];
-        if (!failedOperation || !interaction(failedOperation) || failure.action_outcome !== 'not_attempted' || failure.code !== 'AUTOMATION_VERIFICATION_LOCATOR_UNRESOLVED' || !receipt.snapshot) {
+        if (!failedOperation?.arguments.locator || !interaction(failedOperation) || failure.action_outcome !== 'not_attempted' || failure.code !== 'AUTOMATION_VERIFICATION_LOCATOR_UNRESOLVED' || !receipt.snapshot) {
             await report('blocked', 'complete', 'This failure needs review; its assertion, data or application behavior cannot be changed automatically.');
             return summary;
         }

@@ -8,6 +8,36 @@ const synthetic = require('@hellotest/ai/services/aiTestDataGeneration');
 const story = { id: 'story-1', title: 'Create an employee' };
 const packet = { story_id: story.id, story_revision: 7 };
 const run = (nodes = []) => ({ project_id: 'project-1', app_type_id: 'app-1', input_payload: {}, workflow_snapshot: { nodes } });
+const sprintV9 = (nodes = [], edges = []) => ({ ...run(), id: 'sprint-v9-run',
+  workflow_snapshot: { nodes, edges, settings: { template_id: 'sprint-automator', template_version: 9 } } });
+
+test('Sprint Case Generation receives only available authorized binding names from its connected nodes', async t => {
+  t.mock.method(dataSets, 'getTestDataSet', async id => ({ id, project_id: 'project-1', app_type_id: 'app-1', mode: 'table', rows: [
+    { 't.project_name': 'Private example {{randomString:10}}', 'app name': 'Internal private title',
+      't.username': 'another identity', 'r.password': 'another secret', 't.partial': 'absent in another row' },
+    { 't.project_name': 'Private example {{randomString:10}}', 'app name': 'Another private title',
+      't.username': 'another identity', 'r.password': 'another secret' }
+  ] }));
+  t.mock.method(automationInputs, 'selectedEnvironment', async ({ options }) => ({ id: options.testEnvironmentId, variables: [
+    { key: 'username', is_secret: true, has_stored_value: true },
+    { key: 'password', is_secret: true, has_stored_value: true },
+    { key: 'missing', is_secret: true, has_stored_value: false }
+  ] }));
+  const caseNode = { id: 'generate', data: { kind: 'artifactTask', artifactTask: 'test-case-generation' } };
+  const dataNode = { id: 'data', data: { kind: 'artifactTask', artifactTask: 'test-data-generator', testDataSource: 'dataset', testDataSetId: 'data-1' } };
+  const build = { id: 'build', data: { kind: 'artifactTask', artifactTask: 'automation-engineer', testEnvironmentId: 'environment-1' } };
+  const outOfPath = { id: 'other', data: { ...dataNode.data, testDataSetId: 'unrelated-data' } };
+  const accessCalls = [];
+  const scope = sprintV9([caseNode, dataNode, build, outOfPath], [{ source: 'generate', target: 'data' }, { source: 'data', target: 'build' }]);
+  const input = await generator.sprintGenerationInputCatalog({ run: scope, node: caseNode, user: { id: 'actor-1' },
+    access: async (...args) => accessCalls.push(args) });
+  assert.deepEqual(accessCalls, [[{ id: 'actor-1' }, 'project-1', ['data.view']]]);
+  assert.deepEqual(input, { testDataSetId: 'data-1', catalog: { runtime_parameters: ['@r.password', '@r.username'],
+    dataset_parameters: [{ reference: '@r.[app name]', binding: 'configured' }, { reference: '@t.project_name', binding: 'fresh_sample' }] } });
+  assert.doesNotMatch(JSON.stringify(input), /Internal private|randomString|another secret|unrelated-data|partial/);
+  await assert.rejects(generator.sprintGenerationInputCatalog({ run: scope, node: caseNode, user: { id: 'actor-1' },
+    access: async () => { throw Object.assign(new Error('Denied'), { statusCode: 403 }); } }), { statusCode: 403 });
+});
 
 test('dataset mode maps case parameters by name without exposing dataset values', async t => {
   t.mock.method(dataSets, 'getTestDataSet', async id => ({ id, project_id: 'project-1', app_type_id: 'app-1', name: 'HR fixtures', mode: 'table',
@@ -50,6 +80,120 @@ test('synthetic mode uses deterministic safe fallback when the generator is unav
   assert.match(prompts[0].promptInstruction,/never generate passwords, tokens or secrets/i);
 });
 
+test('Sprint synthetic preparation uses authored value formats without copying sensitive values or inventing the test oracle', async t => {
+  const model = t.mock.method(synthetic, 'preview', async request => {
+    const context = JSON.parse(request.additionalContext);
+    const sample = context.input_type === 'email' ? 'four words which fail validation'
+      : context.input_type === 'telephone' ? 'unexpected phone format' : 'Stone';
+    return { suggestions: [{ value: sample }] };
+  });
+  const draft = { client_id: 'create-contact', title: 'Register a new customer contact',
+    parameter_values: { first_name: 'Reviewed Firstname', nickname: '', password: 'private-secret', 't.last_name': '[Required: Test Data]' },
+    steps: [
+      { action: 'Enter @t.first_name, @t.last_name and fill @t.nickname', expected_result: 'The name fields are accepted.' },
+      { action: 'Enter @t.email and fill @t.phone', expected_result: 'The contact details are accepted.' },
+      { action: 'Verify @t.expected_reference', expected_result: 'The generated reference matches the reviewed expected result.' },
+      { action: 'Apply @t.password', expected_result: 'The reviewed protected input remains unchanged.' },
+    ] };
+  const result = await generator.prepareCase({ run: sprintV9(), node: { data: {} }, user: { id: 'actor-1' },
+    access: async () => {}, story, draft, steps: draft.steps });
+  assert.equal(model.mock.callCount(), 3);
+  const prompts = model.mock.calls.map(call => call.arguments[0]);
+  const firstRequest = JSON.parse(prompts[0].additionalContext);
+  assert.deepEqual(firstRequest.supplied_case_inputs, [
+    { parameter: 't.first_name', format: 'words separated by spaces' },
+    { parameter: 't.nickname', format: 'intentional blank' },
+  ]);
+  assert.deepEqual(JSON.parse(prompts[1].additionalContext).earlier_fictional_values, [{ parameter: 't.last_name', value: 'Stone' }]);
+  assert.doesNotMatch(JSON.stringify(prompts), /Reviewed Firstname|private-secret/);
+  assert.match(result.parameter_values['t.email'], /^[a-z]+\.stone\.\d+@example\.test$/);
+  assert.match(result.parameter_values['t.phone'], /^\+1-202-555-01\d{2}$/);
+  assert.deepEqual(result.missing_parameter_details, [{ parameter: 't.expected_reference', reason: 'reviewed_expectation_required', step_orders: [3] }]);
+  assert.equal(result.parameter_sources['t.email'].source, 'deterministic_fallback');
+  assert.equal(result.parameter_sources['t.password'].source, 'case');
+  const prepared = generator.automationDraftWithData(draft, result);
+  assert.equal(prepared.parameter_values.first_name, 'Reviewed Firstname');
+  assert.equal(prepared.parameter_values.nickname, '');
+  assert.deepEqual(prepared.steps, draft.steps);
+});
+
+test('Sprint dataset mode synthesizes only wholly absent ordinary case inputs and retains other source gaps', async t => {
+  t.mock.method(dataSets, 'getTestDataSet', async id => ({ id, project_id: 'project-1', mode: 'table',
+    rows: [{ region: 'Mumbai', department: 'Engineering' }, { region: 'Pune' }] }));
+  const model = t.mock.method(synthetic, 'preview', async () => ({ suggestions: [{ value: 'Cedar Ridge QA' }] }));
+  const access = t.mock.fn(async () => {});
+  const draft = { client_id: 'project-case', title: 'Create a new project', parameter_values: { 't.note': '', 't.project_name': '[Required: Test Data]' },
+    steps: [
+      { action: 'Enter @t.project_name and leave @t.note blank', expected_result: 'The project form accepts the details.' },
+      { action: 'Choose @t.region and select @t.department', expected_result: 'The project scope is selected.' },
+      { action: 'Verify @t.expected_reference', expected_result: 'The project reference is displayed.' },
+      { action: 'Look up the existing project @t.project_id', expected_result: 'The linked project is shown.' }
+    ] };
+  const input = { run: sprintV9(), node: { data: { testDataSource: 'dataset', testDataSetId: 'shared-data' } },
+    user: { id: 'actor-1' }, access, draft, steps: draft.steps };
+  const result = await generator.prepareCase(input);
+  assert.equal(result.status, 'needs_input');
+  assert.equal(result.source, 'dataset');
+  assert.deepEqual(result.parameter_values, { 't.project_name': 'Cedar Ridge QA' });
+  assert.deepEqual(result.parameter_bindings, { 't.region': 'r.region' });
+  assert.deepEqual(result.missing_parameter_details, [
+    { parameter: 't.department', reason: 'dataset_binding_missing', step_orders: [2] },
+    { parameter: 't.expected_reference', reason: 'reviewed_expectation_required', step_orders: [3] },
+    { parameter: 't.project_id', reason: 'reviewed_fixture_required', step_orders: [4] },
+  ]);
+  assert.equal(model.mock.callCount(), 1);
+  assert.deepEqual(access.mock.calls.map(call => call.arguments[2]), [['data.view'], ['data.ai']]);
+  assert.doesNotMatch(JSON.stringify(model.mock.calls[0].arguments[0]), /Mumbai|Pune|Engineering/);
+  const prepared = generator.automationDraftWithData(draft, result);
+  assert.deepEqual(prepared.test_data_set_ids, ['shared-data']);
+  assert.equal(prepared.parameter_values['t.note'], '');
+  assert.match(prepared.steps[1].action, /@r.region.*@t.department/);
+  const v8 = await generator.prepareCase({ ...input, run: { ...input.run, workflow_snapshot: {
+    ...input.run.workflow_snapshot, settings: { template_id: 'sprint-automator', template_version: 8 },
+  } } });
+  assert.equal(v8.parameter_sources['t.project_name'], undefined);
+  assert.deepEqual(v8.missing_parameters, ['t.project_name', 't.department', 't.expected_reference', 't.project_id']);
+  assert.equal(model.mock.callCount(), 1);
+});
+
+test('Sprint dataset mode surfaces missing synthesis permission per input without asking the model', async t => {
+  t.mock.method(dataSets, 'getTestDataSet', async id => ({ id, project_id: 'project-1', mode: 'table', rows: [{ region: 'east' }] }));
+  const model = t.mock.method(synthetic, 'preview', async () => { throw new Error('A denied action must never dispatch.'); });
+  const draft = { title: 'Create a project', steps: [{ action: 'Enter @t.project_name and select @t.region', expected_result: 'The project form is ready.' }] };
+  const result = await generator.prepareCase({ run: sprintV9(), node: { data: { testDataSource: 'dataset', testDataSetId: 'shared-data' } },
+    user: { id: 'actor-1' }, draft, steps: draft.steps, access: async (_user, _project, keys) => {
+      if (keys.includes('data.ai')) throw Object.assign(new Error('Permission required: data.ai'), { statusCode: 403 });
+    } });
+  assert.equal(model.mock.callCount(), 0);
+  assert.deepEqual(result.parameter_bindings, { 't.region': 'r.region' });
+  assert.deepEqual(result.missing_parameter_details, [{ parameter: 't.project_name', reason: 'synthetic_permission_required', step_orders: [1] }]);
+});
+
+test('Sprint dataset and synthetic modes respect the linked environment role even when dataset credentials overlap', async t => {
+  const environment = require('@hellotest/testing/backend/services/testEnvironment.service');
+  t.mock.method(environment, 'getTestEnvironment', async id => ({ id, project_id: 'project-1', app_type_id: 'app-1',
+    variables: [{ key: 'username', value: 'configured-actor' }, { key: 'password', value: '', is_secret: true, has_stored_value: false }] }));
+  t.mock.method(dataSets, 'getTestDataSet', async id => ({ id, project_id: 'project-1', mode: 'table',
+    rows: [{ username: 'different-actor', password: 'wrong-secret', region: 'west' }] }));
+  const model = t.mock.method(synthetic, 'preview', async () => { throw new Error('Protected inputs are never synthesized.'); });
+  const node = { id: 'data', data: { testDataSource: 'dataset', testDataSetId: 'shared-data' } };
+  const build = { id: 'build', data: { kind: 'artifactTask', artifactTask: 'automation-engineer', testEnvironmentId: 'qa-env' } };
+  const draft = { title: 'Open an authenticated session', steps: [
+    { action: 'Sign in with @t.username and @r.password', expected_result: 'The dashboard appears.' },
+  ] };
+  const input = { run: sprintV9([node, build], [{ source: 'data', target: 'build' }]), user: { id: 'actor-1' },
+    access: async () => {}, draft, steps: draft.steps };
+  for (const testDataNode of [node, { ...node, data: {} }]) {
+    const result = await generator.prepareCase({ ...input, node: testDataNode });
+    assert.equal(result.status, 'needs_input');
+    assert.deepEqual(result.parameter_sources, { 't.username': { source: 'test_environment' } });
+    assert.deepEqual(result.missing_parameter_details, [{ parameter: 'r.password', reason: 'protected_environment_binding_missing', step_orders: [1] }]);
+    assert.deepEqual(result.parameter_bindings || {}, {});
+    assert.doesNotMatch(JSON.stringify(result), /configured-actor|different-actor|wrong-secret/);
+  }
+  assert.equal(model.mock.callCount(), 0);
+});
+
 test('synthetic generation never invents authentication credentials', async t => {
   let calls = 0;
   t.mock.method(synthetic, 'preview', async () => { calls++; return { suggestions: [{ value: 'invented-password' }] }; });
@@ -62,6 +206,34 @@ test('synthetic generation never invents authentication credentials', async t =>
   assert.equal(result.status, 'needs_input');
   assert.deepEqual(result.missing_parameters.sort(), ['t.password', 't.username']);
   assert.equal(JSON.stringify(result).includes('invented-password'), false);
+});
+
+test('connected Sprint reports missing runtime fixture bindings for both data sources without inventing values', async t => {
+  const fixtureId = 'selected-fixture';
+  let attempts = 0;
+  const read = t.mock.method(dataSets, 'getTestDataSet', async id => {
+    if (++attempts === 1) throw Object.assign(new Error('Temporary database connection shortage'), { code: '53300' });
+    return { id, project_id: 'project-1', app_type_id: 'app-1', mode: 'table', rows: [{ admin_email: 'reviewer@example.test' }] };
+  });
+  const model = t.mock.method(synthetic, 'preview', async () => { throw new Error('Runtime values are never synthesized.'); });
+  const draft = { title: 'Sign in with a provisioned user', parameter_values: {}, steps: [
+    { action: 'Enter @r.admin_email and @r.admin_password', expected_result: 'The authenticated dashboard is displayed.' }
+  ] };
+  const pipelineRun = run();
+  pipelineRun.workflow_snapshot.settings = { template_id: 'sprint-automator', template_version: 8 };
+  const input = { run: pipelineRun, user: { id: 'actor-1' }, access: async () => {}, draft, steps: draft.steps };
+  const syntheticResult = await generator.prepareCase({ ...input, node: { data: { testDataSource: 'synthetic' } }, configured: new Set(['r.admin_email']) });
+  const datasetResult = await generator.prepareCase({ ...input, node: { data: { testDataSource: 'dataset', testDataSetId: fixtureId } } });
+  for (const result of [syntheticResult, datasetResult]) {
+    assert.equal(result.status, 'needs_input');
+    assert.deepEqual(result.missing_parameter_details, [{ parameter: 'r.admin_password', reason: 'runtime_binding_missing', step_orders: [1] }]);
+    assert.deepEqual(result.parameter_values, {});
+  }
+  assert.equal(read.mock.callCount(), 2);
+  assert.equal(model.mock.callCount(), 0);
+  assert.deepEqual(syntheticResult.parameter_sources, { 'r.admin_email': { source: 'automation_node' } });
+  assert.deepEqual(datasetResult.parameter_bindings, { 'r.admin_email': 'r.admin_email' });
+  assert.doesNotMatch(JSON.stringify(datasetResult), /reviewer@example/);
 });
 
 test('authored static inputs and runtime generators stay in their original scopes', async t => {

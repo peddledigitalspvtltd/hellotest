@@ -24,6 +24,15 @@ const stages = new Map([
   ['automation.llm.failed', 'needs_attention'],
   ['automation.agent.verification', 'verification']
 ]);
+const buildStages = new Set(stages.values());
+
+function projectBuildPosition(progress) {
+  if (!buildStages.has(progress?.stage)) return;
+  const { stage, active_step_order: step, total_sections: total } = progress;
+  const validTotal = Number.isSafeInteger(total) && total > 0 && total <= 200;
+  return { stage, ...(validTotal ? { total_sections: total } : {}),
+    ...(validTotal && Number.isSafeInteger(step) && step > 0 && step <= total ? { active_step_order: step } : {}) };
+}
 
 // Interpret sparse progress against the authored plan and keep the reported
 // completion count monotonic. A completed section can still need verification.
@@ -154,5 +163,5 @@ function createAutomationCheckpointReporter({ builderContract, inputFingerprint,
   };
 }
 
-module.exports = { createBuildProgress, createAutomationCheckpointReporter };
+module.exports = { createBuildProgress, createAutomationCheckpointReporter, projectBuildPosition };
 

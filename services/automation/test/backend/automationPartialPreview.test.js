@@ -30,8 +30,35 @@ test('partial preview retains the validated instructions and exact pending inten
   assert.equal(result.steps[2].api_request, null);
   assert.equal(result.side_effects.browser_effect_dispatched, true);
   assert.equal(result.executable, undefined);
-  assert.deepEqual(result.blocked_steps, [{ step_id: 'submit', dependency_type: 'parameter',
+  assert.deepEqual(result.blocked_steps, [{ step_id: 'submit', step_order: 2, dependency_type: 'parameter',
     reason: 'Supply private [private parameter value]', required_context: [], required_parameters: ['t.account'] }]);
+});
+
+test('a partial browser build records the affected step and safe failure reason', () => {
+  const result = partialPreview({ steps, updates:prefix, projectText, error:{
+    code:'AUTOMATION_BROWSER_TOOL_BUDGET_EXHAUSTED', active_step_id:'submit', message:'private lower-level runner response'
+  } });
+  assert.equal(result.blocked_steps[0].code,'AUTOMATION_BROWSER_TOOL_BUDGET_EXHAUSTED');
+  assert.equal(result.blocked_steps[0].step_order,2);
+  assert.match(result.blocked_steps[0].reason,/browser observation limit/);
+  assert.doesNotMatch(JSON.stringify(result),/private lower-level runner response/);
+});
+
+test('a provider timeout returns validated earlier sections with no executable assertion for the interrupted section', () => {
+  const error = {code:'DEPENDENCY_TIMEOUT', dependency:'llm-provider', failure_stage:'model', active_step_id:'submit',
+    effect_dispatched:true, publicMessage:'PRIVATE_PROVIDER_MESSAGE'};
+  const result = partialPreview({steps,updates:prefix,projectText,error});
+  assert.equal(result.completion_status,'partial');
+  assert.equal(result.verification_status,'unverified');
+  assert.deepEqual(result.completed_step_ids,['open']);
+  assert.equal(result.steps[1].automation_code,null);
+  assert.equal(result.blocked_steps[0].code,'DEPENDENCY_TIMEOUT');
+  assert.equal(result.blocked_steps[0].step_order,2);
+  assert.match(result.blocked_steps[0].reason,/model timed out/);
+  assert.doesNotMatch(JSON.stringify(result),/PRIVATE_PROVIDER_MESSAGE/);
+  for (const changes of [{dependency:'testengine'}, {failure_stage:'browser'}, {outcome_unknown:true}]) {
+    assert.equal(partialPreview({steps,updates:prefix,projectText,error:{...error,...changes}}),null);
+  }
 });
 
 test('blocked first sections remain visible and unknown effects, revoked access, and invalid receipts are not partial drafts', () => {

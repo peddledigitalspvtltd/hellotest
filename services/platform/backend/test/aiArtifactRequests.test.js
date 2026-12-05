@@ -228,6 +228,167 @@ test('single-Story generation retains all eight canonical criteria and custom fi
  for(const value of [...complete.acceptance_criteria,...Object.values(complete.additional_fields)])assert.equal(JSON.stringify(prompt).split(value).length-1,1);
 });
 
+test('Sprint Story drafting pins the applicant journey to a selected criterion and uses the actual Story for retrieval', async () => {
+  const current = { ...story, acceptance_criteria: ['An approved invoice shows the reviewed amount and Approved status.'] };
+  const witnessed = { ...validCase, steps: [
+    { action: 'Open the submitted invoice', expected_result: 'The invoice shows its reviewed amount' },
+    { action: 'Approve the invoice', expected_result: 'The reviewed invoice amount remains visible and the invoice status is Approved.' }
+  ], story_outcome: { evidence_ref: 'AC1', source_excerpt: 'the reviewed amount and Approved status' } };
+  const fixture = providerFixture({ testCases: [witnessed] });
+  const retrieval = [];
+  const service = load('requirementDesign.service', { ...fixture.overrides,
+    './aiKnowledge.service': { buildKnowledgeContextPackage: async (_project, input) => { retrieval.push(input.query); return { knowledge: [] }; } }
+  });
+  const result = await service.previewRequirementsTestCases({ requirements: [current], appType, max_cases: 1, sprint_story_journey: true,
+    additional_context: 'Follow the complete happy path throughout the selected Story.' });
+  const model = fixture.calls[0];
+  const prompt = JSON.parse(model.body.messages[1].content);
+  assert.equal(prompt.story_journey.selected_story, 'R1');
+  assert.deepEqual(prompt.story_journey.evidence.find(item => item.ref === 'AC1'), { ref: 'AC1', excerpt: current.acceptance_criteria[0] });
+  assert.ok(prompt.application_contract.output_schema.properties.testCases.items.required.includes('story_outcome'));
+  assert.match(prompt.application_contract.step_guidance, /Open the relevant page, dialog, or selection control before checking its contents/);
+  assert.match(prompt.application_contract.step_guidance, /state observable on arrival/);
+  assert.equal(typeof model.policy.validateNativeArtifact, 'function', 'The buffered provider contract can correct a draft with missing Story evidence');
+  assert.match(model.body.messages[0].content, /the Test Data workflow stage owns generated values/);
+  assert.match(model.policy.contextRetrievalQuery, /Approve invoice.*Approved status/s);
+  assert.match(retrieval[0], /Approve invoice.*Approved status/s);
+  assert.doesNotMatch(retrieval[0], /Follow the complete happy path/);
+  assert.deepEqual(result.cases[0].story_outcome, witnessed.story_outcome);
+  for (const failing of [
+    { ...witnessed, requirement_refs: [] },
+    { ...witnessed, story_outcome: { evidence_ref: 'AC1', source_excerpt: 'Unrelated acceptance criterion' } },
+    { ...witnessed, steps: [{ action: 'Open the browser Settings page', expected_result: 'The settings panel is visible.' }] },
+    { ...witnessed, steps: [{ action: 'Open the browser Settings page', expected_result: 'The invoice status is Approved.' }] }
+  ]) {
+    await assert.rejects(model.policy.validateNativeArtifact({ testCases: [failing] }), { code: 'AI_NATIVE_CONTRACT_INVALID' });
+  }
+});
+
+test('Sprint journeys retain cited output bindings and reject duplicate business journeys', async () => {
+  const { createSprintCaseJourney } = require(sourceFile('sprintCaseJourney.js'));
+  const evidence = 'After creating the project, the workspace shows @t.project_name and @t.app_name.';
+  const source = { ref: 'R1', title: 'Create a private project', acceptance_criteria: [evidence], gherkin_scenarios: [] };
+  const catalog = { runtime_parameters: ['@r.username'], dataset_parameters: [{ reference: '@t.project_name', binding: 'fresh_sample' }] };
+  const journey = createSprintCaseJourney(source, 2, 'structured', catalog);
+  const accurate = { ...validCase, story_outcome: { evidence_ref: 'AC1', source_excerpt: evidence }, steps: [
+    { action: 'Enter @t.project_name and @t.app_name in the private project form', expected_result: 'The project form shows the configured application.' },
+    { action: 'Create the project', expected_result: 'The workspace Project shows @t.project_name and Application shows @t.app_name.' }
+  ] };
+  assert.deepEqual(journey.prompt.configured_input_references, catalog);
+  await journey.validate({ testCases: [accurate] });
+  const incomplete = { ...accurate, steps: [accurate.steps[0], { ...accurate.steps[1], expected_result: 'The workspace Project shows @t.project_name.' }] };
+  await assert.rejects(journey.validate({ testCases: [incomplete] }), error =>
+    error.validation_errors.some(issue => issue.issue === 'preserve_cited_result_parameters: t.app_name'));
+  await assert.rejects(journey.validate({ testCases: [accurate, { ...accurate, title: 'A different title' }] }), error =>
+    error.validation_errors.some(issue => issue.issue === 'cover_a_distinct_story_journey'));
+});
+
+test('Sprint generation keeps an existing role as a fixture while preserving the later role check', async () => {
+  const { createSprintCaseJourney } = require(sourceFile('sprintCaseJourney.js'));
+  const evidence = 'The Selected user detail shows the configured member name.';
+  const source = { ref: 'R1', title: 'Create a workspace member', acceptance_criteria: [evidence], gherkin_scenarios: [] };
+  const draft = { ...validCase, description: 'Provision a workspace member.', story_outcome: { evidence_ref: 'AC1', source_excerpt: evidence }, steps: [
+    { action: 'Open People → Users at /people?view=users', expected_result: 'People → Users is displayed for the current workspace and the existing member role is available for selection.' },
+    { action: 'Open the Create user dialog on People → Users', expected_result: 'The Create user dialog is visible.' },
+    { action: 'Choose the existing member role in the role selector', expected_result: 'The role selector shows member as the selected role.' },
+    { action: 'Create the workspace member', expected_result: evidence }
+  ] };
+  const journey = createSprintCaseJourney(source, 1, 'structured');
+  const input = { testCases: [draft] };
+  await assert.rejects(journey.validate(input), { code: 'AI_NATIVE_CONTRACT_INVALID' });
+  const normalized = journey.normalize(input);
+  await journey.validate(normalized);
+  assert.match(normalized.testCases[0].description, /existing member role is available for selection/i);
+  assert.equal(normalized.testCases[0].steps[0].expected_result, 'People → Users is displayed for the current workspace');
+  assert.deepEqual(normalized.testCases[0].steps.slice(1), draft.steps.slice(1));
+  assert.deepEqual(journey.normalize(normalized), normalized);
+  const explicit = { testCases: [{ ...draft, story_outcome: { evidence_ref: 'AC1', source_excerpt: 'the existing member role is available for selection' } }] };
+  assert.deepEqual(journey.normalize(explicit), explicit, 'An explicitly cited availability check retains its oracle.');
+});
+
+test('Sprint journeys keep existing fixtures out of premature UI availability checks', async () => {
+  const { createSprintCaseJourney } = require(sourceFile('sprintCaseJourney.js'));
+  const source = { ref: 'R1', title: 'Route the submitted invoice', gherkin_scenarios: [],
+    acceptance_criteria: ['The invoice details show the chosen priority approval queue.'] };
+  const availability = { action: 'Verify the existing priority approval queue is available for selection', expected_result: 'The queue options include the priority approval queue' };
+  const open = { action: 'Open the routing form', expected_result: 'The routing form opens' };
+  const select = { action: 'Choose the priority approval queue', expected_result: 'The routing form shows the priority approval queue as selected' };
+  const save = { action: 'Save the invoice routing', expected_result: source.acceptance_criteria[0] };
+  const caseOf = steps => ({ ...validCase, steps, story_outcome: { evidence_ref: 'AC1', source_excerpt: source.acceptance_criteria[0] } });
+  const structured = createSprintCaseJourney(source, 1, 'structured');
+  await assert.rejects(structured.validate({ testCases: [caseOf([availability, open, select, save])] }), error => {
+    assert.equal(error.code, 'AI_NATIVE_CONTRACT_INVALID');
+    assert.equal(error.validation_errors[0].path, 'testCases[0].steps[0].action');
+    assert.match(error.validation_errors[0].issue, /open_the_selection_control_before_its_option_check/);
+    return true;
+  });
+  await structured.validate({ testCases: [caseOf([open, availability, select, save])] });
+  await structured.validate({ testCases: [caseOf([open, select, save])] });
+  const availabilityStory = { ...source, acceptance_criteria: [availability.expected_result] };
+  await createSprintCaseJourney(availabilityStory, 1, 'structured').validate({ testCases: [{ ...caseOf([open, availability]),
+    story_outcome: { evidence_ref: 'AC1', source_excerpt: availability.expected_result } }] });
+
+  const gherkin = createSprintCaseJourney(source, 1, 'gherkin');
+  const scenario = ['Feature: Invoice routing', 'Scenario: Choose the existing priority queue', 'Given a submitted invoice',
+    `When I ${availability.action.replace(/^Verify/, 'verify')}`, 'And I open the routing form', 'And I choose the priority approval queue',
+    'And I save the invoice routing', `Then ${save.expected_result}`].join('\n');
+  const draft = { ...caseOf([]), gherkin_document: scenario };
+  await assert.rejects(gherkin.validate({ testCases: [draft] }), error => error.validation_errors?.some(issue =>
+    issue.path === 'testCases[0].gherkin_document' && issue.issue.startsWith('open_the_selection_control')));
+  const corrected = scenario.replace(`When I ${availability.action.replace(/^Verify/, 'verify')}\nAnd I open`, 'And the priority approval queue exists\nWhen I open');
+  await gherkin.validate({ testCases: [{ ...draft, gherkin_document: corrected }] });
+});
+
+test('Sprint journeys keep future selection controls out of each navigation result', async () => {
+  const { createSprintCaseJourney } = require(sourceFile('sprintCaseJourney.js'));
+  const evidence = 'Selected user shows the member role.';
+  const source = { ref: 'R1', title: 'Create user with member role', gherkin_scenarios: [], acceptance_criteria: [evidence] };
+  const navigation = { action: 'Open People → Users at /people?view=users', expected_result: 'People → Users is open at /people?view=users' };
+  const futureChoice = 'the existing member role is available to choose when creating a user';
+  const open = { action: 'Select Create user to open the creation dialog', expected_result: 'The creation dialog opens.' };
+  const select = { action: 'Choose the existing member role in the role selection control', expected_result: 'Role selection shows the member role as the selected value' };
+  const save = { action: 'Create user with member role', expected_result: evidence };
+  const caseOf = steps => ({ ...validCase, steps, story_outcome: { evidence_ref: 'AC1', source_excerpt: evidence } });
+  const structured = createSprintCaseJourney(source, 1, 'structured');
+  const premature = { ...navigation, expected_result: `${navigation.expected_result}, and ${futureChoice}` };
+  await assert.rejects(structured.validate({ testCases: [caseOf([premature, open, select, save])] }), error => {
+    assert.equal(error.code, 'AI_NATIVE_CONTRACT_INVALID');
+    assert.equal(error.validation_errors[0].path, 'testCases[0].steps[0].expected_result');
+    return true;
+  });
+  const shorthand = { ...navigation, expected_result: `${navigation.expected_result} and the existing member role is available` };
+  const dialog = { action: 'Open Create user', expected_result: 'Create user dialog opens.' };
+  const member = { ...select, action: 'Choose the existing member role for the new user' };
+  await assert.rejects(structured.validate({ testCases: [caseOf([shorthand, dialog, member, save])] }), error =>
+    error.validation_errors?.some(issue => issue.path === 'testCases[0].steps[0].expected_result'));
+  await structured.validate({ testCases: [caseOf([navigation, { ...dialog, expected_result: 'Create user dialog opens and the existing member role is available.' }, member, save])] });
+  await structured.validate({ testCases: [caseOf([navigation, { ...open, expected_result: `${open.expected_result} The existing member role is available for selection.` }, select, save])] });
+  await structured.validate({ testCases: [caseOf([{ ...navigation, expected_result: 'The existing member role is available to choose in the current assignment panel.' }, open, select, save])] });
+
+  const gherkin = createSprintCaseJourney(source, 1, 'gherkin');
+  const scenario = ['Feature: User membership', 'Scenario: Create a user with the member role', 'Given the existing member role is available for selection',
+    `When ${navigation.action}`, `Then ${navigation.expected_result}`, `And ${futureChoice}`, `When ${open.action}`,
+    `And ${select.action}`, `And ${save.action}`, `Then ${save.expected_result}`].join('\n');
+  const draft = { ...caseOf([]), gherkin_document: scenario };
+  await assert.rejects(gherkin.validate({ testCases: [draft] }), error => error.validation_errors?.some(issue =>
+    issue.path === 'testCases[0].gherkin_document' && issue.issue.startsWith('open_the_selection_control')));
+  await gherkin.validate({ testCases: [{ ...draft, gherkin_document: scenario.replace(`\nAnd ${futureChoice}`, '') }] });
+});
+
+test('Sprint Gherkin requires one journey ending in its Story outcome', async () => {
+  const current = { ...story, acceptance_criteria: ['The reviewed invoice status changes to Approved.'] };
+  const { createSprintCaseJourney } = require(sourceFile('sprintCaseJourney.js'));
+  const contract = createSprintCaseJourney({ ...current, ref: 'R1' }, 1, 'gherkin');
+  const draft = { ...validCase, authoring_mode: 'gherkin',
+    story_outcome: { evidence_ref: 'AC1', source_excerpt: 'invoice status changes to Approved' },
+    gherkin_document: 'Feature: Review invoice\nScenario: Approve invoice\nGiven a submitted invoice\nWhen I approve the invoice\nAnd close the invoice editor\nThen the invoice status is Approved'
+  };
+  await contract.validate({ testCases: [draft] });
+  await assert.rejects(contract.validate({ testCases: [{ ...draft, gherkin_document: draft.gherkin_document.replace('status is Approved', 'status is not Approved') }] }), { code: 'AI_NATIVE_CONTRACT_INVALID' });
+  await assert.rejects(contract.validate({ testCases: [{ ...draft, gherkin_document: draft.gherkin_document + '\nScenario: Check Help\nWhen I open Help\nThen the Help panel is visible' }] }), { code: 'AI_NATIVE_CONTRACT_INVALID' });
+  await assert.rejects(contract.validate({ testCases: [draft,draft] }), { code: 'AI_NATIVE_CONTRACT_INVALID' });
+});
+
 test("Story grooming's actual provider request includes explicit acceptance and planning/specification", async () => {
   const fixture = providerFixture(groomingCandidate({ layman: { explanation: "Review the approval requirements.", analogy: "", evidence_refs: ["requirement:story"] } }));
   const service = load("requirementWorkspace.service", { ...fixture.overrides,
@@ -635,6 +796,55 @@ test('native Case design opts into bounded buffered retries and removes only rep
   assert.equal(prompt.knowledge_context.deduplicated_count, 2);
   await service.previewRequirementsTestCases({ requirements: [current], appType });
   assert.equal(fixture.calls[1].policy.bufferedProposal, undefined, 'Interactive authoring keeps its usual single-dispatch policy');
+});
+
+test('workflow Case design keeps a slow-provider attempt window under the original model and dispatch budget', async t => {
+  const fixture = providerFixture({ testCases: [validCase] });
+  let now = 10_000;
+  const observed = [];
+  t.mock.method(Date, 'now', () => now);
+  const configured = { timeout_ms: 130_000, max_model_calls: 2 };
+  const providerLimit = process.env.LLM_REQUEST_TIMEOUT_MS;
+  process.env.LLM_REQUEST_TIMEOUT_MS = '140000';
+  t.after(() => {
+    if (providerLimit == null) delete process.env.LLM_REQUEST_TIMEOUT_MS;
+    else process.env.LLM_REQUEST_TIMEOUT_MS = providerLimit;
+  });
+  const service = load('requirementDesign.service', {
+    ...fixture.overrides,
+    './aiKnowledge.service': { buildKnowledgeContextPackage: async () => ({ knowledge: [] }) },
+    'aiExecutionConfiguration': { current: () => ({ config: { agent_execution: configured } }) },
+    '../utils/llmHttpClient': {
+      async fetchLlmWithRetry(url, init, policy) {
+        observed.push([policy.operation, policy.timeoutMs, policy.attemptTimeoutMs, policy.maxAttempts]);
+        policy.beforeDispatch();
+        if (policy.operation === 'authoring.validate-request') now += 35_000;
+        else assert.throws(() => policy.beforeDispatch(), { code: 'AI_BUDGET_EXCEEDED' });
+        return fixture.overrides['../utils/llmHttpClient'].fetchLlmWithRetry(url, init, policy);
+      }
+    }
+  });
+  const request = { requirements: [story], appType, onModelTransport: () => {}, additional_context: 'Cover approval of an invoice.' };
+  assert.equal((await service.previewRequirementsTestCases(request)).cases.length, 1);
+  assert.deepEqual(observed, [
+    ['authoring.validate-request', 130_000, 65_000, 2],
+    ['requirement-design.generate', 95_000, 65_000, 1]
+  ]);
+
+  configured.timeout_ms = 35_000;
+  await assert.rejects(service.previewRequirementsTestCases(request), {
+    code: 'AI_BUDGET_EXCEEDED', retryable: false, model_request_phase: 'draft_generation',
+    model_execution: { model_calls: 1, max_model_calls: 2, deadline_ms: 35_000 }
+  });
+  assert.equal(observed.length, 3, 'An expired original deadline prevents a new generation dispatch');
+
+  configured.timeout_ms = 150_000;
+  process.env.LLM_REQUEST_TIMEOUT_MS = '150000';
+  await service.previewRequirementsTestCases(request);
+  assert.deepEqual(observed.slice(3), [
+    ['authoring.validate-request', 150_000, 75_000, 2],
+    ['requirement-design.generate', 115_000, 75_000, 1]
+  ]);
 });
 
 test('authoring prefetch retains chunk identity and avoids a second wider MCP context request',async()=>{

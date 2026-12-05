@@ -1,7 +1,34 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const {preserveNativeActions}=require("../../backend/lib/upstream/automationUpstreamEngineer");
+const {assertRelativeLocatorFilters}=require("../../backend/lib/upstream/automationUpstreamSourceAliases");
+
+test('a generated row filter must not search for its known container inside the row',()=>{
+ const setup=`const dialog=page.getByRole("dialog",{name:"New workspace",exact:true});
+const heading=dialog.getByRole("heading",{name:"Applications",exact:true});
+const applications=heading.locator("..");`;
+ const wrong='applications.getByText(params["t.application"],{exact:true})';
+ const right='page.getByText(params["t.application"],{exact:true})';
+ for(const target of [
+  inner=>`applications.locator(".application-row",{has:${inner},hasText:"Web"})`,
+  inner=>`applications.locator("*",{has:${inner},hasText:"Web"})`,
+  inner=>`applications.locator(".application-row").filter({hasNot:${inner}})`
+ ]){
+  assert.throws(()=>assertRelativeLocatorFilters(`${setup}\nawait expect(${target(wrong)}).toBeVisible();`),
+   {code:'AUTOMATION_UPSTREAM_RELATIVE_LOCATOR_REQUIRED'});
+  assert.doesNotThrow(()=>assertRelativeLocatorFilters(`${setup}\nawait expect(${target(right)}).toBeVisible();`));
+ }
+ assert.doesNotThrow(()=>assertRelativeLocatorFilters(`
+const frame=page.frameLocator("#member");
+const row=frame.locator(".member-row",{has:frame.getByText("Member",{exact:true})});
+await expect(row).toBeVisible();
+`));
+});
 const {auditAuthoredInputWrites}=require("../../backend/lib/upstream/automationUpstreamInputWrites");
+const {restoreSectionLocatorAliases}=require('../../backend/lib/upstream/automationUpstreamSourceAliases');
+const {generateUpstreamSectionSource}=require('../../backend/lib/upstream/automationUpstreamSectionSource');
+const {prepareVerificationSections}=require('../../backend/lib/verification/automationVerificationSections');
+const {inspectExecutablePlan}=require('../../backend/services/automationReadiness.service');
 
 const bindings={parameterValues:{'r.message':'Hello','r.label':'Message','s.message':'Other'},secretBindings:{},parameterExpressions:true};
 const fill='await page.frameLocator("#editor").getByLabel("Message",{exact:true}).fill(params["r.message"]);';
@@ -66,4 +93,57 @@ test('an explicit authoring suffix preserves every confirmed action as an exact 
   assert.throws(()=>preserveNativeActions(source,original,bindings,true,{allowPlannedSuffix:true}),{code:'AUTOMATION_UPSTREAM_SOURCE_CHANGED'},source);
  }
  assert.doesNotThrow(()=>preserveNativeActions(planned,'',bindings,true,{allowPlannedSuffix:true}));
+});
+
+test('a native section redeclares the known immutable locator without copying an earlier click',async()=>{
+ const alias='const createProjectDialog = page.getByRole("dialog", { name: "Create Project", exact: true });';
+ const previous=`await page.getByRole("button", {name:"Create New Project",exact:true}).click();\n${alias}\nawait expect(createProjectDialog).toBeVisible();`;
+ const field='createProjectDialog.getByLabel("Message",{exact:true})';
+ const source=`await ${field}.fill(params["r.message"]);\nawait expect(${field}).toHaveValue(params["r.message"]);`;
+ const emitted=`await page.getByRole("dialog", {name:"Create Project",exact:true}).getByLabel("Message",{exact:true}).fill(params["r.message"]);`;
+ const events=[];
+ const draft=await generateUpstreamSectionSource({
+  step:{id:'details',step_order:6,action:'Fill the Message field with @r.message',expected_result:'The Message field retains @r.message.'},
+  completed:[{automation_code:previous}], emitted, sourceContext:{}, sourceBindings:bindings,validate:inspectExecutablePlan,
+  privateScope:{assertSource() {},references:{},availability:{}},
+  complete:async ({phase,prompt})=>{
+   events.push(phase);
+   assert.equal(phase,'upstream_source');
+   assert.match(JSON.parse(prompt).section_binding_contract,/fresh JavaScript body/);
+   return {automation_code:source};
+  }
+ });
+ assert.deepEqual(events,['upstream_source']);
+ assert.equal(draft.automation_code,`// @hellotest-parameter-bindings expressions-v1\n${alias}\n${source}`);
+ assert.doesNotMatch(draft.automation_code,/Create New Project|\.click\(/);
+ const replay=section=>prepareVerificationSections([{...section,id:section.step.id,expected_result:section.step.expected_result}],{
+  resolve:(_method,args)=>({...args,value:bindings.parameterValues['r.message']})
+ });
+ assert.throws(()=>replay({...draft,automation_code:source}),{code:'AUTOMATION_VERIFICATION_UNSUPPORTED'});
+ assert.deepEqual(replay(draft).sections[0].operations.map(operation=>operation.name),['browser_fill','browser_assert']);
+});
+
+test('an earlier lookup, ref, tab handle or mutable alias cannot acquire section-local execution authority',()=>{
+ const source='await expect(previous).toBeVisible();';
+ const error={code:'AUTOMATION_UPSTREAM_SECTION_BINDING_REQUIRED'};
+ for(const prior of [
+  'const previous=await page.getByLabel("Name").textContent();',
+  'const previous=page.getByLabel(params["r.private_name"]);',
+  'const previous=page.locator("aria-ref=e7");',
+  'const previous=page.getByRole("dialog").first();',
+  'let previous=page.getByRole("dialog");',
+  'const previous=page.getByRole("dialog"); previous.count=sideEffect;',
+  'const previous=page.getByRole("dialog"); await web.switchTab({index:1,url:"https://app.test/settings"});'
+ ]) assert.throws(()=>restoreSectionLocatorAliases(source,[prior]),error,prior);
+ const previous='const previous=page.getByRole("dialog");';
+ const switchTab='await web.switchTab({index:1,url:"https://app.test/settings"});';
+ assert.throws(()=>restoreSectionLocatorAliases(source,[previous,'const previous="stale";']),error);
+ assert.throws(()=>restoreSectionLocatorAliases(source,[previous,switchTab]),error);
+ assert.throws(()=>restoreSectionLocatorAliases(`${switchTab}\n${source}`,[previous]),error);
+ assert.throws(()=>restoreSectionLocatorAliases(`const page=getOtherPage();\n${source}`,[previous]),error);
+ assert.throws(()=>restoreSectionLocatorAliases(`previous=getOtherLocator();\n${source}`,[previous]),error);
+ assert.throws(()=>restoreSectionLocatorAliases(`{const previous=page.getByRole("dialog"); await expect(previous).toBeVisible();}\n${source}`),error);
+ assert.match(restoreSectionLocatorAliases(source,[`${switchTab}\n${previous}`]),/^const previous = page\.getByRole\("dialog"\);/);
+ const local='const previous=page.getByRole("dialog"); await expect(previous).toBeVisible();';
+ assert.equal(restoreSectionLocatorAliases(local,['const previous=page.getByRole("listbox");']),local);
 });

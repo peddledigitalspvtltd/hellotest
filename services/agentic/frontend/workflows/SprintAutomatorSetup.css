@@ -19,8 +19,9 @@
 .sprint-combobox-menu button { background:transparent; border:0; color:var(--accent-color,var(--ui-blue-text)); text-decoration:underline; cursor:pointer; }
 .sprint-combobox button:focus-visible { outline:2px solid var(--accent-color,var(--ui-blue-border)); outline-offset:1px; }
 .sprint-automator-setup .sprint-setup-error { flex-basis:100%; color:var(--danger-color,var(--ui-red-text)); }
-.sprint-automation-guidance { flex-basis:100%; }
-.sprint-automation-guidance button { border:0; padding:0; background:transparent; color:var(--accent-color,var(--ui-blue-text)); font:inherit; text-decoration:underline; cursor:pointer; }
+.sprint-task-guidance { flex-basis:100%; display:grid; gap:4px; }
+.sprint-task-guidance p { overflow-wrap:anywhere; }
+.sprint-task-guidance button { border:0; padding:0; background:transparent; color:var(--accent-color,var(--ui-blue-text)); font:inherit; text-decoration:underline; cursor:pointer; }
 .sprint-run-plan { flex-basis:100%; border-top:1px solid var(--border-color,var(--ui-border)); padding-top:8px; font-size:12px; }
 .sprint-run-plan summary { width:fit-content; cursor:pointer; font-weight:600; }
 .sprint-run-plan dl { display:grid; gap:6px 18px; grid-template-columns:repeat(auto-fit,minmax(min(100%, 13rem),1fr)); margin:8px 0 0; }

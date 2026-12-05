@@ -1,15 +1,17 @@
-import { useId, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { AiLlmSelect } from "@hellotest/ai/frontend/components/AiLlmSelect";
 import { AddIcon, MousePointerIcon, PencilIcon, SparkIcon } from "@hellotest/platform/frontend/src/platform/components/AppIcons";
 import { RichTextContent, richTextToPlainText } from "@hellotest/platform/frontend/src/platform/components/RichTextEditor";
 import { DialogCloseButton } from "@hellotest/platform/frontend/src/shared/components/DialogCloseButton";
 import { LoadingState } from "@hellotest/platform/frontend/src/shared/components/LoadingState";
 import { asArray } from "@hellotest/platform/frontend/src/shared/lib/collectionGuards";
+import { hasPermission } from "@hellotest/platform/frontend/src/platform/lib/permissions";
 import { ExecutionContextSelector } from "@hellotest/testing/frontend/components/ExecutionContextSelector";
 import { ApiAutomationSourceIntake } from "../../components/ApiAutomationSourceIntake";
 import { AutomationBrowserBuildMode } from "../../components/AutomationBrowserBuildMode";
 import { AutomationBuildVerificationSettings } from "../../components/AutomationBuildVerificationSettings";
 import { AutomationCaseIdentityFields, AutomationCaseManualLinks, AutomationCaseMetadata, AutomationDraftPlan } from "../../components/AutomationCaseMetadata";
+import { AutomationCodegenImport } from "../../components/AutomationCodegenImport";
 import { isAutomationPrecondition } from "../../lib/automationPlan";
 import { getDefaultAutomationStepType } from "../../lib/automationRuntime";
 import type { AutomationCasesController } from "./useAutomationCasesController";
@@ -20,18 +22,23 @@ export function AutomationCreateCaseDialog({ controller, engineer }: { controlle
     automationCreateMetadata, automationCreateManualCaseIds, automationCreateSteps, automationCreateParameters,
     automationCreationMode, setAutomationCreationMode, canUseAutomationAi, canRecordCreation, canUseRecorder,
     automationCreateRuntimeTypes, automationCreateStartUrlRequired, automationCreateStartUrl, setAutomationCreateStartUrl, automationCreateStartUrlValidation,
-    importedApiPlanReady, creationAllowedStepTypes, creationIncompatibleRuntimes, includeLinkedBehavior, createSourcesQuery,
+    importedApiPlanReady, importedCodegenPlanReady, creationAllowedStepTypes, creationIncompatibleRuntimes, includeLinkedBehavior, createSourcesQuery,
     metadataOptions, updateAutomationCreateMetadata, applyApiSourceDraft, setAutomationCreateSteps,
     agentMission, setAgentMission, builderContext, setBuilderContext, agentScheduledAt, setAgentScheduledAt,
     automationLlmIntegrationsQuery, buildAgentSelection, setBuildAgentSelection, buildBrowserLocation, setBuildBrowserLocation,
     allowBrowserActions, setAllowBrowserActions, buildVerificationMode, setBuildVerificationMode, canVerifyBuild,
     selectedExecutionConfigurationId, setSelectedExecutionConfigurationId, selectedExecutionEnvironmentId, setSelectedExecutionEnvironmentId,
-    appTypeId, projectId, createAutomationCase, scheduleAiAutomation, canCreateAutomationCase, closeCreateAutomation, createAutomationDialogRef,
+    appTypeId, projectId, session, createAutomationCase, scheduleAiAutomation, canCreateAutomationCase, closeCreateAutomation, createAutomationDialogRef,
   } = controller;
   const importPanelRef = useRef<HTMLDetailsElement>(null);
+  const [pendingCodegenApp, setPendingCodegenApp] = useState("");
   const startUrlErrorId = useId();
   const busy = createAutomationCase.isPending;
   const metadata = { ...automationCreateMetadata, manualCaseIds: automationCreateManualCaseIds };
+  const canImportCodegen = Boolean(appTypeId && creationAllowedStepTypes.includes("web")
+    && hasPermission(session, "testcase.view", projectId) && hasPermission(session, "step.manage", projectId));
+  const hasPendingCodegen = canImportCodegen && pendingCodegenApp === appTypeId;
+  useEffect(() => setPendingCodegenApp(""), [appTypeId, canImportCodegen]);
   const buildsWithAi = automationCreationMode === "ai" && !importedApiPlanReady;
   const hasWeb = automationCreateRuntimeTypes.includes("web");
   const hasApi = automationCreateRuntimeTypes.includes("api");
@@ -40,7 +47,7 @@ export function AutomationCreateCaseDialog({ controller, engineer }: { controlle
     || automationCreateSteps.some(step => step.action.trim() || step.expected_result.trim())
     || richTextToPlainText(metadata.description).trim());
   const waitingForSource = Boolean(metadata.manualCaseIds.length && (createSourcesQuery.isPending || createSourcesQuery.isError));
-  const canSubmit = metadata.title.trim() && metadata.automationCaseType && !busy && !creationIncompatibleRuntimes.length
+  const canSubmit = metadata.title.trim() && metadata.automationCaseType && !busy && !hasPendingCodegen && !creationIncompatibleRuntimes.length
     && !automationCreateStartUrlValidation && !waitingForSource && (automationCreationMode !== "record" || canUseRecorder)
     && (!buildsWithAi || canUseAutomationAi && hasIntent);
   const submitLabel = importedApiPlanReady ? "Create API case" : buildsWithAi ? (agentScheduledAt ? "Create & schedule" : "Create & build")
@@ -64,7 +71,8 @@ export function AutomationCreateCaseDialog({ controller, engineer }: { controlle
             <div className="automation-create-columns">
               <section className="automation-create-setup" aria-labelledby="automation-create-setup-title">
                 <h3 id="automation-create-setup-title">Build method</h3>
-                {importedApiPlanReady ? <p className="automation-create-import-status" role="status">The imported requests will be saved as written.</p> : <div className="automation-build-methods">
+                {importedCodegenPlanReady ? <p className="automation-create-import-status" role="status">The imported Playwright instructions will be saved with the plan.</p>
+                : importedApiPlanReady ? <p className="automation-create-import-status" role="status">The imported requests will be saved as written.</p> : <div className="automation-build-methods">
                   {canUseAutomationAi ? <button aria-pressed={automationCreationMode === "ai"} onClick={() => setAutomationCreationMode("ai")} type="button"><SparkIcon size={16} />AI agent</button> : null}
                   {canRecordCreation ? <button aria-pressed={automationCreationMode === "record"} onClick={() => setAutomationCreationMode("record")} type="button"><MousePointerIcon size={16} />Record flow</button> : null}
                   <button aria-pressed={automationCreationMode === "blank"} onClick={() => setAutomationCreationMode("blank")} type="button"><PencilIcon size={16} />Author steps</button>
@@ -120,6 +128,20 @@ export function AutomationCreateCaseDialog({ controller, engineer }: { controlle
                   </details>;
                 })}
                 {creationIncompatibleRuntimes.length ? <p className="automation-create-error" role="alert">This case type does not support {creationIncompatibleRuntimes.join(", ")} steps. Choose Unified or update the plan.</p> : null}
+                {canImportCodegen && metadata.automationCaseType ? <AutomationCodegenImport key={appTypeId} appTypeId={appTypeId} caseType={metadata.automationCaseType}
+                  onPendingChange={pending => setPendingCodegenApp(pending ? appTypeId : "")} onApply={preview => {
+                    const importedSteps = preview.sections.map(section => ({
+                      id: crypto.randomUUID(),
+                      action: section.action,
+                      expected_result: section.expected_result,
+                      step_type: section.step_type,
+                      automation_code: section.automation_code,
+                      precondition: false
+                    }));
+                    setAutomationCreateSteps(current => [...current, ...importedSteps]);
+                    if (!metadata.title.trim() && preview.title) updateAutomationCreateMetadata({ title: preview.title });
+                    if (!automationCreateStartUrl.trim() && preview.start_url) setAutomationCreateStartUrl(preview.start_url);
+                  }} /> : null}
                 {creationAllowedStepTypes.includes("api") ? <details className="automation-create-disclosure automation-create-api-import" ref={importPanelRef}>
                   <summary>Import API requests</summary>
                   <div className="automation-create-disclosure-body">
@@ -143,6 +165,7 @@ export function AutomationCreateCaseDialog({ controller, engineer }: { controlle
         </div>
         <footer className="resource-form-footer">
           {createAutomationCase.error ? <p className="automation-create-error" role="alert">{createAutomationCase.error instanceof Error ? createAutomationCase.error.message : "Unable to create automation case."}</p> : null}
+          {hasPendingCodegen ? <p className="automation-create-import-status" role="status">Add the Codegen instructions to the plan or cancel the import to continue.</p> : null}
           <div className="automation-create-actions">
             <button className="ghost-button" disabled={busy} onClick={closeCreateAutomation} type="button">Cancel</button>
             {canCreateAutomationCase ? <button className="primary-button" disabled={!canSubmit} type="submit"><AddIcon /><span>{busy ? "Creating…" : submitLabel}</span></button> : null}

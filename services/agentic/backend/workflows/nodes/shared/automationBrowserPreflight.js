@@ -4,9 +4,10 @@ const { normalizeAutomationStartUrl } = require('@hellotest/platform/backend/src
 
 module.exports = async ({workflow,node,user,payload,hasInput,warnOnce}) => {
   if (node.data.artifactTask !== 'automation-engineer') return;
-  const run = {project_id:workflow.project_id,app_type_id:workflow.app_type_id,input_payload:payload};
+  const run = {project_id:workflow.project_id,app_type_id:workflow.app_type_id,input_payload:payload,workflow_snapshot:workflow};
   const access = artifactTasks.access;
   const manual = inputs.manualCaseSource(node.data);
+  const sprint = !manual && require('../../generationNodeOptions').sprintJourneyWorkflow(workflow);
   const loadManualSource = manual && (hasInput || node.data.automationManualCaseId);
   if (!loadManualSource) {
     await access(user,run.project_id,['automation.ai','automation.build','automation.code.view']);
@@ -33,6 +34,10 @@ module.exports = async ({workflow,node,user,payload,hasInput,warnOnce}) => {
   }
   if (resolved.browserMode === 'offline' || manual && !source) return;
   if (source && !source.hasWeb) return;
+  if (sprint && resolved.browserMode === 'perform_steps' && resolved.testEnvironmentId && !resolved.environmentStartUrl) {
+    warnOnce('Set the linked Test Environment base URL before performing Web cases. Other Sprint work can still proceed.');
+    return;
+  }
   if (!resolved.startUrl) {
     if (source) normalizeAutomationStartUrl(null,{required:true});
     else warnOnce('Choose a Test Environment or Start URL to check browser reachability before generation. Case-specific Story URLs are checked when each case starts.');
@@ -43,6 +48,11 @@ module.exports = async ({workflow,node,user,payload,hasInput,warnOnce}) => {
     if (app.project_id !== run.project_id) throw Object.assign(new Error('The application must belong to this workflow project.'),{statusCode:403});
     if (resolved.runtime !== 'web' && !['web','unified'].includes(app.kind || app.type || 'web')) return;
   }
-  await require('@hellotest/automation/build').preflightAutomationBrowser({projectId:run.project_id,appTypeId:run.app_type_id,user,
-    startUrl:resolved.startUrl,environmentId:resolved.testEnvironmentId || undefined,retryStartup:true});
+  try {
+    await require('@hellotest/automation/build').preflightAutomationBrowser({projectId:run.project_id,appTypeId:run.app_type_id,user,
+      startUrl:resolved.startUrl,environmentId:resolved.testEnvironmentId || undefined,retryStartup:true});
+  } catch (error) {
+    if (!sprint || !inputs.sprintBrowserEntryUnavailable(error)) throw error;
+    warnOnce('The browser could not open the application during readiness. Story and Test Data work can proceed. Browser cases will check the connection again and report any remaining startup issue.');
+  }
 };

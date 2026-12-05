@@ -1,6 +1,8 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { authoredOutcomeRequirements, assertAuthoredOutcomes } = require('../../backend/lib/upstream/automationUpstreamOutcome');
+const { authoredOutcomeRequirements, bindObservedOutcomeAliases, assertAuthoredOutcomes, completeDirectNavigationOutcomes, strengthenScopedButtonAssertions,
+  strengthenScopedVisibleTextAssertions, groupedFormContract, groupedFormOutcomes } = require('../../backend/lib/upstream/automationUpstreamOutcome');
+const { nativeDialogAssertionTargets } = require('../../backend/lib/upstream/automationUpstreamNextActions');
 const { generateUpstreamSectionSource } = require('../../backend/lib/upstream/automationUpstreamSectionSource');
 const { inspectExecutablePlan } = require('../../backend/services/automationReadiness.service');
 
@@ -27,6 +29,136 @@ function generate(overrides) {
     ...overrides
   });
 }
+
+const dialogSnapshot = (name, extra = '') => ({ content: [{ type: 'text', text: `### Snapshot
+- main [ref=f2e1]:
+  - button "${name}" [ref=f2e2]
+  - dialog "${name}" [ref=f2e3]:
+    - button "${name} information" [ref=f2e4]
+    - button "Close ${name.toLowerCase()} dialog" [ref=f2e5]
+    - button "${name}" [ref=f2e6]
+${extra}` }] });
+
+test('saving native role and user dialog sections tightens only the ambiguous final button assertion', async () => {
+  for (const name of ['Create role', 'Create user']) {
+    const action = `await page.getByRole('button', { name: '${name}' }).click();`;
+    const fuzzy = `await expect(page.getByRole('dialog').getByRole('button', { name: '${name}' })).toBeVisible();`;
+    const draft = await generate({
+      step: { id: 'open-dialog', step_order: 3, action: 'Open the creation dialog', expected_result: 'The dialog shows the creation action.' },
+      emitted: `${action}\n${fuzzy}`,
+      dialogAssertionTargets: nativeDialogAssertionTargets(dialogSnapshot(name)),
+      complete: async ({ phase, prompt }) => {
+        assert.equal(phase, 'upstream_source');
+        assert.match(JSON.parse(prompt).scoped_button_assertion_contract, /Close and information buttons/);
+        return { automation_code: `${action}\n${fuzzy}` };
+      }
+    });
+    assert.equal(draft.automation_code, `// @hellotest-parameter-bindings expressions-v1\n${action}\nawait expect(page.getByRole("dialog", { name: "${name}", exact: true }).getByRole("button", { name: "${name}", exact: true })).toBeVisible();`);
+  }
+});
+
+test('dialog button evidence leaves explicit fuzzy matching, ambiguous or incomplete scope, and actions as authored', () => {
+  const name = 'Create role';
+  const snapshot = dialogSnapshot(name);
+  const targets = nativeDialogAssertionTargets(snapshot);
+  const plain = `expect(page.getByRole('dialog').getByRole('button', { name: '${name}' })).toBeVisible()`;
+  const assertion = `await ${plain};`;
+  const locator = `page.getByRole('dialog').getByRole('button', { name: '${name}' })`;
+  const action = `await ${locator}.click();`;
+  const explicitlyFuzzy = assertion.replace(`'${name}'`, `'${name}', exact: false`);
+  const regex = assertion.replace(`'${name}'`, '/Create role/');
+  for (const input of [action, `${assertion}\n${action}`, explicitlyFuzzy, regex, assertion.replace('toBeVisible()', 'toHaveCount(3)'), assertion.replace('page.', "page.frameLocator('iframe').")]) {
+    assert.equal(strengthenScopedButtonAssertions(input, targets), input);
+  }
+  for (const impossible of [
+    dialogSnapshot(name, '    - region "Form" [ref=f2e7]:\n      - group "One" [ref=f2e8]:\n        - group "Two" [ref=f2e9]:\n          - group "Three" [ref=f2e10]:\n            - button "Create role" [ref=f2e11]'),
+    dialogSnapshot(name, '  - dialog "Other dialog" [ref=f2e7]'),
+    dialogSnapshot(name, '    [20 native page lines omitted; their contents are unknown.]'),
+    { ...snapshot, text_truncated: true },
+    dialogSnapshot(name, '    - button "Create role" [ref=f2e6]')
+  ]) assert.equal(strengthenScopedButtonAssertions(assertion, nativeDialogAssertionTargets(impossible)), assertion);
+  assert.equal(strengthenScopedButtonAssertions(assertion, targets.filter(node => !/information|^Close/.test(node.name))), assertion);
+});
+
+test('generated application-row label visibility ignores a hidden editor copy without broadening its exact region', async () => {
+  const action = 'await page.getByRole("button", {name: "Add application", exact: true}).click();';
+  const scope = 'page.getByRole("dialog", {name: "Create Project", exact: true}).getByRole("region", {name: "Applications", exact: true})';
+  const text = 'applications.getByText("Web", {exact: true})';
+  const source = `${action}\nconst applications = ${scope};\nconst platform = ${text};\nawait expect(platform).toBeVisible({timeout: 4000});`;
+  const draft = await generate({
+    step: {id: 'application-row', step_order: 7, action: 'Click the "Add application" button', expected_result: 'The Applications region shows Web.'},
+    emitted: action,
+    complete: async ({phase}) => {
+      assert.equal(phase, 'upstream_source');
+      return {automation_code: source};
+    }
+  });
+  assert.equal(draft.automation_code, `// @hellotest-parameter-bindings expressions-v1\n${source.replace('expect(platform)', 'expect(platform.filter({ visible: true }))')}`);
+  assert.equal(strengthenScopedVisibleTextAssertions(draft.automation_code), draft.automation_code);
+});
+
+test('visibility narrowing preserves dynamic exact text and skips negative, indexed, fuzzy, unscoped, and mutating uses', () => {
+  const region = 'page.getByRole("region", {name:"Applications",exact:true})';
+  const text = `${region}.getByText(params["t.platform"],{exact:true})`;
+  const trueCheck = `await expect(${text}).toBeVisible();`;
+  assert.equal(strengthenScopedVisibleTextAssertions(trueCheck), trueCheck.replace(')).toBeVisible', ').filter({ visible: true })).toBeVisible'));
+  for (const source of [
+    `await expect(${text}).not.toBeVisible();`, `await expect(${text}).toHaveCount(1);`,
+    `await expect(${text}.first()).toBeVisible();`, `await ${text}.click();`,
+    trueCheck.replace('{exact:true}', '{exact:false}'), trueCheck.replace('params["t.platform"]', '/Web/'),
+    trueCheck.replace(region, 'page'), trueCheck.replace('exact:true}).getByText', 'exact:false}).getByText')
+  ]) assert.equal(strengthenScopedVisibleTextAssertions(source), source);
+});
+
+test('grouped input proof refuses additional authored work and differing values', () => {
+  const selection = { target: 'Privacy', expected: { literal: 'Private' } };
+  const action = 'Complete project details: enter Title=@t.[name, fixture]; enter Summary=@t.details; retain Privacy Private';
+  const expectedResult = 'The Title field shows @t.[name, fixture], Summary shows @t.details, and Privacy indicates Private';
+  assert.deepEqual(groupedFormOutcomes({action, expected_result: expectedResult}, selection), [
+    {target: 'Title', expected: {parameter: 't.name, fixture'}}, {target: 'Summary', expected: {parameter: 't.details'}}
+  ]);
+  for (const pending of [
+    {action: `${action}; click Save`, expected_result: expectedResult},
+    {action, expected_result: `${expectedResult}; the notification is visible`},
+    {action, expected_result: expectedResult.replace('@t.details', '@t.other')},
+    {action, expected_result: expectedResult.replace('Privacy indicates Private', 'Privacy indicates Public')}
+  ]) assert.equal(groupedFormOutcomes(pending, selection), null);
+});
+
+test('the Project form contract preserves the Web application row and retained platform independently of confirmed field values', () => {
+  const selected = { target: 'Project type', expected: { literal: 'Private — only you' } };
+  const project = {
+    action: 'Complete the creation form: set Project name to @t.project_name, Project description to @t.project_description, and in the application editor set App Name to @t.app_name (retain platform Web).',
+    expected_result: 'The form shows Project name=@t.project_name, Project description=@t.project_description, and App Name=@t.app_name on the Web application row; project type remains "Private — only you".'
+  };
+  const fields = [
+    { target: 'Project name', expected: { parameter: 't.project_name' } },
+    { target: 'Project description', expected: { parameter: 't.project_description' } },
+    { target: 'App Name', expected: { parameter: 't.app_name' } }
+  ];
+  assert.deepEqual(groupedFormContract(project, selected), {
+    fields,
+    outstanding: [
+      { kind: 'outcome_scope', target: 'App Name', scope: 'Web application row' },
+      { kind: 'action_scope', target: 'App Name', scope: 'application editor' },
+      { kind: 'retained_state', instruction: 'retain platform Web' }
+    ]
+  });
+  assert.equal(groupedFormOutcomes(project, selected), null);
+
+  const plain = {
+    action: project.action.replace('in the application editor ', '').replace(' (retain platform Web)', ''),
+    expected_result: project.expected_result.replace(' on the Web application row', '')
+  };
+  assert.deepEqual(groupedFormOutcomes(plain, selected), fields);
+  for (const other of [
+    { ...plain, action: plain.action.replace('@t.app_name', '@t.unrelated') },
+    { ...plain, action: plain.action.replace('and set App Name', 'and only if required set App Name') },
+    { ...plain, action: plain.action.replace('and set App Name', 'then set App Name') },
+    { ...plain, action: plain.action + ' Click Save.' },
+    { ...plain, expected_result: plain.expected_result + ' The form closes.' }
+  ]) assert.equal(groupedFormContract(other, selected), null);
+});
 
 test('the source model receives separate authored checks and only corrects the uncovered source', async () => {
   const prompts = [], progress = [];
@@ -57,6 +189,26 @@ test('the source model receives separate authored checks and only corrects the u
   assert.doesNotMatch(JSON.stringify(correction), /qa@app\.test|https:\/\//);
 });
 
+test('source authoring receives the still-unproved grouped form scope', async () => {
+  const selectedLabel = { target: 'Privacy', expected: { literal: 'Private' }, required_matchers: ['toHaveText'] };
+  const scopedStep = {
+    ...step,
+    action: 'Set Title to @t.title, and in the application editor set Name to @t.name (retain platform Web).',
+    expected_result: 'The form shows Title=@t.title, and Name=@t.name on the Web application row; privacy remains Private.'
+  };
+  const confirmation = new Error('source prompt collected');
+  await assert.rejects(generate({ step: scopedStep, selectedLabel, complete: async ({ prompt }) => {
+    const packet = JSON.parse(prompt);
+    assert.deepEqual(packet.authored_form_scope.requirements, [
+      { kind: 'outcome_scope', target: 'Name', scope: 'Web application row' },
+      { kind: 'action_scope', target: 'Name', scope: 'application editor' },
+      { kind: 'retained_state', instruction: 'retain platform Web' }
+    ]);
+    assert.match(packet.authored_form_scope.instruction, /same row/);
+    throw confirmation;
+  } }), error => error === confirmation);
+});
+
 test('wrong subject, weakened route, changed scope and pre-action checks cannot cover a pinned expected outcome', () => {
   const requirements = authoredOutcomeRequirements(step);
   assert.doesNotThrow(() => assertAuthoredOutcomes(`${submit}\n${assertions}`, requirements));
@@ -76,11 +228,182 @@ test('wrong subject, weakened route, changed scope and pre-action checks cannot 
   assert.deepEqual(authoredOutcomeRequirements({ expected_result: 'Open items and accounts have the correct state for this scenario.' }), []);
 });
 
+test('an unquoted control can use a unique full observed label but still needs the exact role selector',()=>{
+ const original=authoredOutcomeRequirements({expected_result:'The Sign in control is enabled.'});
+ const observed={ref:'f2e182',role:'button',name:'Sign in to HelloTest',context:[]};
+ const aliases=bindObservedOutcomeAliases(original,[observed,{ref:'f2e185',role:'button',name:'Forgot password?',context:[]}]);
+ assert.deepEqual([aliases[0].authored_target,aliases[0].target,aliases[0].observed_role],['Sign in','Sign in to HelloTest','button']);
+ const exact='await expect(page.getByRole("button", {name:"Sign in to HelloTest",exact:true})).toBeEnabled();';
+ assert.doesNotThrow(()=>assertAuthoredOutcomes(exact,aliases));
+ for(const invalid of [
+  exact.replace(',exact:true',''),
+  exact.replace('"button"','"link"'),
+  'await expect(page.getByText("Sign in to HelloTest",{exact:true})).toBeEnabled();',
+  'await expect(page.locator("[aria-label=\'Sign in to HelloTest\']")).toBeEnabled();',
+  exact.replace('page.getByRole','page.frameLocator("#not-observed").getByRole')
+ ])assert.throws(()=>assertAuthoredOutcomes(invalid,aliases),/getByRole\("button", \{ name: "Sign in to HelloTest", exact: true \}\)/);
+ const quoted=authoredOutcomeRequirements({expected_result:'The "Sign in" control is enabled.'});
+ assert.deepEqual(bindObservedOutcomeAliases(quoted,[observed]),quoted);
+ assert.deepEqual(bindObservedOutcomeAliases(original,[{...observed,in_frame:true}]),original);
+ assert.deepEqual(bindObservedOutcomeAliases(original,[{...observed,name:'Resign in to HelloTest'}]),original);
+ assert.deepEqual(bindObservedOutcomeAliases(original,[{...observed,name:'Sign inside HelloTest'}]),original);
+ assert.deepEqual(bindObservedOutcomeAliases(original,[observed,{...observed,ref:'f2e200',name:'Sign in with Google'}]),original);
+ assert.deepEqual(bindObservedOutcomeAliases(original,[observed,{...observed,ref:'f2e200'}]),original);
+});
+
 test('rich-text paragraphs keep separate manual outcomes and preserve labeled CSS and scoped parameter names', () => {
   const requirements = authoredOutcomeRequirements({ expected_result: '<p>The &quot;Save draft&quot; button is disabled</p><p>The Email address field retains @t.[email;fixture]</p>' });
   assert.deepEqual(requirements.map(({kind}) => kind), ['disabled', 'exact value']);
   assert.deepEqual(requirements[1].expected, { parameter: 't.email;fixture' });
   assert.doesNotThrow(() => assertAuthoredOutcomes('await expect(page.locator(\'[aria-label="Save draft"]\')).toBeDisabled();\nawait expect(page.locator(\'input[name="Email address"]\')).toHaveValue(params["t.email;fixture"]);',requirements));
+});
+
+test('a redirect and each named protected region, heading and dialog require independent checks', () => {
+  const requirements = authoredOutcomeRequirements({ expected_result: [
+    'The final URL equals "https://app.test/login".',
+    'The "Users" region is not shown.',
+    'The "Roles" region is not displayed.',
+    'The "Project Overview" heading is hidden.',
+    'The "User details" dialog must not be displayed.'
+  ].join(' ') });
+  assert.deepEqual(requirements.map(({kind,control,target}) => [kind,control,target]), [
+    ['exact URL',undefined,undefined], ['hidden','region','Users'], ['hidden','region','Roles'],
+    ['hidden','heading','Project Overview'], ['hidden','dialog','User details']
+  ]);
+  const redirect = 'await expect(page).toHaveURL("https://app.test/login");';
+  const users = 'await expect(page.getByRole("region", {name: "Users", exact: true})).toHaveCount(0, {timeout: 2500});';
+  const roles = 'await expect(page.getByRole("region", {name: "Roles", exact: true})).toBeHidden();';
+  const project = 'await expect(page.getByRole("heading", {name: "Project Overview", exact: true})).not.toBeVisible();';
+  const dialog = 'await expect(page.getByRole("dialog", {name: "User details", exact: true})).toHaveCount(0);';
+  const proof = [submit, redirect, users, roles, project, dialog].join('\n');
+  assert.doesNotThrow(() => assertAuthoredOutcomes(proof, requirements));
+  for (const invalid of [
+    [submit, redirect].join('\n'),
+    proof.replace(users, users.replace('"Users"','"Account"')),
+    proof.replace(users, users.replace('"region"','"link"')),
+    proof.replace(users, users.replace(', exact: true','')),
+    proof.replace(users, users.replace('toHaveCount(0','toHaveCount(1')),
+    proof.replace(users, users.replace('toHaveCount(0','toHaveCount("0"')),
+    proof.replace(users, users.replace('.toHaveCount(0','.not.toHaveCount(0')),
+    proof.replace(project, project.replace('exact: true','exact: true, level: 3')),
+    proof.replace(project, project.replace('page.getByRole','page.getByTestId("footer").getByRole')),
+    proof.replace(roles, 'await expect(page.getByText("Roles", {exact: true})).toBeHidden();'),
+    `${proof}\n${submit}\n${redirect}`
+  ]) assert.throws(() => assertAuthoredOutcomes(invalid, requirements), { code:'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE' });
+  assert.deepEqual(authoredOutcomeRequirements({ expected_result: 'Protected content is not displayed.' }), []);
+});
+
+const signedOut = {
+  id: 'signed-out-projects', step_order: 1, step_type: 'web',
+  action: 'Open http://localhost:8080/projects in a fresh signed-out browser session.',
+  expected_result: 'The URL equals http://localhost:8080/login; The "Welcome back" heading is visible; The "Sign in to HelloTest" button is visible; The "Project Overview" heading is not visible for /projects.'
+};
+const signedOutEntry = 'await page.goto("http://localhost:8080/");';
+const signedOutNavigation = 'await page.goto("http://localhost:8080/projects");';
+const signedOutRedirect = 'await expect(page).toHaveURL("http://localhost:8080/login");';
+const signedOutProof = [
+  "await page.waitForURL('http://localhost:8080/login', {waitUntil: 'commit'});",
+  signedOutRedirect,
+  'await expect(page.getByRole("heading", {name: "Welcome back", exact: true})).toBeVisible();',
+  'await expect(page.getByRole("button", {name: "Sign in to HelloTest", exact: true})).toBeVisible();',
+  'await expect(page.getByRole("heading", {name: "Project Overview", exact: true})).toBeHidden();'
+].join('\n');
+
+test('a start-page login cannot satisfy the authored protected-route navigation', async () => {
+  const wrong = "await page.goto('http://localhost:8080/', {waitUntil: 'commit', timeout: 3500});";
+  const visited = 'await page.goto("http://localhost:8080/projects", {waitUntil: \'commit\', timeout: 3500});';
+  const validated = [];
+  const draft = await generate({ step:signedOut, startUrl:'http://localhost:8080', emitted:signedOutEntry, interactive:false,
+    sourceBindings:{parameterValues:{'r.incidental_route':'http://localhost:8080/projects'},secretBindings:{}},
+    validate(steps) { validated.push(steps[0].automation_code); return inspectExecutablePlan(steps); },
+    complete:async()=>({automation_code:`${wrong}\n${signedOutProof}`})
+  });
+  assert.ok(draft.automation_code.includes(`${visited}\n${signedOutProof}`));
+  assert.equal(validated[0], draft.automation_code);
+  assert.doesNotMatch(draft.automation_code, /r\.incidental_route|goto\('http:\/\/localhost:8080\/'/);
+});
+
+test('explicit preview destinations reject uncertain navigation and side effects despite complete login assertions', async () => {
+  for (const action of [
+    '',
+    'await page.goto("https://outside.test/projects");',
+    'await page.goto("/projects");',
+    'await page.goto(params["r.url"]);',
+    'const origin = "http://localhost:8080/"; await page.goto(origin);',
+    `${signedOutEntry}\nawait page.goto("http://localhost:8080/people");`,
+    `${signedOutNavigation}\n${signedOutEntry}`,
+    `${signedOutNavigation}\n${submit}`,
+    `${signedOutEntry}\nawait page.waitForURL(async () => { await page.goto("https://outside.test/"); return true; });`,
+    `${signedOutEntry}\nawait expect(page.frameLocator("iframe").getByText("Notice", {exact: true})).toBeVisible();`
+  ]) await assert.rejects(generate({step:signedOut,startUrl:'http://localhost:8080',emitted:signedOutEntry,interactive:false,
+    complete:async()=>({automation_code:`${action}\n${signedOutProof}`})}), {
+    code:'AUTOMATION_UPSTREAM_AUTHORED_NAVIGATION_SOURCE_INCOMPLETE'
+  });
+  await assert.rejects(generate({step:signedOut,startUrl:'https://outside.test/',emitted:signedOutEntry,interactive:false,
+    complete:async()=>assert.fail('the model cannot override the reviewed origin')}), {code:'AUTOMATION_UPSTREAM_NAVIGATION_DENIED'});
+});
+
+test('the correct preview destination keeps legitimate nested assertions and interactive evidence stays authoritative', async () => {
+  const nested = 'await expect(page.frameLocator("iframe").getByText("Notice", {exact: true})).toBeVisible();';
+  const preview = await generate({step:signedOut,startUrl:'http://localhost:8080',emitted:signedOutEntry,interactive:false,
+    complete:async()=>({automation_code:`${signedOutNavigation}\n${signedOutProof}\n${nested}`})});
+  assert.ok(preview.automation_code.includes(`${signedOutNavigation}\n${signedOutProof}\n${nested}`));
+  await assert.rejects(generate({step:signedOut,startUrl:'http://localhost:8080',emitted:signedOutEntry,interactive:true,
+    complete:async()=>({automation_code:`${signedOutEntry}\n${signedOutProof}`})}), {
+    code:'AUTOMATION_UPSTREAM_AUTHORED_NAVIGATION_SOURCE_INCOMPLETE'
+  });
+  const actualNavigation = `${signedOutEntry}\n${signedOutNavigation}`;
+  const interactive = await generate({step:signedOut,startUrl:'http://localhost:8080',emitted:actualNavigation,interactive:true,
+    complete:async()=>({automation_code:`${actualNavigation}\n${signedOutProof}`})});
+  assert.ok(interactive.automation_code.includes(`${actualNavigation}\n${signedOutProof}`));
+});
+
+test('read-only direct signed-out navigation completes exact post-redirect checks while preserving valid generated assertions', async () => {
+  const heading = 'await expect(page.getByRole("heading", {name: "Welcome back", exact: true})).toBeVisible({timeout: 2000});';
+  const proposal = [signedOutEntry, signedOutNavigation, signedOutRedirect, heading].join('\n');
+  const requests = [], validated = [];
+  const draft = await generate({ step:signedOut, emitted:signedOutEntry, interactive:false,
+    validate(steps) { validated.push(steps[0].automation_code); return inspectExecutablePlan(steps); },
+    complete:async ({phase,prompt}) => {
+      requests.push(phase);
+      assert.deepEqual(JSON.parse(prompt).authored_outcomes.map(({kind,target}) => [kind,target]), [
+        ['exact URL',undefined], ['visible','Welcome back'], ['visible','Sign in to HelloTest'], ['hidden','Project Overview']
+      ]);
+      return {automation_code:proposal};
+    }
+  });
+  assert.deepEqual(requests, ['upstream_source']);
+  assert.equal(validated[0], draft.automation_code);
+  assert.ok(draft.automation_code.includes(proposal));
+  assert.equal(draft.automation_code.match(/Welcome back/g).length, 1);
+  assert.match(draft.automation_code, /getByRole\("button", \{name: "Sign in to HelloTest", exact: true\}\)\)\.toBeVisible\(\)/);
+  assert.match(draft.automation_code, /getByRole\("heading", \{name: "Project Overview", exact: true\}\)\)\.toBeHidden\(\)/);
+});
+
+test('direct-navigation completion avoids contradictory and ambiguous targets, changed actions, frames, tabs and groups', async () => {
+  const requirements = authoredOutcomeRequirements(signedOut);
+  const proposal = [signedOutNavigation, signedOutRedirect].join('\n');
+  assert.match(completeDirectNavigationOutcomes(proposal, signedOut, requirements), /Welcome back.*toBeVisible/);
+  assert.equal(authoredOutcomeRequirements({...signedOut,action:signedOut.action.replace('/projects','/people')}).length,3);
+  const contextual = {...signedOut,expected_result:'The Welcome back heading is visible; The "Email" input is visible; The "Welcome back" heading inside the Sign-in dialog is visible.'};
+  assert.equal(completeDirectNavigationOutcomes(proposal, contextual, authoredOutcomeRequirements(contextual)),proposal);
+  const contradictory = `${proposal}\nawait expect(page.getByRole("heading", {name: "Welcome"})).toHaveCount(0);`;
+  assert.doesNotMatch(completeDirectNavigationOutcomes(contradictory,signedOut,requirements), /Welcome back.*toBeVisible/);
+  const conflictedStep = {...signedOut, expected_result:signedOut.expected_result+' The "Welcome back" heading is hidden.'};
+  assert.doesNotMatch(completeDirectNavigationOutcomes(proposal,conflictedStep,authoredOutcomeRequirements(conflictedStep)), /Welcome back.*toBe/);
+  for(const guarded of [
+    proposal.replace('/projects', '/people'),
+    proposal.replace('localhost:8080/projects', 'another.test/projects'),
+    proposal.replace(signedOutNavigation, 'await page.goto(params["r.url"]);'),
+    `${signedOutEntry}\n${proposal}`,
+    `${proposal}\n${submit}`,
+    `${proposal}\nawait web.switchTab({index: 1});`,
+    `${proposal}\nawait expect(page.frameLocator("#frame").getByText("Noise")).toBeVisible();`,
+    `${proposal}\nawait expect(page.getByRole("group", {name: "Account", exact: true})).toBeVisible();`
+  ]) assert.equal(completeDirectNavigationOutcomes(guarded,signedOut,requirements),guarded);
+  await assert.rejects(generate({step:signedOut,emitted:signedOutNavigation,interactive:true,complete:async()=>({automation_code:proposal})}), {
+    code:'AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE'
+  });
 });
 
 test('quoted and scoped business text requires the exact authored value on the corresponding named field', () => {

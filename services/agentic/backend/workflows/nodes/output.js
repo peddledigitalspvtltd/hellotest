@@ -4,6 +4,28 @@ const scheduling=require('../workflowScheduling');
 const {contextFor,readPath,safePath}=require('./shared/values');
 const {collectReviews,reviewSource}=require('./shared/reviewContext');
 const {verificationId,needsExecutionReview}=require('../automationResult');
+const { canonicalConnectedSprintNodes } = require('../sprintWorkflowMigration');
+
+const rows = snapshot => Array.isArray(snapshot?.output?.data) ? snapshot.output.data : [];
+
+function sprintCoverage(run, node, results) {
+  if (node.id !== 'sprint-output' || !canonicalConnectedSprintNodes(run.workflow_snapshot)) return null;
+  const byId = new Map(results.map(result => [result.node_id, result]));
+  const history = id => byId.get(id)?.iterations || [];
+  const storiesWithCases = history('test-case-generation').flatMap(rows).filter(row => row.cases?.length > 0);
+  const assessments = history('test-case-assurance').flatMap(rows);
+  const data = history('test-data-generator').flatMap(rows);
+  return {
+    stories_selected: byId.get('sprint-stories')?.output?.data?.items?.length || 0,
+    stories_processed: byId.get('each-story')?.output?.processed || 0,
+    stories_with_cases: new Set(storiesWithCases.map(row => row.story_id)).size,
+    cases_generated: storiesWithCases.reduce((total, row) => total + row.cases.length, 0),
+    cases_assessed: assessments.filter(row => row.case_assurance?.verification?.status === 'passed').length,
+    cases_data_ready: data.filter(row => row.test_data?.status === 'ready').length,
+    cases_data_needing_input: data.filter(row => row.test_data?.status === 'needs_input').length,
+    cases_build_reached: history('automation-engineer').filter(item => item.started_at && !item.bypassed).length
+  };
+}
 
 function configuration(data) {
   const errors = [];
@@ -61,8 +83,10 @@ async function execute({run,node,sources}){
     const input = contextFor(run, sources).input;
     const project = value => Object.fromEntries(fields.map(path => [path, readPath(value, path)]).filter(([, selected]) => selected !== undefined));
     const data = fields.length ? (Array.isArray(input) ? input.map(project) : project(input)) : input;
+    const coverage = sprintCoverage(run, node, results);
     return {reviews:collectReviews(results.filter(reviewSource)),data,...(title ? { title } : {}),
       sources:sources.map(source=>({node_id:source.node_id,node_name:source.node_name,output_key:source.output_key,status:source.status})),
+      ...(coverage ? {sprint_coverage:coverage} : {}),
       ...(hasAutomation ? {automation_counts:{...counts,...(partial ? {partial} : {})}} : {}),
       ...(executionReviewCount ? {automation_execution_review_count:executionReviewCount} : {}),
       ...(batchFailures.length ? {iteration_failures:batchFailures} : {}),requires_human_review:true};

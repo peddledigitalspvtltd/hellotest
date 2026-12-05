@@ -14,9 +14,9 @@ test('opaque reviewed receipts bind private source revisions and exact original 
  for(const changed of [{...input,inputSourceKey:'new-private-environment'},{...input,steps:[{...input.steps[0],expected_result:'Different goal'}]},{...input,parameterSourceKey:'new-private-manual'}])assert.throws(()=>assertParameterPlanKey(key,parameterPlanKey(changed)),error=>error.code==='AUTOMATION_PARAMETER_PLAN_CHANGED'&&error.generation_provider_requests===0&&error.browser_actions===0);
 });
 function fixture(){
- let allowed=true,caseAccess=true,linked=false,parameterReads=0,caseValues={'t.name':'Linked Reader','t.password':'private-value'},environment={id:'env',variables:[{key:'r.origin',value:'https://app.test'}]},target=null,reads=0;
+ let allowed=true,caseAccess=true,linked=false,parameterReads=0,caseValues={'t.name':'Linked Reader','t.password':'private-value'},environment={id:'env',variables:[{key:'r.origin',value:'https://app.test'}]},dataSet=null,target=null,reads=0;
  const section={id:'step',step_order:1,step_type:'web',action:'Enter @t.name and @r.missing using @t.password',expected_result:'Value shown'};
- const testCase={id:'automation',automated:'yes',app_type_id:'app',project_id:'project',parameter_values:{},test_data_options:{}};
+ const testCase={id:'automation',automated:'yes',app_type_id:'app',app_type_kind:'web',project_id:'project',parameter_values:{},test_data_options:{}};
  const module={exports:{}};
  const local=require('node:module').createRequire(require.resolve('../../backend/services/automationBuildParameterPlan.service'));
  new Function('require','module',fs.readFileSync(require.resolve('../../backend/services/automationBuildParameterPlan.service'),'utf8'))(id=>{
@@ -25,11 +25,11 @@ function fixture(){
   if(id.endsWith('/automationBuildContext'))return{loadAutomationManualContext:async()=>[],loadAutomationParameterContext:async()=>{parameterReads++;return{runtime_parameter_values:allowed?caseValues:{},source_key:allowed?JSON.stringify(caseValues):null};}};
   if(id.endsWith('/automationBrowserParameters'))return{referencedParameterNames:require("../../backend/lib/parameters/automationBrowserParameters").referencedParameterNames,loadBrowserParameterResolver:async input=>{
    assert.equal(input.materialize,false);assert.equal(input.defaultMissingInputs,undefined);
-   return createBrowserParameterResolver({...input,caseOptions:input.testCase.test_data_options,environment:allowed?environment:null});
+   return createBrowserParameterResolver({...input,caseOptions:input.testCase.test_data_options,environment:allowed?environment:null,dataSet:allowed?dataSet:null});
   }};
   return local(id);
  },module);
- return {...module.exports,testCase,section,setAllowed:value=>allowed=value,setCaseAccess:value=>caseAccess=value,setLinked:value=>linked=value,setCaseValues:value=>caseValues=value,setEnvironment:value=>environment=value,setTarget:value=>target=value,get reads(){return reads;},get parameterReads(){return parameterReads;}};
+ return {...module.exports,testCase,section,setAllowed:value=>allowed=value,setCaseAccess:value=>caseAccess=value,setLinked:value=>linked=value,setCaseValues:value=>caseValues=value,setEnvironment:value=>environment=value,setDataSet:value=>dataSet=value,setTarget:value=>target=value,get reads(){return reads;},get parameterReads(){return parameterReads;}};
 }
 test('parameter review uses authorized effective sources, leaves missing blank decisions to the user, and invalidates changed private sources',async()=>{
  const f=fixture(),input={testCase:f.testCase,userId:'author',test_environment_id:'env'};
@@ -55,14 +55,24 @@ test('a case without authored references preserves parameter-free build access w
  assert.equal(plan.test_case_id,'automation');assert.deepEqual(plan.parameter_references,[]);assert.deepEqual(plan.missing_parameter_references,[]);
 });
 test('a new manual target previews the same inherited source fingerprint that its normalized automation clone consumes',async()=>{
- const f=fixture();f.testCase.test_data_options={parameter_overrides:['t.name']};
+ const f=fixture();f.testCase.test_data_options={parameter_overrides:['t.name'],private_parameter_names:['t.name']};
+ f.section.action+=' and add @t.fresh';
+ const environment={id:'env',variables:[{key:'r.origin',value:'https://app.test'},{key:'r.login',value:'protected-login',is_secret:true}]};
+ const dataSet={id:'dataset',mode:'table',rows:[{'t.fresh':'QA-{{randomString:12}}'}]};
+ f.setEnvironment(environment);f.setDataSet(dataSet);
  const manual={...f.testCase,id:'manual',automated:'no'};
- const state=await f.loadState({testCase:manual,userId:'author'});
- const {parameter_overrides:sourcePriority,...options}=require('../../../platform/backend/src/utils/automationCaseBlueprint').buildAutomationCaseBlueprint({source:manual,steps:[]}).test_data_options;
- const actual=createBrowserParameterResolver({caseValues:{'t.name':'Linked Reader','t.password':'private-value'},environment:{id:'env',variables:[{key:'r.origin',value:'https://app.test'}]},caseOptions:options,materialize:true,defaultMissingInputs:true,steps:[f.section]});
+ const state=await f.loadState({testCase:manual,userId:'author',test_environment_id:'env',test_data_set_id:'dataset'});
+ const blueprint=require('../../../platform/backend/src/utils/automationCaseBlueprint').buildAutomationCaseBlueprint({source:manual,steps:[f.section]});
+ const {parameter_overrides:sourcePriority,...options}=blueprint.test_data_options;
+ const caseOptions={...options,automation_case_type:blueprint.automation_case_type};
+ const actual=createBrowserParameterResolver({caseValues:{'t.name':'Linked Reader','t.password':'private-value'},environment,dataSet,caseOptions,materialize:true,defaultMissingInputs:true,steps:[f.section]});
  assert.equal(state.inputSourceKey,actual.inputSourceKey);
  assert.equal(actual.defaultedCaseValues['r.missing'],'');
  assert.equal(state.plan.resolved_test_case_id,'manual');assert.deepEqual(state.plan.missing_parameter_references,['r.missing']);
+ assert.deepEqual(state.plan.deferred_parameter_references,['t.fresh']);
+ assert.equal(actual.resolve('browser_fill',{value:'@t.fresh'}).value.startsWith('QA-'),true);
+ assert.ok(state.plan.private_parameter_references.includes('t.name'));
+ assert.doesNotMatch(JSON.stringify(state.plan),/Linked Reader|protected-login|private-value|randomString/);
 });
 test('inaccessible linked defaults are permission failures rather than empty input defaults',async()=>{
  const f=fixture();f.setCaseAccess(false);f.setLinked(true);

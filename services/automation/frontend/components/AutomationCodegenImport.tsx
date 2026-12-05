@@ -1,40 +1,34 @@
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { parseStepParameterName } from "@hellotest/platform/frontend/src/shared/lib/stepParameters";
-import { HelloTestApiError } from "@hellotest/platform/frontend/src/lib/httpClient";
+import type { AutomationCaseType } from "@hellotest/platform/frontend/src/types";
 import { automationApi, type CodegenImportPreview } from "../api.client";
-import { buildReadableAutomationInstructions, type AutomationReadableContext } from "../lib/automationReadableInstructions";
-import { AutomationOverlay } from "./AutomationOverlay";
-import "./AutomationCodegenImportDialog.css";
+import { buildReadableAutomationInstructions } from "../lib/automationReadableInstructions";
+import "./AutomationCodegenImport.css";
 
 const maxSourceBytes = 64_000;
 
-export function AutomationCodegenImportDialog({ caseId, repository, onClose, onImported }: {
-  caseId: string;
-  repository: AutomationReadableContext["repository"];
-  onClose: () => void;
-  onImported: (ids: string[]) => void;
+export function AutomationCodegenImport({ appTypeId, caseType, onApply, onPendingChange }: {
+  appTypeId: string;
+  caseType: AutomationCaseType;
+  onApply: (preview: CodegenImportPreview) => void;
+  onPendingChange: (pending: boolean) => void;
 }) {
   const [source, setSource] = useState("");
   const [preview, setPreview] = useState<CodegenImportPreview>();
   const [readingFile, setReadingFile] = useState(false);
   const [fileError, setFileError] = useState("");
   const sourceId = useId();
+  const panelRef = useRef<HTMLDetailsElement>(null);
   const previewSource = useMutation({
-    mutationFn: () => automationApi.previewCodegenImport(caseId, source),
+    mutationFn: () => automationApi.previewCodegenImport(appTypeId, caseType, source),
     onSuccess: setPreview
   });
-  const appendSections = useMutation({
-    mutationFn: (key: string) => automationApi.importCodegen(caseId, source, key),
-    onSuccess: result => onImported(result.ids)
-  });
-  const busy = readingFile || previewSource.isPending || appendSections.isPending;
+  const busy = readingFile || previewSource.isPending;
   const sourceTooLarge = source.length > maxSourceBytes || new TextEncoder().encode(source).byteLength > maxSourceBytes;
-  const previewKey = preview?.ready ? preview.preview_key : undefined;
-  const failure = appendSections.error || previewSource.error;
-  const stalePreview = appendSections.error instanceof HelloTestApiError && appendSections.error.code === "AUTOMATION_CODEGEN_PLAN_CHANGED";
-  const instructions = preview?.sections.flatMap(section => {
-    const rows = buildReadableAutomationInstructions(section.automation_code, { repository });
+  const readyPreview = preview?.ready ? preview : undefined;
+  const instructions = readyPreview?.sections.flatMap(section => {
+    const rows = buildReadableAutomationInstructions(section.automation_code);
     return (rows.length ? rows.map(row => row.text) : [section.action, section.expected_result].filter(Boolean))
       .map((text, index) => ({ key: `${section.step_order}-${index}`, text }));
   }) || [];
@@ -42,10 +36,19 @@ export function AutomationCodegenImportDialog({ caseId, repository, onClose, onI
     setPreview(undefined);
     setFileError("");
     previewSource.reset();
-    appendSections.reset();
+  };
+  const finish = () => {
+    edit();
+    setSource("");
+    onPendingChange(false);
+    if (panelRef.current) {
+      panelRef.current.open = false;
+      panelRef.current.querySelector("summary")?.focus();
+    }
   };
   const loadSource = async (file: File) => {
     edit();
+    onPendingChange(true);
     if (file.size > maxSourceBytes) {
       setFileError("Split recordings larger than 64 KB into shorter cases.");
       return;
@@ -61,19 +64,20 @@ export function AutomationCodegenImportDialog({ caseId, repository, onClose, onI
   };
 
   return (
-    <AutomationOverlay title="Import Playwright Codegen" variant="dialog" closeDisabled={busy} onClose={onClose}>
-      <div className="automation-new-section-form automation-codegen-import">
-        {previewKey && preview ? (
+    <details className="automation-create-disclosure" ref={panelRef}>
+      <summary>Import Playwright Codegen</summary>
+      <div className="automation-create-disclosure-body automation-codegen-import">
+        {readyPreview ? (
           <>
-            <p>Review the instructions before adding them after the existing plan sections.</p>
-            {preview.title ? <h3>{preview.title}</h3> : null}
+            <p>Review the instructions before adding them to the draft plan.</p>
+            {readyPreview.title ? <h3>{readyPreview.title}</h3> : null}
             <ol className="automation-codegen-instructions" aria-label="Imported instructions">
               {instructions.map(({ key, text }) => <li key={key}>{text}</li>)}
             </ol>
-            {preview.required_parameters.length ? (
-              <p>This import uses scoped test data {preview.required_parameters.map(name => parseStepParameterName(name)?.token || name).join(", ")}.</p>
+            {readyPreview.required_parameters.length ? (
+              <p>This import uses scoped test data {readyPreview.required_parameters.map(name => parseStepParameterName(name)?.token || name).join(", ")}.</p>
             ) : null}
-            {preview.requires_base_url ? <p>Select a Test Environment with the application base URL before running these sections.</p> : null}
+            {readyPreview.requires_base_url ? <p>Select a Test Environment with the application base URL before running these sections.</p> : null}
           </>
         ) : (
           <>
@@ -81,7 +85,12 @@ export function AutomationCodegenImportDialog({ caseId, repository, onClose, onI
               <label htmlFor={sourceId}>Playwright Codegen source</label>
               <textarea id={sourceId} value={source} rows={10} disabled={busy} spellCheck={false}
                 aria-invalid={sourceTooLarge || undefined} aria-describedby={sourceTooLarge ? `${sourceId}-limit` : undefined}
-                onChange={event => { edit(); setSource(event.target.value); }} />
+                onChange={event => {
+                  const value = event.target.value;
+                  edit();
+                  setSource(value);
+                  onPendingChange(Boolean(value.trim()));
+                }} />
             </div>
             <label className="form-field">
               <span>Playwright Codegen file</span>
@@ -104,20 +113,17 @@ export function AutomationCodegenImportDialog({ caseId, repository, onClose, onI
             ) : null}
           </>
         )}
-        {failure ? <p className="inline-message error-message" role="alert">{failure.message}</p> : null}
+        {previewSource.error ? <p className="inline-message error-message" role="alert">{previewSource.error.message}</p> : null}
         <div className="automation-case-details-actions">
-          <button type="button" className="ghost-button compact" disabled={busy} onClick={previewKey ? edit : onClose}>
-            {previewKey ? "Edit Playwright source" : "Cancel"}
-          </button>
-          {previewKey ? (
-            <button type="button" className="primary-button compact" disabled={busy} onClick={() => {
-              if (stalePreview) {
-                edit();
-                previewSource.mutate();
-              } else appendSections.mutate(previewKey);
-            }}>
-              {appendSections.isPending ? "Adding sections…" : stalePreview ? "Preview again" : "Add sections to plan"}
-            </button>
+          <button type="button" className="ghost-button compact" disabled={busy} onClick={finish}>Cancel import</button>
+          {readyPreview ? (
+            <>
+              <button type="button" className="ghost-button compact" onClick={edit}>Edit Playwright source</button>
+              <button type="button" className="primary-button compact" onClick={() => {
+                onApply(readyPreview);
+                finish();
+              }}>Add sections to plan</button>
+            </>
           ) : (
             <button type="button" className="primary-button compact" disabled={busy || sourceTooLarge || Boolean(fileError) || !source.trim()}
               onClick={() => previewSource.mutate()}>
@@ -126,6 +132,6 @@ export function AutomationCodegenImportDialog({ caseId, repository, onClose, onI
           )}
         </div>
       </div>
-    </AutomationOverlay>
+    </details>
   );
 }

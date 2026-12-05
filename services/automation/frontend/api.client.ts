@@ -1,4 +1,5 @@
 import { request } from "@hellotest/platform/frontend/src/lib/httpClient";
+import type { AutomationCaseType } from "@hellotest/platform/frontend/src/types";
 
 
 
@@ -6,7 +7,7 @@ export type AutomationAuthoringState = { case_id:string;state:'idle'|'building'|
 export type CodegenImportPreview = {
   ready: boolean;
   title?: string;
-  preview_key?: string;
+  start_url?: string;
   sections: Array<{ step_type: "web"; step_order: number; action: string; expected_result: string; automation_code: string; source_line: number }>;
   diagnostics: Array<{ code: string; line: number; column: number; message: string }>;
   required_parameters: string[];
@@ -14,13 +15,11 @@ export type CodegenImportPreview = {
 };
 
 export const automationApi = {
-  previewCodegenImport: (caseId: string, source: string) =>
-    request<CodegenImportPreview>(`/test-cases/${encodeURIComponent(caseId)}/automation/codegen/preview`, {
-      method: "POST", body: JSON.stringify({ source }), cache: "no-store"
-    }),
-  importCodegen: (caseId: string, source: string, previewKey: string) =>
-    request<{ ids: string[]; created: number }>(`/test-cases/${encodeURIComponent(caseId)}/automation/codegen/import`, {
-      method: "POST", body: JSON.stringify({ source, preview_key: previewKey })
+  previewCodegenImport: (appTypeId: string, caseType: AutomationCaseType, source: string) =>
+    request<CodegenImportPreview>("/automation/codegen/preview", {
+      method: "POST",
+      body: JSON.stringify({ app_type_id: appTypeId, automation_case_type: caseType, source }),
+      cache: "no-store"
     }),
   browserPreflight: (input: {
     case_id: string; start_url: string; test_environment_id?: string; test_configuration_id?: string; test_data_set_id?: string;

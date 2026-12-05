@@ -10,7 +10,7 @@ const { chromium } = require('playwright');
 const { expect } = require('playwright/test');
 const root = new URL('../../../platform/frontend/', import.meta.url);
 
-test('Engineer builds a blank plan from linked manual steps and shows a partial save after a context failure', { timeout: 120_000 }, async () => {
+test('Engineer retains a partial save and can run a completed build without reloading the case', { timeout: 120_000 }, async () => {
   const template = await readFile(new URL('../../../testing/test/browser/testCaseDataSets.test.mjs', import.meta.url), 'utf8');
   let fixture = runInNewContext(template.match(/const fixture\s*=\s*(`[\s\S]*?`);/)[1]);
   fixture = fixture.replace("import {TestCasesPage} from '/services/testing/frontend/pages/TestCasesPage';", "import {AutomationPage} from '/services/automation/frontend/pages/AutomationPage';import '/src/product-experience.css';").replace('element:<TestCasesPage/>', 'element:<AutomationPage/>');
@@ -22,6 +22,8 @@ test('Engineer builds a blank plan from linked manual steps and shows a partial 
     const manual={...item,id:'manual',title:'Manual signup',automated:'no',manual_test_case_ids:[]};
     api.testCases.list=async()=>[structuredClone(item),manual];api.testCases.listPage=async()=>({items:[item,manual],is_last:true});
     api.testCases.get=async id=>structuredClone(id==='manual'?manual:item);api.testSteps.list=async input=>structuredClone(input.test_case_id==='manual'?manualSteps:steps);
+    api.executions.parameterPlan=async input=>({case_count:input.test_case_ids.length,suite_count:0,expected_instance_count:input.test_case_ids.length,parameters:[],suite_ids:[]});
+    api.executions.planRevisions=async()=>({case_revisions:[{test_case_id:item.id,revision:item.revision,content_hash:'a'.repeat(64)}]});
     window.buildRequests=[];window.currentActivity=null;window.saveFirstCount=0;window.failPlanRead=false;
     const activity=()=>({id:'build',project_id:'p',app_type_id:'a',status:'running',metadata:{input_test_case_ids:['case1'],step_progress:steps.map((step,index)=>({test_case_id:'case1',step_id:step.id,step_order:step.step_order,step_type:'web',action:step.action,expected_result:step.expected_result,status:index?'queued':'in_progress',instruction_status:index?'pending':'requested',browser_actions:index?[]:[{action_id:'fill-email',tool:'browser_fill',status:'running'}]})),manual_step_progress:steps.map((step,index)=>({test_case_id:'case1',manual_test_case_id:'manual',manual_step_id:'m'+(index+1),section_step_id:step.id,step_order:step.step_order,action:step.action,expected_result:step.expected_result,status:index?'queued':'in_progress',instruction_status:index?'pending':'requested'})),workspace_application:{test_case_id:'case1',active_step_id:'one',active_manual_step_ids:['m1'],url:item.automation_start_url,interaction_mode:'interactive',verification_status:'unverified'}}});
     api.testCases.buildAutomationBatch=async input=>{window.buildRequests.push(input);steps.splice(0,steps.length,...structuredClone(draft));window.currentActivity=activity();return {transaction_id:'build'}};
@@ -30,6 +32,22 @@ test('Engineer builds a blank plan from linked manual steps and shows a partial 
     window.validateDraft=()=>{const row=window.currentActivity.metadata.step_progress[0];Object.assign(row,{status:'completed',instruction_status:'validated',preview_artifact_id:'preview-one',browser_actions:[{action_id:'fill-email',tool:'browser_fill',status:'completed',action_outcome:'completed'}]});Object.assign(window.currentActivity.metadata.manual_step_progress[0],{status:'completed',instruction_status:'validated',browser_actions:row.browser_actions});return client.invalidateQueries({queryKey:['automation-agent-activity']})};
     window.saveFirst=()=>{window.saveFirstCount++;steps[0].automation_code='await page.getByLabel("Email").fill("reviewed@example.test");';item.revision++;const row=window.currentActivity.metadata.step_progress[0];Object.assign(row,{instruction_status:'saved',saved_at:'2026-10-17T12:00:00Z'});Object.assign(window.currentActivity.metadata.manual_step_progress[0],{instruction_status:'saved'});window.currentActivity.status='failed';window.currentActivity.metadata.outcome_status='incomplete';window.currentActivity.metadata.retry_test_case_ids=['case1'];window.currentActivity.metadata.case_outcomes=[{test_case_id:'case1',status:'incomplete',code:'AUTOMATION_DEPENDENCY_MISSING',blocked_steps:[{step_id:'two',reason:'A test mailbox is required.'}]}];return client.invalidateQueries({queryKey:['automation-agent-activity']})};
     window.startExternal=()=>{window.currentActivity={...activity(),id:'external-build'};window.currentActivity.metadata.phase_message='Performing the next build in the reviewed browser.';};
+    window.saveExternalSections=()=>{
+      steps[1].automation_code='await expect(page.getByText("Account confirmed")).toBeVisible();';
+      item.revision++;
+      const metadata=window.currentActivity.metadata;
+      metadata.output_test_case_ids=['case1'];
+      for(const row of metadata.step_progress) Object.assign(row,{status:'completed',instruction_status:'saved',saved_at:'2026-10-17T12:01:00Z'});
+      return client.invalidateQueries({queryKey:['automation-agent-activity']});
+    };
+    window.finishExternal=()=>{
+      item.automation_status='ready';
+      Object.assign(window.currentActivity,{status:'completed',completed_at:'2026-10-17T12:01:01Z'});
+      Object.assign(window.currentActivity.metadata,{outcome_status:'generated',generated:1,case_outcomes:[{test_case_id:'case1',status:'generated'}]});
+      return client.invalidateQueries({queryKey:['automation-agent-activity']});
+    };
+    window.cachedCaseStatus=()=>client.getQueryData(['test-case-detail','p','case1'])?.automation_status;
+    window.cachedCaseRevision=()=>client.getQueryData(['test-case-detail','p','case1'])?.revision;
     const client=new QueryClient`);
   const name = 'automation-engineer-saved-plan-' + randomUUID();
   let browser;
@@ -80,6 +98,19 @@ test('Engineer builds a blank plan from linked manual steps and shows a partial 
     await page.getByRole('button', { name: 'Refresh activity', exact: true }).click();
     await expect(page.getByText('Performing the next build in the reviewed browser.', { exact: true })).toBeVisible();
     await expect(page.locator('.automation-ai-status')).toHaveText('Building');
+    await page.evaluate(() => window.saveExternalSections());
+    await expect.poll(() => page.evaluate(() => window.cachedCaseRevision())).toBe(3);
+    assert.equal(await page.evaluate(() => window.cachedCaseStatus()), 'incomplete');
+    await page.getByRole('button', { name: 'Run remote', exact: true }).click();
+    await expect(page.getByRole('alert').filter({ hasText: 'Complete the automation plan' })).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Ready to execute?' })).toHaveCount(0);
+    await page.evaluate(() => window.finishExternal());
+    await expect(page.locator('.automation-ai-status')).toHaveText('Build finished');
+    await expect.poll(() => page.evaluate(() => window.cachedCaseStatus())).toBe('ready');
+    await page.getByRole('tab', { name: /^Plan/ }).click();
+    await page.getByRole('button', { name: 'Run remote', exact: true }).click();
+    const review = page.getByRole('dialog', { name: 'Ready to execute?' });
+    await expect(review.getByRole('button', { name: 'Start remote run', exact: true })).toBeEnabled();
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();

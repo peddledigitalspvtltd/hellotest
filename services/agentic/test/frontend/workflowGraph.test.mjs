@@ -32,12 +32,27 @@ test('Sprint template snapshots the correct editable intent for each native task
   assert.equal(new Set(tasks.map(node => node.data.task)).size, 5);
   for (const {data} of tasks) {
     const profile = nativeProfiles.nativeTaskProfiles[data.artifactTask];
-    assert.equal(data.task, profile.task);
-    assert.equal(data.instructions, profile.instructions);
+    const guidance = profile.sprintJourneyCoverage || profile;
+    assert.equal(data.task, guidance.task);
+    assert.equal(data.instructions, guidance.instructions);
     assert.equal(data.guardrails, profile.guardrails);
   }
+  const generator = tasks.find(node => node.data.artifactTask === 'test-case-generation').data;
+  assert.equal(generator.maxCasesPerStory, 1);
+  assert.match(generator.instructions, /primary documented successful journey unless the Story or explicit guidance names a different outcome/);
+  assert.match(generator.instructions, /every intervening business action and finish by checking the selected Story outcome/);
+  assert.match(generator.instructions, /@r.username and @r.password/);
+  assert.match(generator.instructions, /declare their raw keys in parameter_values with the exact placeholder "\[Required: Test Data\]"/);
+  const generic = nativeProfiles.nativeTaskDefaults('test-case-generation');
+  assert.match(generic.instructions, /Default to positive end-to-end coverage/);
+  const { draft: spec } = templates.draftFromTemplate(templates.WORKFLOW_TEMPLATES.find(item => item.id === 'spec-to-script'));
+  const specGenerator = spec.nodes.find(node => node.id === 'test-case-generation').data;
+  assert.equal(specGenerator.instructions, generic.instructions);
+  assert.match(specGenerator.generationInstructions, /Include API cases when the Story calls for a documented API behavior/);
   assert.equal(draft.settings.library_publication_mode, 'automatic');
   assert.equal(tasks.find(node => node.data.artifactTask === 'automation-engineer').data.readinessPolicy, 'verify-inputs');
+  assert.equal(tasks.find(node => node.data.artifactTask === 'automation-engineer').data.automationBrowserMode, 'perform_steps');
+  assert.equal(spec.nodes.find(node => node.data.artifactTask === 'automation-engineer').data.automationBrowserMode, 'read_only');
   assert.equal(draft.settings.requires_human_review, false);
   const storyReader = draft.nodes.find(node => node.id === 'sprint-stories').data;
   assert.equal(storyReader.apiResource, 'workspaceSprintStories');
@@ -49,15 +64,22 @@ test('Sprint template snapshots the correct editable intent for each native task
   assert.equal(Number(storyLoop.data.loopBatchSize), 1); assert.equal(Number(caseLoop.data.loopBatchSize), 1);
   assert.equal(Number(storyLoop.data.loopMaxIterations), 100); assert.equal(Number(caseLoop.data.loopMaxIterations), 10);
   assert.equal(caseLoop.data.loopSourceKey, 'input.0.cases');
-  assert.equal(draft.settings.template_version, 6);
-  assert.ok(draft.edges.some(edge => edge.source === storyLoop.id && edge.sourceHandle === 'loop' && edge.target === 'story-assurance'));
-  assert.ok(draft.edges.some(edge => edge.source === caseLoop.id && edge.sourceHandle === 'loop' && edge.target === 'test-case-assurance'));
-  assert.ok(draft.edges.some(edge => edge.source === 'test-case-assurance' && edge.target === 'test-data-generator'));
-  assert.ok(draft.edges.some(edge => edge.source === 'test-data-generator' && edge.target === 'automation-engineer'));
-  assert.ok(draft.edges.some(edge => edge.source === 'automation-engineer' && edge.target === caseLoop.id && edge.targetHandle === 'continue'));
-  assert.ok(draft.edges.some(edge => edge.source === caseLoop.id && edge.sourceHandle === 'done' && edge.target === storyLoop.id && edge.targetHandle === 'continue'));
-  assert.ok(draft.edges.some(edge => edge.source === storyLoop.id && edge.sourceHandle === 'done' && edge.target === 'sprint-output'));
-  assert.equal(draft.edges.some(edge => edge.source === 'automation-engineer' && edge.target === 'sprint-output'), false);
+  assert.equal(draft.settings.template_version, 9);
+  assert.equal(storyLoop.data.loopItemFailure, 'continue');
+  assert.equal(caseLoop.data.loopItemFailure, 'continue');
+  assert.deepEqual(draft.edges.map(({ source, sourceHandle, target, targetHandle }) => [source, sourceHandle, target, targetHandle]), [
+    ['request', undefined, 'sprint-stories', undefined],
+    ['sprint-stories', undefined, 'each-story', undefined],
+    ['each-story', 'loop', 'story-assurance', undefined],
+    ['story-assurance', undefined, 'test-case-generation', undefined],
+    ['test-case-generation', undefined, 'each-test-case', undefined],
+    ['each-test-case', 'loop', 'test-case-assurance', undefined],
+    ['test-case-assurance', undefined, 'test-data-generator', undefined],
+    ['test-data-generator', undefined, 'automation-engineer', undefined],
+    ['automation-engineer', undefined, 'each-test-case', 'continue'],
+    ['each-test-case', 'done', 'each-story', 'continue'],
+    ['each-story', 'done', 'sprint-output', undefined]
+  ]);
 });
 
 test('opening legacy native tasks preserves user guidance and intentionally empty fields', () => {

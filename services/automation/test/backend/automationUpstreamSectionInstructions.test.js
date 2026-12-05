@@ -114,3 +114,33 @@ test('upstream rebuild retries source but retains the saved expected value witho
  assert.match(update.automation_code,/toHaveText\("Saved"\)/);
  assert.equal(update.automation_code.match(/\.click\(\)/g).length,1);
 });
+
+test('source recovery freezes the observed form writes and rejects a mutation in the assertion suffix', async () => {
+ const fills = [
+  'await page.getByRole("textbox",{name:"Name",exact:true}).fill(params["r.name"]);',
+  'await page.getByRole("textbox",{name:"URL",exact:true}).fill(params["r.url"]);'
+ ].join('\n');
+ const check = 'const status = page.getByRole("status");\nawait expect(status).toHaveText("Ready");';
+ const authored = {...step,action:'Set Name to @r.name and URL to @r.url.',expected_result:'The status shows Ready.'};
+ const prompts = [], corrections = [];
+ const update = await generateUpstreamSectionSource({
+  step:authored,emitted:fills,lockedNativeActions:fills,authoringOnly:true,sourceContext:{},
+  sourceBindings:{parameterValues:{'r.name':'Journey','r.url':'https://fixture.test/'},secretBindings:{}},
+  privateScope:{assertSource(){},references:{},availability:{}},validate:inspectExecutablePlan,
+  onProgress:async event=>{if(event.phase==='automation.agent.source.correction')corrections.push(event.details.error_code);},
+  complete:async ({phase,prompt})=>{
+   assert.equal(phase,'upstream_source');
+   const packet=JSON.parse(prompt);
+   prompts.push(packet);
+   if(prompts.length===1)return {automation_code:`${fills.replace('name:"URL"','name:"Other"')}\n${check}`};
+   assert.match(packet.response_contract,/assertions_code/);
+   assert.match(packet.task,/only the executable Playwright assertions/);
+   assert.equal(packet.native_emitted_code,fills);
+   if(prompts.length===2)return {assertions_code:`await page.reload();\n${check}`};
+   return {assertions_code:check};
+  }
+ });
+ assert.equal(prompts.length,3);
+ assert.deepEqual(corrections,['AUTOMATION_UPSTREAM_SOURCE_CHANGED','AUTOMATION_UPSTREAM_SOURCE_RESPONSE_INVALID']);
+ assert.ok(update.automation_code.endsWith(`${fills}\n${check}`));
+});

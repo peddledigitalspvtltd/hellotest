@@ -7,6 +7,7 @@ import { reviewedAutomationStartUrl } from "../../lib/automationStartUrl";
 import { automationBuildRuntimeRequest } from "../../lib/automationBuildPipeline";
 import { getAutomationBuildRuntimeTypes } from "../../lib/automationRuntime";
 
+import { useRef } from "react";
 import { useMutation } from "@tanstack/react-query";
 
 import { richTextToPlainText } from "@hellotest/platform/frontend/src/platform/components/RichTextEditor";
@@ -15,9 +16,11 @@ import { getAutomationSchedule, isAutomationPrecondition, seedAutomationPlan, sh
 import { automationCaseMappingStatus } from "../../lib/automationStepPersistence";
 import { useDialogFocus } from "@hellotest/platform/frontend/src/shared/hooks/useDialogFocus";
 import { api } from "@hellotest/platform/frontend/src/lib/api";
+import { HelloTestApiError } from "@hellotest/platform/frontend/src/lib/httpClient";
 import { normalizeAutomationParameterValues } from "../../lib/automationWorkspaceSupport";
 
 export function useAutomationCaseCreation(ports:ActionPorts, engineerPath?: string){
+const codegenSave = useRef<{ appTypeId: string; requestId: string } | null>(null);
 const {
     automationCreateParameters,
     automationApiSourceParameters,
@@ -74,10 +77,8 @@ const applyApiSourceDraft = (result: ApiAutomationSourceResult, mode: "append" |
     setAutomationApiSourcePrivateNames(mode === "replace" ? result.private_parameter_names : [...new Set([...automationApiSourcePrivateNames, ...result.private_parameter_names])]);
     setAutomationCreateMetadata(current => ({ ...current, title: current.title.trim() ? current.title : result.title, description: current.description.trim() ? current.description : result.description, automationCaseType: retained.some(step => step.step_type !== "api") ? "unified" : "api" }));
 };
-const closeCreateAutomation = () => {
-    if (createAutomationCase.isPending)
-        return;
-    createAutomationCase.reset();
+const resetCreateDraft = () => {
+    codegenSave.current = null;
     setIsCreateAutomationOpen(false);
     setAutomationCreateMetadata(emptyAutomationMetadata);
     setAutomationCreateSteps([]);
@@ -86,6 +87,12 @@ const closeCreateAutomation = () => {
     automationCreateTouchedMetadataRef.current.clear();
     setAutomationCreateManualCaseIds([]);
     setAutomationCreateStartUrl("");
+};
+const closeCreateAutomation = () => {
+    if (createAutomationCase.isPending)
+        return;
+    createAutomationCase.reset();
+    resetCreateDraft();
     setSearchParams((previous) => {
         const next = new URLSearchParams(previous);
         next.delete("create");
@@ -139,15 +146,21 @@ const createAutomationCase = useMutation({
         }));
         const sourceCases = sources.map((source) => source.testCase);
         const source = sourceCases[0];
-        const preconditionGroupId = `automation-preconditions-${crypto.randomUUID()}`;
+        const previousRequest = codegenSave.current?.appTypeId === appTypeId ? codegenSave.current.requestId : undefined;
+        const hasCodegen = authoredSteps.some(step => Boolean(step.automation_code));
+        const requestId = previousRequest || (hasCodegen ? crypto.randomUUID() : undefined);
+        const preconditionGroupId = `automation-preconditions-${requestId || crypto.randomUUID()}`;
+        let linkedGroupIndex = 0;
         const includeLinkedBehavior = shouldSeedLinkedAutomationPlan(metadata.automationCaseType, automationCreationMode, importedApiPlanReady);
         const steps = [
-            ...(includeLinkedBehavior ? seedAutomationPlan(sources, () => `automation-${crypto.randomUUID()}`) : []),
+            ...(includeLinkedBehavior ? seedAutomationPlan(sources, () => requestId
+                ? `automation-${requestId}-${++linkedGroupIndex}`
+                : `automation-${crypto.randomUUID()}`) : []),
             ...authoredSteps.map((step) => ({
                 action: step.action,
                 expected_result: step.expected_result,
                 step_type: step.step_type,
-                automation_code: undefined,
+                automation_code: step.automation_code,
                 api_request: step.step_type === "api" ? step.api_request || undefined : undefined,
                 group_id: step.precondition ? preconditionGroupId : undefined,
                 group_name: step.precondition ? "Preconditions" : undefined,
@@ -156,7 +169,10 @@ const createAutomationCase = useMutation({
             }))
         ].sort((left, right) => Number(isAutomationPrecondition(right)) - Number(isAutomationPrecondition(left)))
             .map((step, index) => ({ ...step, step_order: index + 1 }));
-        const result = await api.testCases.create({
+        const previousReceipt = previousRequest ? (await api.testCases.getCreateReceipt(previousRequest, appTypeId)).receipt : null;
+        if (requestId) codegenSave.current = { appTypeId, requestId };
+        const result = previousReceipt || await api.testCases.create({
+            request_id: requestId,
             app_type_id: appTypeId,
             title,
             description: metadata.description,
@@ -180,6 +196,11 @@ const createAutomationCase = useMutation({
             suite_id: metadata.suiteIds[0],
             suite_ids: metadata.suiteIds,
             steps
+        }).catch(async error => {
+            if (!requestId || (error instanceof HelloTestApiError && error.status < 500 && ![408, 409].includes(error.status))) throw error;
+            const recovered = await api.testCases.getCreateReceipt(requestId, appTypeId).catch(() => null);
+            if (!recovered?.receipt) throw error;
+            return recovered.receipt;
         });
         // The case is durable now. Follow-up failures must return this ID so a
         // retry opens the saved case instead of creating a duplicate.
@@ -193,7 +214,7 @@ const createAutomationCase = useMutation({
         });
         let transactionId = "";
         let buildCancelled = false;
-        if (automationCreationMode === "ai" && !importedApiPlanReady) {
+        if (automationCreationMode === "ai" && !importedApiPlanReady && !previousReceipt) {
             try {
                 const reviewedParameters = await reviewBuildParameters([result.id], {
                     test_suite_id: metadata.suiteIds.length === 1 ? metadata.suiteIds[0] : undefined,
@@ -230,10 +251,10 @@ const createAutomationCase = useMutation({
                 followUpFailures.push(`AI build was not queued. ${error instanceof Error ? error.message : "Retry from this case's Build tab."}`);
             }
         }
-        return { id: result.id, title, transactionId, mode: importedApiPlanReady ? "blank" as const : automationCreationMode, scheduledAt, followUpFailures, buildCancelled, startUrl: requestedStartUrl || "" };
+        return { id: result.id, title, transactionId, mode: importedApiPlanReady || previousReceipt ? "blank" as const : automationCreationMode, importedCodegen: hasCodegen || Boolean(previousReceipt), scheduledAt, followUpFailures, buildCancelled, startUrl: requestedStartUrl || "" };
     },
-    onSuccess: async ({ id, title, transactionId, mode, scheduledAt, followUpFailures, buildCancelled }) => {
-        setIsCreateAutomationOpen(false);
+    onSuccess: async ({ id, title, transactionId, mode, importedCodegen, scheduledAt, followUpFailures, buildCancelled }) => {
+        resetCreateDraft();
         invalidateAutomationData();
         const tone = followUpFailures.length ? "error" : buildCancelled ? "info" : "success";
         const message = followUpFailures.length ? title + " was created and its plan was saved. " + followUpFailures.join(" ") + " Continue in the saved case to retry." : buildCancelled ? title + " was created. The build was cancelled before it started." : mode === "ai" ? title + " created and AI build " + (scheduledAt ? "scheduled" : "queued") + "." : mode === "record" ? title + " created. The recorder is ready in Build." : title + " created with its step plan.";
@@ -244,7 +265,7 @@ const createAutomationCase = useMutation({
         next.delete("repository");
         next.delete("agent_activity");
         next.set("case", id);
-        next.set("tab", mode === "blank" && !engineerPath ? "steps" : "build");
+        next.set("tab", importedCodegen || (mode === "blank" && !engineerPath) ? "steps" : "build");
         if (mode === "record")
             next.set("build_method", "record");
         else

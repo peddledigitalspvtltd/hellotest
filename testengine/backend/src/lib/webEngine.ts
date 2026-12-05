@@ -15,6 +15,8 @@ import { compressBrowserVideo, deliverEngineArtifacts } from "./engineArtifacts.
 import { assertAutomationAsyncOwnership } from "./automationAsyncOwnership.js";
 import { automationRecoveryDecision, type AutomationRecoveryReason, type AutomationRecoverySummary } from "./automationRecoveryPolicy.js";
 import { classifyWebFailure, observeFailedWebPage } from "./automationFailureObservation.js";
+import { createInspectionProxy } from "./inspectionProxy.js";
+import { hasConfiguredInspectionOriginRoute } from "./inspectionSecurity.js";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -1179,6 +1181,7 @@ const createPlaywrightLocatorFacade = (resolver: (target: string, resolutionStat
 class PlaywrightWebSession implements WebSession {
   readonly provider: EngineWebEngineProvider = "playwright";
   private browser: Browser | null = null;
+  private originProxy?: Awaited<ReturnType<typeof createInspectionProxy>>;
   private tracing = false;
   private browserContext: BrowserContext | null = null;
   private browserPage: Page | null = null;
@@ -1350,6 +1353,12 @@ class PlaywrightWebSession implements WebSession {
     });
   }
 
+  private async closeOriginProxy() {
+    const proxy = this.originProxy;
+    this.originProxy = undefined;
+    await proxy?.close().catch(() => undefined);
+  }
+
   async start() {
     if (this.browserPage) {
       return;
@@ -1367,27 +1376,37 @@ class PlaywrightWebSession implements WebSession {
       this.browserPage = this.browserContext.pages()[0] || await this.browserContext.newPage();
     } else {
       const browserType = PLAYWRIGHT_BROWSER_MAP[normalizeBrowser(this.envelope.browser)];
-      this.browser = await browserType.launch({
-        headless: shouldLaunchHeadless(this.envelope),
-        ...(process.env.PLAYWRIGHT_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH } : {})
-      });
       this.ownsBrowser = true;
       this.ownsContext = true;
-      this.browserContext = await this.browser.newContext({
-        ignoreHTTPSErrors: true,
-        ...(shouldRecordVideo(this.envelope)
-          ? {
-              recordVideo: {
-                dir: path.join(ARTIFACT_ROOT, "playwright-videos", this.envelope.engine_run_id),
-                size: {
-                  width: 960,
-                  height: 540
+      if (hasConfiguredInspectionOriginRoute(this.envelope.environment?.base_url)) {
+        this.originProxy = await createInspectionProxy();
+      }
+      try {
+        this.browser = await browserType.launch({
+          headless: shouldLaunchHeadless(this.envelope),
+          ...(this.originProxy ? { proxy: { server: this.originProxy.server, bypass: "<-loopback>" } } : {}),
+          ...(process.env.PLAYWRIGHT_EXECUTABLE_PATH ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH } : {})
+        });
+        this.browserContext = await this.browser.newContext({
+          ignoreHTTPSErrors: true,
+          ...(shouldRecordVideo(this.envelope)
+            ? {
+                recordVideo: {
+                  dir: path.join(ARTIFACT_ROOT, "playwright-videos", this.envelope.engine_run_id),
+                  size: {
+                    width: 960,
+                    height: 540
+                  }
                 }
               }
-            }
-          : {})
-      });
-      this.browserPage = await this.browserContext.newPage();
+            : {})
+        });
+        this.browserPage = await this.browserContext.newPage();
+      } catch (error) {
+        await this.browser?.close().catch(() => undefined);
+        await this.closeOriginProxy();
+        throw error;
+      }
     }
     if (this.ownsContext) {
       this.browserContext.setDefaultTimeout(this.timeouts.action);
@@ -1464,6 +1483,7 @@ class PlaywrightWebSession implements WebSession {
     if (this.ownsContext) {
       await this.browserContext?.close().catch(() => undefined);
     }
+    await this.closeOriginProxy();
 
     let videoIndex = 0;
     for (const video of this.videos) {

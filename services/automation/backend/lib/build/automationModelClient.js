@@ -34,7 +34,13 @@ const extractJsonPayload = (content) => {
 };
 
 const fetchWithTimeout = async (url, init = {}, timeoutMs = LLM_TIMEOUT_MS, integration, featureKey, maxAttempts, {beforeDispatch, idempotent = false, onTransportEvent} = {}) => {
-  return fetchLlmWithRetry(url, init, { integration, featureKey, timeoutMs, maxAttempts, beforeDispatch, idempotent, bufferedProposal: idempotent === true, onTransportEvent, operation: "automation.generate" });
+  // Leave time for one fresh provider response when a buffered proposal
+  // times out before it is accepted. Transport still enforces the original
+  // total deadline, caller cancellation and the accepted-response boundary.
+  const attemptTimeoutMs = idempotent && maxAttempts > 1 && timeoutMs >= 4000
+    ? timeoutMs - Math.min(20_000, Math.floor(timeoutMs / 3))
+    : undefined;
+  return fetchLlmWithRetry(url, init, { integration, featureKey, timeoutMs, attemptTimeoutMs, maxAttempts, beforeDispatch, idempotent, bufferedProposal: idempotent === true, onTransportEvent, operation: "automation.generate" });
 };
 
 const resolveLlmIntegration = async (integrationId, { allowFallback = true, userId, usageKey, projectId } = {}) => {
@@ -66,7 +72,7 @@ const resolveLlmIntegration = async (integrationId, { allowFallback = true, user
   return integration;
 };
 
-const requestChatCompletion = async ({ integration, prompt, content, featureKey, signal, timeoutMs = LLM_TIMEOUT_MS, maxAttempts, onCapacityWait, onJsonRetry, onTransportEvent, activeGoal, browserActor = false, browserReview = false, nativeTools, beforeDispatch, upstreamPhase }) => {
+const requestChatCompletion = async ({ integration, prompt, content, featureKey, signal, timeoutMs = LLM_TIMEOUT_MS, maxAttempts, onCapacityWait, onJsonRetry, onTransportEvent, activeGoal, browserActor = false, browserReview = false, nativeTools, browserActorInstructions, beforeDispatch, upstreamPhase }) => {
   // Only these host-selected phases return buffered proposals/source. They do
   // not execute MCP or accept a browser action until one response is validated.
   const bufferedUpstream = maxAttempts !== 1 && ['upstream_browser_actor','upstream_prerequisite_review','upstream_source','upstream_instruction_mapping','upstream_api_source'].includes(upstreamPhase);
@@ -76,7 +82,7 @@ const requestChatCompletion = async ({ integration, prompt, content, featureKey,
   await beforeDispatch?.();
   signal?.throwIfAborted();
   remainingMs-=Date.now()-accessCheckStarted;
-  if(remainingMs<=0)throw Object.assign(new Error('The model request deadline elapsed before dispatch.'),{code:'DEADLINE_EXCEEDED',statusCode:504});
+  if(remainingMs<=0)throw Object.assign(new Error('The model request deadline elapsed before dispatch.'),{code:'DEADLINE_EXCEEDED',dependency:'llm-provider',statusCode:504});
   const tools=browserActor===true&&nativeTools!==undefined?nativeTools:null;
   if(tools!==null&&(!Array.isArray(tools)||tools.length<1||tools.length>100||tools.some(tool=>!tool||typeof tool.name!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(tool.name)||!tool.inputSchema||typeof tool.inputSchema!=='object'||Array.isArray(tool.inputSchema))))throw Object.assign(new Error('Supply the discovered native Playwright tool catalog.'),{code:'AUTOMATION_UPSTREAM_TOOL_INVALID',statusCode:422,nonRetryable:true});
   const baseUrl = (integration.base_url || "https://api.openai.com/v1").replace(/\/$/, "");
@@ -97,7 +103,9 @@ const requestChatCompletion = async ({ integration, prompt, content, featureKey,
       // phase shares that reasoning policy; other generation stays unchanged.
       ...browserActorRequestPolicy(integration,browserActor,browserReview),
       messages: [
-        ...(tools?[{role:'system',content:'HelloTest host contract for configured private inputs: keys present in the current section private_parameter_tokens dictionary are available configured bindings. Their plaintext values are intentionally omitted from public parameters and model context. Use the exact scoped reference (for example @r.password) or its supplied opaque native key in browser_type.text, browser_fill_form field.value, or browser_verify_value.value. The host securely resolves the binding at native MCP dispatch; a reviewed blank binding remains an intentional empty value. Do not ask for plaintext, classify a supplied private token as unavailable because its value is hidden, or use JavaScript evaluation, extraction, hidden APIs or credential discovery to obtain it. Use only private bindings explicitly available for the current authored section.'}]:[]),
+        ...(tools?[{role:'system',content:['HelloTest host contract for configured private inputs: keys present in the current section private_parameter_tokens dictionary are available configured bindings. Their plaintext values are intentionally omitted from public parameters and model context. Use the exact scoped reference (for example @r.password) or its supplied opaque native key in browser_type.text, browser_fill_form field.value, or browser_verify_value.value. The host securely resolves the binding at native MCP dispatch; a reviewed blank binding remains an intentional empty value. Do not ask for plaintext, classify a supplied private token as unavailable because its value is hidden, or use JavaScript evaluation, extraction, hidden APIs or credential discovery to obtain it. Use only private bindings explicitly available for the current authored section.',
+          upstreamPhase === 'upstream_browser_actor' && typeof browserActorInstructions === 'string' ? browserActorInstructions : ''
+        ].filter(Boolean).join('\n\n')}]:[]),
         ...(activeGoal && typeof activeGoal.action === 'string' && typeof activeGoal.expected_result === 'string'
           && activeGoal.action.length + activeGoal.expected_result.length <= 2000 ? [
             {role:'system',content:aiInstructionBlock(featureKey || 'ai.automation.keyword_generation', 'automationBrowserAgent.activeGoal')},

@@ -7,10 +7,12 @@ function transientHandshake(error) {
     && [408,425,429,500,502,503,504].includes(error.statusCode);
 }
 
+const gatewayRecoveryDelays = [400, 3_000, 8_000, 12_000];
+
 // This boundary encloses only initialize, initialized and tools/list. A new
 // session is safe here because no page navigation, model turn or case action
 // has started. No tools/call is ever replayed by this policy.
-async function connectPreviewBrowser(options,{retryStartup,onProgress,beforeConnect,requireInspectionTools=false}) {
+async function connectPreviewBrowser(options,{retryStartup,onProgress,beforeConnect,requireInspectionTools=false,waitForRetry=delay}) {
   const connect = async () => {
     await beforeConnect();
     const browser = await client.connectUpstreamPlaywright(options);
@@ -23,15 +25,20 @@ async function connectPreviewBrowser(options,{retryStartup,onProgress,beforeConn
     }
   };
   try {
-    try { return await connect(); }
-    catch (error) {
+    for (let attempt = 0;; attempt++) {
       options.signal?.throwIfAborted();
-      if (!retryStartup || !transientHandshake(error)) throw error;
-      await onProgress({phase:'automation.agent.browser.startup_retry',level:'warning',
-        message:'The Playwright MCP session could not start. Reconnecting once before opening the application.',
-        details:{error_code:error.code,browser_startup_attempt:2}});
-      await delay(400,undefined,{signal:options.signal});
-      return await connect();
+      try { return await connect(); }
+      catch (error) {
+        options.signal?.throwIfAborted();
+        const gatewayUnavailable = error?.code === 'AUTOMATION_BROWSER_ENGINE_UNAVAILABLE' && [502,503,504].includes(error.statusCode);
+        const waitMs = gatewayUnavailable ? gatewayRecoveryDelays[attempt] : attempt === 0 ? gatewayRecoveryDelays[0] : undefined;
+        if (!retryStartup || !transientHandshake(error) || waitMs === undefined) throw error;
+        await onProgress({phase:'automation.agent.browser.startup_retry',level:'warning',
+          message:'Waiting for TestEngine before opening the application.',
+          details:{error_code:error.code,browser_startup_attempt:attempt+2,retry_delay_ms:waitMs}});
+        options.signal?.throwIfAborted();
+        await waitForRetry(waitMs,undefined,{signal:options.signal});
+      }
     }
   } catch (error) {
     options.signal?.throwIfAborted();

@@ -2,6 +2,9 @@ import profiles from "../../shared/workflowNativeTasks.json";
 import type { AgenticWorkflowNodeData } from "@hellotest/platform/frontend/src/types";
 
 export const nativeTaskProfiles = profiles;
+export const sprintCaseGenerationGuidance = profiles["test-case-generation"].sprintJourneyCoverage;
+export const DEFAULT_SPRINT_CASES_PER_STORY = 1;
+export const SPRINT_JOURNEY_TEMPLATE_VERSION = 9;
 export const automationAgentPresets = [
   { runtime: 'web', label: 'Web Automation Agent', description: 'Build Playwright automation from a manual web Test Case.' },
   { runtime: 'api', label: 'API Automation Agent', description: 'Build native HTTP requests and assertions from a manual API Test Case.' },

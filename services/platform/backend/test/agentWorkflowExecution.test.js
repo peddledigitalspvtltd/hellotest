@@ -895,13 +895,23 @@ test('cancellation reaches publication and its committed receipt merges without 
   assert.equal(done.node_results.at(-1).status,'skipped');
 });
 
-test('saved receipt summaries deduplicate cases and distinguish pending review from unverified automation',()=>{
+test('saved receipt summaries deduplicate cases and report isolated replay separately from Library review',async()=>{
   const manual={id:'manual',kind:'manual',saved:true},automation={id:'automation',kind:'automation',saved:true};
   const nodes=[{output:{library_publication:{receipts:[manual,automation]}}},{output:{library_publication:{receipts:[manual]}}}];
   const summary=runtime._internals.terminalSummary({},'completed',nodes,'Review workflow completed.');
-  assert.equal(summary,'Saved 1 manual Test Case pending review. Saved 1 automation Test Case pending review and unverified.');
+  assert.equal(summary,'Saved 1 manual Test Case pending review. Saved 1 automation Test Case pending review.');
   const failed=runtime._internals.terminalSummary({},'failed',nodes,'The workflow stopped.');
   assert.equal(runtime._internals.terminalSummary({},'failed',nodes,failed),failed,'Recovery cannot duplicate the saved-case summary');
+  assert.equal(runtime._internals.terminalSummary({},'failed',nodes,
+    'Saved 1 manual Test Case pending review. Saved 1 automation Test Case pending review and unverified. The workflow stopped.'),failed);
+  const mixed=[...nodes,{output:{library_publication:{receipts:[{...automation,id:'blocked',build_verification_status:'live_validation_blocked',requires_test_run:true}]}}},
+    {node_id:'sprint-output',output:{sprint_coverage:{cases_build_reached:2},automation_counts:{verified:1,unverified:1}}}];
+  const mixedSummary = 'Saved 1 manual Test Case pending review. Saved 2 automation Test Cases pending review. 1 automation Test Case passed isolated replay. Complete scripts await Test Engine verification.';
+  assert.equal(runtime._internals.terminalSummary({},'needs_review',mixed,'Review needed.'),mixedSummary);
+  const historical = { execution_mode:'review',status:'needs_review',workflow_snapshot:{},node_results:mixed,
+    output_payload:{summary:'Saved 1 manual Test Case pending review. Saved 2 automation Test Cases pending review and unverified.'} };
+  assert.equal((await runtime.reconcile(historical)).output_payload.summary,mixedSummary);
+  assert.match(historical.output_payload.summary,/and unverified/);
 });
 
 test('fan-in combines fields without overwriting conflicts and preserves named source references', async t => {

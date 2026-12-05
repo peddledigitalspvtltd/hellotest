@@ -99,7 +99,8 @@ const state=useAutomationCasesState();const {
     authoring,
     selection,
 } = state;
-const automationCreationMode = requestedCreationMode === "ai" && !canUseAutomationAi
+const importedCodegenPlanReady = automationCreateSteps.some(step => Boolean(step.automation_code));
+const automationCreationMode = importedCodegenPlanReady || requestedCreationMode === "ai" && !canUseAutomationAi
     || requestedCreationMode === "record" && !canUseRecorder ? "blank" : requestedCreationMode;
 const canCreateAutomationCase = canCreateAutomationDraft
     && (automationCreationMode !== "ai" || canUseAutomationAi)
@@ -409,6 +410,7 @@ return {
     automationCreateStartUrl,
     automationCreateStartUrlValidation,
     importedApiPlanReady,
+    importedCodegenPlanReady,
     automationCreateSteps,
     createSourcesQuery,
     creationIncompatibleRuntimes,

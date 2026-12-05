@@ -14,6 +14,13 @@ function isTransientSnapshotFailure(result) {
   return /^(?:(?:Error|TimeoutError):\s*)?(?:(?:page|locator)\.ariaSnapshot:\s*)?(?:Execution context was destroyed(?:, most likely because of a navigation)?|Frame was detached|Timeout \d+ms exceeded)\.?$/.test(line || '');
 }
 
+function canRetainAfterObservationTransportFailure(error) {
+  return error?.action_outcome === 'not_attempted'
+    && !error.outcome_unknown && !error.transactionOutcomeUnknown && error.name !== 'AbortError'
+    && ![401, 403, 429, 499].includes(error.upstreamStatusCode ?? error.statusCode)
+    && ['AUTOMATION_BROWSER_ENGINE_UNAVAILABLE', 'AUTOMATION_BROWSER_SESSION_EXPIRED', 'BROWSER_TRANSPORT_TIMEOUT'].includes(error.code);
+}
+
 function classifyUpstreamRecovery(error, {effectDispatched, outcomeUnknown}) {
   if (outcomeUnknown || error.action_outcome === 'unknown') return {action_outcome:'unknown',retry_safe:false,recovery_action:'inspect_application'};
   if (error.name === 'AbortError' || [401,403].includes(error.statusCode)
@@ -103,4 +110,5 @@ function unresolvedNativeCheck(section, step, mutation, keysFor) {
   return earlier?.result.isError ? earlier : null;
 }
 
-module.exports = { nativeActionKeys, createNativeActionLedger, unresolvedNativeCheck, isTransientSnapshotFailure, classifyUpstreamRecovery };
+module.exports = { nativeActionKeys, createNativeActionLedger, unresolvedNativeCheck, isTransientSnapshotFailure,
+  canRetainAfterObservationTransportFailure, classifyUpstreamRecovery };

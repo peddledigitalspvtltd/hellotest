@@ -23,6 +23,8 @@ const suite = [
   'services/platform/frontend/test/browser/editableImportPreview.test.mjs',
   'services/platform/frontend/test/browser/projectControls.test.mjs',
   'services/agentic/test/browser/workflowStudioUsability.test.mjs',
+  'services/agentic/test/browser/sprintAutomator.test.mjs',
+  'services/agentic/test/browser/workflowExecutionData.test.mjs',
   'services/agentic/test/browser/qualityAgentLab.test.mjs',
   'services/agentic/test/browser/mcpServers.test.mjs',
   'services/agentic/test/browser/repositoryInspectionConnection.test.mjs',

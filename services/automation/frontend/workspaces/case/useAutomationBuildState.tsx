@@ -34,7 +34,7 @@ export function useAutomationBuildState(scope: AutomationCaseScope, selection: A
     const [buildVerificationMode, setBuildVerificationMode] = useState<AutomationBuildVerificationChoice>("auto");
     const latestAgentActivityRef = useRef<AutomationAgentActivityRecord | null>(null);
     const handledAgentActivityRef = useRef(new Set<string>());
-    const refreshingAgentActivityRef = useRef(new Set<string>());
+    const refreshingAgentActivityRef = useRef({ receipts: new Set<string>(), byCase: new Map<string, Promise<void>>() });
     return { ...review, agentMission, setAgentMission, buildAgentSelection, setBuildAgentSelection, agentScheduledAt, setAgentScheduledAt, batchBuildTargetIds, setBatchBuildTargetIds, automationBuildDraftBaselineRef, currentAutomationSelectionRef, isBatchAgentOpen, setIsBatchAgentOpen, startUrl, setStartUrl, batchStartUrl, setBatchStartUrl, startUrlCaseScopeRef, builderContext, setBuilderContext, allowBrowserActions, setAllowBrowserActions, buildBrowserLocation, setBuildBrowserLocation, buildVerificationMode, setBuildVerificationMode, latestAgentActivityRef, handledAgentActivityRef, refreshingAgentActivityRef };
 }
 export type AutomationBuildState = ReturnType<typeof useAutomationBuildState>;

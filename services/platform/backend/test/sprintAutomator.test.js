@@ -83,6 +83,63 @@ test('Sprint Automator follows real authenticated HTTP cursor pages and feeds ea
   assert.equal(saved.output_payload.runtime_contract.max_duration_ms, 3600000);
 });
 
+test('Sprint Case Generator retains timed-out Story diagnostics and processes its sibling without replaying preview', async t => {
+  const { rows } = await setup(t, (_req, res) => page(res, [story('story-a'), story('story-b')]));
+  const workflow = graph();
+  workflow.nodes = workflow.nodes.filter(item => !['test-case-assurance', 'automation-engineer'].includes(item.id));
+  const each = workflow.nodes.find(item => item.id === 'each');
+  Object.assign(each.data, { loopAction: 'workflow', loopBatchSize: 1 });
+  workflow.edges = [
+    { source: 'request', target: 'stories' }, { source: 'stories', target: 'each' },
+    { source: 'each', target: 'story-assurance', sourceHandle: 'loop' },
+    { source: 'story-assurance', target: 'test-case-generation' },
+    { source: 'test-case-generation', target: 'each', targetHandle: 'continue' },
+    { source: 'each', target: 'finish', sourceHandle: 'done' }
+  ];
+  t.mock.method(assurance, 'reviewArtifact', async () => ({ assurance_review: { summary: 'Reviewed Story' }, verification: { status: 'passed' } }));
+  const previews = [];
+  t.mock.method(design, 'previewRequirementsTestCases', async input => {
+    const id = input.requirements[0].id;
+    previews.push(id);
+    if (id === 'story-a') {
+      input.onModelTransport({ event: 'dependency.request_retry', attempt: 1, error_type: 'DEPENDENCY_TIMEOUT', delay_ms: 20 });
+      throw Object.assign(new Error('PRIVATE_PROVIDER_DETAIL'), { code: 'DEPENDENCY_TIMEOUT', dependency: 'llm-provider',
+        statusCode: 504, retryable: true, model_request_phase: 'draft_generation',
+        model_execution: { model_calls: 2, max_model_calls: 4, deadline_ms: 140_000 } });
+    }
+    return { cases: [{ client_id: 'draft-1', title: 'Read invoice', description: 'Read the saved invoice',
+      requirement_ids: [id], steps: [{ action: 'GET /invoices/one', expected_result: 'The response status is 200' }] }] };
+  });
+  const run = await runtime.start(workflow, { request_id: 'sprint-generation-timeout', input_payload: { sprint_id: 'sprint-a' } }, user);
+  await runtime._internals.active.get(run.id)?.promise;
+  const saved = rows.get(run.id);
+  assert.equal(saved.status, 'needs_review');
+  assert.deepEqual(previews, ['story-a', 'story-b']);
+  const [timedOut, successful] = saved.node_results.find(item => item.node_id === 'test-case-generation').iterations;
+  assert.equal(timedOut.status, 'completed');
+  assert.deepEqual(timedOut.output.data[0].cases, []);
+  const blocked = timedOut.output.data[0].test_case_generation;
+  assert.equal(blocked.outcome, 'model_timed_out');
+  assert.equal(blocked.verification.status, 'needs_input');
+  assert.equal(blocked.failure.category, 'timeout');
+  assert.equal(blocked.failure.model_request_phase, 'draft_generation');
+  assert.equal(blocked.failure.effect_dispatched, false);
+  assert.equal(blocked.failure.model_execution.model_calls, 2);
+  assert.deepEqual(timedOut.logs.filter(item => item.dependency === 'llm-provider').map(item => [item.event, item.story_id]), [
+    ['model_transport_retry', 'story-a'], ['test_case_generation_incomplete', 'story-a']
+  ]);
+  timedOut.logs.push({ event: 'agent_prompt_stream', message: 'PRIVATE_AGENT_STREAM' });
+  const visible = await require('../../../agentic/backend/workflows/executionReadAccess').publicRun(saved, user);
+  const visibleAttempt = visible.node_results.find(item => item.node_id === 'test-case-generation').iterations[0];
+  assert.deepEqual(visibleAttempt.logs.filter(item => item.dependency === 'llm-provider').map(item => item.event), [
+    'model_transport_retry', 'test_case_generation_incomplete'
+  ]);
+  assert.doesNotMatch(JSON.stringify(visible), /PRIVATE_AGENT_STREAM/);
+  assert.equal(successful.output.data[0].cases[0].requirement_ids[0], 'story-b');
+  assert.ok(successful.logs.every(item => item.story_id !== 'story-a'));
+  assert.doesNotMatch(JSON.stringify(saved), /PRIVATE_PROVIDER_DETAIL/);
+});
+
 test('Stories pagination never silently truncates oversized Sprints or follows repeated cursors', async t => {
   await setup(t, (_req,res) => page(res, [story('story-a')], 'same-cursor', 2));
   await assert.rejects(connections.callHttp({ projectId: 'project-a', data: { connectionId: 'stories-api', apiPagination: 'cursor', apiMethod: 'GET' }, signal: new AbortController().signal }), /duplicate record|stopped advancing/);

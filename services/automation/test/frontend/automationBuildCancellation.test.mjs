@@ -208,7 +208,7 @@ test("a successful scoped stop refreshes activity, history and detail without ch
   assert.match(fixture.successes[0], /Saved sections and evidence retained/);
 });
 
-test("a refreshed completed cancellation receipt remains Stopped and loads its retained saved Plan", async () => {
+function activityUpdateFixture(refreshPlan) {
   const {node:handler,ast:handlerAst}=findAutomationBinding("handleAutomationAgentActivity","workspaces/case/useAutomationCaseServices.tsx");
   const { automationSavedPlanReceipt } = load("../../frontend/lib/automationBuildTracking.ts");
   const statuses = [], plans = [];
@@ -216,11 +216,16 @@ test("a refreshed completed cancellation receipt remains Stopped and loads its r
     projectId: "project", appTypeId: "app", selectedCaseId: "case", agentBuildStatus: "running",
     agentBuildTracking: { transactionId: "build", projectId: "project", caseIds: ["case"] }, latestAgentActivityRef: { current: null },
     authoring:{buildUpdated:()=>{}},reviewBuildActivity:(_tracking,status)=>statuses.push(status),automationSavedPlanReceipt,
-    handledAgentActivityRef: { current: new Set() }, refreshingAgentActivityRef: { current: new Set() },
-    openGeneratedAutomationPlan: async (...args) => { plans.push(args); }, setAgentPlanRefreshError: () => {}, invalidateAutomationData: () => {},
+    handledAgentActivityRef: { current: new Set() }, refreshingAgentActivityRef: { current: { receipts: new Set(), byCase: new Map() } },
+    openGeneratedAutomationPlan: async (...args) => { plans.push(args); await refreshPlan?.(plans.length); }, setAgentPlanRefreshError: () => {}, invalidateAutomationData: () => {},
     currentAutomationSelectionRef: { current: { projectId: "project", selectedCaseId: "case" } }
   };
   const onUpdate = new Function(...Object.keys(context), transpile(`return (${handler.initializer.getText(handlerAst)});`))(...Object.values(context));
+  return { onUpdate, statuses, plans };
+}
+
+test("a refreshed completed cancellation receipt remains Stopped and loads its retained saved Plan", async () => {
+  const { onUpdate, statuses, plans } = activityUpdateFixture();
   const receipt = activity({ status: "completed", metadata: {
     cancelled: true, outcome_status: "cancelled", input_test_case_ids: ["case"], output_test_case_ids: ["case"],
     retry_test_case_ids: ["case"], step_progress: [{ test_case_id: "case", step_id: "saved", instruction_status: "saved", preview_artifact_id: "retained-preview" }]
@@ -230,6 +235,25 @@ test("a refreshed completed cancellation receipt remains Stopped and loads its r
   assert.deepEqual(statuses, ["cancelled"]);
   assert.deepEqual(plans, [["case", "project", ["case"], false]]);
   assert.deepEqual(receipt, before);
+});
+
+test("a terminal build refreshes the case after its last running refresh with the same saved sections", async () => {
+  let release;
+  const runningRefresh = new Promise(resolve => { release = resolve; });
+  const { onUpdate, plans } = activityUpdateFixture(count => count === 1 ? runningRefresh : undefined);
+  const saved = activity({ metadata: { input_test_case_ids: ["case"], output_test_case_ids: ["case"],
+    step_progress: [{ test_case_id: "case", step_id: "saved", instruction_status: "saved", saved_at: "2026-10-17T12:00:00Z" }]
+  } });
+  const completed = { ...saved, status: "completed" };
+  const first = onUpdate(saved);
+  await Promise.resolve();
+  const last = onUpdate(completed);
+  await onUpdate(completed);
+  assert.equal(plans.length, 1, "The final fetch waits for the earlier fetch to avoid restoring stale readiness");
+  release();
+  await Promise.all([first, last]);
+  await onUpdate(completed);
+  assert.equal(plans.length, 2, "The terminal activity creates exactly one final refresh");
 });
 
 test("an already terminal build keeps its outcome and cancellation cannot alter a different active build", async () => {

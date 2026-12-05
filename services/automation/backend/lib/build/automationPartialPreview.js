@@ -19,12 +19,24 @@ const incompleteCodes = new Set([
   'AI_INVALID_JSON'
 ]);
 
+const incompleteReasons = {
+  AUTOMATION_BUILD_DEADLINE: 'The build reached its deadline before this step could be validated.',
+  AUTOMATION_BROWSER_TOOL_BUDGET_EXHAUSTED: 'The browser observation limit was reached before this step could be validated.',
+  AUTOMATION_UPSTREAM_EXPECTED_OUTCOME_INCOMPLETE: 'The generated instructions do not cover the full expected result for this step.',
+  AUTOMATION_UPSTREAM_READ_STALLED: 'Repeated browser reads did not establish the expected result for this step.',
+  AUTOMATION_UPSTREAM_MODEL_PROPOSAL_STALLED: 'The model repeated an invalid browser action or check after receiving correction feedback.',
+  AUTOMATION_UPSTREAM_ACTION_REPLAY_STALLED: 'The model kept proposing an action that the browser had already confirmed.'
+};
+
 function partialPreview({ steps, updates, error, projectText }) {
   if (error.outcome_unknown || error.action_outcome === 'unknown' || error.name === 'AbortError'
     || [401, 403, 409].includes(Number(error.statusCode)) || ['save', 'permission'].includes(error.failure_stage)) return null;
   const activeIndex = steps.findIndex(step => step.id === error.active_step_id);
   const dependency = error.code === 'AUTOMATION_DEPENDENCY_MISSING';
-  if (!dependency && (!incompleteCodes.has(error.code) || !updates.length)) return null;
+  const modelTimeout = error.failure_stage === 'model' && error.dependency === 'llm-provider'
+    && ['DEPENDENCY_TIMEOUT', 'DEADLINE_EXCEEDED'].includes(error.code);
+  const incomplete = incompleteCodes.has(error.code) || modelTimeout;
+  if (!dependency && (!incomplete || !updates.length)) return null;
 
   // Only host-validated updates enter here. Keep their identity tied to the
   // authored order and prevent an unfinished case from looking executable.
@@ -38,6 +50,8 @@ function partialPreview({ steps, updates, error, projectText }) {
   const blockedSteps = (Array.isArray(error.blocked_steps) ? error.blocked_steps : []).slice(0, 25)
     .filter(item => pendingIds.has(item?.step_id)).map(item => ({
       step_id: item.step_id,
+      step_order: steps.find(step => step.id === item.step_id).step_order,
+      ...(incomplete ? { code: error.code } : {}),
       dependency_type: ['parameter', 'runtime_fixture', 'application', 'contract'].includes(item.dependency_type)
         ? item.dependency_type : 'contract',
       reason: safeText(item.reason, 500) || 'This section needs additional evidence before it can be completed.',
@@ -46,10 +60,14 @@ function partialPreview({ steps, updates, error, projectText }) {
     }));
   if (!blockedSteps.length) {
     const active = steps[activeIndex];
+    const firstBlocked = pendingIds.has(active?.id) ? active : pendingSteps[0];
     blockedSteps.push({
-      step_id: pendingIds.has(active?.id) ? active.id : pendingSteps[0].id,
+      step_id: firstBlocked.id,
+      step_order: firstBlocked.step_order,
+      ...(incomplete ? { code: error.code } : {}),
       dependency_type: 'contract',
-      reason: safeText(error.publicMessage, 500) || 'The remaining instructions could not be validated within this build.',
+      reason: modelTimeout ? 'The model timed out while preparing this section. The completed sections remain available for review.'
+        : safeText(error.publicMessage, 500) || incompleteReasons[error.code] || 'The remaining instructions could not be validated within this build.',
       required_context: [],
       required_parameters: []
     });

@@ -1,6 +1,7 @@
 import type { AgenticWorkflowFailureDetails, AgenticWorkflowFailureResolution, AgenticWorkflowRun, AiArtifactAssuranceAnalysis, AiArtifactAssuranceReview, StepApiRequest } from "@hellotest/platform/frontend/src/types";
 
-export type SprintDraft = { client_id?: string; title: string; description?: string; authoring_mode?: string; gherkin_document?: string; parameter_values?: Record<string, string>; steps?: Array<Record<string, unknown>> };
+export type SprintDraft = { client_id?: string; title: string; description?: string; authoring_mode?: string; gherkin_document?: string; parameter_values?: Record<string, string>; steps?: Array<Record<string, unknown>>;
+  story_outcome?: { evidence_ref: string; source_excerpt: string } };
 type CaseFailure = { case_index: number; client_id?: string; code?: string; message: string };
 type Assessment = { client_id?: string; case_index?: number; analysis: AiArtifactAssuranceAnalysis; assurance_review?: AiArtifactAssuranceReview; verification?: {status?: string; limitations?: string[]}; failure?: {code?: string; message?: string} };
 export type SprintLiveValidation = { status: "blocked" | "observed" | "not_run"; reason?: string; stopped_at_step_id?: string; stopped_at_step_order?: number;
@@ -43,6 +44,10 @@ export function automationNeedsReconciliation(draft?: SprintAutomation | null) {
     || ['unknown', 'timed_out', 'cancelled'].includes(result?.execution_status || '');
 }
 
+export function automationBuildObserved(draft?: SprintAutomation | null) {
+  return draft?.execution_evidence?.grounding === 'observed' && !incompleteAutomation(draft) && !automationNeedsReconciliation(draft);
+}
+
 export function automationExecutionIssue(draft?: SprintAutomation | null) {
   if (automationNeedsReconciliation(draft)) return 'Browser action outcome needs review';
   if (draft?.completion_status === 'partial') return 'Partial automation';
@@ -70,6 +75,7 @@ type AutomationProgress = { active_message?: string; active_step_order?: number;
 type StepProgress = {
   current_case?: number;
   total_cases?: number;
+  build_position?: AutomationProgress;
   automation_progress?: AutomationProgress;
   completed_items?: Array<{ automation_progress?: AutomationProgress }>;
 };
@@ -77,7 +83,7 @@ type StepProgress = {
 export function automationBuildProgress(value: unknown) {
   const progress = value as StepProgress | undefined;
   const lastItem = Array.isArray(progress?.completed_items) ? progress.completed_items.at(-1) : undefined;
-  const build = progress?.automation_progress ?? lastItem?.automation_progress;
+  const build = progress?.build_position ?? progress?.automation_progress ?? lastItem?.automation_progress;
   const caseLabel = progress?.current_case && progress.total_cases ? `Case ${progress.current_case} of ${progress.total_cases}` : undefined;
   const sectionLabel = build?.active_step_order
     ? `Section ${build.active_step_order}${build.total_sections ? ` of ${build.total_sections}` : ''}${build.active_runtime ? ` (${build.active_runtime === 'api' ? 'API' : 'browser'})` : ''}` : undefined;
@@ -100,7 +106,8 @@ export const isPreparedCaseData = (value: unknown): value is SprintTestData => B
 export type SprintPacket = { story_id: string; story_revision?: string; story?: {title: string}; story_assurance?: {analysis?: AiArtifactAssuranceAnalysis; failure?: {message?: string}}; test_case_generation?: {failure?: {message?: string}; verification?: {status?: string; limitations?: string[]}}; cases: SprintDraft[]; case_assurance?: Array<Assessment | null>; case_assurance_failures?: Array<CaseFailure | null>; test_data?: Array<SprintTestData | null>; automation?: Array<SprintAutomation | null>; automation_input_required?: Array<(AutomationInputRequired & { case_index: number; client_id?: string; message: string }) | null>; automation_failures?: Array<{case_index: number; client_id?: string; code?: string; message: string; validation_feedback?: unknown; completed_sections?: number; total_sections?: number; outcome_unknown?: boolean; reconciliation_required?: boolean; resolution?: AgenticWorkflowFailureResolution} | null>; automation_progress?: {completed: number; partial?: number; failed: number; needs_input: number; processed: number; total: number; active_case_index?: number; active_phase?: string; active_message?: string; active_step_order?: number; completed_sections?: number; total_sections?: number} };
 type StageRow = Omit<Partial<SprintPacket>, "case_assurance" | "test_data"> & {case_index?: number; client_id?: string; case_assurance?: Assessment | Array<Assessment | null>; test_data?: SprintTestData | Array<SprintTestData | null> | Record<string, SprintTestData>};
 export type SprintAutomationRow = Pick<StageRow, 'case_index' | 'client_id' | 'story' | 'story_id' | 'test_data' | 'automation' | 'automation_input_required' | 'automation_failures'> & { title?: string };
-type PublicationReceipt = { id: string; story_id?: string; case_index?: number; client_id?: string; title?: string; kind: 'manual' | 'automation'; saved: true };
+type PublicationReceipt = { id: string; story_id?: string; case_index?: number; client_id?: string; title?: string; kind: 'manual' | 'automation'; saved: true;
+  build_verification_status?: 'live_validation_blocked' | 'isolated_verification_unsupported' };
 
 export function workflowPublicationReceipts(value: unknown) {
   const publication = value as {mode?: string; receipts?: PublicationReceipt[]} | undefined;

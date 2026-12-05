@@ -51,6 +51,20 @@ test('workflow preview retries a transient native handshake once before any appl
   await browser.close();
 });
 
+test('gateway recovery waits across health checks without replaying any browser action', async t => {
+  const {connectPreviewBrowser}=require('../../backend/lib/upstream/automationPreviewBrowser');
+  let initializations=0;
+  const fixture=engine(t,{reject:rpc=>rpc.method==='initialize'&&++initializations<4?new Response(null,{status:503}):null});
+  const waits=[],events=[];
+  const browser=await connectPreviewBrowser({integration,startUrl:'https://application.test/'},{retryStartup:true,
+    onProgress:async event=>events.push(event),beforeConnect:async()=>{},waitForRetry:async ms=>waits.push(ms)});
+  assert.equal(initializations,4);
+  assert.deepEqual(waits,[400,3000,8000]);
+  assert.deepEqual(events.map(event=>event.details.browser_startup_attempt),[2,3,4]);
+  assert.equal(fixture.calls.some(call=>call.rpc?.method==='tools/call'),false);
+  await browser.close();
+});
+
 test('workflow preview skips reconnect on authorization and cancellation',async t=>{
   const {connectPreviewBrowser}=require('../../backend/lib/upstream/automationPreviewBrowser');
   const auth=engine(t,{reject:()=>new Response(null,{status:401})});

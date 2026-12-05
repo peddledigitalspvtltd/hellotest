@@ -98,20 +98,28 @@ export function useAutomationCaseServices(input: AutomationCaseScope & Automatio
         reviewBuildActivity({ transactionId: transaction.id, projectId, caseIds }, status);
         authoring.buildUpdated(transaction.id, status);
         const saved = automationSavedPlanReceipt(transaction.metadata, selectedCaseId);
-        const receipt = `${transaction.id}:${saved.signature}`;
-        if (saved.caseId && !handledAgentActivityRef.current.has(receipt) && !refreshingAgentActivityRef.current.has(receipt)) {
-            refreshingAgentActivityRef.current.add(receipt);
+        // The final save can update case readiness without changing a section receipt.
+        const receipt = JSON.stringify([transaction.id, completed || failed, saved.signature]);
+        const refreshing = refreshingAgentActivityRef.current;
+        if (saved.caseId && !handledAgentActivityRef.current.has(receipt) && !refreshing.receipts.has(receipt)) {
+            refreshing.receipts.add(receipt);
+            const caseKey = JSON.stringify([projectId, saved.caseId]);
+            const refresh = Promise.resolve(refreshing.byCase.get(caseKey)).then(async () => {
+                try {
+                    await openGeneratedAutomationPlan(saved.caseId, projectId, caseIds, false);
+                    handledAgentActivityRef.current.add(receipt);
+                    invalidateAutomationData();
+                } catch {
+                    if (currentAutomationSelectionRef.current.projectId === projectId && currentAutomationSelectionRef.current.selectedCaseId === saved.caseId)
+                        setAgentPlanRefreshError("Saved instructions could not be loaded into Plan. Your drafts are retained.");
+                }
+            });
+            refreshing.byCase.set(caseKey, refresh);
             try {
-                await openGeneratedAutomationPlan(saved.caseId, projectId, caseIds, false);
-                handledAgentActivityRef.current.add(receipt);
-                invalidateAutomationData();
-            }
-            catch {
-                if (currentAutomationSelectionRef.current.projectId === projectId && currentAutomationSelectionRef.current.selectedCaseId === saved.caseId)
-                    setAgentPlanRefreshError("Saved instructions could not be loaded into Plan. Your drafts are retained.");
-            }
-            finally {
-                refreshingAgentActivityRef.current.delete(receipt);
+                await refresh;
+            } finally {
+                refreshing.receipts.delete(receipt);
+                if (refreshing.byCase.get(caseKey) === refresh) refreshing.byCase.delete(caseKey);
             }
         }
     };

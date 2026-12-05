@@ -1,6 +1,42 @@
 // Upgrade only canonical Sprint Automator graphs. Explicitly customized
 // topology and saved node guidance keep their recorded behavior.
 const TASKS = require('../../shared/workflowNativeTasks.json');
+const { WORKSPACE_SPRINT_STORIES } = require('./sprintPipeline');
+const SPRINT_JOURNEY_TEMPLATE_VERSION = 9;
+const SPRINT_LOOP_IDS = ['each-story', 'each-test-case'];
+const SPRINT_TASK_IDS = ['story-assurance', 'test-case-generation', 'test-case-assurance', 'test-data-generator', 'automation-engineer'];
+const SPRINT_EDGES = [
+  ['request', 'sprint-stories'], ['sprint-stories', 'each-story'], ['each-story', 'story-assurance', 'loop'],
+  ['story-assurance', 'test-case-generation'], ['test-case-generation', 'each-test-case'], ['each-test-case', 'test-case-assurance', 'loop'],
+  ['test-case-assurance', 'test-data-generator'], ['test-data-generator', 'automation-engineer'], ['automation-engineer', 'each-test-case', null, 'continue'],
+  ['each-test-case', 'each-story', 'done', 'continue'], ['each-story', 'sprint-output', 'done']
+];
+
+function canonicalSprintNodes(workflow, version, storyResource) {
+  if (workflow?.settings?.template_id !== 'sprint-automator' || Number(workflow.settings.template_version) !== version
+    || !Array.isArray(workflow.nodes) || workflow.nodes.length !== 10
+    || !Array.isArray(workflow.edges) || workflow.edges.length !== SPRINT_EDGES.length) return null;
+  const byId = new Map(workflow.nodes.map(node => [node.id, node]));
+  const reader = byId.get('sprint-stories')?.data;
+  if (byId.get('request')?.data?.kind !== 'trigger' || byId.get('sprint-output')?.data?.kind !== 'output'
+    || reader?.kind !== 'apiTool' || reader.apiResource !== storyResource
+    || SPRINT_LOOP_IDS.some(id => byId.get(id)?.data?.kind !== 'loop' || byId.get(id).data.loopAction !== 'workflow')
+    || SPRINT_TASK_IDS.some(id => byId.get(id)?.data?.kind !== 'artifactTask' || byId.get(id).data.artifactTask !== id)
+    || byId.get('automation-engineer').data.automationSource === 'manual_case'
+    || SPRINT_EDGES.some(([source, target, sourceHandle, targetHandle]) => !workflow.edges.some(edge => edge.source === source && edge.target === target
+      && (edge.sourceHandle || null) === (sourceHandle || null) && (edge.targetHandle || null) === (targetHandle || null)))) return null;
+  if (version >= 7 && (workflow.nodes.some(node => node.data.disabled === true)
+    || byId.get('each-story').data.loopSourceKey !== 'input.items'
+    || byId.get('each-test-case').data.loopSourceKey !== 'input.0.cases'
+    || SPRINT_LOOP_IDS.some(id => Number(byId.get(id).data.loopBatchSize ?? 1) !== 1))) return null;
+  return byId;
+}
+
+function canonicalConnectedSprintNodes(workflow) {
+  const version = Number(workflow?.settings?.template_version);
+  return [8, SPRINT_JOURNEY_TEMPLATE_VERSION].includes(version)
+    ? canonicalSprintNodes(workflow, version, WORKSPACE_SPRINT_STORIES) : null;
+}
 
 function upgradeLegacySprintWorkflow(workflow) {
   if (workflow?.settings?.template_id !== 'sprint-automator' || Number(workflow.settings.template_version) >= 2
@@ -76,28 +112,56 @@ function upgradeSprintCaseLoop(workflow) {
 }
 
 function upgradeSprintWorkflow(workflow) {
-  return upgradeSprintItemFailurePolicy(upgradeSprintPerCaseAssurance(upgradeSprintCaseLoop(upgradeLegacySprintWorkflow(workflow))));
+  const connected = upgradeSprintCaseLoop(upgradeLegacySprintWorkflow(workflow));
+  const perCase = upgradeSprintItemFailurePolicy(upgradeSprintPerCaseAssurance(connected));
+  const coverage = upgradeSprintGenerationCoverage(perCase);
+  return upgradeSprintJourney(upgradeConnectedSprint(coverage));
+}
+
+function upgradeSprintJourney(workflow) {
+  const generator = canonicalSprintNodes(workflow, 8, WORKSPACE_SPRINT_STORIES)?.get('test-case-generation');
+  if (!generator) return workflow;
+  const profile = TASKS['test-case-generation'];
+  const data = { ...generator.data };
+  for (const [key, value] of Object.entries(profile.sprintJourneyCoverage)) {
+    if (data[key] == null || data[key] === profile.sprintConnectedCoverage[key]) data[key] = value;
+  }
+  // A saved limit, old trigger override and explicit browser mode are operator configuration.
+  // Newly accepted plans with neither case limit use the v9 default.
+  return { ...workflow, nodes: workflow.nodes.map(node => node === generator ? { ...node, data } : node),
+    settings: { ...workflow.settings, template_version: SPRINT_JOURNEY_TEMPLATE_VERSION } };
+}
+
+function upgradeConnectedSprint(workflow) {
+  const generator = canonicalSprintNodes(workflow, 7, WORKSPACE_SPRINT_STORIES)?.get('test-case-generation');
+  if (!generator) return workflow;
+  const profile = TASKS['test-case-generation'];
+  const data = { ...generator.data };
+  for (const [key, value] of Object.entries(profile.sprintConnectedCoverage)) {
+    if (data[key] == null || data[key] === profile.sprintCoverage[key]) data[key] = value;
+  }
+  return { ...workflow, nodes: workflow.nodes.map(node => node === generator ? { ...node, data } : node),
+    settings: { ...workflow.settings, template_version: 8 } };
 }
 
 function upgradeSprintItemFailurePolicy(workflow) {
-  if (workflow?.settings?.template_id !== 'sprint-automator' || Number(workflow.settings.template_version) !== 4
-    || !Array.isArray(workflow.nodes) || workflow.nodes.length !== 10 || !Array.isArray(workflow.edges) || workflow.edges.length !== 11) return workflow;
-  const byId=new Map(workflow.nodes.map(node=>[node.id,node]));
-  if (byId.get('request')?.data?.kind !== 'trigger' || byId.get('sprint-output')?.data?.kind !== 'output'
-    || byId.get('sprint-stories')?.data?.kind !== 'apiTool' || byId.get('sprint-stories').data.apiResource !== 'sprintStories') return workflow;
-  const loops=['each-story','each-test-case'];
-  if (loops.some(id=>byId.get(id)?.data?.kind !== 'loop' || byId.get(id).data.loopAction !== 'workflow')) return workflow;
-  const tasks=['story-assurance','test-case-generation','test-case-assurance','test-data-generator','automation-engineer'];
-  if (tasks.some(id=>byId.get(id)?.data?.kind !== 'artifactTask' || byId.get(id).data.artifactTask !== id)) return workflow;
-  if (byId.get('automation-engineer').data.automationSource === 'manual_case') return workflow;
-  const canonicalEdges=[['request','sprint-stories'],['sprint-stories','each-story'],['each-story','story-assurance','loop'],
-    ['story-assurance','test-case-generation'],['test-case-generation','each-test-case'],['each-test-case','test-case-assurance','loop'],
-    ['test-case-assurance','test-data-generator'],['test-data-generator','automation-engineer'],['automation-engineer','each-test-case',null,'continue'],
-    ['each-test-case','each-story','done','continue'],['each-story','sprint-output','done']];
-  if (canonicalEdges.some(([source,target,out,inlet])=>!workflow.edges.some(edge=>edge.source===source&&edge.target===target
-    && (edge.sourceHandle||null)===(out||null) && (edge.targetHandle||null)===(inlet||null)))) return workflow;
-  return {...workflow,nodes:workflow.nodes.map(node=>loops.includes(node.id) && node.data.loopItemFailure == null
+  if (!canonicalSprintNodes(workflow, 4, 'sprintStories')) return workflow;
+  return {...workflow,nodes:workflow.nodes.map(node=>SPRINT_LOOP_IDS.includes(node.id) && node.data.loopItemFailure == null
     ? {...node,data:{...node.data,loopItemFailure:'continue'}} : node),settings:{...workflow.settings,template_version:5}};
+}
+
+function upgradeSprintGenerationCoverage(workflow) {
+  const generator = canonicalSprintNodes(workflow, 6, WORKSPACE_SPRINT_STORIES)?.get('test-case-generation');
+  if (!generator) return workflow;
+  const profile = TASKS['test-case-generation'];
+  const data = generator.data;
+  if (['task', 'instructions', 'guardrails'].some(key => data[key] != null && data[key] !== profile[key])
+    || [data.prompt, data.generationInstructions, data.reviewCriteria].some(value => value != null && String(value).trim())) return workflow;
+  const { task, instructions, summary } = profile.sprintCoverage;
+  return { ...workflow, nodes: workflow.nodes.map(node => node === generator ? { ...node, data: {
+    ...data, task, instructions,
+    ...(data.summary == null || data.summary === profile.description ? { summary } : {})
+  } } : node), settings: { ...workflow.settings, template_version: 7 } };
 }
 
 function upgradeSprintPerCaseAssurance(workflow) {
@@ -134,4 +198,4 @@ function upgradeSprintPerCaseAssurance(workflow) {
   );
   return { ...workflow, edges, settings: { ...workflow.settings, template_version: 4 } };
 }
-module.exports = { upgradeSprintWorkflow, upgradeLegacySprintWorkflow, upgradeSprintCaseLoop, upgradeSprintPerCaseAssurance };
+module.exports = { canonicalSprintNodes, canonicalConnectedSprintNodes, upgradeSprintWorkflow, upgradeLegacySprintWorkflow, upgradeSprintCaseLoop, upgradeSprintPerCaseAssurance };

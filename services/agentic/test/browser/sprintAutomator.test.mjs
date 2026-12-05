@@ -16,30 +16,39 @@ api.agenticWorkflows.update = async (id,input) => { window.previewWorkflow={...w
 window.acceptedDrafts = [];
 api.agenticWorkflows.acceptWorkflowDraft = async (id,input) => { window.acceptedDrafts.push({id,input}); return {id:'saved-'+input.kind,title:'Read saved invoice',kind:input.kind,saved:true}; };
 api.agenticWorkflows.getRun = async () => structuredClone(window.previewRecord);
-window.openSprintRun = async (blocked=false,automatic=false,failed=false,looping=false) => {
+window.openSprintRun = async (blocked=false,automatic=false,failed=false,looping=false,liveBlock='') => {
   const {buildStoryAssuranceAnalysis,buildTestCaseAssuranceAnalysis}=await import('/services/ai/frontend/lib/artifactAssurance.ts');
   const story={id:'story-a',title:'Customer reads a saved invoice',description:'A customer reads a saved invoice so that the recorded amount can be confirmed.',acceptance_criteria:['Return status 200 and the saved amount.']};
-  const draft={client_id:'draft-a',title:'Read saved invoice',description:'Given an existing invoice, read its saved amount.',steps:[{action:'GET /invoices/one',expected_result:'Response status equals 200 and amount equals 10',step_type:'manual'}]};
+  const draft={client_id:'draft-a',title:'Read saved invoice',description:'Given an existing invoice, read its saved amount.',steps:[{action:'GET /invoices/one',expected_result:'Response status equals 200 and amount equals 10',step_type:'manual'}],story_outcome:{evidence_ref:'story-a:acceptance:1',source_excerpt:'Return status 200 and the saved amount.'}};
   const analysis=buildStoryAssuranceAnalysis({...story,linkedCaseCount:0,hasDeliveryContext:true,acceptanceCriteria:story.acceptance_criteria});
   const caseAnalysis=buildTestCaseAssuranceAnalysis({...draft,requirementCount:1,reviewStatus:'pending'});
   const packet={story_id:'story-a',story_revision:'revision-a',story,story_assurance:{analysis},cases:[draft],case_assurance:[{client_id:'draft-a',case_index:0,analysis:caseAnalysis}],automation:[{client_id:'draft-a',case_index:0,instructions:[{step_order:1,action:'Read the complete saved invoice and verify its recorded amount.',expected_result:'HTTP 200 and saved invoice amount 10.',runtime:'api'}],executable:{filename:'invoice.spec.ts',language:'typescript',framework:'playwright',code:${JSON.stringify(playwrightCode)}},steps:[{...draft.steps[0],step_type:'api',api_request:{method:'GET',url:'https://invoice.example/invoices/one',validations:[{kind:'status',expected:'200'}]}}],validation:{status:'passed'},verification_status:'unverified'}]};
   const other={...structuredClone(packet),story_id:'story-b',story_revision:'revision-b',story:{...story,id:'story-b',title:'Customer reads a backup invoice'},cases:[{...draft,client_id:'draft-b',title:'Read backup invoice'}],case_assurance:[{client_id:'draft-b',case_index:0,analysis:caseAnalysis}],automation:[{...structuredClone(packet.automation[0]),client_id:'draft-b'}]};
+  other.automation[0].execution_evidence={grounding:'observed',verification:'not_requested'};
   if(blocked){packet.case_assurance[0].assurance_review={automation_readiness:{status:'needs_input',summary:'The Story does not specify the authentication endpoint.',evidence_refs:['requirement:story-a'],missing_context:[{kind:'api_contract',reason:'Provide the reviewed authentication API contract.',evidence_refs:['requirement:story-a'],step_refs:['step:1']}]}};packet.automation=[null];packet.automation_input_required=[{case_index:0,message:'Supply the missing API contract before generating automation.',required_context:['API endpoint for authentication']}];}
   if(failed){packet.automation=[null];packet.automation_failures=[{client_id:'draft-a',case_index:0,code:'AUTOMATION_GENERATED_SOURCE_INVALID',message:'Generated source omitted the invoice amount assertion.',completed_sections:1,total_sections:2,validation_feedback:[{code:'ASSERTION_MISSING',message:'Preserve the recorded amount check.'}]}];packet.automation_progress={completed:0,failed:1,needs_input:0,processed:1,total:1};}
+  if(liveBlock){Object.assign(packet.automation[0],{
+    live_validation:{status:'blocked',reason:'The last observed browser check needs review.',stopped_at_step_order:1},
+    execution_evidence:{grounding:'blocked',verification:'live_validation_blocked'},
+    ...(liveBlock==='uncertain'?{verification:{outcome_unknown:true}}:{})
+  });}
   const w=window.previewWorkflow;
   const identity=p=>({story_id:p.story_id,story_revision:p.story_revision});
   const outputFor=node=>{
+    if(node.id==='sprint-stories')return {data:{items:[packet,other].map((p,index)=>({...identity(p),title:p.story.title,display_id:'ST-'+(index+1)}))}};
+    if(node.id==='sprint-output')return {sprint_coverage:{stories_selected:2,stories_processed:2,stories_with_cases:2,cases_generated:2,cases_assessed:2,cases_data_ready:1,cases_data_needing_input:1,cases_build_reached:2}};
     if(node.data.artifactTask==='story-assurance')return {data:[packet,other].map(p=>({...identity(p),story:p.story,story_assurance:p.story_assurance}))};
-    if(node.data.artifactTask==='test-case-generation')return {data:[packet,other].map(p=>({...identity(p),cases:p.cases}))};
-    if(node.data.artifactTask==='test-case-assurance')return {data:[other,packet].map(p=>({...identity(p),case_assurance:p.case_assurance})),...(automatic?{library_publication:{mode:'automatic',receipts:[{id:'auto-manual',story_id:'story-a',case_index:0,kind:'manual',saved:true,requires_review:true}]}}:{})};
-    if(node.data.artifactTask==='test-data-generator')return {data:[{...identity(packet),test_data:{'draft-a':{
+    if(node.data.artifactTask==='test-case-generation')return {data:[packet,other].map(p=>({...identity(p),story:p.story,cases:p.cases}))};
+    if(node.data.artifactTask==='test-case-assurance')return {data:[other,packet].map(p=>({...identity(p),story:p.story,cases:p.cases,case_assurance:p.case_assurance})),...(automatic?{library_publication:{mode:'automatic',receipts:[{id:'auto-manual',story_id:'story-a',case_index:0,kind:'manual',saved:true,requires_review:true}]}}:{})};
+    if(node.data.artifactTask==='test-data-generator')return {data:[{...identity(packet),story:packet.story,title:draft.title,test_data:{'draft-a':{
       status:'ready',source:'dataset',test_data_set_name:'Invoice cases',dataset_selection:'manual_case',dataset_row_count:1,
       parameter_sources:{'t.invoice_id':{source:'test_data_set'}},parameter_step_orders:{'t.invoice_id':[1]}
     }}}]};
-    if(node.data.artifactTask==='automation-engineer')return {data:[other,packet].map(p=>({...identity(p),automation:p.automation,automation_input_required:p.automation_input_required||[],automation_failures:p.automation_failures||[],automation_progress:p.automation_progress})),...(automatic&&!blocked?{library_publication:{mode:'automatic',receipts:[{id:'auto-automation',story_id:'story-a',case_index:0,kind:'automation',saved:true,requires_review:true}]}}:{})};
+    if(node.data.artifactTask==='automation-engineer')return {data:[other,packet].map(p=>({...identity(p),automation:p.automation,automation_input_required:p.automation_input_required||[],automation_failures:p.automation_failures||[],automation_progress:p.automation_progress})),...(automatic&&!blocked&&liveBlock!=='uncertain'?{library_publication:{mode:'automatic',receipts:[{id:'auto-automation',story_id:'story-a',case_index:0,kind:'automation',saved:true,requires_review:true,...(liveBlock?{build_verification_status:'live_validation_blocked'}:{})}]}}:{})};
     return {};
   };
-  window.previewRecord={id:automatic?'sprint-automatic':blocked?'sprint-needs-input':failed?'sprint-build-failed':'sprint-run',workflow_id:w.id,workflow_name:automatic?'Sprint Automator with saved Cases':blocked?'Sprint Automator needing input':failed?'Sprint Automator with failed build':'Sprint Automator',project_id:'project',app_type_id:'app',status:blocked?'needs_review':'completed',execution_mode:'review',trigger_kind:'manual',workflow_snapshot:{...w,execution_mode:'review'},input_payload:{sprint_id:'sprint-a'},node_results:w.nodes.map(node=>({node_id:node.id,node_name:node.data.label,node_type:node.data.kind,status:'completed',attempts:1,output:outputFor(node)})),output_payload:{summary:'Sprint drafts generated for review.'},created_at:'2026-10-22T10:00:00Z',started_at:'2026-10-22T10:00:00Z',completed_at:'2026-10-22T10:01:00Z'};
+  window.previewRecord={id:automatic?(blocked?'sprint-automatic-needs-input':'sprint-automatic'):blocked?'sprint-needs-input':failed?'sprint-build-failed':'sprint-run',workflow_id:w.id,workflow_name:automatic?'Sprint Automator with saved Cases':blocked?'Sprint Automator needing input':failed?'Sprint Automator with failed build':'Sprint Automator',project_id:'project',app_type_id:'app',status:blocked?'needs_review':'completed',execution_mode:'review',trigger_kind:'manual',workflow_snapshot:{...w,execution_mode:'review'},input_payload:{sprint_id:'sprint-a'},node_results:w.nodes.map(node=>({node_id:node.id,node_name:node.data.label,node_type:node.data.kind,status:'completed',attempts:1,output:outputFor(node)})),output_payload:{summary:'Sprint drafts generated for review.'},created_at:'2026-10-22T10:00:00Z',started_at:'2026-10-22T10:00:00Z',completed_at:'2026-10-22T10:01:00Z'};
+  if(liveBlock)Object.assign(window.previewRecord,{id:'sprint-live-blocked-'+liveBlock,workflow_name:'Sprint Automator live check '+liveBlock,status:'needs_review'});
   if(looping){
     Object.assign(window.previewRecord,{id:'sprint-live-iteration',status:'running',completed_at:null});
     const storyLoop=window.previewRecord.node_results.find(node=>node.node_id==='each-story');
@@ -86,8 +95,12 @@ test('Sprint template exposes its real native chain and lets assessed manual/API
     await page.getByRole('button',{name:'Back to workflows',exact:true}).click();
     await page.getByRole('button',{name:'Create Workflow from Sprint Automator',exact:true}).click();
     await page.getByText('Run plan',{exact:true}).click();
-    await page.getByText('Inspect the starting page',{exact:true}).waitFor();
+    await page.getByText("Run the case's actions in the test application. This can submit forms or create records.",{exact:true}).waitFor();
     await page.getByText('Generated automation remains unverified until a Test Run passes',{exact:true}).waitFor();
+    await page.getByText('Choose a Test Environment or enter a fallback Start URL for Web cases.',{exact:false}).waitFor();
+    await page.getByRole('button',{name:'Configure Automation Build Agent',exact:true}).click();
+    await page.getByRole('textbox',{name:'Start URL (optional fallback)',exact:true}).fill('https://invoice.example/');
+    await page.getByText('The fallback Start URL is set. Select a Test Environment if the cases need protected inputs.',{exact:false}).waitFor();
     await page.locator('.studio-node[data-kind="artifactTask"]').first().waitFor();
     assert.equal(await page.locator('.studio-node[data-kind="artifactTask"]').count(),5);
     assert.equal(await page.locator('.studio-node[data-kind="loop"]').count(),2);
@@ -118,6 +131,7 @@ test('Sprint template exposes its real native chain and lets assessed manual/API
     const caseOutcomes=drafts.getByRole('table',{name:'Sprint Test Case outcomes'});
     assert.equal(await caseOutcomes.getByRole('row').count(),3);
     await caseOutcomes.getByRole('row').filter({hasText:'Read saved invoice'}).getByText('Draft · Unverified',{exact:true}).waitFor();
+    await caseOutcomes.getByRole('row').filter({hasText:'Read backup invoice'}).getByText('Browser actions observed · Replay pending',{exact:true}).waitFor();
     await caseOutcomes.getByRole('button',{name:'Read saved invoice',exact:true}).click();
     assert.equal(await drafts.getByRole('heading',{name:'Read saved invoice',exact:true}).evaluate(heading => document.activeElement === heading),true);
     await drafts.getByRole('heading',{name:'Read saved invoice',exact:true}).waitFor();
@@ -199,8 +213,27 @@ test('Sprint template exposes its real native chain and lets assessed manual/API
     const showSteps=page.getByRole('button',{name:'Show steps',exact:true});
     if(await showSteps.isVisible())await showSteps.click();
     await page.locator('.studio-execution-steps button').filter({hasText:'AI Test Case Generator'}).click();
-    const nodeReview=page.getByRole('region',{name:'Node output'}).getByRole('link',{name:'Review generated Test Cases',exact:true});
+    const nodeOutput=page.getByRole('region',{name:'Node output'});
+    const nodeReview=nodeOutput.getByRole('link',{name:'Review generated Test Cases',exact:true});
     assert.equal(new URL(await nodeReview.getAttribute('href'),'https://app.example').searchParams.get('review_cases'),'auto-manual','The generator node resolves its exact downstream saved manual receipts');
+    await nodeOutput.getByRole('heading',{name:'Read saved invoice',exact:true}).waitFor();
+    await nodeOutput.getByRole('list',{name:'Test Case steps'}).filter({hasText:'Response status equals 200 and amount equals 10'}).first().waitFor();
+    await nodeOutput.getByText('Story evidence for the final result',{exact:true}).first().waitFor();
+    assert.equal(await nodeOutput.getByRole('textbox',{name:'Node output JSON',exact:true}).count(),0);
+    await nodeOutput.getByText('Recorded output JSON',{exact:true}).click();
+    assert.equal(JSON.parse(await nodeOutput.getByRole('textbox',{name:'Node output JSON',exact:true}).inputValue()).data.length,2);
+    await page.locator('.studio-execution-steps button').filter({hasText:'Read all Sprint Stories'}).click();
+    await nodeOutput.getByRole('region',{name:'Selected Sprint Stories'}).getByText('Customer reads a backup invoice',{exact:true}).waitFor();
+    await page.locator('.studio-execution-steps button').filter({hasText:'AI Story Assurance'}).click();
+    await nodeOutput.getByText(/Assessed · \d+\/100/).first().waitFor();
+    await page.locator('.studio-execution-steps button').filter({hasText:'AI Test Case Quality Assurance'}).click();
+    await nodeOutput.getByRole('heading',{name:'Read backup invoice',exact:true}).waitFor();
+    await page.locator('.studio-execution-steps button').filter({hasText:'AI Test Data Generator'}).click();
+    await nodeOutput.getByRole('list',{name:'Parameter sources'}).getByText(/Selected Test Data Set · Step 1/).waitFor();
+    assert.equal(await nodeOutput.getByRole('textbox',{name:'Node output JSON',exact:true}).count(),0);
+    await page.locator('.studio-execution-steps button').filter({hasText:'Sprint results and Library cases'}).click();
+    await nodeOutput.getByRole('button',{name:'Review per-case results',exact:true}).click();
+    await drafts.getByRole('table',{name:'Sprint Test Case outcomes'}).waitFor();
     await page.evaluate(()=>window.openSprintRun(false,false,true));
     await page.getByRole('heading',{name:'Sprint Automator with failed build',exact:true}).waitFor();
     await page.getByRole('button',{name:'Results',exact:true}).click();
@@ -253,6 +286,29 @@ test('Sprint template exposes its real native chain and lets assessed manual/API
     await runDetails.getByText(/6 of 6 Stories processed/).waitFor();
     assert.equal(await runProgress.count(),0);
     assert.equal(await savedCases.isVisible(),true);
+
+    await page.evaluate(()=>window.openSprintRun(true,true));
+    await page.getByRole('button',{name:'Results',exact:true}).click();
+    await drafts.locator('summary').filter({hasText:'Customer reads a saved invoice'}).click();
+    const caseBuild=drafts.getByRole('link',{name:'Review a build for this case',exact:true});
+    const caseBuildUrl=new URL(await caseBuild.getAttribute('href'),'https://app.example');
+    assert.equal(caseBuildUrl.pathname,'/automation');
+    assert.equal(caseBuildUrl.searchParams.get('manual'),'auto-manual');
+    assert.equal(caseBuildUrl.searchParams.get('create'),'1');
+
+    await page.evaluate(()=>window.openSprintRun(false,true,false,false,'blocked'));
+    await page.getByRole('heading',{name:'Sprint Automator live check blocked',exact:true}).waitFor();
+    await page.getByRole('button',{name:'Results',exact:true}).click();
+    await caseOutcomes.getByRole('button',{name:'Read saved invoice',exact:true}).click();
+    await drafts.getByText('Saved AI generated automation · Pending review · Test Run needed',{exact:false}).waitFor();
+    assert.equal(await caseBuild.getAttribute('href'),'/automation?create=1&manual=auto-manual');
+
+    await page.evaluate(()=>window.openSprintRun(false,true,false,false,'uncertain'));
+    await page.getByRole('heading',{name:'Sprint Automator live check uncertain',exact:true}).waitFor();
+    await page.getByRole('button',{name:'Results',exact:true}).click();
+    await caseOutcomes.getByRole('button',{name:'Read saved invoice',exact:true}).click();
+    await caseOutcomes.getByRole('row',{name:/Reconcile browser state/}).waitFor();
+    assert.equal(await caseBuild.count(),0,'An uncertain browser action must be reconciled before another build');
     assert.deepEqual(errors,[]);
   } catch (failure) { if(page) { await writeFile("/tmp/hellotest-sprint-browser-errors.json",JSON.stringify(errors)); await writeFile("/tmp/hellotest-sprint-browser-dom.txt",await page.locator("body").innerText().catch(()=>"")); await page.screenshot({path:"/tmp/hellotest-sprint-browser-failure.png",fullPage:true}).catch(()=>{}); } throw failure; } finally {await browser?.close();await Promise.allSettled([unlink(html),unlink(tsx)]);}
 });

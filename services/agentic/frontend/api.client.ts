@@ -188,10 +188,10 @@ agenticWorkflows: {
       }),
     readiness: (id: string, targetNodeId?: string, inputPayload?: Record<string, unknown>) =>
       inputPayload === undefined
-        ? request<AgenticWorkflowReadiness>(`/agentic-workflows/${encodeURIComponent(id)}/readiness${toQueryString({ target_node_id: targetNodeId })}`, { cache: "no-store" })
-        : request<AgenticWorkflowReadiness>(`/agentic-workflows/${encodeURIComponent(id)}/readiness`, { method: "POST", body: JSON.stringify({ target_node_id: targetNodeId, input_payload: inputPayload }), cache: "no-store" }),
+        ? request<AgenticWorkflowReadiness>(`/agentic-workflows/${encodeURIComponent(id)}/readiness${toQueryString({ target_node_id: targetNodeId })}`, { cache: "no-store" }, AI_REQUEST_TIMEOUT_MS)
+        : request<AgenticWorkflowReadiness>(`/agentic-workflows/${encodeURIComponent(id)}/readiness`, { method: "POST", body: JSON.stringify({ target_node_id: targetNodeId, input_payload: inputPayload }), cache: "no-store" }, AI_REQUEST_TIMEOUT_MS),
     execute: (id: string, input: { request_id: string; input_payload: Record<string, unknown>; target_node_id?: string }) =>
-      request<AgenticWorkflowRun>(`/agentic-workflows/${encodeURIComponent(id)}/executions`, { method: "POST", body: JSON.stringify(input) }),
+      request<AgenticWorkflowRun>(`/agentic-workflows/${encodeURIComponent(id)}/executions`, { method: "POST", body: JSON.stringify(input) }, AI_REQUEST_TIMEOUT_MS),
     acceptWorkflowDraft: (id: string, input: { node_id: string; story_index: number; case_index: number; kind: "manual" | "automation"; iteration_path?: Array<string | number> }) =>
       request<{ id: string; title: string; kind: string; saved: boolean; reused?: boolean }>(`/agentic-workflow-runs/${encodeURIComponent(id)}/drafts/accept`, { method: "POST", body: JSON.stringify(input) }),
     cancelRun: (id: string) =>

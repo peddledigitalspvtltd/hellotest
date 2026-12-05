@@ -200,3 +200,82 @@ test('the shared Web build uses native find and locator generation in the same b
   assert.equal(result.browser_evidence.sections[0].expected_result_evidence, 'native_check_observed');
   assert.match(result.updates[0].automation_code, /approve-pending[\s\S]*Pending approved/);
 });
+
+test('a real MCP text write reveals a dependent field before the builder admits another write', { timeout: 45000 }, async t => {
+  const previousHosts = process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
+  process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = [previousHosts, '127.0.0.1'].filter(Boolean).join(',');
+  const app = Fastify();
+  app.get('/', (_request, reply) => reply.type('text/html').send(`<!doctype html><title>Address</title>
+    <label>Country <input id="country"></label><label>Postal code <input id="postal"></label>
+    <div role="status"></div>
+    <script>
+      document.querySelector('#country').addEventListener('input', () => {
+        const postal = document.querySelector('#postal');
+        postal.closest('label').insertAdjacentHTML('beforebegin', '<label>Region <input></label>');
+        const replacement = postal.cloneNode();
+        postal.replaceWith(replacement);
+        replacement.addEventListener('input', () => {
+          document.querySelector('[role=status]').textContent = 'Address details ready';
+        });
+      }, {once:true});
+    </script>`));
+  await registerAutomationPlaywrightMcp(app, async () => {}, { validateTarget: async () => ({ address: '127.0.0.1', port: 80 }),
+    launchBrowser: options => upstream.chromium.launch({ ...options, executablePath: require('playwright').chromium.executablePath() }) });
+  const startUrl = (await app.listen({ host: '127.0.0.1', port: 0 })) + '/';
+  t.after(async () => {
+    await app.close();
+    if (previousHosts === undefined) delete process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;
+    else process.env.RECORDER_ALLOWED_PRIVATE_HOSTS = previousHosts;
+  });
+  const init = await invoke(app, 'initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'dependent-form-fixture', version: '1' },
+    capabilities: {}, _meta: { hellotest: { start_url: startUrl } } });
+  const session = init.headers['mcp-session-id'];
+  assert.ok(session);
+  await invoke(app, 'notifications/initialized', {}, session, null);
+  const { tools } = (await invoke(app, 'tools/list', {}, session)).json().result;
+  const calls = [];
+  const edit = (target, value) => ({ name: 'browser_type', arguments: { target, text: value } });
+  let actorTurns = 0, countryRef, originalPostal, currentPostal;
+  const result = await buildWithUpstreamPlaywright({
+    startUrl, interactive: true, validate: inspectExecutablePlan,
+    steps: [{ id: 'address', step_order: 1, action: 'Enter the country and postal code.', expected_result: 'Address details ready is visible.' }],
+    browser: { tools, close: async () => {}, call: async (name, args) => {
+      calls.push({ name, args });
+      return (await invoke(app, 'tools/call', { name, arguments: args }, session)).json().result;
+    } },
+    complete: async request => {
+      if (request.phase === 'upstream_browser_actor') {
+        const packet = JSON.parse(request.prompt);
+        const latest = text(packet.latest_observation.result);
+        switch (++actorTurns) {
+          case 1: {
+            countryRef = /textbox "Country" \[ref=([^\]]+)\]/.exec(latest)?.[1];
+            originalPostal = /textbox "Postal code" \[ref=([^\]]+)\]/.exec(latest)?.[1];
+            assert.ok(countryRef && originalPostal);
+            return { tool: { name: 'browser_fill_form', arguments: { fields: [
+              { target: countryRef, type: 'textbox', name: 'Country', value: 'Canada' },
+              { target: originalPostal, type: 'textbox', name: 'Postal code', value: 'K1A 0B1' }
+            ] } } };
+          }
+          case 2:
+            assert.equal(packet.host_feedback.code, 'AUTOMATION_UPSTREAM_REPLAN_AFTER_FORM_CHANGE');
+            assert.ok(packet.form_control_changes.added.some(field => field.name === 'Region'));
+            currentPostal = packet.form_control_changes.added.find(field => field.name === 'Postal code')?.ref;
+            assert.ok(currentPostal);
+            assert.notEqual(currentPostal, originalPostal);
+            return { tool: edit(currentPostal, 'K1A 0B1') };
+          case 3:
+            return { tool: { name: 'browser_verify_text_visible', arguments: { text: 'Address details ready' } } };
+          default:
+            return { done: true };
+        }
+      }
+      if (request.phase === 'upstream_source') return { automation_code: JSON.parse(request.prompt).native_emitted_code };
+      return {};
+    }
+  });
+  assert.deepEqual(calls.filter(call => call.name === 'browser_fill_form').map(call => call.args.fields.map(field => field.target)), [[countryRef]]);
+  assert.deepEqual(calls.filter(call => call.name === 'browser_type').map(call => call.args.target), [currentPostal]);
+  assert.equal(result.side_effects.browser_actions, 2);
+  assert.match(result.updates[0].automation_code, /Canada[\s\S]*K1A 0B1[\s\S]*Address details ready/);
+});

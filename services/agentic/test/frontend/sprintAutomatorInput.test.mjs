@@ -48,4 +48,7 @@ test('scope-only templates get per-node defaults and unrelated workflow inputs a
   assert.equal(migrated.nodes[1].data.authoringMode,'structured');
   assert.equal(migrated.nodes[1].data.generationInstructions,'');
   assert.deepEqual(input.migrateSprintConfiguration([],{integration_id:'custom'}),{nodes:[],input:{integration_id:'custom'}});
+  const current = {template_id:'sprint-automator',template_version:9};
+  assert.equal(input.migrateSprintConfiguration(nodes,{sprint_id:'a'},current).nodes[1].data.maxCasesPerStory,1);
+  assert.equal(input.migrateSprintConfiguration(nodes,{sprint_id:'a',max_cases_per_story:3},current).nodes[1].data.maxCasesPerStory,3);
 });

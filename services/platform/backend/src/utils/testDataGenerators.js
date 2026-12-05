@@ -195,8 +195,11 @@ const materializeDataSetSnapshot = (snapshot, now = new Date()) => {
     : Array.isArray(snapshot.rows) ? snapshot.rows : [];
   const templateRows = sourceRows.map((row) => ({ ...(row || {}) }));
   let generatedFieldCount = 0;
+  // Key-value rows also carry binding identity and explicit secrecy metadata.
+  // Only the value cell has generator semantics.
+  const isValueCell = key => snapshot.mode !== 'key_value' || key === 'value';
   const hasGenerators = templateRows.some((row) =>
-    Object.values(row || {}).some((value) => hasGeneratorTemplate(value))
+    Object.entries(row || {}).some(([key, value]) => isValueCell(key) && hasGeneratorTemplate(value))
   );
 
   if (!hasGenerators) {
@@ -209,10 +212,10 @@ const materializeDataSetSnapshot = (snapshot, now = new Date()) => {
 
   const rows = templateRows.map((row) =>
     Object.entries(row || {}).reduce((next, [key, value]) => {
-      if (hasGeneratorTemplate(value)) {
+      if (isValueCell(key) && hasGeneratorTemplate(value)) {
         generatedFieldCount += 1;
       }
-      next[key] = materializeTemplateValue(value, now);
+      next[key] = isValueCell(key) ? materializeTemplateValue(value, now) : value;
       return next;
     }, {})
   );

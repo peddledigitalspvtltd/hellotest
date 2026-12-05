@@ -9,7 +9,8 @@ const sourcePath = node => String(node.data.loopSourceKey || 'input.items').repl
 
 // The native generator bounds its case collection before the case loop exists.
 // Only an unchanged native generator/assurance chain can establish that bound.
-function generatedCaseCount(loop, nodes, edges, input) {
+function generatedCaseCount(loop, workflow, input) {
+  const { nodes, edges } = workflow;
   if (sourcePath(loop) !== 'input.0.cases') return null;
   let current = loop;
   const visited = new Set();
@@ -19,7 +20,7 @@ function generatedCaseCount(loop, nodes, edges, input) {
     if (incoming.length !== 1) return null;
     current = nodes.find(node => node.id === incoming[0].source);
     if (current?.data?.kind !== 'artifactTask' || current.data.disabled === true) return null;
-    if (current.data.artifactTask === 'test-case-generation') return generationOptions(current.data, input).maxCases;
+    if (current.data.artifactTask === 'test-case-generation') return generationOptions(current.data, input, workflow).maxCases;
     if (current.data.artifactTask !== 'test-case-assurance') return null;
   }
   return null;
@@ -49,7 +50,7 @@ function estimate({ workflow, node, items, context, used = { batches: 0, node_ex
       const batch = values.slice(index * size, (index + 1) * size);
       const child = { ...parent, item: size === 1 ? batch[0] : batch };
       for (const inner of direct.filter(isLoop)) {
-        const path = sourcePath(inner), nativeCount = generatedCaseCount(inner, nodes, edges, context.request);
+        const path = sourcePath(inner), nativeCount = generatedCaseCount(inner, workflow, context.request);
         const known = /^(?:item|request)(?:\.|$)/.test(path) ? readPath(child, path)
           : nativeCount != null && size === 1 ? Array(nativeCount).fill(null) : undefined;
         if (Array.isArray(known)) measure(inner, known, child);

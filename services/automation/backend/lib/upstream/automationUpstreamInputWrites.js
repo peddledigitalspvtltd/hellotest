@@ -4,16 +4,82 @@ const {parameterTemplateParts} = require("../parameters/automationParameterTempl
 const {parseNativeSourceAliases}=require("./automationUpstreamSourceAliases");
 const {authoredActionClauses}=require('./automationUpstreamAuthoredActions');
 
+const inputScopePrefix = /^(?:in|inside|within|on)\s+the\s+([\p{L}\p{N}][\p{L}\p{N} _/-]{0,100}\s+(?:details|dialog|form|panel|page|section|region|tab|drawer|editor|settings)),\s*(?=(?:fill|type|enter|select|choose|set)\b)/iu;
+const setScopePrefix = /^(?:in|inside|within|on)\s+(?:the\s+)?([\p{L}\p{N}][\p{L}\p{N} _/-]{0,100}\s+(?:details|dialog|form|panel|page|section|region|tab|drawer|editor|settings))\s*,?\s*(?=set\b)/iu;
+const scopedReference = '@[tsr]\\.(?:\\[(?:\\\\.|[^\\\\\\]\\r\\n])+\\]|[A-Za-z][A-Za-z0-9_-]*)';
+const setTarget = `(?:${scopedReference}|"[^"\\r\\n]+"|“[^”\\r\\n]+”|'[^'\\r\\n]+'|\\x60[^\\x60\\r\\n]+\\x60|[\\p{L}\\p{N}][\\p{L}\\p{N} _/-]{0,100}?)`;
+const setEntry = new RegExp(`^(set\\s+)?(?:the\\s+)?(?:(?:field|textbox|input)\\s+(?:labelled|labeled|named)\\s+)?(${setTarget})\\s+to\\s+(${scopedReference})(?=$|[\\s,;.(])`, 'iu');
+const formEntryHeader = /^complete\s+(?:the\s+)?(?:form\s+(?:entries|fields)|field\s+values|(?:[\p{L}\p{N}][\p{L}\p{N} _/-]{0,100}\s+)?form)\s*:\s*(?=set\b)/iu;
+const retainState = /^\(\s*((?:retain|keep|leave)\s+[\p{L}\p{N}][\p{L}\p{N} _/—-]{0,100})\s*\)$/iu;
+
+function matchedInputScope(clause, prefix) {
+ const scope=prefix.exec(clause);
+ return scope&&!/\b(?:case|event|presence|absence)\s+of\b/i.test(scope[1])?scope:null;
+}
+
+function withoutScope(clause, prefix) {
+ const scope=matchedInputScope(clause,prefix);
+ return scope?clause.slice(scope[0].length):clause;
+}
+
+function authoredInputClauses(action) {
+ return authoredActionClauses(action).map(clause=>withoutScope(clause,inputScopePrefix));
+}
+
+/** A self-contained Set list names text fields and their bound values. Keep
+ * scoped field labels separate from values and leave unknown prose to the
+ * model. A later authored retention clause does not supply a write value. */
+function parseSetList(clause) {
+ let remaining=clause.replace(/^(?:(?:given|when|then|and|i|the user|user)\s+)*/i,'')
+  .replace(formEntryHeader,'').replace(/\s*[,.;!]$/,'');
+ const entries=[];
+ let scope;
+ while(remaining){
+  const namedScope=matchedInputScope(remaining,setScopePrefix);
+  if(namedScope){
+   scope=namedScope[1];
+   remaining=remaining.slice(namedScope[0].length);
+  }
+  const entry=setEntry.exec(remaining);
+  if(!entry||!entry[1]&&!entries.length)return null;
+  const rawTarget=entry[2];
+  if(!/^["“'`]/.test(rawTarget)&&/^(?:(?:only|then|also)\s+)?(?:if|when|unless|provided|after|before|while|once|verify|assert|confirm|click|choose|select|inspect|retain|keep|leave)\b/i.test(rawTarget))return null;
+  const target=rawTarget.replace(/^["“'`]|["”'`]$/g,'');
+  if(/\b(?:drop[ -]?down|combo[ -]?box|select field|list[ -]?box|checkbox|switch|radio button|toggle)\b/i.test(target))return null;
+  entries.push({kind:'text',expression:entry[3],literal:false,...(!parameterTemplateParts(target)?{target}:{}),...(scope?{scope}:{})});
+  remaining=remaining.slice(entry[0].length).trim();
+  if(!remaining)return {entries};
+  const retained=retainState.exec(remaining);
+  if(retained)return {entries,retain:retained[1]};
+  const separator=/^(?:[,;]\s*(?:and\s+)?|and\s+)/i.exec(remaining);
+  if(!separator)return null;
+  remaining=remaining.slice(separator[0].length);
+ }
+ return null;
+}
+
+function authoredSetInputs(action) {
+ return authoredInputClauses(action).flatMap(clause=>(parseSetList(clause)?.entries||[]).map(entry=>{
+  const {scope,...input}=entry;
+  return input;
+ }));
+}
+
+function authoredSetFormContract(action) {
+ const parsed=parseSetList(action.trim());
+ return parsed?{fields:parsed.entries,retained:parsed.retain?[parsed.retain]:[]}:null;
+}
+
 /** Only enforce inputs with an unambiguous authored value. Free-form fixture
  * preparation can still use observed data; the existing source audit covers
  * compound parameter writes that cannot be reduced to one exact expression. */
 function authoredFixedInputs(action){
- const fixed=[],flexibleKinds=new Set();
- for(const clause of authoredActionClauses(action)){
-  const command=/^(?:(?:given|when|then|and|i|the user|user)\s+)*(fill|type|enter|select|choose)\s+([\s\S]+)$/i.exec(clause);
+ const fixed=authoredSetInputs(action),flexibleKinds=new Set();
+ for(const clause of authoredInputClauses(action)){
+  const command=/^(?:(?:given|when|then|and|i|the user|user)\s+)*(fill|type|enter|select|choose|pick)\s+([\s\S]+)$/i.exec(clause);
   if(!command)continue;
   const verb=command[1].toLowerCase(), text=command[2].replace(/[.!?]\s*$/,'');
-  const choice=verb==='select'||verb==='choose',kind=choice?'option':'text';
+  const choice=['select','choose','pick'].includes(verb),kind=choice?'option':'text';
   const candidate=choice?/^(.+?)\s+(?:from|in|on|for)\s+[^,;.]*\b(?:drop[ -]?down|combo[ -]?box|select field|list[ -]?box)\b/i.exec(text)?.[1]
    :verb==='fill'?/\s+with\s+(.+)$/i.exec(text)?.[1]:/^(.+?)\s+(?:into|in|to|onto)\s+/.exec(text)?.[1];
   if(typeof candidate!=='string'||candidate.length>500){flexibleKinds.add(kind);continue;}
@@ -34,14 +100,16 @@ function authoredFixedInputs(action){
 function mismatchedFixedInput({inputs,name,args,targets,resolve}){
  const selected=targets.find(target=>target.ref===(args.target??args.ref));
  let writes;
- if(name==='browser_type')writes=[['text',args.text]];
+ if(name==='browser_type')writes=[['text',args.text,selected]];
  else if(name==='browser_fill_form')writes=(args.fields||[]).flatMap(field=>field.type==='combobox'?[['option',field.value]]
-  :field.type==='textbox'?[['text',field.value]]:[]);
+  :field.type==='textbox'?[['text',field.value,targets.find(target=>target.ref===(field.target??field.ref))]]:[]);
  else if(name==='browser_select_option')writes=(args.values||[]).map(value=>['option',value]);
  else if(name==='browser_click'&&selected?.role==='option')writes=[['option',selected.name]];
  if(!writes?.length)return null;
- for(const [kind,value] of writes){
-  const candidates=inputs.filter(input=>input.kind===kind);
+ for(const [kind,value,target] of writes){
+  const values=inputs.filter(input=>input.kind===kind);
+  const named=target?.name&&values.filter(input=>input.target?.toLowerCase()===target.name.toLowerCase());
+  const candidates=named?.length?named:values;
   if(!candidates.length)continue;
   if(candidates.some(input=>resolve(input.expression,kind)===value))continue;
   return {kind};
@@ -50,22 +118,36 @@ function mismatchedFixedInput({inputs,name,args,targets,resolve}){
 }
 
 function allowsObservedOption(action){
- return authoredActionClauses(action).some(clause=>/^(?:(?:given|when|then|and|i|the user|user)\s+)*(?:select|choose)\s+(?:any|an?\s+(?:valid|available|enabled|applicable))\b[^;]*\b(?:from|in|on)\b[^;]*\b(?:drop[ -]?down|combo[ -]?box|select field|list[ -]?box)\b/i.test(clause));
+ return authoredActionClauses(action).some(clause=>{
+  const choice=/^(?:(?:given|when|then|and|i|the user|user)\s+)*(?:select|choose|pick)\s+(?:any|an?\s+(?:valid|available|enabled|applicable))\b[^;]*\s+\b(?:from|in|on)\b[^;]*\b(?:drop[ -]?down|combo[ -]?box|select field|list[ -]?box)\b/i.test(clause);
+  return choice&&!(parameterTemplateParts(clause)||[]).some(part=>part.key);
+ });
 }
 
 function requiresFixtureWrite(action){
  return authoredActionClauses(action).some(clause=>/^(?:(?:given|when|then|and|i|the user|user)\s+)*(?:fill\s+(?:out\s+)?|populate\s+|complete\s+)(?:the\s+)?(?:(?:required|known|requested|remaining|visible|mandatory)\s+)?(?:form|fields|details)\b(?!\s+submission\b)/i.test(clause));
 }
 
+const selectableOption=item=>item.role==='option'&&!item.disabled&&item.name.trim()
+ &&!/^(?:[-–—\s]*(?:please\s+)?(?:select|choose|pick)(?:\b.*)?[-–—\s]*|[-–—\s]+)$/i.test(item.name.trim());
+
+function observedSelectableOptions(nodes, owner) {
+ const options=nodes.filter(item=>item.choice_owner===owner&&item.role==='option');
+ const counts=new Map();
+ for(const item of options)counts.set(item.name,(counts.get(item.name)||0)+1);
+ return options.filter(item=>counts.get(item.name)===1&&selectableOption(item));
+}
+
 function unobservedOptionProposal({name,args,nodes}){
  const target=nodes.find(item=>item.ref===(args.target??args.ref));
- const valid=item=>item.role==='option'&&!item.disabled&&item.name.trim()&&!/^(?:[-–—\s]*(?:please\s+)?(?:select|choose|pick)(?:\b.*)?[-–—\s]*|[-–—\s]+)$/i.test(item.name.trim());
- if(name==='browser_click'&&target?.role==='option')return !valid(target);
+ if(name==='browser_click'&&target?.role==='option')return !selectableOption(target);
  const field=name==='browser_fill_form'&&args.fields?.find(item=>item.type==='combobox');
  if(name!=='browser_select_option'&&!field)return false;
  const owner=field?field.target??field.ref:args.target??args.ref;
  const values=field?[field.value]:args.values;
- return typeof owner!=='string'||!Array.isArray(values)||!values.length||values.some(value=>nodes.filter(item=>item.choice_owner===owner&&item.name===value&&valid(item)).length!==1);
+ if(typeof owner!=='string'||!Array.isArray(values)||!values.length)return true;
+ const observed=observedSelectableOptions(nodes,owner);
+ return values.some(value=>!observed.some(item=>item.name===value));
 }
 
 function inputValueReferencesForClause(action){
@@ -107,7 +189,7 @@ function inputValueReferencesForClause(action){
 }
 
 function optionValueReferencesForClause(action){
- const command=/^(?:(?:given|when|then|and|i|the user|user)\s+)*(?:select|choose)\s+([\s\S]+)$/i.exec(action);
+ const command=/^(?:(?:given|when|then|and|i|the user|user)\s+)*(?:select|choose|pick)\s+([\s\S]+)$/i.exec(action);
  if(!command)return [];
  const parts=parameterTemplateParts(command[1]);
  if(!parts)return [];
@@ -120,11 +202,12 @@ function optionValueReferencesForClause(action){
 }
 
 function authoredInputValueReferences(action){
- return [...new Set(authoredActionClauses(action).flatMap(inputValueReferencesForClause))];
+ return [...new Set([...authoredInputClauses(action).flatMap(inputValueReferencesForClause),
+  ...authoredSetInputs(action).map(input=>normalizeParameterKey(input.expression))])];
 }
 
 function authoredOptionValueReferences(action){
- return [...new Set(authoredActionClauses(action).flatMap(optionValueReferencesForClause))];
+ return [...new Set(authoredInputClauses(action).flatMap(optionValueReferencesForClause))];
 }
 
 /** Prove explicit, parameterized text/option writes from unconditional
@@ -215,4 +298,4 @@ function auditAuthoredInputWrites({step = {}, source = ';'} = {}) {
   return result;
 }
 
-module.exports = {auditAuthoredInputWrites,authoredInputValueReferences,authoredOptionValueReferences,authoredFixedInputs,mismatchedFixedInput,allowsObservedOption,unobservedOptionProposal};
+module.exports = {auditAuthoredInputWrites,authoredInputValueReferences,authoredOptionValueReferences,authoredFixedInputs,authoredSetFormContract,mismatchedFixedInput,allowsObservedOption,observedSelectableOptions,unobservedOptionProposal};

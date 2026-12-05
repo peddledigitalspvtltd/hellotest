@@ -74,6 +74,14 @@ function configuredOriginTarget(origin: string): URL | null {
   return Object.hasOwn(entries, origin) ? new URL(String(entries[origin])) : null;
 }
 
+/** A runner should opt into the guarded proxy only for a routed environment. */
+export function hasConfiguredInspectionOriginRoute(value: string | null | undefined): boolean {
+  if (!value) return false;
+  let url: URL;
+  try { url = new URL(value); } catch { return false; }
+  return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && Boolean(configuredOriginTarget(url.origin));
+}
+
 export async function resolveRemoteInspectionEndpoint(value: string, resolver = lookup, pairedPrivateOrigin?: string) {
   let url: URL;
   try { url = new URL(value); } catch { throw new InspectionTargetError("INSPECTION_URL_INVALID", "Enter an HTTP or HTTPS URL without embedded credentials."); }

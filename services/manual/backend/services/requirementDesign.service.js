@@ -17,6 +17,7 @@ const { parseAiJson } = require("@hellotest/platform/backend/src/utils/aiJsonRes
 const { isContextSizeRejection } = require("@hellotest/platform/backend/src/utils/llmContextFallback");
 const { normalizeTestStepType } = require("@hellotest/platform/backend/src/utils/testStepAutomation");
 const { storyAiSnapshot, text: boundedText, list: boundedList } = require("@hellotest/platform/backend/src/utils/aiArtifactContext");
+const { createSprintCaseJourney } = require('./sprintCaseJourney');
 
 const DEFAULT_CASE_LIMIT = 8;
 const referenceEvidence = require('@hellotest/platform/backend/services/aiAttachmentAccess.service');
@@ -202,7 +203,7 @@ const normalizeCaseDraft = (item, index, {
   };
 };
 
-const normalizeGeneratedCases = (payload, maxCases, requirements, authoringMode) => {
+const normalizeGeneratedCases = (payload, maxCases, requirements, authoringMode, sprintJourney) => {
   const applicableDomain = normalizeText(payload?.applicable_domain || payload?.applicableDomain || payload?.domain);
   const collection = Array.isArray(payload)
     ? payload
@@ -215,14 +216,12 @@ const normalizeGeneratedCases = (payload, maxCases, requirements, authoringMode)
   if (!collection.length) throw Object.assign(new Error('The model did not return a usable Test Case from the supplied evidence.'), { statusCode: 422, code: 'AI_TEST_CASE_EVIDENCE_REQUIRED' });
 
   const seen = new Set();
-  return collection.slice(0, maxCases).map((item, index) => normalizeCaseDraft({
-    ...item,
-    description: formatAiBulletText(item?.description)
-  }, index, {
-    requirements,
-    requireRequirementMapping: requirements.length > 0,
-    applicableDomain,
-    authoringMode
+  return collection.slice(0, maxCases).map((item, index) => ({
+    ...normalizeCaseDraft({ ...item, description: formatAiBulletText(item?.description) }, index, {
+      requirements, requireRequirementMapping: requirements.length > 0, applicableDomain, authoringMode
+    }),
+    ...(sprintJourney ? { story_outcome: { evidence_ref: item.story_outcome.evidence_ref,
+      source_excerpt: item.story_outcome.source_excerpt.trim() } } : {})
   })).filter(candidate => {
     const key = JSON.stringify([candidate.title.toLowerCase(), candidate.gherkin_document, candidate.steps, candidate.parameter_values]);
     if (seen.has(key)) return false;
@@ -231,7 +230,7 @@ const normalizeGeneratedCases = (payload, maxCases, requirements, authoringMode)
   });
 };
 
-const buildPrompt = ({ requirements, appType, maxCases, additionalContext, externalLinks, images, knowledge, authoringMode, testCaseTypes, supportingEvidence }) => {
+const buildPrompt = ({ requirements, appType, maxCases, additionalContext, externalLinks, images, knowledge, authoringMode, testCaseTypes, supportingEvidence, sprintJourney }) => {
   const stories=buildRequirementReferenceMap(requirements);
   const available=Array.isArray(knowledge)?knowledge:Array.isArray(knowledge?.knowledge)?knowledge.knowledge:[];
   const nativeStories = new Map(stories.map(story => [story.id, story]));
@@ -252,9 +251,16 @@ const buildPrompt = ({ requirements, appType, maxCases, additionalContext, exter
     return !story || !content || !Number.isFinite(current) || current !== indexed
       || ![story.description, story.specification_content, ...story.acceptance_criteria, ...story.gherkin_scenarios].some(text => text.includes(content));
   });
+  const outputSchema = caseOutputSchema(authoringMode, { count: maxCases, refs: stories.map(item => item.ref), testCaseTypes });
+  if (sprintJourney) {
+    const caseSchema = outputSchema.properties.testCases.items;
+    caseSchema.required.push('story_outcome');
+    caseSchema.properties.story_outcome = sprintJourney.schema;
+  }
   return JSON.stringify({
-    application_contract:{output_schema:caseOutputSchema(authoringMode,{count:maxCases,refs:stories.map(item=>item.ref),testCaseTypes}),max_cases:maxCases,authoring_mode:authoringMode,
-      step_guidance: 'Use a separate step per observable action and expected result. Place required session, fixture, and starting-state checks first as phase precondition (or Background in Gherkin). Treat each missing fixture as required setup; never assume it exists or invent credentials.'},
+    application_contract:{output_schema:outputSchema,max_cases:maxCases,authoring_mode:authoringMode,
+      step_guidance: sprintJourney?.stepGuidance ?? 'Use a separate step per observable action and expected result. Place required session, fixture, and starting-state checks first as phase precondition (or Background in Gherkin). Treat each missing fixture as required setup; never assume it exists or invent credentials.'},
+    ...(sprintJourney ? { story_journey: sprintJourney.prompt } : {}),
     generation_request:splitGenerationContext(additionalContext),
     ...(supportingEvidence ? { supporting_evidence: supportingEvidence } : {}),
     application:{id:appType.id,name:appType.name,type:appType.type},
@@ -292,15 +298,46 @@ const resolveIntegration = async (integration_id, { userId, projectId, usageKey 
   return integration;
 };
 
-// These buffered workflow proposals run without model tools or domain writes.
-// A received, malformed or truncated generation remains terminal here.
-const caseDesignTransport = onModelTransport => typeof onModelTransport === 'function'
-  ? { bufferedProposal: true, idempotent: true, maxAttempts: 2, attemptTimeoutMs: 45_000, onTransportEvent: onModelTransport } : {};
+// Workflow drafts have no model tools or domain writes. Use one allowance
+// across relevance validation, generation, and the gateway's bounded repairs.
+function caseDesignTransport(onEvent, signal) {
+  if (typeof onEvent !== 'function') return fetchLlmWithRetry;
+  const configured = require('@hellotest/platform/backend/src/utils/aiExecutionConfiguration').current()?.config?.agent_execution;
+  const providerLimit = Math.min(150_000, Math.max(5_000, Number.parseInt(process.env.LLM_REQUEST_TIMEOUT_MS || '150000', 10) || 150_000));
+  const timeout = Math.min(providerLimit, configured?.timeout_ms ?? 140_000);
+  const attemptTimeout = timeout === 150_000 ? 75_000 : 65_000;
+  const limit = configured?.max_model_calls ?? 4;
+  const deadline = Date.now() + timeout;
+  let dispatched = 0;
+  const remainingBudget = () => {
+    signal?.throwIfAborted();
+    const remaining = deadline - Date.now();
+    if (remaining < 1_000 || dispatched >= limit) throw Object.assign(
+      new Error('Test Case design exhausted its model time or request allowance.'), {
+        code: 'AI_BUDGET_EXCEEDED', dependency: 'llm-provider', statusCode: 504, retryable: false,
+        publicMessage: 'Test Case design exhausted its model time or request allowance.'
+      });
+    return remaining;
+  };
+  return async (url, init, options) => {
+    try {
+      return await fetchLlmWithRetry(url, init, { ...options,
+        bufferedProposal: true, idempotent: true, maxAttempts: Math.min(2, limit - dispatched),
+        timeoutMs: remainingBudget(), attemptTimeoutMs: attemptTimeout, onTransportEvent: onEvent,
+        beforeDispatch: () => { remainingBudget(); dispatched++; }
+      });
+    } catch (error) {
+      error.model_execution = { model_calls: dispatched, max_model_calls: limit, deadline_ms: timeout };
+      error.model_request_phase = options.operation === 'authoring.validate-request' ? 'authoring_validation' : 'draft_generation';
+      throw error;
+    }
+  };
+}
 
-const requestChatCompletion = async ({ integration, content, fallbackContent, contextState, testCaseTypes, imageNames=[], imageOnly=false, authoringMode="structured", recovery=false, signal, onModelTransport }) => {
+const requestChatCompletion = async ({ integration, content, fallbackContent, contextState, testCaseTypes, imageNames=[], imageOnly=false, authoringMode="structured", recovery=false, signal, fetchCompletion, sprintJourney }) => {
   const baseUrl = (integration.base_url || "https://api.openai.com/v1").replace(/\/+$/, "");
   const url = /\/chat\/completions$/i.test(baseUrl) ? baseUrl : `${baseUrl}/chat/completions`;
-  const response = await fetchLlmWithRetry(url, {
+  const response = await fetchCompletion(url, {
     method: "POST",
     signal,
     headers: {
@@ -314,7 +351,8 @@ const requestChatCompletion = async ({ integration, content, fallbackContent, co
       messages: [
         {
           role: "system",
-          content: [aiInstructionBlock("ai.test_case.design","legacy.reviewed"),aiInstructionBlock("ai.test_case.design",`format.${authoringMode}`),...(imageOnly?[aiInstructionBlock("ai.test_case.design","evidence.imageOnly")]:[]),...(recovery?[aiInstructionBlock("ai.test_case.design","recovery.images")]:[])].join("\n\n")
+          content: [aiInstructionBlock("ai.test_case.design","legacy.reviewed"),aiInstructionBlock("ai.test_case.design",`format.${authoringMode}`),...(imageOnly?[aiInstructionBlock("ai.test_case.design","evidence.imageOnly")]:[]),...(recovery?[aiInstructionBlock("ai.test_case.design","recovery.images")]:[]),
+            sprintJourney?.systemGuidance].filter(Boolean).join("\n\n")
         },
         {
           role: "user",
@@ -323,10 +361,12 @@ const requestChatCompletion = async ({ integration, content, fallbackContent, co
       ]
     })
   }, { integration, operation: "requirement-design.generate", featureKey: "ai.test_case.design", persistReferenceImages:true, referenceImageNames:imageNames,
-    ...caseDesignTransport(onModelTransport),
     mcpContextHandled:contextState?.mcpContextHandled,
     onReferenceAttachments: items => { if (contextState) contextState.referenceAttachments = items; },
-    nativeArtifactTestCaseTypes:testCaseTypes, contextRetrievalQuery:generationRetrievalQuery(content), contextFallbackContent: fallbackContent, contextFallbackInstructions: aiInstructionBlock("ai.test_case.design","recovery.context_size"), onContextFallback: () => { if (contextState) contextState.reduced = true; } });
+    nativeArtifactTestCaseTypes:testCaseTypes,
+    validateNativeArtifact:sprintJourney && (candidate => sprintJourney.validate(sprintJourney.normalize(candidate))),
+    contextRetrievalQuery:sprintJourney?.retrievalQuery || generationRetrievalQuery(content),
+    contextFallbackContent: fallbackContent, contextFallbackInstructions: aiInstructionBlock("ai.test_case.design","recovery.context_size"), onContextFallback: () => { if (contextState) contextState.reduced = true; } });
 
   if (!response.ok) {
     const raw = await response.text();
@@ -364,7 +404,8 @@ const requestGeneratedCases = async ({
   contextState,
   signal,
   onProgress,
-  onModelTransport
+  fetchCompletion,
+  sprintJourney
 }) => {
   const prompt = buildPrompt({
     requirements,
@@ -377,6 +418,7 @@ const requestGeneratedCases = async ({
     authoringMode,
     testCaseTypes,
     supportingEvidence,
+    sprintJourney,
     contextState,
     signal
   });
@@ -385,7 +427,7 @@ const requestGeneratedCases = async ({
     requirements: requirements.map(story => storyAiSnapshot(story, { textLimit: 600, itemLimit: 200, listLimit: 4 })),
     appType: { name: "Selected application", type: appType.type }, maxCases,
     additionalContext,
-    externalLinks: [], images: [], knowledge: null, authoringMode, testCaseTypes
+    externalLinks: [], images: [], knowledge: null, authoringMode, testCaseTypes, sprintJourney
   });
   try {
     await onProgress?.("specialist", "The configured model is drafting bounded Test Case proposals.");
@@ -395,7 +437,7 @@ const requestGeneratedCases = async ({
           imageNames:images.map(image=>image.name),
           imageOnly: !splitGenerationContext(additionalContext).user_request,
           fallbackContent,
-          contextState, authoringMode, testCaseTypes, signal, onModelTransport,
+          contextState, authoringMode, testCaseTypes, signal, fetchCompletion, sprintJourney,
           content: [
             { type: "text", text: prompt },
             ...images.map((image) => ({
@@ -406,12 +448,14 @@ const requestGeneratedCases = async ({
             }))
           ]
         })
-      : await requestChatCompletion({ integration, content: prompt, fallbackContent, contextState, authoringMode, testCaseTypes, signal, onModelTransport });
+      : await requestChatCompletion({ integration, content: prompt, fallbackContent, contextState, authoringMode, testCaseTypes, signal, fetchCompletion, sprintJourney });
 
     await onProgress?.("outcome", "Checking returned Test Cases against the native output contract.");
     const parsed = extractJsonPayload(content);
     validateNativeArtifactOutput('ai.test_case.design', parsed, { testCaseTypes });
-    return normalizeGeneratedCases(parsed, maxCases, requirements, authoringMode);
+    const normalized = sprintJourney ? sprintJourney.normalize(parsed) : parsed;
+    await sprintJourney?.validate(normalized);
+    return normalizeGeneratedCases(normalized, maxCases, requirements, authoringMode, sprintJourney);
   } catch (error) {
     const emptyNativeResult = error?.code === 'AI_NATIVE_CONTRACT_INVALID'
       && error.validation_errors?.length === 1 && error.validation_errors[0].path === ''
@@ -454,10 +498,13 @@ exports.previewRequirementsTestCases = lifecycle.withLifecycle("case-design", as
   images,
   authoring_mode,
   evidence_scope,
+  sprint_story_journey,
+  sprint_input_catalog,
   onModelTransport,
   signal
 }) => {
   if (signal?.aborted) throw Object.assign(new Error("Workflow cancelled."), { statusCode: 499, publicMessage: "Workflow cancelled." });
+  const fetchCompletion = caseDesignTransport(onModelTransport, signal);
   const scopedRequirements = uniqueById(requirements);
   assertStoryProject(scopedRequirements, appType);
 
@@ -476,6 +523,8 @@ exports.previewRequirementsTestCases = lifecycle.withLifecycle("case-design", as
   const supportingEvidence = supporting_evidence && typeof supporting_evidence === 'object'
     && Buffer.byteLength(JSON.stringify(supporting_evidence), 'utf8') <= 12 * 1024 ? supporting_evidence : undefined;
   const authoringMode = normalizeAuthoringMode(authoring_mode);
+  const sprintJourney = sprint_story_journey === true && scopedRequirements.length === 1
+    ? createSprintCaseJourney(buildRequirementReferenceMap(scopedRequirements)[0], maxCases, authoringMode, sprint_input_catalog) : null;
   await onProgress("context", "Preparing scoped Stories, reviewed inputs and active Case types.");
   const typeField = await dropdownCatalog.getField('test_cases.types');
   const testCaseTypes = typeField.options.filter(option=>option.active!==false).map(option=>option.value);
@@ -487,11 +536,11 @@ exports.previewRequirementsTestCases = lifecycle.withLifecycle("case-design", as
   });
   await validateAuthoringIntent({ featureKey: 'ai.test_case.design', integration, additionalContext,
     requirements: scopedRequirements, images: normalizedImages, externalLinks,
-    fetchCompletion: (url, init, options) => fetchLlmWithRetry(url, { ...init, signal }, { ...options, ...caseDesignTransport(onModelTransport) }) });
+    fetchCompletion: (url, init, options) => fetchCompletion(url, { ...init, signal }, options) });
   // A screenshot has no textual retrieval query. An empty query otherwise
   // adds unrelated project knowledge to a request grounded only in that image.
-  const knowledgeQuery = splitGenerationContext(additionalContext).user_request
-    || scopedRequirements.map(story => storyAiSnapshot(story)).map(story => [story.title, story.description, ...(story.acceptance_criteria || [])].filter(Boolean).join('\n')).join('\n');
+  const storyQuery = scopedRequirements.map(story => storyAiSnapshot(story)).map(story => [story.title, story.description, ...(story.acceptance_criteria || [])].filter(Boolean).join('\n')).join('\n');
+  const knowledgeQuery = sprintJourney ? storyQuery : splitGenerationContext(additionalContext).user_request || storyQuery;
   const knowledge = knowledgeQuery ? await aiKnowledgeService.buildKnowledgeContextPackage(appType.project_id || scopedRequirements[0]?.project_id, {
     feature_key:'ai.test_case.design',
     app_type_id: appType.id,
@@ -519,7 +568,8 @@ exports.previewRequirementsTestCases = lifecycle.withLifecycle("case-design", as
     contextState,
     signal,
     onProgress,
-    onModelTransport
+    fetchCompletion,
+    sprintJourney
   });
   await onProgress("evaluation", "Validating Case mappings, configured types, steps and parameters.");
   for (const candidate of generatedCases) {

@@ -42,7 +42,7 @@ test('flow editors persist merge failure policy, output projection and compatibl
 test('inactive and flow editors do not mount model, provider or artifact-resource queries',()=>{
  const f=workflowEditorFixture();for(const kind of ['wait','stop','aggregator','loop','transform','knowledgeTool','repositoryTool','testOpsTool','log','errorHandler']){f.render({kind});assert.equal(f.queries.length,0,kind);}
  f.render({kind:'artifactTask',artifactTask:'story-assurance'});assert.ok(f.queries.every(query=>query.enabled===false));
- f.render({kind:'artifactTask',artifactTask:'automation-engineer'});assert.equal(f.queries.find(query=>query.queryKey[0]==='workflow-test-environments').enabled,true);assert.equal(f.queries.find(query=>query.queryKey[0]==='workflow-test-data-sets').enabled,false);
+ f.render({kind:'artifactTask',artifactTask:'automation-engineer'});assert.equal(f.queries.find(query=>query.queryKey[0]==='workflow-test-environments').enabled,true);assert.equal(f.queries.some(query=>query.queryKey[0]==='workflow-test-data-sets'),false);
 });
 
 test('the Browser Quality Agent editor selects a project environment and explains its read-only scope', async () => {
@@ -81,17 +81,19 @@ test('MCP tool editor advertises only project-enabled tools and respects executi
 test('native task editor preserves defaults, source options, dataset identity and environment scope',async()=>{
  const f=workflowEditorFixture({testDataSets:[{id:'data',name:'Case rows'}],testEnvironments:[{id:'environment',name:'QA',base_url:'https://qa.test',variables:[{name:'password',is_secret:true}]}]});
  f.render({kind:'artifactTask',artifactTask:'test-case-generation'});assert.equal(f.control('Test Cases per Story').props.value,'4');assert.equal(f.control('Test Case format').props.value,'gherkin');change(f,'Test Cases per Story','');assert.deepEqual(f.patches.pop(),{maxCasesPerStory:''});
- f.render({kind:'artifactTask',artifactTask:'test-data-generator',testDataSource:'synthetic'});assert.equal(f.queries.find(query=>query.queryKey[0]==='workflow-test-data-sets').enabled,false);
+ f.render({kind:'artifactTask',artifactTask:'test-data-generator',testDataSource:'synthetic'});assert.equal(f.queries.some(query=>query.queryKey[0]==='workflow-test-data-sets'),false);
  f.render({kind:'artifactTask',artifactTask:'test-data-generator',testDataSource:'dataset',testDataSetId:'missing'});assert.match(f.control('Test Data Set').props.children.map(child=>typeof child==='object'?child?.props?.children:child).flat().join(' '),/Unavailable Test Data Set/);await f.queries.find(query=>query.queryKey[0]==='workflow-test-data-sets').queryFn({signal:new AbortController().signal});assert.deepEqual(f.calls[0][1],{project_id:'project',app_type_id:'app'});
  const view=f.render({kind:'artifactTask',artifactTask:'automation-engineer',testEnvironmentId:'environment'});assert.match(view.html,/1 variables, including protected values/);assert.equal(f.control('Browser generation').props.value,'read_only');assert.equal(f.control('Readiness handling').props.value,'verify-inputs');change(f,'Test Environment','');assert.deepEqual(f.patches.pop(),{testEnvironmentId:''});
  change(f,'Native task','test-case-generation');assert.equal(f.patches.at(-1).prompt,'');assert.equal(f.patches.at(-1).artifactTask,'test-case-generation');
 });
 
 test('manual automation exposes a scoped case picker and live browser verification settings',async()=>{
- const f=workflowEditorFixture({manualCases:[{id:'case',display_id:'TC-21',title:'Search Catalog'}]});
+ const f=workflowEditorFixture({manualCases:[{id:'case',display_id:'TC-21',title:'Search Catalog'}],testDataSets:[{id:'input-set',name:'Reviewed input rows',app_type_id:'app'}]});
  const view=f.render({kind:'artifactTask',artifactTask:'automation-engineer',automationSource:'manual_case',automationBrowserMode:'perform_steps',automationVerificationMode:'verify'});
  assert.match(view.html,/TC-21 · Search Catalog/);
- assert.match(view.html,/expected results, authored values \(including explicit blanks\), and linked Test Data Set/);
+ assert.match(view.html,/expected results, and authored values \(including explicit blanks\)/);
+ assert.match(view.html,/If the case already links a set, choose the same one/);
+ assert.match(view.html,/Reviewed input rows · application/);
  assert.match(view.html,/Playwright MCP checks locators and performs the authored browser actions/);
  assert.match(view.html,/Update the saved settings before running this node/);
  assert.doesNotMatch(view.html,/Readiness handling/);
@@ -101,6 +103,14 @@ test('manual automation exposes a scoped case picker and live browser verificati
  assert.equal(query.enabled,true);
  await query.queryFn({signal:new AbortController().signal});
  assert.deepEqual(f.calls.at(-1)[1],{project_id:'project',app_type_id:'app',search:undefined});
+ const dataQuery=f.queries.find(item=>item.queryKey[0]==='workflow-test-data-sets');
+ assert.equal(dataQuery.enabled,true);
+ await dataQuery.queryFn({signal:new AbortController().signal});
+ assert.deepEqual(f.calls.at(-1)[1],{project_id:'project',app_type_id:'app'});
+ change(f,'Test Data Set','input-set');assert.deepEqual(f.patches.pop(),{testDataSource:'dataset',testDataSetId:'input-set'});
+ f.render({kind:'artifactTask',artifactTask:'automation-engineer',automationSource:'manual_case',testDataSource:'dataset',testDataSetId:'input-set'});
+ assert.equal(f.control('Test Data Set').props.value,'input-set');
+ change(f,'Test Data Set','');assert.deepEqual(f.patches.pop(),{testDataSource:'synthetic',testDataSetId:''});
 });
 
 test('Playwright Test CLI verification requires an interactive Web build with an environment', () => {
@@ -111,7 +121,7 @@ test('Playwright Test CLI verification requires an interactive Web build with an
  const cliView = f.render(data);
  assert.equal(cliOption().props.disabled, false);
  assert.match(cliView.html, /Playwright Test CLI runs the generated browser test in fresh Chromium/);
- assert.match(cliView.html, /Authored actions run again/);
+ assert.match(cliView.html, /uses the case’s data sources and repeats its actions/);
  change(f, 'Test Environment', '');
  assert.deepEqual(f.patches.pop(), {testEnvironmentId:'', automationVerificationMode:'generate_only'});
  change(f, 'Browser generation', 'read_only');

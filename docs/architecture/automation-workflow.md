@@ -289,19 +289,30 @@ trigger an automatic replay of the whole section.
 
 Native batches stop at actions that can change the page or its controls,
 including clicks, navigation, selection and submitting text. The model receives
-the returned observation before choosing another target. Undispatched requests
-from the earlier batch are discarded; completed actions are retained. Known
-field fills and independent reads can still use native batching. The original
-tool schemas are unchanged. The agent can list owned tabs and switch to an
+the returned observation before choosing another target. A batch of textboxes
+requires distinct current refs for enabled controls. The host validates a
+multi-text form request up front and dispatches its fields individually. A text write can continue
+with the rest of its batch when the complete control inventory stays stable.
+New, removed, replaced or newly disabled controls trigger a fresh decision with
+the confirmed writes and the control changes. Independent reads and stable
+fills can share a model decision. The agent can list owned tabs and switch to an
 observed popup through its saved tab binding. Tab creation, tab closing and
 native dialog responses need additional saved-source contracts.
 
 The actor ranks targets from the current accessibility snapshot using the
 authored step, role, accessible name, component context and confirmed actions.
-Native tool results remain the authority for dispatch and completion. A known
-pre-dispatch error can trigger a bounded re-observation. A failed outcome check
-can trigger read-only recovery, with the original expected result preserved
-in an unverified draft if the failure remains unresolved.
+The model receives exact refs from the current target observation. Older
+observations retain scoped facts and compact receipts. Grouped form decisions
+carry the confirmed values and the remaining scope or retained-state checks.
+The live build stays unverified when a field value is confirmed but its
+authored container or retained selection remains unproved.
+An explicitly open dropdown choice uses enabled, uniquely named options from
+the current control. Fixed bindings keep their authored values.
+
+Native tool receipts establish which actions completed. A known stale action
+or check ref can trigger one fresh snapshot in the same session. A failed
+outcome check can trigger read-only recovery. Unresolved outcomes retain the
+original expectation in an unverified draft.
 
 The actor and source stages receive recognized authored outcomes as explicit
 criteria, including exact URLs, retained values and named control states.
@@ -313,10 +324,16 @@ named inputs stay missing until they are configured. Reviewed empty values can
 still be used for negative tests. API outputs become available when the full
 test runs in order.
 
-Malformed source JSON receives bounded corrections in the source stage using
-the retained native evidence. These corrections cannot call the browser or
-repeat actions. This keeps provider formatting failures separate from uncertain
-browser outcomes and actual product failures.
+Malformed source JSON receives bounded corrections using the retained native
+evidence. When a source proposal rewrites confirmed form actions, the host
+retains those actions and requests only the remaining executable assertions.
+The same source validator checks the combined program and rejects any extra
+mutation. The configured model timeout and case deadline bound each
+proposal. A buffered request that times out before provider acceptance can
+retry within the same deadline. A terminal model timeout retains validated
+sections for review. Static host instructions precede the changing intent,
+browser evidence and recovery feedback so a compatible provider can cache the
+shared prefix.
 
 Case Build page images are optional UI evidence captured from that same native
 session after a tool response. Inputs, editable regions and configured private
@@ -457,13 +474,13 @@ Object Repository fields retain their verified iframe path and, when captured in
 
 Passive inspection and field validation preserve the application viewport. Element evidence crops the visible area of the current page, and offscreen fields can still validate as unique. Explicit **Highlight** can reveal a field. When staging finds conflicting selector text, it can select a verified unique alternative; ambiguous candidates remain available for manual review. [Playwright element screenshot behavior](https://playwright.dev/docs/api/class-locator#locator-screenshot)
 
-### Import Playwright Codegen into a Plan
+### Create an automation case from Playwright Codegen
 
-On a Plan that supports Web sections, choose **Import Playwright Codegen**. Select the generated source file or paste one test from the Playwright Test target. The importer parses the generated JavaScript syntax without executing it, opening a browser, contacting the application, or calling a model. It accepts up to 64,000 bytes, 150 browser actions and assertions, and 100 independently editable sections. Supported source includes common navigation, locator actions and waits, element and page assertions, literal locator chains, and frame scopes. Supported arguments can reference a scoped input such as `params["t.customer"]`. Replace recognized private literals, typed password or verification-code keystrokes, authentication callback credentials, and local upload paths with scoped parameter expressions before import. [Playwright Codegen](https://playwright.dev/docs/codegen)
+When creating an automation case, choose **Web** or **Unified (mixed)** and expand **Import Playwright Codegen** in the Plan panel. Select the generated source file or paste one test from the Playwright Test target. The importer parses the generated JavaScript syntax without executing it, opening a browser, contacting the application, or calling a model. It accepts up to 64,000 bytes, 150 browser actions and assertions, and 100 independently editable sections. Supported source includes common navigation, locator actions and waits, element and page assertions, literal locator chains, and frame scopes. Supported arguments can reference a scoped input such as `params["t.customer"]`. Replace recognized private literals, typed password or verification-code keystrokes, authentication callback credentials, and local upload paths with scoped parameter expressions before import. [Playwright Codegen](https://playwright.dev/docs/codegen)
 
 When Codegen prearms a `popup` event, performs its triggering action, and awaits the resulting page, the importer preserves that order using one awaited operation. It keeps dependent operations in the same section until all opened popups close. Later independent actions receive their own sections. A relative URL check uses a preceding authored absolute navigation on the same page. If no such navigation exists, supply an absolute URL, full URL parameter, or regular expression. The preview flags a relative navigation that requires a Test Environment base URL. Unknown statements, unsupported hooks and fixtures, and snapshot assertions produce line and column diagnostics. The preview also checks each translated section against the managed Test Engine's executable instruction contract. Any diagnostic blocks the whole import. [Playwright popup events](https://playwright.dev/docs/pages#handling-popups) · [Playwright configuration](https://playwright.dev/docs/test-use-options) · [Playwright snapshots](https://playwright.dev/docs/test-snapshots)
 
-**Preview instructions** shows the translated Plan sections and required inputs. Compatible Object Repository locator candidates are suggestions in the preview response. Choose **Add sections to plan** to append the reviewed sections in one transaction after the existing steps. The review key binds the source and conversion to the saved Plan snapshot. A changed source or Plan requires a fresh preview, and an active build or recording blocks the append. Import creates editable Web sections. Repository publication and application execution use their existing separate actions.
+**Preview instructions** shows the translated sections and required inputs. Compatible Object Repository locator candidates are suggestions in the preview response. **Add sections to plan** includes the reviewed Web sections in the draft and can fill an empty case name and Start URL from the recording. **Create case** saves the case and reviewed instructions together and opens the editable Plan. Repository publication and application execution use their existing separate actions.
 
 ## Current boundaries
 

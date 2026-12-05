@@ -1,0 +1,14 @@
+.studio-sprint-stage { display: grid; gap: 12px; min-width: 0; }
+.studio-sprint-stage > section + section { border-top: 1px solid var(--border); padding-block-start: 12px; }
+.studio-sprint-stage :is(h4,h5,p,ul), .studio-sprint-journey :is(p,ol,figure) { margin-block: 6px; overflow-wrap: anywhere; }
+.studio-sprint-stage li + li, .studio-sprint-stage details + details { margin-block-start: 8px; }
+.studio-sprint-stage li small { display: block; }
+.studio-sprint-stage[aria-label="Selected Sprint Stories"] li small { display: inline; }
+.studio-sprint-readiness { padding: 8px 10px; border-inline-start: 2px solid var(--border); }
+.studio-sprint-journey :is(ol,ul) { padding-inline-start: 22px; }
+.studio-sprint-journey li + li { margin-block-start: 10px; }
+.studio-sprint-journey li p { margin-block-start: 2px; white-space: pre-wrap; }
+.studio-sprint-journey li p span, .studio-sprint-journey figcaption { font-weight: 600; }
+.studio-sprint-journey li p span { margin-inline-end: 4px; }
+.studio-sprint-journey blockquote { margin: 4px 0 0; padding-inline-start: 8px; border-inline-start: 2px solid var(--border); }
+.studio-sprint-journey pre { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }

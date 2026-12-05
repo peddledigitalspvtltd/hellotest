@@ -76,7 +76,7 @@ test('resume skips three committed Stories after a fourth-Story pool failure and
   assert.equal(resumed.node_results.find(result => result.node_id === generate.id).iterations.length, 5);
 });
 
-test('only the workflow progress projection retries database availability errors', async () => {
+test('the workflow progress projection retries database availability errors with known outcomes', async () => {
   let writes = 0;
   assert.equal(await runtime.persistProgress(async () => {
     if (++writes === 1) throw Object.assign(new Error('Database unavailable'), { code: '57P03' });
@@ -84,4 +84,24 @@ test('only the workflow progress projection retries database availability errors
   }), 'recorded');
   assert.equal(writes, 2);
   await assert.rejects(runtime.persistProgress(async () => { throw Object.assign(new Error('validation issue'), { code: '23514' }); }), { code: '23514' });
+  let uncertainWrites = 0;
+  await assert.rejects(runtime.persistProgress(async () => {
+    uncertainWrites++;
+    throw Object.assign(new Error('Lost database acknowledgement.'), { code: '08006', transactionOutcomeUnknown: true });
+  }), { code: '08006' });
+  assert.equal(uncertainWrites, 1);
+});
+
+test('run access retries a transient database acquisition and still checks current permissions', async t => {
+  const permissions = require('@hellotest/platform/backend/services/permission.service');
+  const flags = require('@hellotest/platform/backend/services/featureFlag.service');
+  let reads = 0;
+  t.mock.method(permissions, 'hasPermission', async () => {
+    if (++reads === 1) throw new Error('timeout exceeded when trying to connect');
+    return false;
+  });
+  const featureCheck = t.mock.method(flags, 'areEnabled', async () => true);
+  await assert.rejects(runtime.requireRunAccess({ id: 'operator' }, 'project'), { statusCode: 403 });
+  assert.equal(reads, 2);
+  assert.equal(featureCheck.mock.callCount(), 0);
 });

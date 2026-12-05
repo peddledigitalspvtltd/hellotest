@@ -32,6 +32,27 @@ function browserAvailable(t) {
   return t.mock.method(require('@hellotest/automation/build'),'preflightAutomationBrowser',async()=>({status:'ready'}));
 }
 
+test('Sprint intake recovers a transient readiness read and rejects a subsequently empty Sprint', async t => {
+  allow(t);
+  const { preflightWorkspaceSprintStories, readWorkspaceSprintStories } = require('../../backend/workflows/sprintPipeline');
+  const sprints = require('@hellotest/manual/backend/services/requirementIteration.service');
+  const catalog = require('@hellotest/manual/backend/services/requirementCatalog.service');
+  const stories = require('@hellotest/manual/backend/services/requirement.service');
+  t.mock.method(sprints, 'getIterationSummary', async () => ({ id: 'sprint', project_id: 'project' }));
+  let countAttempts = 0;
+  t.mock.method(catalog, 'count', async () => {
+    if (++countAttempts === 1) throw Object.assign(new Error('Temporary PostgreSQL connection interruption.'), { code: '08006' });
+    return 1;
+  });
+  const warnings = [], workflow = graph(), input = { sprint_id: 'sprint' };
+  await preflightWorkspaceSprintStories({ workflow, user, payload: input, hasInput: true, warnOnce: message => warnings.push(message) });
+  assert.equal(countAttempts, 2);
+  assert.match(warnings[0], /contains 1 Story/);
+  t.mock.method(stories, 'getRequirementsPage', async () => ({ is_last: true, items: [] }));
+  await assert.rejects(readWorkspaceSprintStories({ run: { project_id: 'project', workflow_snapshot: workflow, input_payload: input }, user }),
+    { statusCode: 422, message: 'This Sprint has no Stories. Add a Story to the Sprint or select another Sprint.' });
+});
+
 test('native readiness resolves the exact feature defaults with trigger and node model precedence', async t => {
   allow(t);
   const calls = [];
@@ -66,6 +87,107 @@ test('Automation Engineer readiness checks its Test Environment against the work
   assert.equal(report.ready, false);
   assert.ok(report.blockers.some(item => item.node_id === 'automation-engineer' && /project and application/.test(item.message)));
   assert.equal(browser.mock.callCount(),1);
+});
+
+test('Sprint case assurance learns downstream input availability without receiving configuration values', async t => {
+  const { caseAssuranceInputs, resolveCaseNodeInputs } = require('../../backend/workflows/automationNodeInputs');
+  const definition = graph();
+  const node = definition.nodes.find(item => item.id === 'test-case-assurance');
+  const build = definition.nodes.find(item => item.id === 'automation-engineer');
+  const run = { project_id: 'project', app_type_id: 'app', input_payload: {}, workflow_snapshot: {
+    ...definition, settings: { template_id: 'sprint-automator' }
+  } };
+  const input = { run, node, user, access: async (_actor, project, codes) => {
+    assert.equal(project, 'project');
+    assert.deepEqual(codes, ['environment.view']);
+  }, story: {}, steps: [{ action: 'Sign in with @t.email and @r.password.' }] };
+
+  build.data.automationStartUrl = 'https://fixture.example.test/';
+  assert.deepEqual(await caseAssuranceInputs(input), {
+    web_start_url: 'configured', environment: 'not_selected', configured_environment_parameters: []
+  });
+  build.data.testEnvironmentId = 'env';
+  let projectId = 'project';
+  let baseUrl = 'https://another.example.test/';
+  const environment = t.mock.method(require('@hellotest/testing/backend/services/testEnvironment.service'), 'getTestEnvironment', async () => ({
+    project_id: projectId, app_type_id: 'app', base_url: baseUrl,
+    variables: [{ key: 'email', value: 'fixture@example.test' }, { key: 'password', is_secret: true, has_stored_value: true },
+      { key: 'unrelated', value: 'excluded' }]
+  }));
+  assert.deepEqual(await caseAssuranceInputs(input), {
+    web_start_url: 'configured', environment: 'available', configured_environment_parameters: ['r.password', 't.email']
+  });
+  build.data.automationStartUrl = 'fixture.example.test';
+  assert.deepEqual(await caseAssuranceInputs(input), {
+    web_start_url: 'invalid', environment: 'available', configured_environment_parameters: ['r.password', 't.email']
+  });
+  await assert.rejects(resolveCaseNodeInputs({ ...input, node: build }), { code: 'AUTOMATION_START_URL_INVALID' });
+  build.data.automationStartUrl = 'https://fixture.example.test/';
+  baseUrl = 'https://fixture.example.test/?token=hidden';
+  assert.deepEqual(await caseAssuranceInputs(input), {
+    web_start_url: 'invalid', environment: 'available', configured_environment_parameters: ['r.password', 't.email']
+  });
+  await assert.rejects(resolveCaseNodeInputs({ ...input, node: build }), { code: 'AUTOMATION_START_URL_INVALID' });
+  projectId = 'unrelated-project';
+  assert.deepEqual(await caseAssuranceInputs(input), { environment: 'unavailable', web_start_url: 'unavailable' });
+  definition.edges.find(edge => edge.source === node.id).targetHandle = 'continue';
+  assert.equal(await caseAssuranceInputs(input), undefined);
+  assert.equal(environment.mock.callCount(), 5);
+});
+
+test('Sprint v9 assurance inspects the exact connected data plan without preparing or exposing values', async t => {
+  const { caseAssuranceInputs } = require('../../backend/workflows/automationNodeInputs');
+  const definition = graph();
+  definition.settings = { template_id: 'sprint-automator', template_version: 9 };
+  const node = definition.nodes.find(item => item.id === 'test-case-assurance');
+  const build = definition.nodes.find(item => item.id === 'automation-engineer');
+  const data = { id: 'prepare', data: { kind: 'artifactTask', artifactTask: 'test-data-generator', testDataSource: 'dataset', testDataSetId: 'selected-fixture' } };
+  definition.nodes.push(data);
+  definition.edges.find(edge => edge.source === node.id).target = data.id;
+  definition.edges.push({ source: data.id, target: build.id });
+  build.data.testEnvironmentId = 'linked-env';
+  const envs = require('@hellotest/testing/backend/services/testEnvironment.service');
+  const sets = require('@hellotest/testing/backend/services/testDataSet.service');
+  t.mock.method(envs, 'getTestEnvironment', async () => ({ project_id: 'project', app_type_id: 'app', base_url: 'https://fixture.example.test/',
+    variables: [{ key: 'username', value: 'PRIVATE_USERNAME' }, { key: 'password', is_secret: true, has_stored_value: true }] }));
+  let dataProject = 'project', mayView = true;
+  const dataset = t.mock.method(sets, 'getTestDataSet', async id => ({ id, project_id: dataProject, app_type_id: 'app', mode: 'table',
+    name: 'PRIVATE_DATASET_NAME', updated_at: '2026-12-04T00:00:00Z', rows: [
+      { user_email: 'PRIVATE_EMAIL_PREFIX-{{randomString:12}}@example.invalid', full_name: 'PRIVATE_DISPLAY_NAME',
+        password: 'PRIVATE_BAD_PASSWORD', partially_set: 'PRIVATE_PARTIAL_VALUE' },
+      { user_email: 'SECOND_PRIVATE_PREFIX-{{randomString:12}}@example.invalid', full_name: 'PRIVATE_SECOND_NAME',
+        password: 'PRIVATE_BAD_PASSWORD', partially_set: '[Required: Test Data]' }
+    ] }));
+  const model = t.mock.method(require('@hellotest/ai/services/aiTestDataGeneration'), 'preview', () => { throw new Error('Assurance must not prepare synthetic values'); });
+  const steps = [{ action: 'Sign in with @r.username and @r.password.' },
+    { action: 'Enter @t.user_email and enter @t.full_name to create a new user.' },
+    { action: 'Look up the existing user @t.existing_user_id.' },
+    { action: 'Enter @t.partially_set.' }, { action: 'Type @t.description for the new user.' },
+    { action: 'Check that @t.user_email appears in the new User Details.' }];
+  const args = { node, user, steps, draft: { title: 'Create a user', parameter_values: { user_email: '[Required: Test Data]' } },
+    run: { project_id: 'project', app_type_id: 'app', workflow_snapshot: definition }, access: async (_user, project, codes) => {
+      assert.equal(project, 'project');
+      if (!mayView && codes.includes('data.view')) throw Object.assign(new Error('Permission required: data.view'), { statusCode: 403 });
+    } };
+  const available = await caseAssuranceInputs(args);
+  assert.deepEqual(available.configured_environment_parameters, ['r.password', 'r.username']);
+  assert.equal(available.test_data_plan.source, 'dataset');
+  const bindings = Object.fromEntries(available.test_data_plan.bindings.map(item => [item.parameter, item]));
+  assert.deepEqual(bindings['t.user_email'], { parameter: 't.user_email', source: 'test_data_set', generator: 'fresh_sample', step_orders: [2, 6] });
+  assert.equal(bindings['r.password'].source, 'test_environment');
+  assert.equal(bindings['t.full_name'].source, 'test_data_set');
+  assert.equal(bindings['t.full_name'].generator, undefined);
+  assert.equal(bindings['t.existing_user_id'].missing_reason, 'reviewed_fixture_required');
+  assert.equal(bindings['t.partially_set'].missing_reason, 'dataset_binding_missing');
+  assert.equal(bindings['t.description'].source, 'pending_synthetic');
+  assert.doesNotMatch(JSON.stringify(available), /PRIVATE_|randomString|selected-fixture|2026-12-04/);
+  assert.deepEqual(dataset.mock.calls[0].arguments, ['selected-fixture']);
+  dataProject = 'foreign-project';
+  assert.deepEqual((await caseAssuranceInputs(args)).test_data_plan, { status: 'unavailable' });
+  dataProject = 'project'; mayView = false;
+  assert.deepEqual((await caseAssuranceInputs(args)).test_data_plan, { status: 'unavailable' });
+  assert.equal(dataset.mock.callCount(), 2, 'Denied data permission must prevent reading the dataset');
+  assert.equal(model.mock.callCount(), 0);
 });
 
 test('API Automation Agent checks environment scope without starting browser or checking browser run permission', async t => {

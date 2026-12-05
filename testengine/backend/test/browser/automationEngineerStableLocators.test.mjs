@@ -9,7 +9,26 @@ import { createPrivilegedRunGuard, resolveTestEngineSharedSecret } from '../../d
 
 const require = createRequire(import.meta.url);
 const { connectAutomationBrowser, runAutomationBrowserAgent } = require("../../../../services/automation/backend/lib/browser/automationBrowserAgent.js");
+const { strengthenScopedVisibleTextAssertions } = require('../../../../services/automation/backend/lib/upstream/automationUpstreamOutcome.js');
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+
+test('native scoped text visibility ignores a collapsed editor and retains strict matching across visible rows', async t => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const layout = attribute => `<div role="dialog" aria-label="Create Project"><section aria-label="Applications">
+    <div><span>Web</span></div><div ${attribute}><span>Web</span></div>
+    </section></div><aside><span>Web</span></aside>`;
+  const source = `await expect(page.getByRole('dialog', {name:'Create Project', exact:true})
+    .getByRole('region', {name:'Applications', exact:true}).getByText('Web', {exact:true})).toBeVisible({timeout:400});`;
+  const run = script => new AsyncFunction('page', 'expect', script)(page, expect);
+  await page.setContent(layout('hidden'));
+  await assert.rejects(run(source), /strict mode violation/);
+  const narrowed = strengthenScopedVisibleTextAssertions(source);
+  await run(narrowed);
+  await page.setContent(layout(''));
+  await assert.rejects(run(narrowed), /strict mode violation/);
+});
 
 test('generated native Playwright source uses the validated test ID when accessible names change between runs', { timeout: 60_000 }, async t => {
   const previous = process.env.RECORDER_ALLOWED_PRIVATE_HOSTS;

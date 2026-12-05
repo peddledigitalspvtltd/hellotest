@@ -30,14 +30,17 @@ test('a generation checkpoint needing input never reports an empty publication a
     manual_cases_saved: 0, automation_cases_saved: 0, requires_review: true, approved: false });
 });
 
-test('automatic publication holds partial automation and validated automation with missing or mismatched live proof', async t => {
-  const cases = ['failed', 'receipt_missing', 'receipt_mismatch', 'partial'].map(verification => ({
+test('automatic publication holds partial automation and validated automation with unavailable inputs or live proof', async t => {
+  const cases = ['failed', 'receipt_missing', 'receipt_mismatch', 'required_inputs', 'partial'].map(verification => ({
     client_id: verification, title: 'Read catalog item', description: 'Verify the selected item.',
     requirement_ids: ['story'], steps: [{ action: 'Open the catalog item', expected_result: 'The item is visible.', step_type: 'web' }]
   }));
   const caseAssurance = cases.map(draft => ({ case_fingerprint: tasks.fingerprint(draft), verification: { status: 'passed' } }));
   const automation = cases.map(draft => ({ case_fingerprint: tasks.fingerprint(draft), steps: draft.steps,
     validation: { status: 'passed' }, verification_status: 'unverified', execution_evidence: { verification: draft.client_id } }));
+  Object.assign(automation.find((_, index) => cases[index].client_id === 'required_inputs'), {
+    execution_evidence: { verification: 'not_requested' }, required_inputs: { required_parameters: ['r.catalog_id'] }
+  });
   Object.assign(automation.at(-1),{completion_status:'partial',validation:{status:'partial'}});
   const run = { id: 'run', status: 'running', workflow_snapshot: {
     execution_mode: 'review', settings: { template_id: 'sprint-automator', library_publication_mode: 'automatic' },
@@ -55,6 +58,81 @@ test('automatic publication holds partial automation and validated automation wi
   assert.deepEqual(result, { mode: 'automatic', status: 'skipped', receipts: [],
     manual_cases_saved: 0, automation_cases_saved: 0,
     requires_review: true, approved: false });
+});
+
+test('current Sprint publication saves complete scripts that need a full replay and preserves review status', async t => {
+  const actor = { id: 'actor' };
+  const live = { status: 'blocked', stopped_at_step_order: 1 };
+  const isolated = { status: 'blocked', attempts: 0, error_code: 'AUTOMATION_VERIFICATION_UNSUPPORTED' };
+  const variants = [
+    { live_validation: live, execution_evidence: { verification: 'live_validation_blocked' } },
+    { verification: isolated, execution_evidence: { verification: 'blocked' } },
+    { live_validation: { ...live, required_parameters: ['@r.catalog_id'] }, execution_evidence: { verification: 'live_validation_blocked' } },
+    { verification: { ...isolated, error_code: 'AUTOMATION_VERIFICATION_EXPECTED_RESULT_UNCOVERED' }, execution_evidence: { verification: 'blocked' } },
+    { verification: { ...isolated, attempts: 1, outcome_unknown: true }, execution_evidence: { verification: 'blocked' } },
+    { verification: { status: 'failed', attempts: 1 }, execution_evidence: { verification: 'failed' } },
+    { live_validation: live, execution_evidence: { verification: 'live_validation_blocked' } }
+  ];
+  const cases = variants.map((_variant, index) => ({ client_id: `case-${index}`, title: `Catalog case ${index}`,
+    description: 'Verify the selected item', requirement_ids: ['story'],
+    steps: [{ action: 'Open the item', expected_result: 'The item is visible', step_type: 'web' }] }));
+  const run = { id: 'run', status: 'running', created_by: actor.id, project_id: 'project', app_type_id: 'app', workflow_snapshot: {
+    execution_mode: 'review', settings: { template_id: 'sprint-automator', template_version: 9, library_publication_mode: 'automatic' },
+    nodes: [
+      { id: 'generate', data: { kind: 'artifactTask', artifactTask: 'test-case-generation', maxCasesPerStory: 10 } },
+      { id: 'build', data: { kind: 'artifactTask', artifactTask: 'automation-engineer' } }
+    ]
+  }, node_results: [{ node_id: 'build', node_type: 'artifactTask', status: 'completed', output: {
+    artifact_task: 'automation-engineer', generation_mode: 'native', verification: { status: 'needs_input' },
+    data: [{ story_id: 'story', story_revision: 'revision', cases, test_case_generation: { verification: { status: 'passed' }, cases },
+      case_assurance: cases.map(draft => ({ case_fingerprint: tasks.fingerprint(draft), verification: { status: 'passed' } })),
+      automation: cases.map((draft, index) => ({
+        case_fingerprint: tasks.fingerprint(draft), validation: { status: 'passed' }, verification_status: 'unverified',
+        steps: [{ ...draft.steps[0], automation_code: 'await expect(page.getByText("Item", { exact: true })).toBeVisible();' }],
+        ...variants[index],
+        // Simulate a step record with no executable source despite a passed metadata flag.
+        ...(index === variants.length - 1 ? { steps: draft.steps } : {})
+      }))
+    }]
+  } }] };
+  const saved = [], receipts = new Map();
+  t.mock.method(tasks, 'access', async () => {});
+  t.mock.method(tasks, 'loadStory', async () => ({ id: 'story', project_id: 'project' }));
+  t.mock.method(require('@hellotest/platform/backend/public/projectAccess'), 'getProject', async () => ({ id: 'project' }));
+  t.mock.method(require('@hellotest/platform/backend/public/applicationAccess'), 'getAppType', async () => ({ id: 'app', project_id: 'project', type: 'web' }));
+  t.mock.method(require('@hellotest/testing/backend/services/testCase.service'), 'createTestCase', async payload => {
+    saved.push(payload);
+    return { id: `saved-${saved.length}` };
+  });
+  t.mock.method(db, 'transaction', operation => async () => operation());
+  t.mock.method(db, 'prepare', sql => ({
+    get: async (...args) => {
+      if (sql.startsWith('SELECT * FROM agentic_workflow_runs')) return run;
+      if (sql.startsWith('SELECT status FROM agentic_workflow_runs')) return { status: 'running' };
+      if (sql.startsWith('SELECT id,status,is_workspace_admin')) return { id: actor.id, status: 'active' };
+      if (sql.startsWith('SELECT request_hash,receipt')) return receipts.get(args[2]);
+      if (sql.startsWith('SELECT receipt FROM workflow_draft_acceptances')) return { receipt: { id: `manual-${args[2]}` } };
+      return null;
+    },
+    run: async (...args) => {
+      if (sql.startsWith('INSERT INTO workflow_draft_acceptances')) receipts.set(args[3], { request_hash: args[7], receipt: args[8] });
+    }
+  }));
+  const requests = { run, node: { id: 'build' }, user: actor };
+  const result = await publication.publishNodeArtifacts(requests);
+  assert.equal(result.status, 'saved');
+  assert.equal(result.automation_cases_saved, 2);
+  assert.deepEqual(saved.map(item => item.manual_test_case_ids), [['manual-0'], ['manual-1']]);
+  assert.ok(saved.every(item => item.review_status === 'pending' && item.status === 'draft'));
+  assert.deepEqual(result.receipts.map(item => item.build_verification_status), ['live_validation_blocked', 'isolated_verification_unsupported']);
+  assert.ok(result.receipts.every(item => item.verification_status === 'unverified' && item.requires_test_run));
+  const { terminalSummary } = require('../../backend/services/agenticWorkflowExecution.service')._internals;
+  const snapshot = { output: { verification: { status: 'needs_input' }, library_publication: result } };
+  assert.match(terminalSummary(run, 'needs_review', [snapshot], 'Finished'), /Complete scripts await Test Engine verification/);
+  assert.doesNotMatch(terminalSummary(run, 'needs_review', [snapshot], 'Finished'), /Additional automation inputs/);
+  const repeated = await publication.publishNodeArtifacts(requests);
+  assert.ok(repeated.receipts.every(item => item.reused));
+  assert.equal(saved.length, 2);
 });
 
 test('each nested case acceptance selects its own recorded assessment and automation across Story iterations', async t => {

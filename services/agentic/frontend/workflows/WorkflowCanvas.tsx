@@ -196,7 +196,8 @@ export function WorkflowCanvas(
           const returning = isLoopReturnEdge(edge, props.nodes || []);
           return { ...edge, hidden: hidden.has(edge.source) || hidden.has(edge.target),
             data: { ...(edge.data && typeof edge.data === "object" ? edge.data : {}), loopReturn: returning },
-            label: edge.label || (returning ? "continue" : edge.sourceHandle === "loop" ? "batch" : edge.sourceHandle === "done" ? "done" : undefined),
+            label: edge.label || (returning ? edge.sourceHandle === "done" ? "done → continue" : "continue"
+              : edge.sourceHandle === "loop" ? "batch" : edge.sourceHandle === "done" ? "done" : undefined),
             style: { ...(edge.style && typeof edge.style === "object" ? edge.style : {}), ...(returning ? { strokeDasharray: "5 4" } : {}) },
             type: returning || onInsert && props.nodes?.find(node => node.id === edge.target)?.data.kind !== "errorHandler" ? "workflow" : edge.type,
           };

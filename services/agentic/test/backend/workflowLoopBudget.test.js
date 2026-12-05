@@ -83,3 +83,62 @@ test('Sprint runtime checks the full scope before model work and completes the e
   assert.deepEqual(admitted.loop_budget, { batches: 96, node_executions: 288 });
   assert.deepEqual(admitted.node_results[1].output.execution_usage, admitted.loop_budget);
 });
+
+test('the connected Sprint records a case evidence gap and processes all remaining cases and Stories', async t => {
+  t.mock.method(permissions, 'hasPermission', async () => true);
+  t.mock.method(flags, 'areEnabled', async () => true);
+  const renamed = { source: 'sprint-stories', stories: 'each-story', 'story-review': 'story-assurance',
+    generate: 'test-case-generation', cases: 'each-test-case', 'case-review': 'test-case-assurance',
+    data: 'test-data-generator', automation: 'automation-engineer', finish: 'sprint-output' };
+  const workflow = sprint(2);
+  for (const step of workflow.nodes) {
+    step.id = renamed[step.id];
+    if (step.data.kind === 'loop') step.data.loopItemFailure = 'continue';
+  }
+  workflow.nodes.find(step => step.id === 'sprint-stories').data.apiResource = 'workspaceSprintStories';
+  workflow.edges = [edge('request','sprint-stories'), ...workflow.edges.map(item => ({
+    ...item, source: renamed[item.source], target: renamed[item.target]
+  }))];
+  workflow.nodes.unshift(node('request', 'trigger'));
+  workflow.execution_order = workflow.nodes.map(step => step.id);
+  workflow.settings.template_version = 8;
+  const items = [{ story_id: 'alpha', story_revision: 'one' }, { story_id: 'beta', story_revision: 'one' }];
+  const reachedBuild = [];
+  t.mock.method(tasks, 'execute', async ({ node, context, run }) => {
+    const task = node.data.artifactTask;
+    let packet = context.input[0];
+    let row = packet;
+    let readiness;
+    if (task === 'test-case-generation') {
+      packet = { ...packet, cases: ['first', 'second'].map(name => ({ client_id: `${packet.story_id}-${name}` })) };
+      row = packet;
+    }
+    if (['test-case-assurance', 'test-data-generator', 'automation-engineer'].includes(task)) {
+      row = { story_id: packet.story_id, client_id: context.item.client_id, case_index: run.iteration_index };
+      if (task === 'test-case-assurance') {
+        if (row.client_id === 'alpha-first') readiness = { status: 'insufficient_evidence' };
+        else row.case_assurance = { verification: { status: 'passed' } };
+      } else if (task === 'test-data-generator') row.test_data = { status: 'ready' };
+      else reachedBuild.push(row.client_id);
+    }
+    return { __workflow_result: { output: { artifact_task: task, data: [row], ...(readiness ? { readiness } : {}) }, context: { data: [packet] } } };
+  });
+  const run = { id: 'sprint-coverage', project_id: 'project', input_payload: {}, output_payload: {}, workflow_snapshot: workflow,
+    node_results: workflow.nodes.map(step => ({ node_id: step.id, node_type: step.data.kind, node_name: step.id,
+      status: step.id === 'sprint-stories' ? 'completed' : 'queued', attempts: 0, logs: [],
+      ...(step.id === 'sprint-stories' ? { output: { data: { items } } } : {}) })) };
+  const user = { id: 'actor' }, signal = new AbortController().signal;
+  await runtime._internals.runStep(run, workflow.nodes.find(step => step.id === 'each-story'), user, signal, async () => {});
+  await runtime._internals.runStep(run, workflow.nodes.find(step => step.id === 'sprint-output'), user, signal, async () => {});
+  const result = id => run.node_results.find(item => item.node_id === id);
+  assert.deepEqual(reachedBuild, ['alpha-second', 'beta-first', 'beta-second']);
+  assert.deepEqual(result('each-test-case').iterations.map(item => item.progress.completed_batches), [2, 2]);
+  assert.equal(runtime._internals.needsAttention(result('each-test-case')), true);
+  const final = result('sprint-output').output;
+  assert.deepEqual(final.sprint_coverage, {
+    stories_selected: 2, stories_processed: 2, stories_with_cases: 2, cases_generated: 4,
+    cases_assessed: 3, cases_data_ready: 3, cases_data_needing_input: 0, cases_build_reached: 3
+  });
+  assert.deepEqual(final.iteration_failures.map(issue => [issue.code, issue.iteration_path]),
+    [['WORKFLOW_ITEM_EVIDENCE_INSUFFICIENT', ['each-story', 0, 'each-test-case', 0]]]);
+});

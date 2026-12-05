@@ -47,7 +47,8 @@ function resolveHierarchicalLayers({ caseValues, suiteValues, environmentVariabl
   const shared = normalizeParameterLayer(sharedValues);
   const caseLayer = { ...normalizeParameterLayer(caseValues), ...row('case') };
   const suiteLayer = { ...normalizeParameterLayer(suiteValues, 's'), ...row('suite') };
-  const runLayer = { ...normalizeParameterLayer(variableValues(environmentVariables)), ...normalizeParameterLayer(variableValues(configurationVariables)), ...normalizeParameterLayer(runValues), ...row('run') };
+  const environment = normalizeParameterLayer(variableValues(environmentVariables));
+  const runLayer = { ...environment, ...normalizeParameterLayer(variableValues(configurationVariables)), ...normalizeParameterLayer(runValues), ...row('run') };
   const sharedKeys = new Set(Object.keys(shared));
   const caseKeys = new Set(Object.keys(caseLayer));
   const suiteKeys = new Set();
@@ -74,7 +75,14 @@ function resolveHierarchicalLayers({ caseValues, suiteValues, environmentVariabl
     result[key]=authored[key];
     if(Object.hasOwn(explicitRun,key)&&!(policy.run?.override_test_case_data===false&&(key.startsWith('t.')||caseKeys.has(key)))&&!(policy.run?.override_suite_data===false&&(key.startsWith('s.')||suiteKeys.has(key))))result[key]=explicitRun[key];
   }
-  return { ...result, ...normalizeParameterLayer(capturedValues) };
+  const resolved = { ...result, ...normalizeParameterLayer(capturedValues) };
+  // A case may explicitly bind protected Run parameters to the selected
+  // environment. An absent binding remains unresolved in every data row.
+  for (const name of policy.case?.environment_parameter_names || []) {
+    if (Object.hasOwn(environment, name) && environment[name].trim()) resolved[name] = environment[name];
+    else delete resolved[name];
+  }
+  return resolved;
 }
 
 const collectPriorParameterCaptures = (snapshots, currentCaseId, capturesByCaseId) => {

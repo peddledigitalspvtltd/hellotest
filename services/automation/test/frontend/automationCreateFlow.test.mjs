@@ -31,6 +31,7 @@ function fixture({ queueFails = false, reviewFails = false, reviewCancels = fals
     automationCreateMetadata: { automationCaseType: "web", title: "Customer journey", description: "Selected metadata", priority: "1", status: "draft", requirementIds: ["story"], suiteIds: ["suite"], moduleIds: ["module"], dataSetId: "data" },
     automationCreateManualCaseIds: sources.map((item) => item.testCase.id),
     automationCreationMode: "ai", creationIncompatibleRuntimes: [],
+    codegenSave: { current: null },
     importedApiPlanReady:false,automationApiSourceParameters:{},automationApiSourcePrivateNames:[],
     automationCreateSteps: [{ id: "draft", action: "sign out", expected_result: "session closed", step_type: "web", precondition: false }],
     createSourcesQuery: { data: sources },
@@ -165,7 +166,7 @@ test("new AI creation tracks the accepted receipt and opens its durable Build wo
   assert.deepEqual(fixtureResult.calls.admission,[{phase:'requested',ids:['created']},{phase:'accepted',operation:'operation',id:'build'}]);
   const script=ts.transpileModule(`const callback=${automationMutationProperty('createAutomationCase','onSuccess','workspaces/cases/useAutomationCaseCreation.ts')};`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
   const navigations=[],invalidations=[];
-  const context={engineerPath:undefined,setIsCreateAutomationOpen:value=>assert.equal(value,false),invalidateAutomationData:()=>invalidations.push(true),searchParams:new URLSearchParams('create=1&manual=old&repository=old&agent_activity=old'),navigate:(...args)=>navigations.push(args)};
+  const context={engineerPath:undefined,resetCreateDraft:()=>{},invalidateAutomationData:()=>invalidations.push(true),searchParams:new URLSearchParams('create=1&manual=old&repository=old&agent_activity=old'),navigate:(...args)=>navigations.push(args)};
   const callback=new Function(...Object.keys(context),`${script}\nreturn callback;`)(...Object.values(context));
   await callback(created);
   const [target,options]=navigations[0],params=new URLSearchParams(target.search);
@@ -251,4 +252,35 @@ test("an API twin retains exact manual Story and module lineage while excluding 
   await mutation();
   const payload=calls.created[0];assert.equal(payload.automation_case_type,"api");assert.deepEqual(payload.manual_test_case_ids,["manual-1"]);assert.deepEqual(payload.requirement_ids,["story"]);assert.deepEqual(calls.modules,[["module",["created"],true]]);
   assert.equal(payload.steps.length,1);assert.equal(payload.steps[0].step_type,"api");assert.equal(payload.steps[0].api_request.url,"@r.api_base_url/auth/login");assert.equal(calls.queued.length,0);
+});
+
+test("a mixed Codegen draft retries with the same request and keeps its API setup and Web source", async () => {
+  const request = { method: "GET", url: "https://api.test/orders", validations: [{ kind: "status", expected: "200" }] };
+  const source = 'await page.goto("https://shop.test/orders");';
+  const fixtureResult = fixture({ overrides: {
+    automationCreationMode: "blank",
+    automationCreateSteps: [
+      { id: "api", action: "Check orders API", expected_result: "200", step_type: "api", precondition: true, api_request: request },
+      { id: "web", action: "Open orders", expected_result: "", step_type: "web", precondition: false, automation_code: source }
+    ],
+    HelloTestApiError: class extends Error {}
+  } });
+  const { calls, context, mutation } = fixtureResult;
+  context.automationCreateMetadata.automationCaseType = "unified";
+  context.api.testCases.getCreateReceipt = async () => ({ receipt: null });
+  const create = context.api.testCases.create;
+  context.api.testCases.create = async input => {
+    const result = await create(input);
+    if (calls.created.length === 1) throw new Error("Connection dropped");
+    return result;
+  };
+  await assert.rejects(mutation(), /Connection dropped/);
+  const result = await mutation();
+  assert.equal(result.id, "created");
+  assert.equal(result.importedCodegen, true);
+  assert.ok(calls.created[0].request_id);
+  assert.deepEqual(calls.created[1], calls.created[0]);
+  assert.deepEqual(calls.created[0].steps.find(step => step.action === "Check orders API")?.api_request, request);
+  assert.equal(calls.created[0].steps.at(-1).automation_code, source);
+  assert.deepEqual(calls.queued, []);
 });
