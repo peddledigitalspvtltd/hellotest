@@ -26,3 +26,15 @@ test('build scorecard counts known first runs, measured durations and repair sep
   assert.equal(summarize([]).first_run_pass_rate, null);
   assert.equal(summarize([]).median_duration_ms, null);
 });
+
+test('the scorecard reports how often the agent bridged wording itself and how often it needed a person', () => {
+  const { summarize } = require('../../backend/services/automationBuildScorecard.service');
+  const result = summarize([
+    { status: 'generated', intent_review: [{ resolution: 'use_equivalent' }] },
+    { status: 'generated', intent_review: [{ resolution: 'decompose' }] },
+    { status: 'generated', needs_decision: 'true' },
+    { status: 'failed', failure_code: 'AUTOMATION_BUILD_INCOMPLETE' }
+  ]);
+  assert.equal(result.intent_adapted_rate, 25);
+  assert.equal(result.needs_decision_rate, 25);
+});

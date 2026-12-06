@@ -32,9 +32,17 @@ export const KnowledgeAnswer = memo(function KnowledgeAnswer({ message, answer =
     const nodes = (payload.nodes || []) as Array<{ id: string; label: string; type: string; evidence_ids: string[] }>;
     const edges = (payload.edges || []) as Array<{ source: string; target: string; type: string; evidence_ids: string[] }>;
     return <>
-      {bullets.length ? <ul className="knowledge-answer-bullets">{bullets.map((item, index) => <li key={index}>
-        {interpretation(item.classification)}{knowledgeInlineText(item.text)}{evidenceLinks(item.evidence_ids)}
-      </li>)}</ul> : null}
+      {bullets.length ? (() => {
+        // One label for a list that is wholly interpretation; a mixed list marks only the items that are.
+        const allInterpreted = bullets.length >= 3 && bullets.every(item => item.classification === "INTERPRETATION");
+        const List = payload.ordered === true ? "ol" : "ul";
+        return <>
+          {allInterpreted ? <p className="knowledge-answer-list-note">{interpretation("INTERPRETATION")}of the cited evidence</p> : null}
+          <List className={payload.ordered === true ? "knowledge-answer-steps" : "knowledge-answer-bullets"}>{bullets.map((item, index) => <li key={index}>
+            {allInterpreted ? null : interpretation(item.classification)}{knowledgeInlineText(item.text)}{evidenceLinks(item.evidence_ids)}
+          </li>)}</List>
+        </>;
+      })() : null}
       {isKnowledgeChart(type) ? <KnowledgeChart type={type} data={payload as KnowledgeChartData} evidenceLinks={evidenceLinks} /> : null}
       {isKnowledgeStackedChart(type) ? <KnowledgeChart type={type} data={payload as KnowledgeStackedChartData} evidenceLinks={evidenceLinks} /> : null}
       {["TABLE", "COMPARISON"].includes(type) ? <KnowledgeTable columns={tableColumns} evidenceLinks={evidenceLinks} label={type === "COMPARISON" ? "Evidence comparison" : "Evidence table"} rows={tableRows} /> : null}

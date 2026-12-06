@@ -384,7 +384,7 @@ const loadApplicationRecord = async (projectId, kind, id) => {
         test_cases.description, test_cases.gherkin_document, test_cases.authoring_mode,
         test_cases.priority, test_cases.status, test_cases.suite_id, test_cases.requirement_id,
         test_cases.parameter_values, test_cases.review_status, test_cases.external_references,
-        test_cases.labels, test_cases.created_at, test_cases.updated_at
+        test_cases.labels, test_cases.test_case_type, test_cases.automation_status, test_cases.created_at, test_cases.updated_at
       FROM test_cases JOIN app_types ON app_types.id = test_cases.app_type_id
       WHERE test_cases.id = ? AND app_types.project_id = ?
     `).get(id, projectId);

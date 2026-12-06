@@ -15,7 +15,10 @@ const initialBlocks = {
   'test-case-assurance': ['artifactAssurance.result.9'],
   'test-data-generator': ['aiTestDataGeneration.response.1', 'aiTestDataGeneration.response.3'],
   'automation-engineer': ['agenticAssistant.messages.1', 'agenticAssistant.messages.2',
-    'agenticAssistant.messages.11', 'agenticAssistant.messages.12', 'agenticAssistant.messages.14']
+    'agenticAssistant.messages.11', 'agenticAssistant.messages.12', 'agenticAssistant.messages.14'],
+  // The QE agents run under the schema-free workflow feature, whose agentic message blocks carry the same transport guidance.
+  ...Object.fromEntries(['story-intake', 'contract-comprehension', 'business-rule-discovery', 'existing-test-reuse', 'scenario-design', 'security-governance'].map(task =>
+    [task, ['agenticAssistant.messages.1', 'agenticAssistant.messages.2', 'agenticAssistant.messages.11', 'agenticAssistant.messages.12', 'agenticAssistant.messages.14']]))
 };
 const outputSchema = { type: 'object', additionalProperties: false,
   properties: { outcome: { type: 'string' }, count: { type: 'integer', minimum: 1 } },

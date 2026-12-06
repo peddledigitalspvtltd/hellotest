@@ -9,7 +9,7 @@ import { WorkflowDataView } from "./WorkflowDataView";
 import { WorkflowAutomationSections } from "./WorkflowAutomationSections";
 import { WorkflowTestDataDetails } from './WorkflowTestDataResult';
 import { WorkflowFailureDetails } from "./WorkflowFailureDetails";
-import { WorkflowSprintOutcome } from "./WorkflowSprintOutcome";
+import { WorkflowSprintOutcome, caseOutcome } from "./WorkflowSprintOutcome";
 import { WorkflowManualCaseJourney } from './WorkflowSprintStageResult';
 import { AutomationReconciliationNotice, AutomationRequiredInputs, AutomationVerificationStatus } from './WorkflowAutomationEvidence';
 
@@ -91,13 +91,18 @@ export const WorkflowSprintDrafts = memo(function WorkflowSprintDrafts({ run, dr
           && can('testcase.create') && can('automation.view') && can('automation.build') && can('automation.ai');
         return <article key={`${packet.story_id}:${caseIndex}`}>
         <h4 id={caseId(storyIndex, caseIndex)} tabIndex={-1}>{draft.title}</h4>
-        <WorkflowManualCaseJourney draft={draft}/>
-        {draft.parameter_values && Object.keys(draft.parameter_values).length > 0 && <details><summary>Test data and parameters</summary><WorkflowDataView value={draft.parameter_values} defaultMode="json" jsonLabel="Test Case parameters JSON" copyJsonLabel="Copy Test Case parameters JSON" /></details>}
+        {(() => {
+          const outcome = caseOutcome(packet, caseIndex);
+          return <p className="studio-case-status" data-attention={outcome.attention} role="status"><strong>{outcome.automation}</strong>{outcome.reason && <span> · {outcome.reason}</span>}</p>;
+        })()}
+        <details open={!automation && !data}><summary>Test steps and expected results</summary><WorkflowManualCaseJourney draft={draft}/></details>
+        {!data && draft.parameter_values && Object.keys(draft.parameter_values).length > 0 && <details><summary>Test data and parameters</summary><WorkflowDataView value={draft.parameter_values} defaultMode="json" jsonLabel="Test Case parameters JSON" copyJsonLabel="Copy Test Case parameters JSON" /></details>}
         {data && <details><summary>Prepared data · {data.source === "dataset" ? data.test_data_set_name || "Test Data Set" : "Case data and synthetic samples"} · {data.status === 'ready' ? 'Ready' : 'Needs input'}</summary>
           <WorkflowTestDataDetails data={data} />
         </details>}
         {assuranceFailure && <div role="status" className="studio-notice"><strong>Test Case assurance needs review</strong><p>{assuranceFailure.message}</p></div>}
-        <AutomationReadiness readiness={assurance?.assurance_review?.automation_readiness} built={automation?.validation?.status === "passed"} />
+        {/* Case assurance ran before the Test Data step, so once automation has run its own result is the current word. */}
+        {!automation && <AutomationReadiness readiness={assurance?.assurance_review?.automation_readiness} built={false} />}
         {assurance?.analysis && <details><summary>Test Case quality metrics and evidence</summary><ArtifactAssuranceWorkspace analysis={assurance.analysis} title="AI Test Case Quality Assurance" reviewState="review-required" analysisSource="ai" criteriaKey="metric.assurance.test_case" /></details>}
         {required && <div className="studio-notice"><strong>Automation needs input</strong><AutomationRequiredInputs input={required} /></div>}
         {failure && <div role="status" className="studio-notice">
@@ -120,6 +125,7 @@ export const WorkflowSprintDrafts = memo(function WorkflowSprintDrafts({ run, dr
           const savedId = receipt?.id || saved[key];
           const savedStatus = kind === "manual" ? "Test Case · Pending review" : replayPassed
             ? "automation · Pending review · Build replay passed"
+            : receipt?.build_verification_status === "partial_automation" ? `automation · Partial · ${receipt.completed_sections ?? 0} of ${receipt.total_sections ?? "?"} sections built, build the rest to finish`
             : receipt?.build_verification_status ? "automation · Pending review · Test Run needed" : "automation · Draft · Unverified";
           return savedId ? <p role="status" key={key}>Saved AI generated {savedStatus} · <a href={`/${kind === "automation" ? "automation" : "test-cases"}?case=${encodeURIComponent(savedId)}`}>Open Library</a>
             {kind === 'manual' && canReviewBuild && <> · <a href={`/automation?create=1&manual=${encodeURIComponent(savedId)}`}>Review a build for this case</a></>}

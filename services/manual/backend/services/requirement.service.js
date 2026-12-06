@@ -161,7 +161,7 @@ const buildStoryCreationEvidence = ({ additionalContext, externalLinks, images, 
   return evidence;
 };
 
-const buildStoryCompletionEvidence = ({ requirement, linkedTestCases, knowledge, additionalContext, externalLinks, images }) => {
+const buildStoryCompletionEvidence = ({ requirement, linkedTestCases, knowledge, additionalContext, externalLinks, images, attachmentFiles = [] }) => {
   const evidence = [{
     ref: `story:${requirement.id}`,
     id: requirement.id,
@@ -209,8 +209,19 @@ const buildStoryCompletionEvidence = ({ requirement, linkedTestCases, knowledge,
   });
   images.forEach((image, index) => {
     const ref = storyEvidenceRef("reference-image", `${image.name}:${index}:${image.content_hash || storyEvidenceRef('image-content',image.url)}`);
-    evidence.push({ ref, id: ref, type: "reference-image", title: image.name, label: image.name, excerpt: "User-supplied reference image attached to this run.", trust: "user-provided", citation_allowed: true, limitation: null });
+    const fromAttachment = image.source === "attachment";
+    evidence.push({ ref, id: ref, type: "reference-image", title: image.name, label: image.name, excerpt: fromAttachment ? "Image read from a file attached to this Story." : "User-supplied reference image attached to this run.", trust: fromAttachment ? "workspace" : "user-provided", citation_allowed: true, limitation: fromAttachment ? "Optional evidence: if the model could not see it, it was not delivered." : null });
   });
+  // Files attached to the Story: each readable one is citable evidence; the rest are listed so the model can say what it did not use.
+  const readable = attachmentFiles.filter(file => typeof file.excerpt === "string" && file.excerpt);
+  readable.slice(0, 12).forEach(file => {
+    const ref = require("@hellotest/ai/services/attachmentEvidence").attachmentRef(file);
+    evidence.push({ ref, id: ref, type: "story-attachment", title: file.name, label: file.name, excerpt: compactStoryEvidenceText(file.excerpt, 900), excerpt_truncated: file.excerpt_truncated === true, trust: "workspace", citation_allowed: true,
+      limitation: file.excerpt_truncated ? "Only a compressed excerpt of this attached file was read." : null });
+  });
+  const unread = attachmentFiles.filter(file => !file.excerpt && file.status !== "handled_elsewhere" && file.status !== "attached" && file.status !== "archive");
+  if (unread.length) evidence.push({ ref: "story-attachments:not-inspected", id: "story-attachments", type: "story-attachment", title: "Attached files not inspected", label: "Attached files not inspected",
+    excerpt: unread.slice(0, 20).map(file => `${file.name}: ${file.reason || file.status}`).join("; ").slice(0, 900), trust: "workspace", citation_allowed: false, limitation: "These files were not read and cannot support a Story change." });
   return evidence;
 };
 
@@ -558,7 +569,7 @@ const resolveLlmIntegration = async (integrationId, projectId, { userId, usageKe
   return integration;
 };
 
-const requestRequirementOptimization = async ({ integration, prompt, images = [], fallbackContent, contextState }) => {
+const requestRequirementOptimization = async ({ integration, prompt, images = [], fallbackContent, contextState, optionalImageUrls }) => {
   const baseUrl = (integration.base_url || "https://api.openai.com/v1").replace(/\/+$/, "");
   const url = /\/chat\/completions$/i.test(baseUrl) ? baseUrl : `${baseUrl}/chat/completions`;
   const userContent = imageUserContent(prompt, images);
@@ -583,7 +594,7 @@ const requestRequirementOptimization = async ({ integration, prompt, images = []
         }
       ]
     })
-  }, { integration, operation: "requirement.optimize", mcpContextHandled:contextState?.mcpContextHandled, contextFallbackContent: fallbackContent, onContextFallback: () => { if (contextState) contextState.reduced = true; } });
+  }, { integration, operation: "requirement.optimize", optionalImageUrls, mcpContextHandled:contextState?.mcpContextHandled, contextFallbackContent: fallbackContent, onContextFallback: () => { if (contextState) contextState.reduced = true; } });
 
   if (!response.ok) {
     const raw = await response.text();
@@ -606,7 +617,7 @@ const normalizeStoryPromptGuidance = (value) => {
   return value.trim();
 };
 
-const buildRequirementOptimizationPrompt = ({ requirement, linkedTestCases, knowledge, additionalContext, externalLinks, imageNames, evidenceCatalog, promptGuidance = "" }) => [
+const buildRequirementOptimizationPrompt = ({ requirement, linkedTestCases, knowledge, additionalContext, externalLinks, imageNames, evidenceCatalog, promptGuidance = "", attachmentGuidance = "" }) => [
   aiInstructionBlock("ai.requirement.optimization", "requirement.buildRequirementOptimizationPrompt.2"),
   "",
   aiInstructionBlock("ai.requirement.optimization", "requirement.buildRequirementOptimizationPrompt.4"),
@@ -627,6 +638,7 @@ const buildRequirementOptimizationPrompt = ({ requirement, linkedTestCases, know
   JSON.stringify(evidenceCatalog.slice(0, 50).map(({ ref, type, label, excerpt, citation_allowed, citation, excerpt_truncated }) => ({ ref, type, label: boundedAiText(label, 500), excerpt: type === "story" ? "See the complete bounded Story snapshot above." : boundedAiText(excerpt, 900), citation_allowed, ...(citation?{citation}:{}), ...(excerpt_truncated?{excerpt_truncated:true}:{}) }))),
   JSON.stringify({knowledge_context:{available_count:Array.isArray(knowledge?.knowledge)?knowledge.knowledge.length:0,provided_count:Math.min(6,knowledge?.knowledge?.length||0),omitted_count:Math.max(0,(knowledge?.knowledge?.length||0)-6),retrieval_status:knowledge?.retrieval?.status||null,limitations:knowledge?.retrieval?.gaps||[]}}),
   "",
+  ...(attachmentGuidance ? ["", attachmentGuidance] : []),
   additionalContext ? `User guidance:\n${additionalContext.slice(0, 8000)}` : "User guidance: none"
 ].join("\n");
 
@@ -1725,7 +1737,12 @@ exports.previewRequirementOptimization = lifecycle.withLifecycle("story-complete
   const linkedTestCases = evidenceAccess["testcase.view"] ? await selectLinkedTestCases.all(id) : [];
   const additionalContext = (normalizeText(additional_context) || "").slice(0, 20_000);
   const externalLinks = normalizeTextList(external_links, 20, 2000);
-  const safeImages = normalizeRequirementAiReferenceImages(images);
+  const authoredImages = normalizeRequirementAiReferenceImages(images);
+  // Files attached to the saved Story are read as optional evidence: they never block the completion and never replace the author's images.
+  const attached = await require("@hellotest/ai/services/attachmentEvidence").loadAttachmentEvidence({ entityType: "requirement", records: [requirement],
+    projectId: requirement.project_id, user: evidenceUser, vision: async () => (await resolveLlmIntegration(integration_id, requirement.project_id, { userId: user_id || user?.id, usageKey: "ai.requirement.optimization" }).catch(() => null))?.config?.supports_vision !== false });
+  const attachmentImages = require("@hellotest/ai/services/attachmentEvidence").fitOptionalImages(attached.images, authoredImages);
+  const safeImages = [...authoredImages, ...attachmentImages];
   const imageNames = safeImages.map((image) => image.name);
   const knowledge = await aiKnowledgeService.buildKnowledgeContextPackage(requirement.project_id, {
     feature_key:'ai.requirement.optimization',
@@ -1741,7 +1758,8 @@ exports.previewRequirementOptimization = lifecycle.withLifecycle("story-complete
     knowledge,
     additionalContext,
     externalLinks,
-    images: safeImages
+    images: safeImages,
+    attachmentFiles: attached.files
   });
   await onProgress("guardrails", "Checking provider configuration and Story evidence boundaries.");
   const integration = await resolveLlmIntegration(integration_id, requirement.project_id, {
@@ -1778,6 +1796,7 @@ exports.previewRequirementOptimization = lifecycle.withLifecycle("story-complete
           externalLinks: [], imageNames: [], evidenceCatalog: evidence.filter((item) => item.ref === `story:${requirement.id}`)
         }),
         images: safeImages,
+        optionalImageUrls: new Set(attachmentImages.map(image => image.url)),
         prompt: buildRequirementOptimizationPrompt({
           promptGuidance,
           requirement,
@@ -1786,7 +1805,8 @@ exports.previewRequirementOptimization = lifecycle.withLifecycle("story-complete
           additionalContext,
           externalLinks,
           imageNames,
-          evidenceCatalog: evidence
+          evidenceCatalog: evidence,
+          attachmentGuidance: attached.files.length ? `${attached.guidance} Cite an attached file by its evidence ref like any other source; files marked not inspected were not read.` : ""
         })
       });
       await onProgress("outcome", "Validating the returned Story proposal and its native contract.");

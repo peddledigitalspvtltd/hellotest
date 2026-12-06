@@ -52,7 +52,7 @@ test('Web plans correct compound generated steps while preserving exact detailed
  assert.equal(calls,3);
 });
 
-test('an intent-only Web plan can request safe new fixture samples but cannot synthesize an existing login',async()=>{
+test('an intent-only Web plan can request safe fixture samples, even when the brief does not say "create", but cannot synthesize an existing login',async()=>{
  const featureKey='ai.agentic.automation-engineer';
  let attempts=0;
  const create=await planAutomationFlow({featureKey,context:{user_request:'Create a new project in this form.'},parse:JSON.parse,
@@ -61,9 +61,12 @@ test('an intent-only Web plan can request safe new fixture samples but cannot sy
    return JSON.stringify({flow_steps:[{action:'Fill the Project name field with @r.synthetic_label',expected_result:'Project name retains @r.synthetic_label',step_type:'web'}]});
   }});
  assert.equal(create[0].action,'Fill the Project name field with @r.synthetic_label');
+ const unstated=await planAutomationFlow({featureKey,context:{user_request:'Fill in the project form and save it.'},parse:JSON.parse,
+  complete:async()=>JSON.stringify({flow_steps:[{action:'Fill the Project name field with @r.synthetic_label',expected_result:'Project name retains @r.synthetic_label',step_type:'web'}]})});
+ assert.equal(unstated[0].action,'Fill the Project name field with @r.synthetic_label');
  await assert.rejects(planAutomationFlow({featureKey,context:{user_request:'Sign in to the existing test account.'},parse:JSON.parse,
   complete:async prompt=>{
-   if(++attempts>1)assert.match(prompt,/does not request a new record/);
+   if(++attempts>1)assert.match(prompt,/existing record|Keep real accounts/);
    return JSON.stringify({flow_steps:[{action:'Enter @r.synthetic_email in the sign-in email field',expected_result:'The credential is accepted',step_type:'web'}]});
   }}),{code:'AUTOMATION_FLOW_PLAN_INVALID'});
  assert.equal(attempts,3);

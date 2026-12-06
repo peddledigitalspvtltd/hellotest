@@ -41,9 +41,9 @@ test('truncated JSON never becomes an accepted review even when it parses',async
   const f=fixture([output('{"ref":"e1"}','length')]);
   await assert.rejects(f.service.review(f.input),{code:'AI_OUTPUT_TRUNCATED'});assert.equal(f.calls.length,1);
 });
-test('missing model and oversized evidence stop before transport',async()=>{
+test('missing model and evidence too large in structure stop before transport',async()=>{
   const missing=fixture([],null);await assert.rejects(missing.service.review(missing.input),{code:'AI_MODEL_REQUIRED'});assert.equal(missing.calls.length,0);
-  const large=fixture([]);await assert.rejects(large.service.review({...large.input,evidence:{content:'x'.repeat(48001)}}),{code:'AI_INPUT_BUDGET_EXCEEDED'});assert.equal(large.calls.length,0);
+  const large=fixture([]);await assert.rejects(large.service.review({...large.input,evidence:{ids:Array.from({length:6000},(_,index)=>`identifier-${index}-xxxxxxxx`)}}),{code:'AI_INPUT_BUDGET_EXCEEDED'});assert.equal(large.calls.length,0);
 });
 test('a local correction retains the already selected reduced evidence instead of resending rejected full input',async()=>{
  const f=fixture([policy=>{policy.onContextFallback();return output('{"ref":"forged"}');},output('{"ref":"e1"}')]);
@@ -76,4 +76,24 @@ test('shared transport response-validation errors receive the same single action
   const f=fixture([Object.assign(new Error('Non-repairable response.'),{code})]);
   await assert.rejects(f.service.review(f.input),{code});assert.equal(f.calls.length,1);
  }
+});
+test('long evidence text is shortened to fit instead of refusing the review, and the result says so', async () => {
+  const f = fixture([output('{"ref":"e1"}')]);
+  const paragraph = 'Payment settlement requirement. '.repeat(80);
+  f.input.evidence = { id: 'e1', items: Array.from({ length: 60 }, (_, index) => ({ id: `item-${index}`, text: paragraph })) };
+  assert.ok(Buffer.byteLength(JSON.stringify(f.input.evidence)) > 48000);
+  const result = await f.service.review(f.input);
+  assert.equal(result.evidence_trimmed, true);
+  const sent = JSON.parse(f.calls[0].init.body).messages.at(-1).content;
+  assert.ok(Buffer.byteLength(sent) < 52000);
+  assert.match(sent, /shortened to fit the review/);
+  assert.match(sent, /item-59/, 'every item and identifier is kept; only long text is shortened');
+  const small = fixture([output('{"ref":"e1"}')]);
+  assert.equal((await small.service.review(small.input)).evidence_trimmed, false);
+});
+test('evidence that is too large in structure, not text, is still rejected before any model call', async () => {
+  const f = fixture([output('{"ref":"e1"}')]);
+  f.input.evidence = { id: 'e1', ids: Array.from({ length: 6000 }, (_, index) => `identifier-${index}-${'x'.repeat(8)}`) };
+  await assert.rejects(f.service.review(f.input), { code: 'AI_INPUT_BUDGET_EXCEEDED' });
+  assert.equal(f.calls.length, 0);
 });

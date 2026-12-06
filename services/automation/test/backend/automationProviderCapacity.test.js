@@ -194,9 +194,10 @@ test('the remaining source-generation callback cannot acquire retired actor enve
 test('the upstream completion callback derives actor tools, review policy and repair limits from its host phase',async()=>{
  const requests=[],traces=[];let checks=0;
  const adapter=implementationFunctionSource('builder/programGeneration','browserModelCompletion');
- const makeComplete=new Function('requestChatCompletion','require',`${adapter};return browserModelCompletion;`)(
+ const makeComplete=new Function('requestChatCompletion','require','LLM_TIMEOUT_MS',`${adapter};return browserModelCompletion;`)(
   async options=>{requests.push(options);return '{}';},
-  ()=>({run:(context,callback)=>{traces.push(context);return callback();}})
+  ()=>({run:(context,callback)=>{traces.push(context);return callback();}}),
+  90_000
  );
  const complete=makeComplete({assertAccess:async()=>{checks++;},integration,featureKey:'ai.agentic.automation-engineer',
   resolver:{redactUpstream:input=>input.replaceAll('PRIVATE_FIXTURE','[private parameter value]')}});
@@ -209,7 +210,7 @@ test('the upstream completion callback derives actor tools, review policy and re
  assert.deepEqual(requests.map(row=>row.upstreamPhase),traces.map(row=>row.generation_scope));
  assert.equal(requests[0].nativeTools,tools);assert.ok(requests.slice(1).every(row=>row.nativeTools===undefined));
  assert.ok(requests.every(row=>row.beforeDispatch===beforeDispatch&&row.prompt==='Inspect [private parameter value]'));
- assert.equal(requests[3].maxAttempts,1);assert.equal(requests[3].timeoutMs,30000);
+ assert.equal(requests[3].maxAttempts,1);assert.ok(requests[3].timeoutMs<=30000&&requests[3].timeoutMs>29000);
  assert.ok(requests.slice(0,3).every(row=>row.maxAttempts===undefined));
 });
 

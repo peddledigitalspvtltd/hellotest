@@ -3,8 +3,8 @@ import { WorkflowDataView } from './WorkflowDataView';
 
 const sourceLabels: Record<string, string> = {
   case: 'Authored case value', case_template: 'Authored runtime generator', case_ai_template: 'Authored AI data request', prior_step_capture: 'Captured by an earlier step',
-  automation_node: 'Configured automation input', test_environment: 'Linked Test Environment', test_data_set: 'Selected Test Data Set', llm: 'Synthetic sample',
-  deterministic_fallback: 'Deterministic sample', case_instruction: 'Explicit blank in the authored action'
+  automation_node: 'Configured automation input', test_environment: 'Linked Test Environment', test_data_set: 'Selected Test Data Set', llm: 'Generated sample',
+  deterministic_fallback: 'Fallback sample', case_instruction: 'Explicit blank in the authored action'
 };
 const missingLabels: Record<string, string> = {
   dataset_binding_missing: 'The selected Test Data Set needs one matching binding populated in every row.',
@@ -21,8 +21,19 @@ const missingLabels: Record<string, string> = {
 };
 const sectionLabel = (orders?: number[]) => orders?.length ? ` · ${orders.length === 1 ? 'Step' : 'Steps'} ${orders.join(', ')}` : '';
 
+const fallbackReasons: Record<string, string> = {
+  rejected: 'The generated value did not pass the field checks, so a realistic fallback was used.',
+  earlier: 'The model was unavailable earlier in this case, so a realistic fallback was used.',
+  budget: 'The case model-call budget was reached, so a realistic fallback was used.'
+};
+const fallbackText = (reason: string) => /budget/i.test(reason) ? fallbackReasons.budget : /unavailable earlier/i.test(reason) ? fallbackReasons.earlier : fallbackReasons.rejected;
+
 export function WorkflowTestDataDetails({data}: {data: SprintTestData}) {
   const sources = Object.entries(data.parameter_sources || {});
+  const values = data.parameter_values || {};
+  const fallbacks = new Map((data.deterministic_fallbacks || []).map(item => [item.parameter, item.reason]));
+  const names = [...new Set([...sources.map(([name]) => name), ...Object.keys(values)])];
+  const listed = new Set(names);
   return <>
     {(data.failure?.message || data.message) && <p>{data.failure?.message || data.message}</p>}
     {!data.message && !sources.length && Number(data.existing_parameter_count) > 0 && data.model_calls_attempted === 0
@@ -30,17 +41,25 @@ export function WorkflowTestDataDetails({data}: {data: SprintTestData}) {
     {data.dataset_selection && <p>{data.dataset_selection === 'manual_case' ? 'Selected by the Test Case' : 'Selected on this workflow node'}
       {typeof data.dataset_row_count === 'number' && ` · ${data.dataset_row_count} ${data.dataset_row_count === 1 ? 'row' : 'rows'}`}</p>}
     {data.referenced_parameter_count === 0 && <p>The case has no scoped parameter references.</p>}
-    {sources.length > 0 && <ul aria-label="Parameter sources">{sources.map(([name, entry]) => <li key={name}>
-      <code>{name}</code> · {sourceLabels[entry.source] || entry.source}{sectionLabel(data.parameter_step_orders?.[name])}
-    </li>)}</ul>}
+    {names.length > 0 && <table className="studio-sprint-inputs" aria-label="Prepared inputs">
+      <thead><tr><th scope="col">Input</th><th scope="col">Value</th><th scope="col">Source</th></tr></thead>
+      <tbody>{names.map(name => {
+        const entry = data.parameter_sources?.[name];
+        const orders = sectionLabel(data.parameter_step_orders?.[name]).replace(/^ · /, '');
+        return <tr key={name}>
+          <th scope="row"><code>{name}</code>{orders && <small>{orders}</small>}</th>
+          <td>{name in values ? (values[name] === '' ? <em>empty</em> : <code>{values[name]}</code>) : <em>not prepared</em>}</td>
+          <td>{entry ? sourceLabels[entry.source] || entry.source : 'Prepared'}{fallbacks.has(name) && <small>{fallbackText(fallbacks.get(name) || '')}</small>}</td>
+        </tr>;
+      })}</tbody>
+    </table>}
     {data.missing_parameter_details?.length ? <ul aria-label="Data required">{data.missing_parameter_details.map(item => <li key={item.parameter}>
       <code>{item.parameter}</code> · {missingLabels[item.reason] || 'Review this required parameter.'}{sectionLabel(item.step_orders)}
     </li>)}</ul> : data.missing_parameters?.length ? <p>Needs input · {data.missing_parameters.join(', ')}</p> : null}
     {data.deferred_runtime_parameters?.length ? <p>Deferred to execution settings · {data.deferred_runtime_parameters.join(', ')}</p> : null}
-    {data.deterministic_fallbacks?.map(item => <p key={item.parameter}>{item.parameter} · {item.reason}</p>)}
-    {data.parameter_values && Object.keys(data.parameter_values).length > 0 && <details>
-      <summary>Prepared parameter values</summary>
-      <WorkflowDataView value={data.parameter_values} defaultMode="json" jsonLabel="Prepared case data JSON" copyJsonLabel="Copy prepared data JSON" />
+    {Object.keys(values).some(name => !listed.has(name)) && <details>
+      <summary>Raw prepared JSON</summary>
+      <WorkflowDataView value={values} defaultMode="json" jsonLabel="Prepared case data JSON" copyJsonLabel="Copy prepared data JSON" />
     </details>}
   </>;
 }

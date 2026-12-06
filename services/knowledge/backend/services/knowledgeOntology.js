@@ -17,7 +17,7 @@ const DOCUMENT_KINDS = Object.freeze(NODE_KINDS.filter((kind) => !NATIVE_KINDS.i
 // Retrieval can also search the curated product guide, which is not a graph node.
 const RETRIEVAL_SOURCE_KINDS = Object.freeze([...NODE_KINDS, "product_help"]);
 
-const RELATION_TYPES = Object.freeze(["TESTS", "EXECUTED_IN", "HAS_DEFECT", "RELATED_TO", "DEPENDS_ON", "DERIVED_FROM", "USES", "PART_OF", "MENTIONS"]);
+const RELATION_TYPES = Object.freeze(["TESTS", "EXECUTED_IN", "HAS_DEFECT", "RELATED_TO", "DEPENDS_ON", "DERIVED_FROM", "USES", "PART_OF", "MENTIONS", "AUTOMATES"]);
 const CURATABLE_RELATION_TYPES = Object.freeze(RELATION_TYPES.filter((type) => type !== "MENTIONS"));
 const PROVENANCE_TYPES = Object.freeze(["DETERMINISTIC", "SOURCE_EXPLICIT", "HUMAN_VERIFIED", "LLM_CANDIDATE"]);
 // Provenance levels that may establish a graph fact. An LLM candidate never does.
@@ -33,6 +33,7 @@ const RELATION_DEFINITIONS = Object.freeze({
   TESTS: { label: "Tests", description: "A Test Case explicitly covers the linked Story.", source_kinds: ["test_case"], target_kinds: ["requirement"] },
   EXECUTED_IN: { label: "Executed in", description: "A Test Case is explicitly included in the recorded Run; this link alone does not mean the test passed.", source_kinds: ["test_case"], target_kinds: ["execution"] },
   HAS_DEFECT: { label: "Has Defect", description: "A Story, Test Case or Run is explicitly linked to a Defect.", source_kinds: ["requirement", "test_case", "execution"], target_kinds: ["bug"] },
+  AUTOMATES: { label: "Automates", description: "An automation Test Case is explicitly linked as the executable automation of a manual Test Case. The link alone does not mean the automation passes or fully covers the manual steps.", source_kinds: ["test_case"], target_kinds: ["test_case"] },
   RELATED_TO: { label: "Related to", description: "A source-supported association; no dependency or causal claim is implied." },
   DEPENDS_ON: { label: "Depends on", description: "The source evidence explicitly establishes a directional dependency." },
   DERIVED_FROM: { label: "Derived from", description: "The source evidence identifies the material from which this source was derived." },

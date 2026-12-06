@@ -143,6 +143,8 @@ function createProjection({db}) {
     if(arrived)await requeueDependents(source,connection);
     await connection.prepare('DELETE FROM ai_knowledge_graph_chunk_entities WHERE document_id=? AND project_id=?').run(document.id,projectId);
     await connection.prepare('DELETE FROM ai_knowledge_graph_unresolved_refs WHERE document_id=? AND project_id=?').run(document.id,projectId);
+    // Older revisions of this source are superseded: their unresolved links describe text that is no longer current.
+    await connection.prepare('DELETE FROM ai_knowledge_graph_unresolved_refs WHERE project_id=? AND document_id IN(SELECT id FROM ai_knowledge_documents WHERE source_id=? AND id<>?)').run(projectId,source.id,document.id);
     // Reconciliation is per immutable revision. Other sources' and human proofs survive.
     await connection.prepare("DELETE FROM ai_knowledge_graph_edge_evidence WHERE document_id=? AND project_id=? AND provenance_type='DETERMINISTIC'").run(document.id,projectId);
     await connection.prepare(`DELETE FROM ai_knowledge_graph_edge_evidence evidence USING ai_knowledge_graph_edges edges

@@ -17,3 +17,9 @@ exports.detail = async (context, callId, { includeContent = false } = {}) => {
   scope(context);
   return traces.detail(context.projectId, callId, { includeContent, runId: context.runId, nodeId: context.nodeId });
 };
+exports.usage = async ({ projectId, runId }) => {
+  if ([projectId, runId].some(value => typeof value !== 'string' || !value.trim() || value.length > 255)) {
+    throw Object.assign(new Error('Select a project and workflow run.'), { statusCode: 400 });
+  }
+  return traces.usageByRun(projectId, runId);
+};

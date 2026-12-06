@@ -14,17 +14,25 @@ test("indexed case context keeps steps and expected results without copying sepa
       if (sql.includes("FROM test_steps")) return [{ step_order: 1, action: 'Submit payment with {{account}}', expected_result: 'Order is confirmed', step_type: 'web', total_step_count: 101 }];
       if (sql.includes("FROM requirement_test_cases")) return [{ requirement_id: 'story-1' }];
       if (sql.includes("FROM test_case_module_cases")) return [{ id: 'module-1', name: 'Checkout' }];
+      // Automation links name other Test Cases only, so they stay inside the Test Case permission.
+      if (sql.includes("FROM automation_case_links")) return [{ direction: 'automated_by', other_id: 'auto-1' }];
       throw new Error('Unexpected cross-permission read');
     },
     get: async () => assert.fail("Suite or data-set content must not be loaded")
   }));
-  const snapshot = await rag._internals.serializeTestCase({ id: 'case-1', title: 'Checkout', suite_id: 'suite-1',
+  const snapshot = await rag._internals.serializeTestCase({ id: 'case-1', title: 'Checkout', suite_id: 'suite-1', automation_status: 'not_automated', test_case_type: 'regression',
     parameter_values: { account: 'private-account-value', arbitrary: 'private-arbitrary-value' } });
   const serialized = JSON.stringify(snapshot);
   assert.match(snapshot.content, /Submit payment with \{\{account\}\}/);
   assert.match(snapshot.content, /Expected: Order is confirmed/);
   assert.match(snapshot.content, /Test parameter names:.*account/);
   assert.match(snapshot.content, /Requirement IDs: story-1/);
+  // Automation is part of the indexed fact: "which cases are not automated" is answerable from the passage.
+  assert.match(snapshot.content, /Automation status: not automated/);
+  assert.match(snapshot.content, /Test type: regression/);
+  assert.match(snapshot.content, /Automated by Test Case IDs: auto-1/);
+  assert.deepEqual(snapshot.metadata.automated_by_test_case_ids, ['auto-1']);
+  assert.equal(snapshot.metadata.automation_status, 'not_automated');
   assert.doesNotMatch(serialized, /private-account-value|private-arbitrary-value/);
   assert.ok(!queries.some(sql => /test_data_sets|test_suites/.test(sql)));
   assert.equal(snapshot.metadata.context_permission_profile, authorization.APPLICATION_CONTEXT_PROFILE);

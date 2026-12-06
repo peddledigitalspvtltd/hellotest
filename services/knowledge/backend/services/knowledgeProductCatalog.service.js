@@ -1,7 +1,7 @@
 // Versioned, deterministic HelloTest product context. This catalog is kept
 // separate from the retrieval engine so feature guidance can evolve without
 // coupling product language to database/vector implementation details.
-const PRODUCT_HELP_VERSION = "2026.11.02";
+const PRODUCT_HELP_VERSION = "2026.12.06";
 
 const PRODUCT_HELP_SECTIONS = Object.freeze([
   {
@@ -94,6 +94,214 @@ const PRODUCT_HELP_SECTIONS = Object.freeze([
     aliases: ["settings", "integration", "llm", "base url", "api key", "ai configuration", "feature flag", "prompt mapping"],
     content: "Workspace administrators govern roles, permissions, feature flags, localization, integrations, and prompt-to-LLM mappings. AI capabilities reuse an active, project-compatible LLM integration's model, Base URL, and API key. Knowledge embeddings use that same governed integration when its provider supports embeddings and automatically fall back to deterministic local vectors when it does not; there is no separate embedding model or endpoint configuration. Assistant retrieval and deterministic fallbacks continue to work when an LLM is absent."
   }
+  ,
+  ...[
+    {
+      id: "how-to-create-story",
+      title: "How to create a Story",
+      aliases: ["create a story", "create story", "new story", "add a story", "add story", "write a story", "how to create story", "story creation"],
+      where: "Stories (left navigation) in the project",
+      prerequisite: "The signed-in user needs the permission to create Stories in the project.",
+      steps: [
+        "Open **Stories** in the left navigation of the project.",
+        "Select **Create Story**. The **Create Story** dialog opens.",
+        "Enter the **Story Title** (name the outcome, for example \"Reset a forgotten password\").",
+        "Set **Priority**, **Status** and, if the Story belongs to a delivery cycle, **Sprint**.",
+        "Write the **Description**: the user, the intended outcome and the business value.",
+        "Add **Acceptance Criteria**, one observable check per line, for example \"Given a valid account, when I sign in, then my workspace opens.\"",
+        "Optionally open **Planning and ownership** to add labels, **Release Version** and target dates, and **Related work and references** to link external IDs.",
+        "Select **Create Story** to save it."
+      ],
+      result: "The Story appears in Stories and the Backlog. Link Test Cases to it later so coverage and traceability can be measured. A Story with no linked Test Case shows as uncovered."
+    },
+    {
+      id: "how-to-create-test-case",
+      title: "How to create a Test Case",
+      aliases: ["create a test case", "create test case", "new test case", "add a test case", "add test case", "write a test case", "test case creation"],
+      where: "Cases (left navigation) in the project and application",
+      prerequisite: "Choose the application the Test Case belongs to and make sure you can create Test Cases.",
+      steps: [
+        "Open **Cases** in the left navigation.",
+        "Pick the module the case belongs to, then select **Create test case** (the button also appears on each module row).",
+        "Enter a clear title that states the behavior being verified.",
+        "Add the steps. Give every step an action and an expected result; use parameters (for example @t.name) where the data should come from a dataset.",
+        "Link the Story or acceptance criteria the case verifies so traceability stays complete.",
+        "Select **Create test case** to save it."
+      ],
+      result: "The Test Case appears in the module, ready to add to a Test Suite or run. Mark it for automation later from Test Automation."
+    },
+    {
+      id: "how-to-create-run",
+      title: "How to create and start a Test Run",
+      aliases: ["create a run", "create run", "start a run", "new run", "create a test run", "create test run", "start a test run", "start test run", "run test cases", "execute test cases", "create manual run"],
+      where: "Test Suites or Cases (left navigation)",
+      prerequisite: "Test Cases to run, and an Environment when the run needs one.",
+      steps: [
+        "Open **Test Suites** (to run a whole suite) or **Cases** (to run selected cases).",
+        "Select **Create run**. The **Create run** dialog opens.",
+        "Choose the run type: **Create Manual Run** for human-led execution, or a Local, Remote or AI Smart Run when those are available.",
+        "Select the Environment, configuration (browser or device) and, if needed, the dataset rows and the Release, Sprint or Build the run belongs to.",
+        "Confirm the Test Cases in scope.",
+        "Create the run, then open it from **Test Runs** to record or review each result."
+      ],
+      result: "The run snapshots its Test Cases and execution context so its results stay reproducible. Failed results can be reported as Defects directly from the run."
+    },
+    {
+      id: "how-to-report-defect",
+      title: "How to report a Defect",
+      aliases: ["report a defect", "report defect", "report a bug", "report bug", "log a defect", "log a bug", "raise a defect", "create a defect", "create a bug", "file a bug"],
+      where: "A failed run result, or the Defects area",
+      prerequisite: "Permission to create Defects. Check for an existing duplicate first.",
+      steps: [
+        "From the failed result in a run (or from Defects), select **Report Defect**. **Report Defect using AI** drafts the fields from the failure evidence.",
+        "Review the duplicate suggestions before creating a new Defect.",
+        "Enter the title and description: what you did, what you expected and what happened.",
+        "Set the severity and priority, and add environment, build and release details.",
+        "Attach evidence such as screenshots, logs or the failing run result.",
+        "Select **Report Defect** to save it."
+      ],
+      result: "The Defect is linked to the impacted Test Cases, suites and Stories, which feed triage and the defect breakdown."
+    },
+    {
+      id: "how-to-build-automation",
+      title: "How to build automation from a manual Test Case",
+      aliases: ["build automation", "automate a test case", "automate test case", "automation build agent", "convert manual to automation", "create automation", "build agent"],
+      where: "Test Automation (left navigation), then the automation case's Build tab",
+      prerequisite: "A saved manual Test Case with clear steps and expected results, an application URL or Environment, and a configured LLM.",
+      steps: [
+        "Open **Test Automation** and select or create the automation case linked to the manual Test Case.",
+        "Open the **Build** tab and choose **Automation Build Agent**.",
+        "Choose the Environment and any test data the steps need.",
+        "Add **Additional guidance** when the steps need context, for example sign-in details or which control to use.",
+        "Start the build and watch **Build activity**. If the agent asks a question, answer it with one of the offered options and build again.",
+        "Review the generated sections and the **Agent decisions** the agent recorded.",
+        "Run the saved case in Test Engine. Only a passing run verifies the automation."
+      ],
+      result: "Generated sections stay unverified drafts until a Test Engine run passes."
+    }
+    ,
+    {
+      id: "how-to-create-user",
+      title: "How to create a user and give them access to a project",
+      aliases: ["create a user", "create user", "add a user", "add user", "new user", "invite a user", "add a member", "add member", "give access", "give them access", "grant access", "create a member", "provision a user"],
+      where: "People (workspace administration), then Projects",
+      prerequisite: "Workspace administration access with permission to manage users. The People area is only visible when administration is enabled for you.",
+      steps: [
+        "Open **People** from the workspace administration navigation and make sure the **Users** view is selected.",
+        "Select **Create user**. The **Create user** dialog opens.",
+        "Enter the **Name** and the **Email** of the person.",
+        "Choose their **Role**. The role decides what they can see and do.",
+        "Enter an **Initial password** and repeat it in **Confirm password**; it must meet the password policy shown in the dialog.",
+        "Select **Create user**.",
+        "To give the user a project, open **Projects**, select the project and, in its members section, choose the user from **Select user** and a role from **Select role**, then select **Add member**."
+      ],
+      result: "The user can sign in with the email and initial password and sees the projects they were added to. We recommend asking them to change the initial password after the first sign-in."
+    },
+    {
+      id: "how-to-create-role",
+      title: "How to create a role with the right permissions",
+      aliases: ["create a role", "create role", "new role", "add a role", "custom role", "role with only", "view stories permission", "give a role permission", "role permissions", "workspace role"],
+      where: "People, Roles view",
+      prerequisite: "Permission to manage roles.",
+      steps: [
+        "Open **People** and switch to the **Roles** view.",
+        "Select **Create role**.",
+        "Enter the **Role name**, for example \"Audit Reviewer\".",
+        "In the permission matrix tick only the abilities the role needs. For a role that only views Stories, tick **View Stories** in the Product management group and nothing else. Group headings show how many of their abilities are selected.",
+        "Save the role."
+      ],
+      result: "The role appears in the role catalog and can be chosen when you create a user or add a project member. Open a role later to review or change its permissions. A role grants only what you ticked; features switched off for the workspace stay hidden even with the permission."
+    },
+    {
+      id: "how-to-create-project",
+      title: "How to create a project",
+      aliases: ["create a project", "create project", "new project", "add a project", "set up a project", "start a project"],
+      where: "Projects",
+      prerequisite: "Permission to create projects.",
+      steps: [
+        "Open **Projects**, or select **Create project** from the project switcher.",
+        "Select **Create Project**. The **Create Project** dialog opens.",
+        "Enter the **Project name**, for example \"Q4 Data Pipeline Refactor\".",
+        "Choose the **Project type**.",
+        "Describe the goals and scope in **Description**, and optionally choose project attachments.",
+        "Create the project."
+      ],
+      result: "The project opens with its own workspace. Add people from its members section, then create Stories, Test Cases and Environments in it. Ask HelloTest answers from the project you have selected."
+    },
+    {
+      id: "how-to-plan-sprint",
+      title: "How to plan a Sprint and put Stories into it",
+      aliases: ["plan a sprint", "create a sprint", "create sprint", "new sprint", "add a sprint", "sprint planning", "put stories into a sprint", "add stories to a sprint", "assign stories to sprint"],
+      where: "Sprints in the left navigation (also available from Backlog)",
+      prerequisite: "Permission to create Sprints.",
+      steps: [
+        "Open **Sprints** in the left navigation.",
+        "Select **Create sprint**. The sprint dialog opens.",
+        "Enter the **Sprint name**, for example \"Sprint 26.12.5\".",
+        "Choose the **Duration**, or set the **Start date** and **End date** yourself.",
+        "Describe the **Sprint goal**, and optionally choose the **Release for this Sprint** and add labels or links.",
+        "Save the Sprint.",
+        "Open **Stories** or **Backlog** and set the **Sprint** of each Story that belongs to it, or create Stories directly inside the Sprint."
+      ],
+      result: "The Sprint shows its Stories by status. Close the Sprint from its retrospective when the work is done. A Sprint's Stories are what the Sprint Automator workflow reads."
+    },
+    {
+      id: "how-to-create-release",
+      title: "How to create a Release",
+      aliases: ["create a release", "create release", "new release", "add a release", "plan a release", "release planning", "fix version"],
+      where: "Releases in the left navigation",
+      prerequisite: "Permission to create Releases, and the Sprints or Stories you want to include.",
+      steps: [
+        "Open **Releases** in the left navigation.",
+        "Select **Create release**. The release dialog opens.",
+        "Enter the **Release name** and the **Fix Version**, for example 2026.08.",
+        "Set the **Release plan date** and the **Release target date**.",
+        "Describe the release outcome and go-live intent in **Release description**, and add an **External link** if one exists.",
+        "Choose **Sprints for this Release**. Selecting a Sprint carries its complete Story scope.",
+        "Use **Add direct Stories** to search for and add individual Stories that are not in a selected Sprint.",
+        "Save the Release."
+      ],
+      result: "The Release lists its Sprints and Stories, and Runs can be associated with it so readiness can be reviewed by version. Release notes are available from the Release once it exists."
+    },
+    {
+      id: "how-to-use-sprint-automator",
+      title: "How to use the Sprint Automator workflow",
+      aliases: ["use the sprint automator", "run the sprint automator", "sprint automator", "sprint automator workflow", "automate a sprint", "before running the sprint automator", "sprint automator prerequisites", "what do i need before running"],
+      where: "Agentic Studio, Workflows, Sprint Automator",
+      prerequisite: "The Sprint exists and its Stories have a description and acceptance criteria. An active, project-compatible LLM integration is available. For automation you need a Test Environment (with username and password variables when the application requires sign-in) or a fallback Start URL for the web application, and a Test Data Set when the cases need data.",
+      steps: [
+        "Select the project and the application in the workspace.",
+        "Open **Agentic Studio**, then **Workflows**, and choose **Sprint Automator**. The template creates ten connected steps.",
+        "In the **Sprint Automator setup** panel choose the **Sprint**; you can search by name or ID.",
+        "Choose a compatible model, the number of cases per Story (one complete Test Case per Story by default), the authoring format and any generation guidance.",
+        "Choose a Test Environment for the web cases, or enter a fallback Start URL, and select the Test Data Set for the Automation Engineer step when the cases need data.",
+        "Select **Check readiness** and resolve what it lists before you start.",
+        "Start the run and watch each step in the run inspector.",
+        "When it finishes, use **Review per-case results** on the final node to open the saved cases, the automation outcomes and any missing inputs.",
+        "Review the saved Test Cases. They are saved automatically as **Draft** with **Review pending**; accept them when they are correct."
+      ],
+      result: "Generated automation is an unverified draft until a Test Engine run passes. A case that lacks an application context, test data or a protected input records the exact gap and the workflow continues with the next case. A Sprint can contain at most 100 Stories per run."
+    },
+    {
+      id: "how-to-use-ask-hellotest",
+      title: "How to use Ask HelloTest and what you can ask",
+      aliases: ["use ask hellotest", "what can i ask", "kinds of questions", "what questions can i ask", "how to ask", "ask hellotest questions", "chatbot questions"],
+      where: "The Ask HelloTest assistant in the project",
+      prerequisite: "An active LLM integration for the project.",
+      steps: [
+        "Open **Ask HelloTest** in the project and application you want to ask about.",
+        "Choose an active LLM from the model selector, and choose the sources to use (All project sources by default) or add context.",
+        "Type the question and press Enter.",
+        "Read the answer. Select a source number to open its evidence, and open **Evidence information** to see limits and gaps."
+      ],
+      result: "Product guidance, such as how to create a Story or use the Sprint Automator, is answered as numbered steps. Project facts and insights, such as defect breakdown, automation coverage or Sprint health, are answered with an exact table or chart and a short explanation. Lists of records, such as which runs failed recently, are answered as a table. Ask for a format when you want one: as a table, as bullets, as a pie chart, as a stacked chart or in plain text. Every statement cites evidence; when the sources cannot support an answer, the assistant says what is missing."
+    }
+  ].map(({ where, prerequisite, steps, result, ...section }) => ({
+    ...section,
+    kind: "how_to",
+    // Written as a numbered procedure so the answer can present it as steps in the same order.
+    content: [`Where: ${where}.`, `Before you start: ${prerequisite}`, ...steps.map((step, index) => `${index + 1}. ${step}`), `Result: ${result}`].join("\n")
+  }))
 ]);
 
 const STOP_WORDS = new Set(["a", "an", "and", "are", "can", "do", "for", "from", "how", "i", "in", "is", "it", "me", "of", "on", "or", "the", "this", "to", "use", "what", "where", "with"]);

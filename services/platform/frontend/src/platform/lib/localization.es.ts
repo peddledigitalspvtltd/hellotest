@@ -19,6 +19,7 @@ export const SPANISH_STRINGS: LocalizationStrings = {
   "workspace.customDashboards": "Paneles personalizados", "workspace.aiAgents": "Agentes de IA", "workspace.workflows": "Flujos de trabajo",
   "workspace.workflowRuns": "Ejecuciones de flujos", "workspace.suiteRuns": "Ejecuciones de conjuntos", "workspace.localRuns": "Ejecuciones locales",
   "workspace.scheduledRuns": "Ejecuciones programadas",
+  "workspace.qeReports": "Informes QE",
   "common.save": "Guardar", "common.cancel": "Cancelar", "common.close": "Cerrar", "common.retry": "Reintentar", "common.reset": "Restablecer",
   "common.download": "Descargar", "common.upload": "Subir", "common.import": "Importar", "common.export": "Exportar",
   "common.savePreferences": "Guardar preferencias", "catalog.view.tile": "Vista de tarjetas", "catalog.view.list": "Vista de lista", "catalog.copyId": "Copiar ID",

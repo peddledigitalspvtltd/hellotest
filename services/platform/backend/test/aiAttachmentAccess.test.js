@@ -88,6 +88,13 @@ test('model reference preparation persists verified private bytes and provides a
   const downloaded=await service.download({id:'file-1',token:new URL(image.url).searchParams.get('token')});downloaded.stream.destroy();
 });
 
+test('images read from a Story attachment are sent to the model but never copied again as project evidence',async t=>{
+  const{service,state}=fixture(t);
+  const init={body:JSON.stringify({messages:[{role:'user',content:[{type:'image_url',image_url:{url:png}}]}]})};
+  const onlyStory=await service.prepareImages(init,{persistReferenceImages:true,retainedImageUrls:new Set([png]),onReferenceAttachments:()=>assert.fail('Nothing was retained')});
+  assert.equal(onlyStory.body,init.body);assert.equal(state.uploads.length,0);
+});
+
 test('local model input keeps inline bytes and references copy only into the authorized project',async t=>{
   const{service,state}=fixture(t);process.env.HELLOTEST_API_PUBLIC_URL='http://localhost:3000';
   const init={body:JSON.stringify({messages:[{role:'user',content:[{type:'image_url',image_url:{url:png}}]}]})};

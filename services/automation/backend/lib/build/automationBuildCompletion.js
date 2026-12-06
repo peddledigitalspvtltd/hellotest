@@ -1,6 +1,7 @@
 const MAX_COMPLETION_ATTEMPTS = 3;
 const {normalizeParameterKey}=require('@hellotest/platform/backend/src/utils/stepParameterResolution');
 const {sanitizeAiText}=require('@hellotest/platform/backend/src/security/aiTextPolicy');
+const {isUiDiscoverable}=require('../upstream/automationInputPolicy');
 const validatedPrefixes = new WeakMap();
 const getValidatedBuildPrefix = error => validatedPrefixes.get(error) || [];
 const specification=value=>String(value||'').replace(/\s+/g,' ').trim();
@@ -132,6 +133,11 @@ async function completeAutomationBuild({steps,manualSteps=[],displaySteps=steps,
         // missing context. Correct the report within the normal bounded budget;
         // new executable candidates still pass the ordinary section validator.
         failures.push({step_id:item.step_id,code:'AUTOMATION_PARAMETER_ALREADY_SUPPLIED',available_parameters:requiredParameters.map(key=>normalizeParameterKey(key,'t')),message:'The requested parameter references already have configured runtime values.'});
+        continue;
+      }
+      if(item.dependency_type==='external_context'&&!missingParameters.length&&requiredContext.length&&requiredContext.every(isUiDiscoverable)){
+        // Which control, label, route or heading a section needs is read off the page and the authored case. It is never a dependency.
+        failures.push({step_id:item.step_id,code:'AUTOMATION_UI_CONTEXT_DISCOVERABLE',message:'The requested controls, labels, routes or visible targets are for the agent to work out from the authored step, the browser observations, the steps already performed and the manual case. Write the best-supported instructions from the authored wording and keep them unverified; report a dependency only for a mailbox, one-time code, seeded fixture or an unconfigured parameter.'});
         continue;
       }
       if(accepted.has(item.step_id)){

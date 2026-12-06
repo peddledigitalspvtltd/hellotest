@@ -25,6 +25,11 @@ g.aliases=async(p,id,aliases,revision)=>{window.graphCalls.aliases.push({id,alia
 g.extract=async(p,ids)=>{window.graphCalls.extract.push(ids);return {candidates:[{id:'candidate'}],rejected:1,truncated:true};};
 g.review=async(p,id,decision,revision)=>{window.graphCalls.review.push({id,decision,revision});pending=[];return {id,status:decision==='approve'?'ACTIVE':'REJECTED'};};
 g.reconcile=async()=>({processed:2,next_cursor:null});
+window.graphCalls.overview=0;
+g.overview=async()=>{window.graphCalls.overview++;return {schema_version:'knowledge-graph-overview/1',project_id:'p',generated_at:'2026-12-05T10:00:00Z',total_records:2,connected_records:2,total_relationships:1,
+  records:[{kind:'requirement',count:1},{kind:'test_case',count:1}],relationships:[{type:'TESTS',count:1}],waiting_links:3,
+  hubs:[{id:'a',kind:'requirement',ref_id:'ST-1',title:'Checkout story',connections:1},{id:'b',kind:'test_case',ref_id:'TC-1',title:'Checkout test',connections:1}],
+  refresh:{enabled:true,interval_ms:1800000,status:'completed',next_at:null,last_completed_at:'2026-12-05T10:00:00Z',scanned:2,unchanged:2,queued:0},limitations:{visible_records_only:true}};};
 const trace={id:'trace-1',trace_id:'trace-1',feature_id:'ai.knowledge.assistant',app_type_id:'app',recorded_at:'2026-11-01T12:30:00Z',evidence_count:2,status:'completed'};
 knowledgeApi.knowledgeRepo.contextGraph.list=async(p,filters)=>{window.graphCalls.contexts.push({project:p,filters});return{schema_version:'context-graph/1',project_id:p,items:new URLSearchParams(location.search).has('empty-context')?[]:[trace],next_cursor:null};};
 knowledgeApi.knowledgeRepo.contextGraph.explore=async(p,id,app)=>{window.graphCalls.explore.push({project:p,id,app});if(window.contextRevoked||new URLSearchParams(location.search).has('context-error'))throw new Error('This recorded trace is unavailable with current access.');return{contract_type:'ContextGraph',schema_version:'context-graph/1',trace,nodes:[{id:'task-1',kind:'task',title:'ai.knowledge.assistant',metadata:{feature_id:'ai.knowledge.assistant',query_category:'project_analysis',retrieval_strategy:{requested:'graph_expand',applied:'graph_expand',graph_expansion_status:'completed',graph_tool_calls:1}}},{id:'packet-1',kind:'context_packet',title:'Retrieved context',observed_at:trace.recorded_at},...nodes.map(node=>({...node,metadata:{source_version:2,document_id:'revision-2',source_status:node.id==='b'?'STALE':'CURRENT'}})),{id:'policy-1',kind:'policy_check',title:'Context access boundaries',observed_at:trace.recorded_at,metadata:{status:'enforced',project_scope_enforced:true,source_acl_enforced:true}},{id:'event-1',kind:'decision_event',title:'Evidence access checked',observed_at:'2026-11-01T12:31:00Z',metadata:{occurred_at:trace.recorded_at,recorded_at:'2026-11-01T12:31:00Z',status:'passed',rationale:'Current project membership and source permissions were checked.'}}],edges:[{id:'used-context',source:'task-1',target:'packet-1',type:'SELECTED_CONTEXT',provenance_type:'OBSERVED_EVENT',observed_at:trace.recorded_at,evidence_ids:[]},...nodes.map(node=>({id:'context-'+node.id,source:'packet-1',target:node.id,type:'RETRIEVED_EVIDENCE',provenance_type:'OBSERVED_EVENT',evidence_ids:[]})),{id:'policy-event',source:'packet-1',target:'policy-1',type:'APPLIED_ACCESS_POLICY',provenance_type:'OBSERVED_EVENT',evidence_ids:[]},{id:'recorded-event',source:'packet-1',target:'event-1',type:'RECORDED_EVENT',provenance_type:'OBSERVED_EVENT',evidence_ids:[]}],timeline:[{id:'policy-1',node_id:'policy-1',type:'POLICY_CHECKED',status:'enforced',label:'Context access boundaries',occurred_at:trace.recorded_at},{id:'event-1',node_id:'event-1',type:'ACCESS_CHECK',status:'passed',label:'Evidence access checked',occurred_at:trace.recorded_at,recorded_at:'2026-11-01T12:31:00Z',rationale:'Current project membership and source permissions were checked.'}],limitations:{partial:true,gaps:['One source has changed since this task was recorded.']}};};
@@ -43,9 +48,20 @@ test('graph paths expose source proofs; aliases and candidate review stay editab
     const errors = []; page.on('pageerror', error => errors.push(error.message));
     await page.goto(`${process.env.VITE_TEST_URL || 'http://127.0.0.1:5197'}/${name}.html`);
     await page.getByRole('heading', { name: 'Understand the connections' }).waitFor();
-    await page.getByLabel('Start from indexed sources').selectOption('a'); await page.getByRole('button', { name: 'Add source', exact: true }).click();
-    await page.getByLabel('Start from indexed sources').selectOption('b'); await page.getByRole('button', { name: 'Add source', exact: true }).click();
-    await page.getByRole('button', { name: 'Trace connections', exact: true }).click();
+    // The page explains itself before anything is chosen: what the graph is, what it holds and how fresh it is.
+    await page.getByText('How your project records connect',{exact:true}).waitFor();
+    await page.getByText('A Test Case covers a Story',{exact:true}).waitFor();
+    await page.getByText('Updated automatically every 30 minutes.',{exact:false}).waitFor();
+    await page.getByText('Their other record is not indexed yet',{exact:false}).waitFor();
+    // It opens on the best-connected Story, one step out, instead of an empty canvas.
+    await page.getByRole('region', { name: 'Knowledge graph map', exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.graphCalls.expand), [{ seeds: ['a'], hops: 1 }]);
+    // Records are found by typing a name, then widened by choosing how far to follow.
+    await page.getByLabel('Find a record').fill('check');
+    await page.getByRole('list',{name:'Matching records'}).getByRole('button',{name:/Checkout test/}).click();
+    await page.getByLabel('How far to follow').selectOption('2');
+    await page.getByRole('button', { name: 'Show connections', exact: true }).click();
+    await page.waitForFunction(()=>window.graphCalls.expand.length===2);
     await page.getByRole('region', { name: 'Knowledge graph map', exact: true }).waitFor();
     const inspector=page.getByRole('complementary',{name:'Graph evidence inspector',exact:true});
     const story=page.getByRole('group',{name:'Story: Checkout story',exact:true});
@@ -71,7 +87,7 @@ test('graph paths expose source proofs; aliases and candidate review stay editab
     }
     await page.getByRole('button', { name: 'Relationship list', exact: true }).click();
     await page.getByRole('table', { name: 'Verified relationships' }).waitFor();
-    assert.deepEqual(await page.evaluate(() => window.graphCalls.expand), [{ seeds: ['a', 'b'], hops: 2 }]);
+    assert.deepEqual(await page.evaluate(() => window.graphCalls.expand), [{ seeds: ['a'], hops: 1 }, { seeds: ['a', 'b'], hops: 2 }]);
     await page.getByRole('button', { name: 'Tests', exact: true }).click();
     await page.getByText('Source · revision 2', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Open Checkout test', exact: true }).click();
@@ -99,8 +115,14 @@ test('graph paths expose source proofs; aliases and candidate review stay editab
     await page.getByRole('region',{name:'Context graph map',exact:true}).waitFor();
     await page.getByRole('heading',{name:'Recorded sequence',exact:true}).waitFor();
     assert.deepEqual(await page.evaluate(()=>window.graphCalls.explore),[{project:'p',id:'trace-1',app:'app'}]);
+    await page.getByText('The evidence trail of one AI answer',{exact:true}).waitFor();
+    await page.getByRole('list',{name:'How to read a context graph'}).getByText('Evidence given to the AI').waitFor();
+    await page.getByRole('status').filter({hasText:'HelloTest retrieved'}).waitFor();
+    await page.getByRole('button',{name:'Last 7 days',exact:true}).click();
+    await page.waitForFunction(()=>window.graphCalls.contexts.some(call=>call.filters.from));
+    await page.getByRole('button',{name:'Any time',exact:true}).click();
     assert.deepEqual(await page.evaluate(()=>window.graphCalls.contexts[0].filters),{app_type_id:'app',limit:20});
-    await page.getByRole('group',{name:'Task: ai.knowledge.assistant',exact:true}).click();
+    await page.getByRole('group',{name:'AI task: ai.knowledge.assistant',exact:true}).click();
     await inspector.getByRole('heading',{name:'Recorded retrieval plan',exact:true}).waitFor();
     await inspector.getByText('Requested retrieval',{exact:true}).waitFor();
     await inspector.getByText('Observed retrieval',{exact:true}).waitFor();
@@ -117,6 +139,7 @@ test('graph paths expose source proofs; aliases and candidate review stay editab
     await page.screenshot({ path: '/tmp/qaira-context-graph-ui/context-map-desktop.png', fullPage: true });
     await page.getByLabel('Filter recorded AI feature').selectOption('ai.knowledge.assistant');
     await page.waitForFunction(()=>window.graphCalls.contexts.some(call=>call.filters.feature_id==='ai.knowledge.assistant'));
+    await page.getByText('Pick exact dates',{exact:true}).click();
     await page.getByLabel('Context recorded from').fill('2026-11-03T12:00');
     await page.getByLabel('Context recorded until').fill('2026-11-01T12:00');
     await page.getByRole('button',{name:'Apply dates',exact:true}).click();
@@ -124,7 +147,7 @@ test('graph paths expose source proofs; aliases and candidate review stay editab
     await page.goto(`${process.env.VITE_TEST_URL || 'http://127.0.0.1:5197'}/${name}.html?readonly`);
     await page.getByRole('heading', { name: 'Understand the connections' }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Suggest links', exact: true }).count(), 0);
-    assert.equal(await page.getByRole('button', { name: 'Update graph', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Rebuild links', exact: true }).count(), 0);
     assert.equal(await page.evaluate(() => window.graphCalls.candidateReads), 0);
     await page.getByRole('button',{name:'Context graph',exact:true}).click();
     await page.getByRole('region',{name:'Context graph map',exact:true}).waitFor();

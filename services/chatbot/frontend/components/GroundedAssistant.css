@@ -169,7 +169,12 @@
 .grounded-assistant-panel .knowledge-claim-citations { display: inline-flex; flex-wrap: wrap; gap: 3px; max-width: 100%; margin-inline-start: .35em; vertical-align: baseline; }
 .grounded-assistant-panel .knowledge-claim-citations:empty { display: none; }
 .grounded-assistant-panel .knowledge-claim-citations :is(a, button) { border: 0; padding: 1px 5px; border-radius: 4px; background: var(--chat-accent-soft); color: var(--chat-accent); font-size: 10px; text-decoration: none; }
-.grounded-assistant-panel .knowledge-interpretation-label { color: var(--ds-text-warning, var(--chat-secondary)); font-size: .84em; }
+.grounded-assistant-panel .knowledge-interpretation-label { display: inline-block; margin-inline-end: .35em; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--ds-text-warning, var(--chat-secondary)) 14%, transparent); color: var(--ds-text-warning, var(--chat-secondary)); font-size: .74em; font-weight: 600; letter-spacing: .02em; text-transform: uppercase; vertical-align: .08em; }
+.grounded-assistant-panel .knowledge-answer-list-note { margin: 0 0 6px; color: var(--chat-secondary); font-size: .9em; }
+/* Product guide steps: a numbered procedure reads as instructions, not as a list of facts. */
+.grounded-assistant-panel .knowledge-answer-steps { list-style: none; counter-reset: guide-step; margin: 0; padding: 0; display: grid; gap: 10px; }
+.grounded-assistant-panel .knowledge-answer-steps > li { counter-increment: guide-step; position: relative; min-width: 0; padding-inline-start: 34px; overflow-wrap: anywhere; line-height: 1.55; }
+.grounded-assistant-panel .knowledge-answer-steps > li::before { content: counter(guide-step); position: absolute; inset-inline-start: 0; top: .1em; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--chat-accent-soft); color: var(--chat-accent); font-size: 12px; font-weight: 700; }
 .grounded-assistant-panel .knowledge-answer-bullets { margin: 0; padding-inline-start: 1.4em; }
 .grounded-assistant-panel .knowledge-answer-bullets > li + li { margin-block-start: .45em; }
 .grounded-assistant-panel .knowledge-answer-bullets > li::marker { color: var(--chat-accent); }

@@ -2,8 +2,63 @@ export type GraphViewNode = { id: string; kind: string; title: string; ref_id?: 
 export type GraphViewEdge = { id: string; source: string; target: string; type: string; provenance_type: string; evidence_ids: string[]; observed_at?: string; confidence?: number | null; valid_from?: string | null; valid_to?: string | null; metadata?: Record<string,unknown> };
 export const graphLabel = (value: string) => String(value || '').replace(/[_.-]/g, ' ').toLowerCase().replace(/^./, letter => letter.toUpperCase());
 export function graphNodeTitle(node: GraphViewNode) { return node.kind==='task'&&node.title===node.metadata?.feature_id ? graphLabel(node.title.replace(/^ai\./,'')) : node.title; }
-export function graphKindLabel(kind: string) {
-  return ({requirement:'Story',test_case:'Test Case',execution:'Test Run',bug:'Defect',knowledge_item:'Knowledge note',context_packet:'Context packet',decision_event:'Recorded event',source_evidence:'Source evidence',live_snapshot:'Project snapshot',product_help:'Product guide',policy_check:'Access policy check'} as Record<string,string>)[kind] || graphLabel(kind);
+const KIND_LABELS: Record<string, string> = {
+  requirement: 'Story', test_case: 'Test Case', execution: 'Test Run', execution_result: 'Test result', bug: 'Defect', test_suite: 'Test Suite', test_module: 'Test Module',
+  release: 'Release', sprint: 'Sprint', knowledge_item: 'Knowledge note', text: 'Pasted note', file: 'File', url: 'Web page', chat: 'Chat excerpt',
+  // Context graph nodes, named for what they mean to a reader rather than how they are stored.
+  task: 'AI task', context_packet: 'Evidence given to the AI', decision_event: 'What happened', source_evidence: 'Source passage', knowledge_graph_edge: 'Link used',
+  live_snapshot: 'Project snapshot', product_help: 'Product guide', policy_check: 'Access policy check', session: 'Chat session'
+};
+export function graphKindLabel(kind: string) { return KIND_LABELS[kind] || graphLabel(kind); }
+/** The plural shown beside a count, such as "118 Stories". */
+export function graphKindPlural(kind: string) {
+  const label = graphKindLabel(kind);
+  return /y$/.test(label) ? label.replace(/y$/, 'ies') : /s$/.test(label) ? label : `${label}s`;
+}
+/** One plain sentence for each relationship type, in the direction the arrow points. */
+export const RELATION_PLAIN: Record<string, string> = {
+  TESTS: 'A Test Case covers a Story',
+  EXECUTED_IN: 'A Test Case was run in a Test Run',
+  HAS_DEFECT: 'A Story, Test Case or Run has a linked Defect',
+  PART_OF: 'A record belongs to a suite, module, release or sprint',
+  AUTOMATES: 'An automation case automates a manual Test Case',
+  MENTIONS: 'A note quotes the record\'s ID',
+  RELATED_TO: 'A source says the records are related', DEPENDS_ON: 'A source says one depends on the other',
+  DERIVED_FROM: 'A source says one was derived from the other', USES: 'A source says one uses the other',
+  USES_KNOWLEDGE_RELATIONSHIP: 'The AI was given this connection', RETRIEVED_EVIDENCE: 'The AI was given this passage'
+};
+export function graphRelationPlain(type: string) { return RELATION_PLAIN[type] || graphLabel(type); }
+/** Where to begin: the best-connected everyday record, preferring Stories, then Test Cases, Runs, Defects. */
+export function pickStartHub<T extends { kind: string; connections: number }>(hubs: T[]): T | undefined {
+  for (const kind of ['requirement', 'test_case', 'execution', 'bug', 'release', 'sprint']) {
+    const best = hubs.filter(hub => hub.kind === kind).sort((a, b) => b.connections - a.connections)[0];
+    if (best) return best;
+  }
+  return hubs[0];
+}
+/** Hubs grouped by kind in a fixed order, so the same project always lists the same way. */
+export function groupHubs<T extends { kind: string; connections: number }>(hubs: T[]) {
+  const order = ['requirement', 'test_case', 'execution', 'bug', 'release', 'sprint'];
+  return order.map(kind => ({ kind, hubs: hubs.filter(hub => hub.kind === kind).sort((a, b) => b.connections - a.connections) })).filter(group => group.hubs.length);
+}
+/** "Stories 118 · Test Cases 205": the share of the graph, for the overview. */
+export function graphCoverageNote(total: number, connected: number) {
+  if (!total) return 'Nothing is indexed yet.';
+  const percent = Math.round((connected / total) * 100);
+  return `${connected.toLocaleString()} of ${total.toLocaleString()} records (${percent}%) are linked to another record.`;
+}
+/** A plain summary of one recorded AI task: how much evidence it received and from how many records. */
+export function summarizeContextGraph(nodes: GraphViewNode[]) {
+  const count = (kind: string) => nodes.filter(node => node.kind === kind).length;
+  const passages = count('source_evidence');
+  const nativeKinds = ['requirement', 'test_case', 'execution', 'execution_result', 'bug', 'test_suite', 'test_module', 'release', 'sprint', 'knowledge_item', 'text', 'file', 'url', 'chat'];
+  const records = nodes.filter(node => nativeKinds.includes(node.kind)).length;
+  const sent = nodes.some(node => node.kind === 'decision_event' && /sent to model/i.test(node.title));
+  const cited = nodes.some(node => node.kind === 'decision_event' && /citations recorded/i.test(node.title));
+  const parts = [passages || records ? `HelloTest retrieved ${passages || records} ${passages ? (passages === 1 ? 'passage' : 'passages') : (records === 1 ? 'record' : 'records')}${passages && records ? ` from ${records} ${records === 1 ? 'record' : 'records'}` : ''} for this task.` : 'No evidence was retrieved for this task.'];
+  parts.push(sent ? 'The evidence was handed to the model.' : 'The record does not confirm the evidence reached the model.');
+  if (cited) parts.push('The answer recorded citations.');
+  return parts.join(' ');
 }
 export function graphProofLabel(provenance: string) {
   return ({DETERMINISTIC:'Native relationship',HUMAN_VERIFIED:'Reviewed relationship',SOURCE_EXPLICIT:'Source assertion',OBSERVED_EVENT:'Recorded event'} as Record<string,string>)[provenance] || graphLabel(provenance);

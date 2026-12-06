@@ -27,25 +27,39 @@ const ENTITIES = Object.freeze({
     durationPopulation: "executions.status IN ('passed', 'failed', 'skipped', 'blocked', 'cancelled', 'aborted', 'partially_completed', 'completed')",
     durationDescription: "Measured elapsed duration of finalized Test Runs, using recorded duration when valid timestamps are unavailable." },
   requirement: { label: "stories", scope: "aggregate-stories", liveScope: "stories", permission: "requirement.view", noun: /\b(?:stor(?:y|ies)|requirements?)\b/gi,
-    from: "requirements", where: "requirements.project_id = ?", appKind: "story", alias: "requirements", status: "requirements.status", priority: "requirements.priority", created: "requirements.created_at" },
+    from: "requirements", where: "requirements.project_id = ?", appKind: "story", alias: "requirements", status: "requirements.status", priority: "requirements.priority", created: "requirements.created_at",
+    // Delivery and traceability views of Stories: which Sprint, whether any Test Case is linked, and whether one is automation ready.
+    sprint: "(SELECT iteration.name FROM requirement_iterations iteration WHERE iteration.id = requirements.iteration_id)",
+    coverage: "CASE WHEN EXISTS (SELECT 1 FROM requirement_test_cases link WHERE link.requirement_id = requirements.id) THEN 'covered' ELSE 'not covered' END",
+    automation_coverage: `CASE WHEN NOT EXISTS (SELECT 1 FROM requirement_test_cases link WHERE link.requirement_id = requirements.id) THEN 'no test cases'
+      WHEN EXISTS (SELECT 1 FROM requirement_test_cases link JOIN test_cases linked_case ON linked_case.id = link.test_case_id
+        WHERE link.requirement_id = requirements.id AND linked_case.automation_status = 'ready') THEN 'automated' ELSE 'manual only' END` },
   test_case: { label: "test cases", scope: "aggregate-test-cases", liveScope: "test-cases", permission: "testcase.view", noun: /\b(?:test cases?|cases)\b/gi,
     from: "test_cases JOIN app_types ON app_types.id = test_cases.app_type_id", where: "app_types.project_id = ?", appKind: "test_case", alias: "test_cases", status: "test_cases.status", priority: "test_cases.priority",
-    automation_status: "test_cases.automation_status", created: "test_cases.created_at" }
+    automation_status: "test_cases.automation_status", created: "test_cases.created_at",
+    traceability: "CASE WHEN EXISTS (SELECT 1 FROM requirement_test_cases link WHERE link.test_case_id = test_cases.id) THEN 'linked to a story' ELSE 'not linked to a story' END" }
 });
 const ENTITY_ORDER = ["execution_result", "bug", "execution", "test_case", "requirement"];
 const COUNT_INTENT = /\b(?:how many|(?:total\s+)?(?:number|count) of|counts?|total)\b/gi;
 const AVERAGE_INTENT = /\b(?:average|mean|avg)\b/gi;
 const DURATION = /\b(?:duration|elapsed time|execution time|time)\b/gi;
 const COMPARISON = /\b(?:compare|comparison of|versus|vs\.?|difference between)\b/gi;
-const DIMENSIONS = ["status", "severity", "priority", "automation_status", "execution_mode"];
+const DIMENSIONS = ["status", "severity", "priority", "automation_status", "execution_mode", "sprint", "coverage", "automation_coverage", "traceability"];
 // Wording the model-facing analytics tool accepts for each entity. Internal keys stay private to this module.
 const TOOL_ENTITIES = Object.freeze({ defects: "bug", test_cases: "test_case", test_runs: "execution", test_results: "execution_result", stories: "requirement" });
 const MAX_MATRIX_SERIES = 72;
 const MAX_WHERE_VALUES = 6;
-const GROUP = /\b(?:(?:grouped\s+|broken down\s+)?by\s+((?:status|severity|priority)(?:\s*(?:\/|,|&|\band\b)\s*(?:by\s+)?(?:status|severity|priority))?)|((?:status|severity|priority)(?:\s*-\s*wise|\s+(?:breakdown|distribution))))\b/gi;
+const DIMENSION_WORD = "(?:status|severity|priority|execution[\\s_]+mode|automation[\\s_]+status|sprint)";
+const GROUP = new RegExp(`\\b(?:(?:grouped\\s+|broken down\\s+)?by\\s+(${DIMENSION_WORD}(?:\\s*(?:\\/|,|&|\\band\\b)\\s*(?:by\\s+)?${DIMENSION_WORD})?)|(${DIMENSION_WORD}(?:\\s*-\\s*wise|\\s+(?:breakdown|distribution))))\\b`, "gi");
 const DAILY = /\b(?:by day|per day|daily)\b/gi;
 const DAYS_WINDOW = /\b(?:(?:for|over|in)\s+)?(?:the\s+)?(?:last|past)\s+(\d{1,2})\s+(?:complete\s+)?(?:UTC\s+)?(?:calendar\s+)?days\b/gi;
 const QUALIFIER_WORDS = /\b(failed|failing|passed|passing|blocked|open|opened|closed|resolved|reopened|draft|ready|done|completed|complete|running|queued|pending|paused|aborted|skipped|cancelled|canceled|critical|blocker|major|minor|trivial|high|medium|low)\b/gi;
+// How people say a Test Case's automation state. Each phrase becomes an exact automation_status filter, never a loose word match.
+const AUTOMATION_STATES = [
+  [/\b(?:not\s+(?:yet\s+)?automated|un-?automated|without\s+automation|manual\s+only)\b/gi, "not_automated"],
+  [/\b(?:partially\s+automated|incompletely\s+automated|(?:with\s+)?incomplete\s+automation)\b/gi, "incomplete"],
+  [/\b(?:automation[\s-]+ready|ready\s+for\s+automation|fully\s+automated|automated)\b/gi, "ready"]
+];
 const FOLLOW_UP = /^(?:and|also|what about|how about)\s+(?:the\s+)?([a-z]+)(?:\s+ones)?[?!\.\s]*$/i;
 const SYNONYMS = { failing: "failed", passing: "passed", opened: "open", complete: "completed", canceled: "cancelled" };
 const MAX_BUCKETS = 12;
@@ -66,10 +80,12 @@ const supportsGrouping = (entity, dimensions) => dimensions.length <= 2 && new S
 // For example, unknown labels, date windows and joins never become plain totals.
 function detect(question) {
   let text = String(question || "").trim().replace(/\bwhat['’]s\b/gi, "what is");
+  // "execution mode" names a grouping, not a Test Run noun: keep it whole until the grouping is read.
+  text = text.replace(/\bexecution\s+mode\b/gi, "execution_mode");
   const average = matches(text, AVERAGE_INTENT).length > 0;
   const count = matches(text, COUNT_INTENT).length > 0;
   const comparison = matches(text, COMPARISON).length > 0;
-  const dimensions = [...new Set(matches(text, GROUP).flatMap(match => (match[1] || match[2]).toLowerCase().match(/\b(?:status|severity|priority)\b/g) || []))];
+  const dimensions = [...new Set(matches(text, GROUP).flatMap(match => (match[1] || match[2]).toLowerCase().match(/\b(?:status|severity|priority|execution[\s_]+mode|automation[\s_]+status|sprint)\b/g) || []).map(word => word.replace(/\s+/g, "_")))];
   const daily = matches(text, DAILY).length > 0;
   const windows = matches(text, DAYS_WINDOW);
   const days = daily && windows.length === 1 ? Number(windows[0][1]) : null;
@@ -87,18 +103,27 @@ function detect(question) {
     text = text.replace(ENTITIES[entity].noun, " ");
   }
   if (entities.length !== 1 || (average && !ENTITIES[entities[0]].duration) || !supportsGrouping(ENTITIES[entities[0]], dimensions)) return null;
+  let where;
+  if (entities[0] === "test_case") {
+    for (const [pattern, value] of AUTOMATION_STATES) {
+      if (!matches(text, pattern).length) continue;
+      where = { automation_status: [value] };
+      text = text.replace(pattern, " ");
+      break;
+    }
+  }
   const qualifiers = [...new Set(matches(text, QUALIFIER_WORDS).map(match => canonical(match[1])))];
   if (comparison && (qualifiers.length < 2 || qualifiers.length > MAX_COMPARISON_BUCKETS)) return null;
   if (daily && qualifiers.length && !/\bcreated\b/i.test(text)) return null;
   const calendar = daily ? text.replace(DAILY, " ").replace(DAYS_WINDOW, " ").replace(/\b(?:created|trend)\b/gi, " ") : text;
   const remainder = calendar.replace(COUNT_INTENT, " ").replace(AVERAGE_INTENT, " ").replace(COMPARISON, " ").replace(GROUP, " ")
-    .replace(/\b(?:as|in)\s+(?:a\s+)?(?:(?:plain\s+)?(?:text|prose)|bullet(?:ed)?\s+(?:list|points)|bullets)\b/gi, " ")
+    .replace(/\b(?:as|in)\s+(?:a\s+)?(?:(?:plain\s+)?(?:text|prose)|bullet(?:ed)?\s+(?:list|points)|bullets|numbered\s+(?:list|steps)|list|stack(?:ed)?(?:\s+bar)?\s+(?:chart|graph)|donut(?:\s+chart)?|doughnut(?:\s+chart)?)\b/gi, " ")
     .replace(/\bwithout\s+(?:(?:a|any)\s+)?(?:chart|table|visual)\b/gi, " ")
     .replace(QUALIFIER_WORDS, " ").replace(/\b(?:in|within)\s+(?:the\s+|this\s+|our\s+|the current\s+)?(?:project|application)\b/gi, " ");
   const unbound = (average ? remainder.replace(/\b(?:milliseconds|ms)\b/gi, " ") : remainder)
     .replace(filler, " ").replace(/[\s,.?:!()]+/g, "");
   if (unbound) return null;
-  return { entity: entities[0], qualifiers, ...(average ? { metric: "average" } : {}),
+  return { entity: entities[0], qualifiers, ...(where ? { where } : {}), ...(average ? { metric: "average" } : {}),
     ...(groupBy ? { groupBy } : {}), ...(comparison ? { comparison: true } : {}), ...(days ? { days } : {}) };
 }
 
@@ -373,5 +398,5 @@ async function analyze({ projectId, appTypeId, spec, store = db, signal, observe
   return { result, vocabulary, hit: factHit({ projectId, appTypeId, spec, result, asOf: observedAt.toISOString() }) };
 }
 
-module.exports = { catalog, normalizeSpec, analyze, TOOL_ENTITIES, MAX_MATRIX_SERIES, ENTITIES, SCOPE_PERMISSIONS: Object.freeze(Object.fromEntries(Object.values(ENTITIES).map(entity => [entity.scope, [entity.permission]]))),
+module.exports = { catalog, normalizeSpec, analyze, TOOL_ENTITIES, DIMENSIONS, MAX_MATRIX_SERIES, ENTITIES, SCOPE_PERMISSIONS: Object.freeze(Object.fromEntries(Object.values(ENTITIES).map(entity => [entity.scope, [entity.permission]]))),
   compute, detect, detectWithHistory, matchRequest, hits };

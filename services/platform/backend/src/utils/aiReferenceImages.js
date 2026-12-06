@@ -65,15 +65,46 @@ function imageUserContent(prompt, images = [], detail = 'low') {
   return normalized.length ? [{ type: 'text', text: prompt }, ...normalized.map(image => ({ type: 'image_url', image_url: { url: image.url, detail } }))] : prompt;
 }
 
-function applyReferenceImagePolicy(payload, { integration, policy = IMAGE_LIMITS } = {}) {
+/**
+ * Images that came from a record's saved attachments are optional input: they are evidence the model may use, not something
+ * the author asked it to read. When the model cannot take them, or they exceed the request's image allowance, they are
+ * removed and the text goes ahead with a note that they were not delivered. Images the author supplied stay required.
+ */
+const OPTIONAL_NOTE = 'Note: some of the images listed in reference_images were not delivered with this request. Treat those files as not inspected and do not describe their contents.';
+function withoutImages(payload, shouldDrop) {
+  const messages = payload.messages.map(message => {
+    if (!Array.isArray(message.content)) return message;
+    const parts = message.content.filter(part => !(part?.type === 'image_url' && shouldDrop(part.image_url?.url)));
+    if (parts.length === message.content.length) return message;
+    const text = parts.findIndex(part => part?.type === 'text');
+    const noted = text >= 0 ? parts.map((part, index) => index === text ? { ...part, text: `${part.text}\n\n${OPTIONAL_NOTE}` } : part) : [{ type: 'text', text: OPTIONAL_NOTE }, ...parts];
+    return { ...message, content: noted.some(part => part?.type === 'image_url') ? noted : noted.length === 1 ? noted[0].text : noted };
+  });
+  return { ...payload, messages };
+}
+
+function applyReferenceImagePolicy(payload, { integration, policy = IMAGE_LIMITS, optionalUrls } = {}) {
   const parts = (payload.messages || []).flatMap(message => Array.isArray(message.content) ? message.content : []).filter(part => part?.type === 'image_url');
   if (!parts.length) return payload;
+  const optional = optionalUrls instanceof Set ? optionalUrls : new Set();
+  const isOptional = url => optional.has(url);
+  const required = parts.filter(part => !isOptional(part.image_url?.url));
   // Only an explicit integration setting is authoritative. Model-name guesses
   // would reject vision-capable private deployments or silently lose evidence.
-  if (integration?.config?.supports_vision === false) throw Object.assign(new Error('The selected model is configured without image support. Select a vision-capable integration or remove the reference images.'), { code: 'AI_VISION_UNSUPPORTED', statusCode: 422 });
-  normalizeReferenceImages(parts.map(part => ({ url: part.image_url?.url })), policy);
-  return { ...payload, messages: payload.messages.map(message => ({ ...message, content: Array.isArray(message.content) ? message.content.map(part => part?.type === 'image_url' ? { ...part, image_url: { ...part.image_url, detail: policy.detail || 'low' } } : part) : message.content })) };
+  if (integration?.config?.supports_vision === false) {
+    if (!required.length) return withoutImages(payload, isOptional);
+    throw Object.assign(new Error('The selected model is configured without image support. Select a vision-capable integration or remove the reference images.'), { code: 'AI_VISION_UNSUPPORTED', statusCode: 422 });
+  }
+  let current = payload;
+  try { normalizeReferenceImages(parts.map(part => ({ url: part.image_url?.url })), policy); }
+  catch (error) {
+    // Too many or too large images: shed the optional ones first, then hold the author's own images to the same limits.
+    if (parts.length === required.length) throw error;
+    current = withoutImages(payload, isOptional);
+    if (required.length) normalizeReferenceImages(required.map(part => ({ url: part.image_url?.url })), policy);
+  }
+  return { ...current, messages: current.messages.map(message => ({ ...message, content: Array.isArray(message.content) ? message.content.map(part => part?.type === 'image_url' ? { ...part, image_url: { ...part.image_url, detail: policy.detail || 'low' } } : part) : message.content })) };
 }
 
 const isVisionRejection = (status, detail) => [400, 415, 422].includes(Number(status)) && /(?:image|vision|multimodal|image_url)/i.test(String(detail || '')) && /(?:unsupported|not supported|does not support|not accept|text.only|invalid.*(?:image|content.type))/i.test(String(detail || ''));
-module.exports = { IMAGE_LIMITS, normalizeReferenceImages, imageUserContent, applyReferenceImagePolicy, isVisionRejection };
+module.exports = { IMAGE_LIMITS, normalizeReferenceImages, imageUserContent, applyReferenceImagePolicy, isVisionRejection, withoutImages };

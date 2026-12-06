@@ -302,7 +302,23 @@ test('SpecToScript joins parallel evidence and uses bounded Story and case bodie
   assert.equal(node('each-story').loopSourceKey,'input.0.items');
   assert.equal(node('each-test-case').loopSourceKey,'input.0.cases');
   assert.deepEqual(JSON.parse(input), { sprint_id: '' });
-  assert.ok(draft.edges.some(edge=>edge.source==='automation-engineer' && edge.target==='each-test-case' && edge.targetHandle==='continue'));
+  // The QE agents run per Story before assurance, and the security gate runs per case after the automation build.
+  const chain=['story-intake','contract-comprehension','business-rule-discovery','existing-test-reuse','scenario-design','story-assurance','test-case-generation'];
+  assert.ok(draft.edges.some(edge=>edge.source==='each-story' && edge.sourceHandle==='loop' && edge.target==='story-intake'));
+  for(let index=0;index<chain.length-1;index++) assert.ok(draft.edges.some(edge=>edge.source===chain[index] && edge.target===chain[index+1]),`${chain[index]} -> ${chain[index+1]}`);
+  assert.equal(draft.edges.some(edge=>edge.source==='each-story' && edge.sourceHandle==='loop' && edge.target==='story-assurance'),false);
+  assert.deepEqual(chain.slice(0,5).map(id=>node(id).artifactTask),chain.slice(0,5));
+  assert.ok(draft.edges.some(edge=>edge.source==='automation-engineer' && edge.target==='security-governance'));
+  assert.ok(draft.edges.some(edge=>edge.source==='security-governance' && edge.target==='each-test-case' && edge.targetHandle==='continue'));
+  assert.equal(draft.edges.some(edge=>edge.source==='automation-engineer' && edge.target==='each-test-case'),false);
+  assert.equal(node('security-governance').artifactTask,'security-governance');
+  assert.equal(draft.settings.template_version,2);
+  assert.equal(node('test-case-generation').maxCasesPerStory,10);
+  assert.match(templates.WORKFLOW_TEMPLATES[1].description,/INVEST intake.*security gate.*QE report/);
+  // Sprint Automator keeps its own graph.
+  const sprint=templates.draftFromTemplate(templates.WORKFLOW_TEMPLATES[0]).draft;
+  assert.equal(sprint.nodes.some(item=>['story-intake','security-governance'].includes(item.id)),false);
+  assert.ok(sprint.edges.some(edge=>edge.source==='automation-engineer' && edge.target==='each-test-case' && edge.targetHandle==='continue'));
   assert.ok(draft.edges.some(edge=>edge.source==='each-test-case' && edge.sourceHandle==='done' && edge.target==='each-story' && edge.targetHandle==='continue'));
   assert.ok(draft.edges.some(edge=>edge.source==='each-story' && edge.sourceHandle==='done' && edge.target==='sprint-output'));
   for(const edge of draft.edges) assert.equal(graph.canConnectWorkflow(draft.nodes,draft.edges.filter(item=>item.id!==edge.id),edge.source,edge.target,edge.sourceHandle,edge.targetHandle),true);

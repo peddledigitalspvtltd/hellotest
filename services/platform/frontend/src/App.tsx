@@ -74,6 +74,7 @@ const WORKSPACE_VIEW_TITLES: typeof PAGE_TITLES = {
   "/executions?view=scheduled-runs": { key: "workspace.scheduledRuns", fallback: "Test Plans" },
   "/executions?view=suite-runs": { key: "workspace.suiteRuns", fallback: "Suite Runs" },
   "/executions?view=local-runs": { key: "workspace.localRuns", fallback: "Local Runs" },
+  "/executions?view=qe-reports": { key: "workspace.qeReports", fallback: "Spec-to-Script Reports" },
   "/agentic-workflows?view=agents": { key: "workspace.aiAgents", fallback: "AI Agents" },
   "/agentic-workflows?view=workflows": { key: "workspace.workflows", fallback: "Workflows" },
   "/agentic-workflows?view=runs": { key: "workspace.workflowRuns", fallback: "Workflow Runs" }

@@ -44,7 +44,8 @@ test("AI Grooming rejects ungrounded section claims without a local narrative fa
 
   assert.match(serviceSource, /const GROOMING_LIST_LIMIT = 8/);
   assert.match(serviceSource, /\.filter\(\(ref\) => allowedRefs\.has\(ref\)\)/);
-  assert.match(serviceSource, /const isFactualEvidenceSource = \(item\) => item\.type !== "attachment" && item\.type !== "external-reference"/);
+  // A name and size prove nothing about a file's content, so attachments only count once their text was actually read.
+  assert.match(serviceSource, /const isFactualEvidenceSource = \(item\) => \(item\.type !== "attachment" \|\| item\.content_read === true\) && item\.type !== "external-reference"/);
   assert.match(serviceSource, /populated_section_requires_allowed_evidence/);
   assert.match(serviceSource, /Every factual section with content MUST cite one or more exact evidence_refs/);
   assert.match(serviceSource, /When evidence is missing, leave factual arrays empty/);

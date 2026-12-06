@@ -51,7 +51,7 @@ function loadBuilder({response,providerMessage,dbWrites=[],requests=[],denied=fa
       specifier==='./automationUpstreamMcpClient'&&upstreamFixture?upstreamFixture:nativeRequire(specifier),module);
     return module.exports;
   }
-  if(id.endsWith('/automationUpstreamEngineer')||id.endsWith('/automationUpstreamSectionSource')||id.endsWith('/automationBuildPipelineOptions')||id.endsWith('/automationBuildInputPreflight')||id.endsWith('/automationBuildEnvironment')||id.endsWith('/automationReadiness.service'))return original(id);
+  if(id.endsWith('/automationUpstreamEngineer')||id.endsWith('/automationUpstreamSectionSource')||id.endsWith('/automationBuildPipelineOptions')||id.endsWith('/automationBuildInputPreflight')||id.endsWith('/automationTokenUsage')||id.endsWith('/automationBuildEnvironment')||id.endsWith('/automationReadiness.service'))return original(id);
   if(id.endsWith('/automationDraftVerification')||id.endsWith('/automationSavedBuildVerificationHooks')||id.endsWith('/automationVerificationContract')||id.endsWith('/automationPartialPreview'))return original(id);
   if(id.endsWith('/automationPartialPreview'))return original(id);
   if(id.endsWith('/integration.service'))return {getActiveIntegrationByTypeForProject:async()=>integrationFixture===undefined?{base_url:'http://engine.fixture',config:{}}:integrationFixture};
@@ -959,14 +959,15 @@ test('mixed API planning passes earlier capture references to the current sectio
   {id:'audit',step_type:'api',action:`GET ${actionUrl}`,expected_result:'HTTP 200'},
   {id:'heading',step_type:'web',action:'Read the Invoice heading',expected_result:'Invoice is visible'}
  ]},project_id:'project',app_type_id:'app',user_id:'actor',inspect_browser:true});
- assert.deepEqual(apiPrompts.map(prompt=>prompt.current_section.id),['capture','audit','audit']);
- assert.equal(apiPrompts[0].prior_api_captures,undefined);
- for(const prompt of apiPrompts.slice(1)){
+ // The first section already carries a complete reviewed contract (endpoint, assertion and capture), so the model is never asked for it.
+ assert.deepEqual(apiPrompts.map(prompt=>prompt.current_section.id),['audit','audit']);
+ assert.deepEqual(result.steps[0].api_request,utils.normalizeApiRequest(first));
+ for(const prompt of apiPrompts){
   assert.deepEqual(prompt.prior_api_captures.references,['@r.invoice']);
   assert.equal(prompt.prior_api_captures.availability,'test_run_only');
   assert.equal(Object.hasOwn(prompt.parameters,'r.invoice'),false);
  }
- assert.match(apiPrompts[2].feedback,/Preserve @r\.invoice/);
+ assert.match(apiPrompts[1].feedback,/Preserve @r\.invoice/);
  assert.equal(result.steps[1].api_request.url,actionUrl);
  assert.deepEqual(calls,['browser_navigate','close']);
  assert.equal(result.side_effects.browser_actions,0);

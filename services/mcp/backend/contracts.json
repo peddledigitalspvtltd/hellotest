@@ -141,6 +141,42 @@
         "additionalProperties": true
       }
     },
+    "GET /agentic-workflow-qe-reports": {
+      "querystring": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "project_id"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "app_type_id": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      }
+    },
+    "GET /agentic-workflow-runs/:id/qe-report/invest": {
+      "querystring": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "download": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
     "GET /agentic-workflows/evidence-scope/options": {
       "querystring": {
         "type": "object",
@@ -206,6 +242,10 @@
           },
           "test_case_id": {
             "type": "string"
+          },
+          "suite_id": {
+            "type": "string",
+            "maxLength": 255
           },
           "app_type_id": {
             "type": "string"
@@ -366,6 +406,12 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 255
+          },
+          "include_linked_test_cases": {
+            "enum": [
+              "true",
+              "false"
+            ]
           }
         },
         "additionalProperties": true
@@ -478,6 +524,20 @@
         "additionalProperties": true
       }
     },
+    "GET /test-cases/ai-preview-jobs/:requestId": {
+      "querystring": {
+        "type": "object",
+        "properties": {
+          "app_type_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "app_type_id"
+        ],
+        "additionalProperties": true
+      }
+    },
     "GET /test-cases/automation/agent-activities": {
       "querystring": {
         "type": "object",
@@ -503,6 +563,20 @@
             "type": "string"
           },
           "test_case_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "app_type_id"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "GET /test-cases/create-receipts/:requestId": {
+      "querystring": {
+        "type": "object",
+        "properties": {
+          "app_type_id": {
             "type": "string"
           }
         },
@@ -1455,8 +1529,7 @@
             "type": "string"
           },
           "name": {
-            "type": "string",
-            "minLength": 2
+            "type": "string"
           },
           "type": {
             "enum": [
@@ -1879,6 +1952,10 @@
               "type": "string"
             }
           },
+          "suite_context_id": {
+            "type": "string",
+            "maxLength": 255
+          },
           "expected_case_revisions": {
             "type": "array",
             "maxItems": 50
@@ -2145,6 +2222,14 @@
               "type": "string"
             }
           },
+          "suite_context_id": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "expected_case_revisions": {
+            "type": "array",
+            "maxItems": 50
+          },
           "suite_ids": {
             "type": "array",
             "items": {
@@ -2331,6 +2416,43 @@
         "required": [
           "project_id",
           "app_type_id"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "POST /executions/plan-revisions": {
+      "body": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "app_type_id": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "test_case_ids": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 50
+          },
+          "execution_mode": {
+            "type": "string",
+            "enum": [
+              "local",
+              "remote"
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "app_type_id",
+          "test_case_ids",
+          "execution_mode"
         ],
         "additionalProperties": true
       }
@@ -2785,6 +2907,9 @@
             "type": "object"
           },
           "is_active": {
+            "type": "boolean"
+          },
+          "is_default": {
             "type": "boolean"
           }
         },
@@ -3545,6 +3670,34 @@
         "additionalProperties": true
       }
     },
+    "POST /requirement-releases/scope-preview": {
+      "body": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "sprint_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 1000
+          },
+          "requirement_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5000
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "additionalProperties": true
+      }
+    },
     "POST /requirements": {
       "body": {
         "type": "object",
@@ -4014,6 +4167,10 @@
             "type": "array",
             "minItems": 1,
             "maxItems": 10000
+          },
+          "row_numbers": {
+            "type": "array",
+            "maxItems": 10000
           }
         },
         "required": [
@@ -4293,6 +4450,9 @@
               "type": "string"
             }
           },
+          "module_id": {
+            "type": "string"
+          },
           "test_data_set_ids": {
             "type": "array",
             "items": {
@@ -4436,6 +4596,38 @@
             "type": "string"
           }
         },
+        "additionalProperties": true
+      }
+    },
+    "POST /test-cases/:id/automation/codegen/import": {
+      "body": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "preview_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "preview_key"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "POST /test-cases/:id/automation/codegen/preview": {
+      "body": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
         "additionalProperties": true
       }
     },
@@ -4584,6 +4776,21 @@
         "additionalProperties": true
       }
     },
+    "POST /test-cases/:id/automation/recorder-session/:reservationId/start-rejected": {
+      "body": {
+        "type": "object",
+        "properties": {
+          "paired_recording_id": {
+            "type": "string",
+            "maxLength": 100
+          }
+        },
+        "required": [
+          "paired_recording_id"
+        ],
+        "additionalProperties": true
+      }
+    },
     "POST /test-cases/:id/automation/recorder-session/:sessionId/finish": {
       "body": {
         "type": "object",
@@ -4641,6 +4848,9 @@
             "items": {
               "type": "object"
             }
+          },
+          "case_data": {
+            "type": "object"
           }
         },
         "additionalProperties": true
@@ -4770,6 +4980,69 @@
         "required": [
           "app_type_id",
           "requirement_ids"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "POST /test-cases/ai-preview-jobs": {
+      "body": {
+        "type": "object",
+        "properties": {
+          "app_type_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "design",
+              "authoring"
+            ]
+          },
+          "requirement_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10
+          },
+          "requirement_id": {
+            "type": "string"
+          },
+          "integration_id": {
+            "type": "string"
+          },
+          "max_cases": {
+            "type": "number"
+          },
+          "authoring_mode": {
+            "type": "string",
+            "enum": [
+              "structured",
+              "gherkin"
+            ]
+          },
+          "additional_context": {
+            "type": "string",
+            "maxLength": 18000
+          },
+          "external_links": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10
+          },
+          "images": {
+            "type": "array",
+            "maxItems": 6
+          },
+          "test_case": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "app_type_id",
+          "kind"
         ],
         "additionalProperties": true
       }
@@ -5162,32 +5435,6 @@
         "additionalProperties": true
       }
     },
-    "POST /test-cases/import": {
-      "body": {
-        "type": "object",
-        "properties": {
-          "app_type_id": {
-            "type": "string"
-          },
-          "requirement_id": {
-            "type": "string"
-          },
-          "import_source": {
-            "type": "string"
-          },
-          "batches": {
-            "type": "array"
-          },
-          "rows": {
-            "type": "array"
-          }
-        },
-        "required": [
-          "app_type_id"
-        ],
-        "additionalProperties": true
-      }
-    },
     "POST /test-cases/reproduction-preview": {
       "body": {
         "type": "object",
@@ -5333,6 +5580,9 @@
           },
           "sample_count": {
             "type": "number"
+          },
+          "single_value": {
+            "type": "boolean"
           },
           "prompt_instruction": {
             "type": "string"
@@ -6515,6 +6765,9 @@
             "type": "object"
           },
           "is_active": {
+            "type": "boolean"
+          },
+          "is_default": {
             "type": "boolean"
           }
         },

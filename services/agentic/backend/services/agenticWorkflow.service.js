@@ -692,6 +692,22 @@ exports.listWorkflowRuns = async ({ project_id, app_type_id, workflow_id, status
   }));
 };
 
+exports.listQeReportRuns = async ({ project_id, app_type_id, limit = 30 } = {}) => {
+  const params = [project_id];
+  let query = `SELECT id, workflow_id, workflow_name, status, created_at, app_type_id, input_payload, workflow_snapshot FROM agentic_workflow_runs
+    WHERE project_id = ? AND (workflow_snapshot::jsonb -> 'settings' ->> 'template_id') = 'spec-to-script'`;
+  if (app_type_id) { query += " AND app_type_id = ?"; params.push(app_type_id); }
+  query += " ORDER BY created_at DESC LIMIT ?";
+  params.push(Math.max(1, normalizePositiveInteger(limit, 30, 100)));
+  const rows = await db.prepare(query).all(...params);
+  return rows.map(row => {
+    const snapshot = normalizeObject(parseJsonValue(row.workflow_snapshot, {}));
+    const input = normalizeObject(parseJsonValue(row.input_payload, {}));
+    return { id: row.id, workflow_id: row.workflow_id, workflow_name: row.workflow_name || snapshot.name || null, status: row.status, created_at: row.created_at, app_type_id: row.app_type_id || null,
+      sprint_id: typeof input.sprint_id === "string" ? input.sprint_id : null, template_version: snapshot.settings?.template_version ?? null };
+  });
+};
+
 exports.getWorkflowRun = async (id) => {
   const run = hydrateWorkflowRun(await selectWorkflowRun.get(id));
 

@@ -12,6 +12,17 @@ test("simple count questions are recognised with the entity and qualifier they n
   assert.deepEqual(aggregates.detect("how many critical bugs"), { entity: "bug", qualifiers: ["critical"] });
 });
 
+test("automation states on Test Cases become exact automation_status filters, and only for Test Cases", () => {
+  assert.deepEqual(aggregates.detect("How many test cases are not automated?"), { entity: "test_case", qualifiers: [], where: { automation_status: ["not_automated"] } });
+  assert.deepEqual(aggregates.detect("how many unautomated test cases do we have"), { entity: "test_case", qualifiers: [], where: { automation_status: ["not_automated"] } });
+  assert.deepEqual(aggregates.detect("How many test cases are automated?"), { entity: "test_case", qualifiers: [], where: { automation_status: ["ready"] } });
+  assert.deepEqual(aggregates.detect("number of automation ready test cases"), { entity: "test_case", qualifiers: [], where: { automation_status: ["ready"] } });
+  assert.deepEqual(aggregates.detect("How many test cases are partially automated?"), { entity: "test_case", qualifiers: [], where: { automation_status: ["incomplete"] } });
+  // "not automated" must win over the shorter "automated", and another entity never takes an automation filter.
+  assert.equal(aggregates.detect("How many defects are not automated?"), null);
+  assert.equal(aggregates.detect("How many test cases are not automated and also flaky?"), null, "an unknown extra condition is declined, not dropped");
+});
+
 test("only complete typed grouping, duration, comparison and calendar intents are recognised", () => {
   assert.deepEqual(aggregates.detect("Show defect counts by severity in a pie chart"), { entity: "bug", qualifiers: [], groupBy: "severity" });
   assert.deepEqual(aggregates.detect("Show a priority breakdown of defects"), { entity: "bug", qualifiers: [], groupBy: "priority" });
@@ -165,4 +176,19 @@ test("the fact is evidence that says it was computed and names its query, and is
     { collection_ids: ["collection"] }, { evidence_scope: { test_case_id: "chosen-case" } }, { as_of: "2026-09-01" }]) {
     assert.deepEqual(await aggregates.hits({ ...input, filters }), [], "an active scope cannot widen into a whole-project number");
   }
+});
+
+test("a format request never stops an exact calculation from matching", () => {
+  const same = { entity: "execution", qualifiers: [], groupBy: "status" };
+  for (const suffix of ["as a numbered list", "as a stacked chart", "as a stacked bar chart", "as bullets", "in a list", "as a donut chart", "as a table", "in plain text"])
+    assert.deepEqual(aggregates.detect(`Break down test runs by status ${suffix}.`), same, suffix);
+  assert.equal(aggregates.detect("List the test cases that are not automated"), null, "listing records is still not a count");
+});
+
+test("grouping by execution mode, automation status or sprint is an exact calculation", () => {
+  assert.deepEqual(aggregates.detect("Show test runs by status and execution mode as a stacked chart."), { entity: "execution", qualifiers: [], groupBy: ["status", "execution_mode"] });
+  assert.deepEqual(aggregates.detect("Break down test cases by automation status as a table"), { entity: "test_case", qualifiers: [], groupBy: "automation_status" });
+  assert.deepEqual(aggregates.detect("How many stories by sprint and status"), { entity: "requirement", qualifiers: [], groupBy: ["sprint", "status"] });
+  assert.equal(aggregates.detect("Test runs by status and priority"), null, "an entity without that dimension is not guessed");
+  assert.deepEqual(aggregates.detect("How many executions are there?"), { entity: "execution", qualifiers: [] }, "the noun still works on its own");
 });

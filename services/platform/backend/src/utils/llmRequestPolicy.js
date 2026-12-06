@@ -114,7 +114,7 @@ const prepareChatRequest = (init, options = {}) => {
   }
   if(options.outputSchema&&(payload.response_format?.type!=='json_schema'||JSON.stringify(providerSchema)!==JSON.stringify(options.outputSchema)))ensureSchemaGuidance(payload,options.outputSchema);
   ensureJsonObjectGuidance(payload);
-  payload = require('./aiReferenceImages').applyReferenceImagePolicy(payload, { integration: options.integration, policy: options.referenceImagePolicy });
+  payload = require('./aiReferenceImages').applyReferenceImagePolicy(payload, { integration: options.integration, policy: options.referenceImagePolicy, optionalUrls: options.optionalImageUrls });
   const maximum = Math.min(16_384, positiveInteger(options.maxOutputTokens) || OUTPUT_LIMITS[options.operation] || 4096);
   const requested = positiveInteger(payload.max_completion_tokens) || positiveInteger(payload.max_tokens) || maximum;
   const field = payload.max_completion_tokens !== undefined || isReasoningModel(payload.model) ? 'max_completion_tokens' : 'max_tokens';

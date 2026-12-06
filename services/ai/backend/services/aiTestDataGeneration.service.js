@@ -36,7 +36,11 @@ const isSafeSyntheticValue = (value) => {
   if (!text || /(?:AKIA[A-Z0-9]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:api[_ -]?key|access[_ -]?token|password|secret)\s*[:=])/i.test(text)) return false;
   const emails = text.match(/[A-Z0-9._%+-]+@([A-Z0-9.-]+\.[A-Z]{2,})/gi) || [];
   if (emails.some((email) => !/@example\.(?:test|com|org)$/i.test(email))) return false;
-  const phoneLike = text.match(/(?:\+?\d[\d(). -]{7,}\d)/g) || [];
+  // An exact date, a time or a timestamp is a run of digits and separators, not a telephone number.
+  const withoutDates = text
+    .replace(/\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/g, " ")
+    .replace(/\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b/g, " ");
+  const phoneLike = withoutDates.match(/(?:\+?\d[\d(). -]{7,}\d)/g) || [];
   if (phoneLike.some((phone) => !/555/.test(phone))) return false;
   return true;
 };
@@ -132,11 +136,13 @@ exports.preview = async ({ projectId, appTypeId, prompt, fieldContext, sampleCou
     const candidate = await requestValues({ integration, prompt: normalizedPrompt, fieldContext: normalizedFieldContext, count, promptInstruction: instructionSafety.text, reviewedContext: contextSafety.text, signal });
     signal?.throwIfAborted();
     const values = [...new Set((Array.isArray(candidate?.values) ? candidate.values : []).map((value) => normalizeText(value, 500)).filter(isSafeSyntheticValue))].slice(0, count);
-    if (values.length !== count) throw new Error("The model output did not pass synthetic-data safety and count validation.");
+    // The model answered. A refused value is not a provider outage, so it carries its own code.
+    if (values.length !== count) throw Object.assign(new Error("The model output did not pass synthetic-data safety and count validation."), { code: "AI_SAMPLE_REJECTED", statusCode: 422 });
     return buildResponse({ prompt: normalizedPrompt, fieldContext: normalizedFieldContext, values, summary: normalizeText(candidate.summary, 500), integration, fallbackReason: null, contextSafety });
   } catch (error) {
     signal?.throwIfAborted();
     if (error?.name === 'AbortError' || [401, 403, 499].includes(error?.statusCode)) throw error;
+    if (error?.code === "AI_SAMPLE_REJECTED") throw error;
     requireAiAssessment({ integration, failed: true });
     throw error;
   }

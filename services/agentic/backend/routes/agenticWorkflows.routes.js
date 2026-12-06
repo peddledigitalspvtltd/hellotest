@@ -410,6 +410,35 @@ module.exports = async function (fastify) {
     });
   });
 
+  // SpecToScript QE reports. A report is a read-only projection of a recorded run (no separate store), shown only to people who
+  // can see the workflow run, its Stories and its Test Cases.
+  const requireQeReportAccess = async (req, projectId) => {
+    for (const permission of ["agentic_workflow.view", "requirement.view", "testcase.view"]) await requireProjectPermission(req, projectId, permission);
+  };
+  fastify.get("/agentic-workflow-qe-reports", { schema: { querystring: { type: "object", additionalProperties: false, required: ["project_id"],
+    properties: { project_id: { type: "string", minLength: 1, maxLength: 255 }, app_type_id: { type: "string", maxLength: 255 }, limit: { type: "integer", minimum: 1, maximum: 100 } } } } }, async req => {
+    await fastify.authenticate(req);
+    await requireQeReportAccess(req, req.query.project_id);
+    await validateApp(req.query.project_id, req.query.app_type_id);
+    return agenticWorkflowService.listQeReportRuns({ project_id: req.query.project_id, app_type_id: req.query.app_type_id, limit: req.query.limit });
+  });
+  const loadQeReport = async req => {
+    await fastify.authenticate(req);
+    const run = await agenticWorkflowService.getWorkflowRun(req.params.id);
+    await requireQeReportAccess(req, run.project_id);
+    if (run.workflow_snapshot?.settings?.template_id !== "spec-to-script") throw Object.assign(new Error("QE reports are produced by SpecToScript runs."), { statusCode: 404 });
+    return require("../workflows/qe/report").buildQeReport(run);
+  };
+  fastify.get("/agentic-workflow-runs/:id/qe-report", async req => loadQeReport(req));
+  // The legacy INVEST dashboard as one self-contained HTML file, to open or download. The page runs only its own toggle script.
+  fastify.get("/agentic-workflow-runs/:id/qe-report/invest", { schema: { querystring: { type: "object", additionalProperties: false, properties: { download: { type: "boolean" } } } } }, async (req, reply) => {
+    const report = await loadQeReport(req);
+    if (!report.invest.html) throw Object.assign(new Error("This run has no INVEST scores yet."), { statusCode: 404 });
+    return reply.header("Content-Type", "text/html; charset=utf-8").header("X-Content-Type-Options", "nosniff").header("Cache-Control", "private, no-store")
+      .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; sandbox allow-scripts")
+      .header("Content-Disposition", `${req.query.download ? "attachment" : "inline"}; filename="invest-${String(req.params.id).replace(/[^A-Za-z0-9_-]/g, "")}.html"`).send(report.invest.html);
+  });
+
   fastify.get("/agentic-workflow-runs/:id", async (req) => {
     await fastify.authenticate(req);
     const run = await agenticWorkflowService.getWorkflowRun(req.params.id);

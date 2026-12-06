@@ -17,6 +17,7 @@
 const { auditedClaimVerifier, specificsVerifier, verificationMode, verifyWithModel } = require("./claimVerification");
 const { applyAccessRecheck } = require("./validation");
 const { computedAnswer } = require("./computedAnswer");
+const { guideAnswer } = require("./guideAnswer");
 
 const createSynthesis = (deps) => {
   const { execution, createDeterministicLiveAnswer, createGroundedExtractiveFallback, respondWithoutModel, requestGroundedAnswer,
@@ -64,6 +65,12 @@ const createSynthesis = (deps) => {
       if (!hits.length) {
         outcome = respondWithoutModel({ status: "insufficient_context", reason: "The selected evidence is no longer available under your current permissions." });
         return { outcome, provider, model, trustedDeterministic, claimVerifier, verificationMethod };
+      }
+      // A how-to question that one built-in guide clearly answers gets that guide's own steps, with no model call.
+      const guide = guideAnswer(hits, context.route, question);
+      if (guide) {
+        retrieval.synthesis_shortcut = "verbatim_guide";
+        return { outcome: guide, provider, model, trustedDeterministic: false, claimVerifier, verificationMethod: "verbatim_guide" };
       }
       // A calculation answers the whole turn only when it was the whole plan. When the model also read other
       // records or relationships, the question may have parts the number does not cover, so it is narrated

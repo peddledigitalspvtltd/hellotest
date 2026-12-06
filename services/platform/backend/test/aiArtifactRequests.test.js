@@ -665,6 +665,43 @@ test('Story create and complete pass the selected screenshot as actual bounded v
  assert.equal(refined.suggestion.description,drafted.requirements[0].description);
  assert.deepEqual(refined.suggestion.acceptance_criteria,drafted.requirements[0].acceptance_criteria);
 });
+test('Story completion reads the Story\'s attached files as optional, citable evidence and never lets them displace or fail the request',async()=>{
+ const description='Reviewers approve invoices.\nApproval records the reviewer.',criteria=['Approval records the reviewer.'];
+ const real=require('../../../ai/backend/services/attachmentEvidence');
+ const files=[{id:'spec',name:'approval-spec.md',status:'excerpt',excerpt:'Approvers must be finance reviewers.',kind:'text'},{id:'old',name:'legacy.psd',status:'metadata_only',reason:'This file type cannot be read as Story evidence.',kind:'other'}];
+ const attached=[];
+ const mockup='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWNg+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+ const completion=providerFixture({...story,description,acceptance_criteria:criteria,field_evidence:{title:['story:story'],description:['story:story'],acceptance_criteria:['story:story','attachment:spec']}});
+ const complete=load('requirement.service',{...completion.overrides,'../db':{prepare:()=>({get:async()=>story})},'./optionalEvidenceAccess.service':{getOptionalEvidenceAccess:async()=>({'testcase.view':false})},'./aiKnowledge.service':{buildKnowledgeContextPackage:async()=>({knowledge:[]})},
+  attachmentEvidence:{...real,loadAttachmentEvidence:async input=>{attached.push(input);return {files,images:[{name:'approval-mockup.png',url:mockup}],sources:[],guidance:real.GUIDANCE,limitations:[]};}}});
+ const refined=await complete.previewRequirementOptimization({id:story.id,user,images:[referenceScreenshot]});
+ assert.equal(attached[0].entityType,'requirement');assert.equal(attached[0].records[0].id,story.id);
+ const call=completion.calls[0],content=call.body.messages.find(message=>message.role==='user').content;
+ assert.deepEqual(content.filter(part=>part.type==='image_url').map(part=>part.image_url.url).length,2,'the author\'s screenshot plus the Story mockup');
+ assert.deepEqual([...call.policy.optionalImageUrls],[mockup]);
+ const prompt=content.find(part=>part.type==='text').text;
+ assert.match(prompt,/attachment:spec/);assert.match(prompt,/Approvers must be finance reviewers/);assert.match(prompt,/story-attachments:not-inspected/);assert.match(prompt,/legacy\.psd/);assert.match(prompt,/ignore the rest without mention/);
+ assert.ok(refined.suggestion.field_evidence.acceptance_criteria.includes('attachment:spec'),'an attached file can be cited like any other evidence');
+});
+test('Test Case improvement reads the files attached to the linked Story and the Test Case as optional evidence',async()=>{
+ const real=require('../../../ai/backend/services/attachmentEvidence'),loads=[];
+ const mockup='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWNg+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+ const candidate={...validCase,steps:[{action:'Approve invoice',expected_result:'Approved'}]};
+ const fixture=providerFixture(candidate);
+ const improve=load('aiCaseAuthoring.service',{...fixture.overrides,attachmentEvidence:{...real,loadAttachmentEvidence:async input=>{loads.push(input);
+  return input.entityType==='requirement'?{files:[{id:'spec',name:'spec.md',status:'excerpt',excerpt:'Finance approves.',kind:'text'}],images:[{name:'mockup.png',url:mockup}]}:{files:[{id:'note',name:'note.txt',status:'excerpt',excerpt:'Case note',kind:'text'}],images:[]};}}});
+ await improve.previewCaseAuthoring({appType,requirement:story,test_case:{id:'case',title:'Approval',priority:3,test_case_type:'functional'},user_id:user.id,images:[referenceScreenshot]});
+ assert.deepEqual(loads.map(load=>[load.entityType,load.records[0].id]),[['requirement',story.id],['test_case','case']]);
+ const call=fixture.calls[0],content=call.body.messages.find(message=>message.role==='user').content;
+ assert.equal(content.filter(part=>part.type==='image_url').length,2);
+ const prompt=JSON.parse(content.find(part=>part.type==='text').text);
+ assert.deepEqual(prompt.attached_files.files.map(file=>file.name),['spec.md','note.txt']);
+ assert.match(prompt.attached_files.guidance,/ignore the rest without mention/);
+ assert.deepEqual(prompt.reference_images.map(image=>image.source),[undefined,'attachment']);
+ assert.deepEqual([...call.policy.optionalImageUrls],[mockup]);assert.deepEqual([...call.policy.retainedImageUrls],[mockup]);
+ // Nothing is read without a signed-in user, and an improvement without files is unchanged.
+ loads.length=0;await improve.previewCaseAuthoring({appType,requirement:story,test_case:{title:'Approval',priority:3,test_case_type:'functional'},images:[referenceScreenshot]});assert.equal(loads.length,0);
+});
 test('Test Case generation and improvement retain screenshots, configured type and priority through preview and acceptance',async()=>{
  const candidate={...validCase,description:'<p>Valid invoice approval</p><p>Approved amount is @t.amount</p>',test_case_type:'regression',parameter_values:{amount:'100'},steps:[{action:'Approve invoice for @t.amount',expected_result:'Approval is recorded'}]};
  const improveFixture=providerFixture(candidate),improve=load('aiCaseAuthoring.service',improveFixture.overrides);

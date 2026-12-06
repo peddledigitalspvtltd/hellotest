@@ -45,3 +45,9 @@ test('permission revocation and rejected provider credentials retain their autho
   const rejected = fixture({ fetch: async () => new Response('', { status: 401 }) });
   await assert.rejects(rejected.preview(input), { statusCode: 401 });
 });
+
+test('an exact date, time or timestamp is a safe synthetic value, while a real-looking phone number is not', () => {
+  const { isSafeSyntheticValue } = require('../../backend/services/aiTestDataGeneration.service')._internals;
+  for (const value of ['2027-01-14', '14/01/2027', '2027-01-14T09:30:00Z', '2027-01-14 09:30', '+1-202-555-0142', 'Avery Stone', '19.95']) assert.equal(isSafeSyntheticValue(value), true, value);
+  for (const value of ['+1 415 867 5309', 'call 415-867-5309 today', 'user@gmail.com']) assert.equal(isSafeSyntheticValue(value), false, value);
+});

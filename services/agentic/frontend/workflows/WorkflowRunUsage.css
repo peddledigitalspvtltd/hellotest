@@ -1,0 +1,8 @@
+.studio-run-usage { margin-block: 8px; font-size: .875rem; }
+.studio-run-usage summary { cursor: pointer; }
+.studio-run-usage table { width: 100%; border-collapse: collapse; margin-block: 8px; }
+.studio-run-usage :is(th, td) { padding: 6px 10px; text-align: end; font-variant-numeric: tabular-nums; border-block-end: 1px solid var(--border); }
+.studio-run-usage :is(th:first-child, thead th) { text-align: start; }
+.studio-run-usage thead th { color: var(--text-secondary, currentColor); font-weight: 600; }
+.studio-run-usage tfoot :is(th, td) { border-block-end: 0; font-weight: 600; }
+.studio-run-usage small { display: block; color: var(--text-secondary, currentColor); font-weight: 400; }

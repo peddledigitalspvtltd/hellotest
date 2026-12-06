@@ -170,6 +170,7 @@ function validateRelationKinds(type, source, target) {
   const pairs = {
     TESTS: source.entity_type === 'test_case' && target.entity_type === 'requirement',
     EXECUTED_IN: source.entity_type === 'test_case' && target.entity_type === 'execution',
+    AUTOMATES: source.entity_type === 'test_case' && target.entity_type === 'test_case',
     HAS_DEFECT: ['requirement', 'test_case', 'execution'].includes(source.entity_type) && target.entity_type === 'bug'
   };
   if (pairs[type] === false) throw fail('This relationship type does not fit the selected record kinds.');

@@ -172,3 +172,39 @@ test("copied and exported answers carry stacked charts and every additional visu
   assert.match(content, /- passed · 8 \[second\]/);
   assert.doesNotMatch(content, /undefined/);
 });
+
+test("a stacked chart request uses the cited calculation that has two dimensions, and never degrades to a pie", () => {
+  const flat = { computed_fact: true, metric: "count", entity: "test runs", group_by: "status", complete: true, partition: true, total: 10,
+    series: [{ label: "passed", value: 8 }, { label: "failed", value: 2 }] };
+  const runs = { ...evidence(flat), evidence_id: "runs", source_id: "live-project-project-aggregate-runs", title: "Computed count of test runs by status" };
+  const claims = [{ statement: "Runs passed mostly.", citation_ids: ["runs"] }, { statement: "Defects split across status and severity.", citation_ids: ["computed"] }];
+  const both = answer(packet("How healthy is the sprint? Show it as a stacked chart.", [runs, evidence()]), undefined, claims);
+  assert.equal(both.presentation.recommended_type, "STACKED_BAR_CHART", "the calculation that can be stacked is the primary visual");
+  assert.ok(both.presentation.structured_payload.items.every(item => item.evidence_ids[0] === "computed"));
+  const onlyFlat = answer(packet("How healthy is the sprint? Show it as a stacked chart.", [runs]), undefined, [claims[0]]);
+  assert.equal(onlyFlat.presentation.recommended_type, "BAR_CHART", "one dimension cannot be stacked, but it is still drawn, not turned into shares");
+});
+
+test("an answer the evidence cannot support says which sources were reviewed", () => {
+  const reviewed = answer(packet("What is the pager phone number?", [{ ...evidence(), title: "Settlement Reconciliation Runbook" }]), undefined, []);
+  assert.equal(reviewed.status, "insufficient_context");
+  assert.match(reviewed.summary, /reviewed: Settlement Reconciliation Runbook\)/);
+  const none = answer(packet("What is the pager phone number?", []), undefined, []);
+  assert.match(none.summary, /does not support a grounded answer yet/);
+});
+
+test("a bulleted or numbered request over an exact calculation lists each group instead of drawing a chart", () => {
+  const flat = { computed_fact: true, metric: "count", entity: "test runs", group_by: "status", complete: true, partition: true, total: 10,
+    series: [{ label: "completed", value: 5 }, { label: "failed", value: 5 }] };
+  const runs = { ...evidence(flat), evidence_id: "runs", source_id: "live-project-project-aggregate-runs", title: "Computed count of test runs by status" };
+  const claims = [{ statement: "Five runs completed and five failed.", citation_ids: ["runs"] }];
+  const bullets = answer(packet("Break down test runs by status as bullets.", [runs]), undefined, claims);
+  assert.equal(bullets.presentation.recommended_type, "BULLET_LIST");
+  assert.deepEqual(bullets.presentation.structured_payload.items.map(item => item.text), ["completed · 5", "failed · 5"]);
+  assert.equal(bullets.presentation.structured_payload.ordered, undefined);
+  const numbered = answer(packet("Break down test runs by status as a numbered list.", [runs]), undefined, claims);
+  assert.equal(numbered.presentation.structured_payload.ordered, true);
+  assert.ok(numbered.presentation.structured_payload.items.every(item => item.evidence_ids[0] === "runs"));
+  const pie = answer(packet("Break down test runs by status as a pie chart.", [runs]), undefined, claims);
+  assert.equal(pie.presentation.recommended_type, "PIE_CHART", "a chart request is unchanged");
+});

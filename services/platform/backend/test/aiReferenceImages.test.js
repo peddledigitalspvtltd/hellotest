@@ -166,3 +166,26 @@ test('a bounded valid WebP raster keeps native vision support and wrong step pla
  const url='data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA';assert.equal(normalizeReferenceImages([{url}])[0].url,url);
  assert.throws(()=>validateNativeArtifactOutput('ai.case_authoring.full_case',{...validCase,steps:[{action:'Submit request',expected_result:'Success',step_type:'guess-platform'}]}),{code:'AI_NATIVE_CONTRACT_INVALID'});
 });
+
+test('images from saved attachments are optional input: shed when the model cannot see or the allowance is full, never when the author supplied them',()=>{
+ const optional=new Set(['data:image/png;base64,'+png.split(',')[1]]);
+ const story={name:'Mockup.png',url:png};
+ const content=[{type:'text',text:'Write cases'},{type:'image_url',image_url:{url:png}}];
+ const payload={messages:[{role:'user',content}]};
+ const dropped=applyReferenceImagePolicy(payload,{integration:{config:{supports_vision:false}},optionalUrls:new Set([png])});
+ assert.equal(typeof dropped.messages[0].content,'string');
+ assert.match(dropped.messages[0].content,/^Write cases[\s\S]*not delivered/);
+ assert.throws(()=>applyReferenceImagePolicy(payload,{integration:{config:{supports_vision:false}}}),{code:'AI_VISION_UNSUPPORTED'});
+ // An author's own image keeps the request strict even when a saved attachment image is also present.
+ const other='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWNg+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+ const mixed={messages:[{role:'user',content:[{type:'text',text:'x'},{type:'image_url',image_url:{url:png}},{type:'image_url',image_url:{url:other}}]}]};
+ assert.throws(()=>applyReferenceImagePolicy(mixed,{integration:{config:{supports_vision:false}},optionalUrls:new Set([png])}),{code:'AI_VISION_UNSUPPORTED'});
+ // Over the allowance: the optional ones go first and the author's image is kept.
+ const crowded={messages:[{role:'user',content:[{type:'text',text:'x'},{type:'image_url',image_url:{url:other}},...Array.from({length:6},(_,index)=>({type:'image_url',image_url:{url:png+'#'+index}}))]}]};
+ assert.ok(story);
+ const policy={max_images:3,max_total_chars:950000,detail:'low'};
+ assert.throws(()=>applyReferenceImagePolicy(crowded,{policy}));
+ const kept=applyReferenceImagePolicy(crowded,{policy,optionalUrls:new Set(Array.from({length:6},(_,index)=>png+'#'+index))});
+ assert.deepEqual(kept.messages[0].content.filter(part=>part.type==='image_url').map(part=>part.image_url.url),[other]);
+ assert.ok(optional.size===1);
+});

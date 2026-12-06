@@ -39,6 +39,14 @@ function toJsAssertionLiteral(value) {
     }
     return quoteJsString(normalized);
 }
+const COMPARISON_MATCHERS = { eq: "toEqual", ne: "not.toEqual", contains: "toContain", lt: "toBeLessThan", lte: "toBeLessThanOrEqual", gt: "toBeGreaterThan", gte: "toBeGreaterThanOrEqual" };
+/** One assertion for a JSON field or header, honouring its comparison. The runner, the editor snippet and the exported spec share this. */
+function operatorAssertion(expression, operator, literal, raw) {
+    const comparison = String(operator || "eq");
+    if (comparison === "exists") return `expect(${expression}).toBeDefined();`;
+    if (comparison === "matches") return `expect(String(${expression})).toMatch(new RegExp(${quoteJsString(raw || "")}));`;
+    return `expect(${expression}).${COMPARISON_MATCHERS[comparison] || "toEqual"}(${literal});`;
+}
 export function buildApiValidationAssertionCode(validation, responseVar) {
     const target = normalizeRichText(validation.target);
     const expected = normalizeRichText(validation.expected);
@@ -47,7 +55,7 @@ export function buildApiValidationAssertionCode(validation, responseVar) {
         case "header_present":
             return `expect(${responseVar}.headers[${quoteJsString(target || "content-type")}]).toBeDefined();`;
         case "header":
-            return `expect(${responseVar}.headers[${quoteJsString(target || "content-type")}]).toBe(${quoteJsString(expected || "")});`;
+            return operatorAssertion(`${responseVar}.headers[${quoteJsString((target || "content-type").toLowerCase())}]`, validation.operator, quoteJsString(expected || ""), expected);
         case "body_not_contains":
             return `expect(String(${responseVar}.body)).not.toContain(${quoteJsString(expected || "")});`;
         case "body_contains":
@@ -56,8 +64,11 @@ export function buildApiValidationAssertionCode(validation, responseVar) {
             return `expect(validateJsonSchema(${responseVar}.body, JSON.parse(${apiAssertionParameterExpression(expected || target) || quoteJsString(expected || target)}))).toEqual({ valid: true });`;
         case "response_time":
             return `expect(Number(${expectedExpression}) > 0 && Number.isFinite(Number(${expectedExpression}))).toBe(true); expect(${responseVar}.durationMs).toBeLessThanOrEqual(${/^\d+(?:\.\d+)?$/.test(expected) ? Number(expected) : `Number(${expectedExpression})`});`;
-        case "json_path":
-            return `expect(readJsonPath(${responseVar}.body, ${quoteJsString(target || "$")})).toEqual(${toJsAssertionLiteral(expected)});`;
+        case "json_path": {
+            const expression = `readJsonPath(${responseVar}.body, ${quoteJsString(target || "$")})`;
+            const literal = apiAssertionParameterExpression(expected) ? `parseApiExpected(${apiAssertionParameterExpression(expected)})` : toJsAssertionLiteral(expected);
+            return operatorAssertion(expression, validation.operator, literal, expected);
+        }
         case "status":
         default:
             return /^\d{3}$/.test(expected) ? `expect(${responseVar}.status).toBe(${Number(expected)});`

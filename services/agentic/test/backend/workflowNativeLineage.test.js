@@ -333,3 +333,35 @@ test('executing a selected loop body step cannot dispatch a downstream body writ
   assert.equal(insert.mock.callCount(), 0);
   assert.equal(dispatch.mock.callCount(), 0);
 });
+
+test('Build exposes the agent decisions as bounded plain text and never the control refs or provider payloads behind them', () => {
+  const { projectAutomationScriptOutput } = require('../../backend/workflows/automationScriptOutput');
+  const draft = {steps:[{id:'one',step_order:1,step_type:'web'}],
+    live_validation:{status:'blocked',kind:'application_blocker',reason:'Which control?',stopped_at_step_order:1,needs_decision:true,model_asserted:true,
+      questions:[{id:'q1',question:'Which control starts creation?',options:[{label:'Create role',value:'e4'}]}],raw_snapshot:'PRIVATE_SNAPSHOT'},
+    intent_review:[
+      {step_order:1,mode:'reconcile',resolution:'use_equivalent',ref:'e16',provider_payload:'RAW_PROVIDER_BODY',
+        equivalents:[{authored_label:'Username',name:'Email',role:'textbox',confidence:'high',ref:'e16'}]},
+      {step_order:2,mode:'plan',resolution:'proceed'},{step_order:3,mode:'plan',resolution:'teleport'}
+    ]};
+  const [projected] = projectAutomationScriptOutput({artifact_task:'automation-engineer',data:[{automation:[draft]}]}).data[0].automation;
+  assert.deepEqual(projected.intent_review, [{step_order:1,mode:'reconcile',resolution:'use_equivalent',
+    equivalents:[{authored_label:'Username',name:'Email',role:'textbox',confidence:'high',rationale:''}]}]);
+  assert.equal(projected.live_validation.needs_decision, true);
+  assert.equal(projected.live_validation.questions[0].options[0].label, 'Create role');
+  assert.doesNotMatch(JSON.stringify(projected), /PRIVATE_SNAPSHOT|RAW_PROVIDER_BODY|"ref"/);
+});
+
+test('Build shows the routes it tried and the fields it filled when a section still could not continue', () => {
+  const { projectAutomationScriptOutput } = require('../../backend/workflows/automationScriptOutput');
+  const draft = {steps:[{id:'one',step_order:1,step_type:'web'}],
+    live_validation:{status:'blocked',kind:'application_blocker',reason:'No Sprint control. Tried 2 alternative routes.',stopped_at_step_order:1,
+      explored_routes:[{rank:1,role:'button',name:'Product Management',action:'expand',ref:'e2'},{rank:2,name:'Test Plan',action:'open'}],completed_form_fields:['Sprint name'],raw_snapshot:'PRIVATE_SNAPSHOT'},
+    intent_review:[{step_order:1,mode:'reconcile',resolution:'explore',alternatives:[{rank:1,role:'button',name:'Product Management',action:'expand',rationale:'Collapsed group.',ref:'e2'}]}]};
+  const [projected] = projectAutomationScriptOutput({artifact_task:'automation-engineer',data:[{automation:[draft]}]}).data[0].automation;
+  assert.deepEqual(projected.live_validation.explored_routes.map(route => [route.rank, route.name, route.action]), [[1,'Product Management','expand'],[2,'Test Plan','open']]);
+  assert.deepEqual(projected.live_validation.completed_form_fields, ['Sprint name']);
+  assert.equal(projected.intent_review[0].resolution, 'explore');
+  assert.equal(projected.intent_review[0].alternatives[0].rationale, 'Collapsed group.');
+  assert.doesNotMatch(JSON.stringify(projected), /PRIVATE_SNAPSHOT|"ref"/);
+});

@@ -113,7 +113,22 @@ exports.fetchLlmWithRetry = async (url, init = {}, options = {}) => {
     if (![400, 413, 422].includes(response.status)) break;
     const detail = await response.clone().text();
     if (require('./aiReferenceImages').isVisionRejection(response.status, detail) && prepared.payload?.messages?.some(message => Array.isArray(message.content) && message.content.some(part => part?.type === 'image_url'))) {
-      throw Object.assign(new Error('The selected model rejected reference images. Select a vision-capable integration or remove the images; no text-only generation was substituted.'), { code: 'AI_VISION_UNSUPPORTED', statusCode: 422 });
+      // Images read from saved attachments are optional: send the request again without them rather than failing it.
+      // An image the author supplied is a requirement, so its rejection still stops the request.
+      const optional = options.optionalImageUrls instanceof Set ? options.optionalImageUrls : new Set();
+      const body = JSON.parse(init.body);
+      const images = body.messages.flatMap(message => Array.isArray(message.content) ? message.content : []).filter(part => part?.type === 'image_url');
+      if (!images.length || !optional.size || !images.every(part => optional.has(part.image_url?.url))) {
+        throw Object.assign(new Error('The selected model rejected reference images. Select a vision-capable integration or remove the images; no text-only generation was substituted.'), { code: 'AI_VISION_UNSUPPORTED', statusCode: 422 });
+      }
+      options.onOptionalImagesDropped?.({ operation, reason: 'model_rejected_images', count: images.length });
+      console.warn(JSON.stringify({ event: 'llm.optional_images_dropped', operation, status_code: response.status }));
+      const next = { ...init, body: JSON.stringify(require('./aiReferenceImages').withoutImages(body, url => optional.has(url))) };
+      const remaining = timeoutMs - (Date.now() - startedAt);
+      if (remaining < 1000 || init.signal?.aborted) break;
+      init = next;
+      response = await request(init, remaining);
+      continue;
     }
     let next = options.compatibility === false ? null : compatibleChatRequest(init, response.status, detail);
     if (!next && streaming && options.compatibility !== false && /\bstream(?:ing)?\b/i.test(detail)

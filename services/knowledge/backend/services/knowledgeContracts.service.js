@@ -2,6 +2,7 @@ const { aiInstructionBlock } = require('@hellotest/platform/backend/src/utils/ai
 const { createHash, randomUUID: uuid } = require("crypto");
 const { VERSION, PRESENTATIONS, STAGES, JSON_SCHEMAS, MODEL_ANSWER_SCHEMA, validateContract, validateNode, contractError } = require("./knowledgeContractSchemas.service");
 const { validateGroundedClaims, validatePresentation, normalizeClaimText } = require("./knowledgeGrounding.service");
+const { claimPresentation, recordsTable } = require("./knowledgeClaimPresentation");
 const { additionalPresentations, computedPresentation, isComputedSource, readComputedFact } = require("./knowledgeChartGrounding");
 const { groupParagraphs, renderParagraph, renderAnswerBody } = require("./knowledgeAnswerBody");
 const {validContentScope,witnessVisible} = require('./knowledgeGraphEvidence');
@@ -540,7 +541,13 @@ const buildAnswerContract = ({ outcome, contextPacket, terminationReason, claimV
   };
   const rendered = claims.map(claim => `${claim.classification === "INTERPRETATION" ? "Interpretation: " : ""}${claim.statement} ${claim.evidence_ids.map(id => `[${id}]`).join(" ")}`);
   const paragraphs = groupParagraphs(claims);
-  const summary = paragraphs.length ? renderParagraph(paragraphs[0]) : fallback[status] || fallback.insufficient_context;
+  // An answer the evidence does not support still says what was looked at, so "not in the knowledge" is distinguishable from
+  // "nothing was searched". Only titles of evidence the caller was already authorised to read are named.
+  const reviewed = status === "insufficient_context" ? [...new Set(asArray(packet.evidence).map(item => String(item?.title || "").replace(/\s+/g, " ").trim().slice(0, 80)).filter(Boolean))].slice(0, 3) : [];
+  const insufficientText = reviewed.length
+    ? `The sources reviewed do not state an answer to this question (reviewed: ${reviewed.join("; ")}). Add the missing information to the Knowledge Repo, or refine the question and try again.`
+    : fallback.insufficient_context;
+  const summary = paragraphs.length ? renderParagraph(paragraphs[0]) : status === "insufficient_context" ? insufficientText : fallback[status] || fallback.insufficient_context;
   const approved = new Set(claims.map(claim => normalizeClaimText(claim.statement)));
   const originalSections = [structure.summary || result.content, ...asArray(structure.findings), ...asArray(structure.recommendations)].filter(value => typeof value === "string" && value.trim());
   const rejectedSections = originalSections.filter(value => !approved.has(normalizeClaimText(value))).length;
@@ -581,10 +588,18 @@ const buildAnswerContract = ({ outcome, contextPacket, terminationReason, claimV
   const presentation = validatePresentation(plainTextRequested ? undefined : structure.presentation || result.presentation, packet, claims);
   const isProviderFallback = status === "provider_unavailable" && (result.safety?.deterministic_live_answer === true || trustedComputed);
   const computed = status === "answered" || isProviderFallback ? computedPresentation(packet, claims, presentation.presentation.recommended_type) : null;
-  const requestedBullets = !plainTextRequested && /\b(?:bullet(?:ed)? (?:list|points|summary)|in bullets)\b/i.test(displayQuestion);
+  const requestedBullets = !plainTextRequested && /\b(?:bullet(?:ed)? (?:list|points|summary)|(?:in|as) bullets)\b/i.test(displayQuestion);
   const bullets = requestedBullets && presentation.presentation.recommended_type !== "BULLET_LIST" && claims.length && claims.every(claim => claim.statement.length <= 2000)
     ? { recommended_type: "BULLET_LIST", structured_payload: { items: claims.map(claim => ({ text: claim.statement, evidence_ids: claim.evidence_ids })) } } : null;
-  const primaryPresentation = bullets || computed || presentation.presentation;
+  // Tables, lists and procedures built from the claims that already passed grounding, for a request the model's own
+  // verbatim-only presentation could not satisfy.
+  const records = !bullets && !computed && (status === "answered" || isProviderFallback)
+    ? recordsTable({ question: displayQuestion, claims, evidence: packet.evidence, current: presentation.presentation.recommended_type }) : null;
+  const claimBased = !bullets && !computed && !records && (status === "answered" || isProviderFallback)
+    ? claimPresentation({ question: displayQuestion, claims, current: presentation.presentation.recommended_type,
+      productGuide: packet.retrieval?.context_route?.query_category === "tool_help" }) : null;
+  // A list asked for over an exact calculation is read from the calculation (one item per group), not from the sentences about it.
+  const primaryPresentation = computed?.recommended_type === "BULLET_LIST" ? computed : bullets || computed || records || claimBased || presentation.presentation;
   const extraPresentations = status === "answered" || isProviderFallback ? additionalPresentations(packet, claims, primaryPresentation) : [];
   const answer = {
     ...contractFields("AnswerContract"),

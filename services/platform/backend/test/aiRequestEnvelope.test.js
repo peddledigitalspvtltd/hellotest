@@ -109,3 +109,28 @@ test('a boundary failure after a paid candidate cannot invite an outer generatio
  }}),error=>error.code==='DEPENDENCY_CIRCUIT_OPEN'&&error.retryable===false&&error.nonRetryable===true&&error.generation_received===true);
  assert.equal(calls,1);
 });
+
+const pixel='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==';
+const imageBody=urls=>({method:'POST',body:JSON.stringify({model:'gpt-4.1',response_format:{type:'json_object'},messages:[{role:'system',content:'Return the declared JSON output.'},
+ {role:'user',content:[{type:'text',text:'Review the Story and its mockups.'},...urls.map(url=>({type:'image_url',image_url:{url}}))]}]})});
+const visionRefusal=()=>new Response(JSON.stringify({error:{message:'This model does not support image input (image_url is not supported).'}}),{status:400,headers:{'content-type':'application/json'}});
+
+test('a model that refuses images is asked again without the images read from attachments, and is told they were not delivered',async t=>{
+ const api=client({id:'ai.quality.portfolio_insights',config:{}}),calls=[],dropped=[];
+ t.mock.method(globalThis,'fetch',async(_url,init)=>{const request=JSON.parse(init.body);calls.push(request);
+  return JSON.stringify(request).includes('image_url')?visionRefusal():completion({status:'ready'});});
+ const response=await api.fetchLlmWithRetry('https://vision.example/v1/chat/completions',imageBody([pixel]),{maxAttempts:1,optionalImageUrls:new Set([pixel]),onOptionalImagesDropped:event=>dropped.push(event)});
+ assert.equal(response.status,200);assert.equal(calls.length,2);
+ assert.equal(JSON.stringify(calls[1]).includes('image_url'),false);
+ assert.match(JSON.stringify(calls[1].messages.at(-1).content),/not delivered/);assert.match(JSON.stringify(calls[1].messages.at(-1).content),/Review the Story and its mockups/);
+ assert.deepEqual(dropped.map(event=>[event.reason,event.count]),[['model_rejected_images',1]]);
+});
+
+test('an image the author supplied is still a requirement: its rejection stops the request without a text-only substitute',async t=>{
+ const api=client({id:'ai.quality.portfolio_insights',config:{}}),calls=[];
+ t.mock.method(globalThis,'fetch',async(_url,init)=>{calls.push(JSON.parse(init.body));return visionRefusal();});
+ await assert.rejects(api.fetchLlmWithRetry('https://vision.example/v1/chat/completions',imageBody([pixel]),{maxAttempts:1}),{code:'AI_VISION_UNSUPPORTED'});
+ assert.equal(calls.length,1);
+ calls.length=0;
+ await assert.rejects(api.fetchLlmWithRetry('https://vision.example/v1/chat/completions',imageBody([pixel,'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWNg+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==']),{maxAttempts:1,optionalImageUrls:new Set([pixel])}),{code:'AI_VISION_UNSUPPORTED'});
+});

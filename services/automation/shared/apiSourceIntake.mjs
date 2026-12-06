@@ -1,7 +1,8 @@
 import { parse as parseYaml } from 'yaml';
 import { parse as parseScript } from 'acorn';
-import { linkOpenApiSteps, openApiJsonResponseValidation, openApiRequestExample } from './openApiResponseContract.mjs';
+import { inferOpenApiLinks, linkOpenApiSteps, openApiJsonResponseValidation, openApiRequestExample } from './openApiResponseContract.mjs';
 import { inferHarResponseBindings } from './harResponseBindings.mjs';
+import { observedResponseValidations } from './apiResponseInference.mjs';
 import { API_HAR_ARCHIVE_LIMITS, readHarArchive } from './apiSourceArchive.mjs';
 
 export const API_SOURCE_LIMITS = Object.freeze({ maxBytes:2 * 1024 * 1024, maxRequests:200, maxDepth:40, ...API_HAR_ARCHIVE_LIMITS });
@@ -341,7 +342,15 @@ function fromPostman(document,ctx) {
       if(statuses.length>1)ctx.warnings.add('A Postman request has multiple example statuses. No single expected status was chosen for it.');
       const checks=postmanChecks(events,ctx,scoped);
       const validations=[...checks.validations];
-      if(!checks.hasStatusChecks&&!checks.unsupported&&statuses.length===1)validations.unshift({kind:'status',expected:String(statuses[0])});
+      if(!checks.hasStatusChecks&&!checks.unsupported&&statuses.length===1){
+        validations.unshift({kind:'status',expected:String(statuses[0])});
+        // A single saved example also shows the response shape, but only when the collection's own tests assert nothing about it.
+        const example=list(item.response).find(row=>Number(row.code)===statuses[0]);
+        if(example&&!checks.validations.length){
+          const shape=observedResponseValidations({status:statuses[0],contentType:list(example.header).find(row=>/^content-type$/i.test(row.key))?.value||(example._postman_previewlanguage==='json'?'application/json':''),body:typeof example.body==='string'?example.body:undefined});
+          validations.push(...shape.filter(check=>check.kind!=='status'));
+        }
+      }
       addStep(steps,ctx,{method:request.method,url,headers,query_params,body_mode,body,captures:checks.captures,validations},item.name,undefined,scoped);
     }
   };
@@ -366,14 +375,17 @@ function fromHar(document,ctx) {
     // query list fills in structured-only captures without duplicating that URL.
     const query_params = text(request.url).split('#',1)[0].includes('?') ? [] : list(request.queryString);
     const cookies = headers.some(row=>/^cookie$/i.test(row.key)) ? [] : list(request.cookies);
-    const status=Number(entry.response?.status);
-    addStep(steps,ctx,{method:request.method,url:request.url,headers,query_params,cookies,body_mode:!body?'none':mime.includes('json')?'json':mime.includes('x-www-form-urlencoded')||fields.length?'form':mime.includes('xml')?'xml':'text',body,validations:status>=100&&status<=599?[{kind:'status',expected:String(status)}]:[]});
+    const response=object(entry.response),content=object(response.content);
+    const responseType=text(content.mimeType||list(response.headers).find(row=>/^content-type$/i.test(row.name))?.value);
+    // The observed status, media type and response SHAPE (field names and types, never values) become the assertions.
+    const validations=observedResponseValidations({status:response.status,contentType:responseType,body:content.encoding?undefined:content.text});
+    addStep(steps,ctx,{method:request.method,url:request.url,headers,query_params,cookies,body_mode:!body?'none':mime.includes('json')?'json':mime.includes('x-www-form-urlencoded')||fields.length?'form':mime.includes('xml')?'xml':'text',body,validations});
   }
   if(inferHarResponseBindings(steps,entries)){
     for(const step of steps)step.expected_result=[step.expected_result,...step.api_request.captures.map(describeResponseCapture)].filter(Boolean).join(' ');
     ctx.warnings.add('Unique response identifiers were linked to later requests on the same API. Review the generated captures and bindings alongside the observed statuses.');
   }
-  ctx.warnings.add('HAR requests and observed statuses are imported as recorded. Review volatile IDs, request order, authentication and expected behavior before running.');
+  ctx.warnings.add('HAR requests are imported as recorded. Each response became a status, media-type and JSON-shape check (field names and types, never values). Review volatile IDs, request order, authentication and expected behavior before running.');
   return {title:'Imported HAR API journey',steps};
 }
 
@@ -621,6 +633,7 @@ function fromOpenApi(document,ctx) {
       }});
     }
   }
+  if(inferOpenApiLinks(operations,resolve))ctx.warnings.add('A created resource id was linked to the later requests on that resource, read from the routes and the documented response. Review the generated captures.');
   const linkedSteps=linkOpenApiSteps(operations,resolve,()=>ctx.warnings.add('An OpenAPI response Link needs review. Only unambiguous response values with a documented request parameter can be wired automatically.'));
   for(const step of linkedSteps)if(step.api_request.captures.length)step.expected_result=[step.expected_result,...step.api_request.captures.map(describeResponseCapture)].filter(Boolean).join(' ');
   const referenced=new Set([...JSON.stringify(linkedSteps).matchAll(/@t\.([a-z][\w-]*)/gi)].map(match=>match[1]));

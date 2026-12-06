@@ -25,6 +25,32 @@ function projectIssue(issue) {
   };
 }
 
+const intentModes = new Set(['plan','reconcile','fidelity']);
+const intentResolutions = new Set(['use_equivalent','decompose','explore','ask_user','blocked','fidelity']);
+const clip = (value, length) => typeof value === 'string' ? value.replace(/\s+/g,' ').trim().slice(0, length) : '';
+/** Routes tried or ranked when a control was not on the page: bounded plain text, no refs. */
+const projectRoutes = routes => list(routes).slice(0, 3).map((route, index) => ({rank:Number.isSafeInteger(route?.rank) && route.rank >= 1 && route.rank <= 9 ? route.rank : index + 1,
+  role:clip(route?.role, 40), name:clip(route?.name, 120), action:['expand','open'].includes(route?.action) ? route.action : 'open',
+  ...(clip(route?.rationale, 240) ? {rationale:clip(route.rationale, 240)} : {})})).filter(route => route.name);
+/** Agent decisions about wording, granularity and fidelity: bounded plain text, no refs, evidence or provider payloads. */
+function projectIntentReview(items) {
+  return list(items).slice(0, 60).flatMap(item => {
+    if (!intentModes.has(item?.mode) || !intentResolutions.has(item.resolution)) return [];
+    const questions = list(item.questions).slice(0, 3).map((question, index) => ({
+      id: /^q[1-9]$/.test(question?.id) ? question.id : `q${index + 1}`, question: clip(question?.question, 300),
+      options: list(question?.options).slice(0, 4).map(option => ({label:clip(option?.label, 80), value:clip(option?.value, 120)})).filter(option => option.label)
+    })).filter(question => question.question);
+    const equivalents = list(item.equivalents).slice(0, 4).map(match => ({authored_label:clip(match?.authored_label, 120), name:clip(match?.name, 120), role:clip(match?.role, 40),
+      confidence:['high','medium','low'].includes(match?.confidence) ? match.confidence : 'low', rationale:clip(match?.rationale, 240)})).filter(match => match.authored_label && match.name);
+    const substeps = list(item.substeps).slice(0, 6).map(step => clip(step, 240)).filter(Boolean);
+    const alternatives = projectRoutes(item.alternatives);
+    const gaps = list(item.gaps).slice(0, 4).map(gap => ({kind:clip(gap?.kind, 60), detail:clip(gap?.detail, 200)})).filter(gap => gap.kind && gap.detail);
+    return [{...(Number.isSafeInteger(item.step_order) ? {step_order:item.step_order} : {}), mode:item.mode, resolution:item.resolution,
+      ...(equivalents.length ? {equivalents} : {}), ...(substeps.length ? {substeps} : {}), ...(questions.length ? {questions} : {}), ...(alternatives.length ? {alternatives} : {}), ...(gaps.length ? {gaps} : {}),
+      ...(clip(item.summary, 400) ? {summary:clip(item.summary, 400)} : {})}];
+  });
+}
+
 function projectVerification(draft, receipt) {
   const result = draft.verification;
   if (!result || incompleteAutomation(draft)) return undefined;
@@ -69,7 +95,11 @@ function projectScript(draft) {
     ...(needsExecutionReview(draft) ? {review_required:true} : {}),
     ...(draft.required_inputs ? {required_inputs:projectIssue(draft.required_inputs)} : {}),
     ...(Array.isArray(draft.blocked_steps) ? {blocked_steps:projectIssue(draft).blocked_steps} : {}),
-    ...(draft.live_validation?.status === 'blocked' ? {live_validation:select(draft.live_validation,['status','reason','stopped_at_step_id','stopped_at_step_order','observation_error_code'])} : {}),
+    ...(draft.live_validation?.status === 'blocked' ? {live_validation:{...select(draft.live_validation,['status','reason','kind','stopped_at_step_id','stopped_at_step_order','observation_error_code','needs_decision','model_asserted','questions']),
+      ...(projectRoutes(draft.live_validation.explored_routes).length ? {explored_routes:projectRoutes(draft.live_validation.explored_routes)} : {}),
+      ...(list(draft.live_validation.completed_form_fields).length ? {completed_form_fields:list(draft.live_validation.completed_form_fields).filter(name => typeof name === 'string').map(name => clip(name, 80)).filter(Boolean).slice(0, 12)} : {})}} : {}),
+    ...(draft.token_usage && typeof draft.token_usage === 'object' ? {token_usage:Object.fromEntries(['calls','prompt_tokens','completion_tokens','cached_tokens','total_tokens','budget','compactions','recoveries','used_ratio'].filter(key=>Number.isFinite(draft.token_usage[key]) && draft.token_usage[key] >= 0).map(key=>[key,draft.token_usage[key]]))} : {}),
+    ...(Array.isArray(draft.intent_review) && draft.intent_review.length ? {intent_review:projectIntentReview(draft.intent_review)} : {}),
     ...(draft.side_effects?.browser_effect_dispatched ? {side_effects:{browser_effect_dispatched:true}} : {})
   };
 }

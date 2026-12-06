@@ -45,7 +45,7 @@ export function assistantMessageMarkdown(message: KnowledgeAssistantMessage) {
       if (excerptsOnly) sections.push("Retrieved source excerpts. The model could not complete an answer.");
       sections.push(prose(answer.proseGroups) || answer.summary);
     } else if (type === "BULLET_LIST") {
-      sections.push((payload.items as KnowledgeBullet[]).map(item => `- ${attributed(item.text.replace(/\s*\n\s*/g, " "), item.classification)}${refs(item.evidence_ids)}`).join("\n"));
+      sections.push((payload.items as KnowledgeBullet[]).map((item, index) => `${payload.ordered === true ? `${index + 1}.` : "-"} ${attributed(item.text.replace(/\s*\n\s*/g, " "), item.classification)}${refs(item.evidence_ids)}`).join("\n"));
     } else if (isKnowledgeChart(type)) {
       const data = payload as KnowledgeChartData;
       if (data.title) sections.push(data.title);

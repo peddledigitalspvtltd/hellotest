@@ -23,9 +23,21 @@ export function recordedSprintSubject(result: Record<string, unknown>) {
   return (typeof row?.title === 'string' && row.title) || (typeof row?.story?.title === 'string' && row.story.title) || undefined;
 }
 
+/** "- Objective: … - Scope: …" arrives as one run-in paragraph; show each labelled part on its own line. */
+export function describeCase(description?: string) {
+  const text = String(description || '').trim();
+  if (!text) return [];
+  const parts = text.split(/(?:^|\s)-\s+(?=[A-Z][A-Za-z ]{2,30}:\s)/).map(part => part.trim()).filter(Boolean);
+  const labelled = parts.map(part => /^([A-Z][A-Za-z ]{2,30}):\s+([\s\S]+)$/.exec(part)).filter((match): match is RegExpExecArray => Boolean(match));
+  return labelled.length >= 2 && labelled.length === parts.length ? labelled.map(match => ({ label: match[1], text: match[2].trim() })) : [{ label: '', text }];
+}
+
 export function WorkflowManualCaseJourney({ draft }: { draft: SprintDraft }) {
+  const brief = describeCase(draft.description);
   return <div className="studio-sprint-journey">
-    {draft.description && <p>{draft.description}</p>}
+    {brief.length === 1 && !brief[0].label ? <p>{brief[0].text}</p> : brief.length > 0 && <dl className="studio-sprint-brief" aria-label="About this Test Case">
+      {brief.map(item => <div key={item.label}><dt>{item.label}</dt><dd>{item.text}</dd></div>)}
+    </dl>}
     {draft.gherkin_document ? <pre aria-label="Test scenario">{draft.gherkin_document}</pre> : draft.steps?.length ? <ol aria-label="Test Case steps">
       {draft.steps.map((step, index) => <li key={index}>
         <strong>{String(step.action || '')}</strong>

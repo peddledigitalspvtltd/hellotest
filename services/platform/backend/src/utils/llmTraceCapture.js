@@ -69,7 +69,7 @@ function generationCorrelation(scope, { includeWorkflowDraft = false } = {}) {
     ? scope.workflow_case_draft_id : null;
   if (includeWorkflowDraft && workflowDraft) result.workflow_case_draft_id = workflowDraft;
   if (Number.isSafeInteger(scope.completion_attempt) && scope.completion_attempt > 0 && scope.completion_attempt <= 100) result.completion_attempt = scope.completion_attempt;
-  const sectionScopes=['section_attempt','section_semantic_review','section_prerequisite_review','upstream_browser_actor','upstream_prerequisite_review','upstream_source','upstream_instruction_mapping','upstream_api_source'];
+  const sectionScopes=['section_attempt','section_semantic_review','section_prerequisite_review','upstream_browser_actor','upstream_prerequisite_review','upstream_intent_resolution','upstream_source','upstream_instruction_mapping','upstream_api_source'];
   if (['case_attempt',...sectionScopes,'case_metadata','flow_plan'].includes(scope.generation_scope) && (result.test_case_id || workflowDraft)) {
     result.generation_scope = scope.generation_scope;
     if (sectionScopes.includes(scope.generation_scope) && Number.isSafeInteger(scope.section_attempt) && scope.section_attempt > 0 && scope.section_attempt <= 3) result.section_attempt = scope.section_attempt;

@@ -1,0 +1,36 @@
+.knowledge-overview { display: grid; gap: 1.1rem; padding: 1.1rem 1.2rem; border: 1px solid var(--border-color, #dfe7eb); border-radius: 12px; background: var(--surface-subtle, #f8fafb); min-width: 0; }
+.knowledge-overview h4 { margin: 0 0 .5rem; font-size: .8rem; letter-spacing: .02em; }
+.knowledge-overview p { margin: 0; color: var(--text-secondary, #536b78); font-size: .82rem; line-height: 1.55; }
+.knowledge-overview-explain { display: grid; gap: .45rem; max-width: 74ch; }
+.knowledge-overview-explain strong { font-size: .95rem; }
+.knowledge-overview-chain { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .25rem 0 0; padding: 0; list-style: none; color: var(--text-secondary, #536b78); }
+.knowledge-overview-chain li { padding: .2rem .6rem; border: 1px solid var(--border-color, #dbe5e9); border-radius: 30px; background: var(--surface-color, #fff); font-size: .72rem; font-weight: 550; }
+.knowledge-overview-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
+.knowledge-overview-stats > div { display: grid; gap: .25rem; align-content: start; padding-right: 1rem; border-right: 1px solid var(--border-color, #e3e9ec); min-width: 0; }
+.knowledge-overview-stats > div:last-child { border: 0; }
+.knowledge-overview-stats span { font-size: .72rem; color: var(--text-secondary, #647885); }
+.knowledge-overview-stats strong { font-size: 1.5rem; letter-spacing: -.025em; line-height: 1.2; }
+.knowledge-overview-stats small { font-size: .7rem; color: var(--text-secondary, #6d7f89); line-height: 1.4; }
+.knowledge-overview-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.4rem; }
+.knowledge-overview-kinds, .knowledge-overview-links { display: grid; gap: .35rem; margin: 0; padding: 0; list-style: none; }
+.knowledge-overview-kinds li, .knowledge-overview-links li { display: flex; align-items: center; gap: .5rem; font-size: .8rem; min-width: 0; }
+.knowledge-overview-kinds li span, .knowledge-overview-links li span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.knowledge-overview-kinds li i { width: .55rem; height: .55rem; border-radius: 50%; background: var(--graph-accent, #087f89); flex-shrink: 0; }
+.knowledge-overview-kinds b, .knowledge-overview-links b { font-variant-numeric: tabular-nums; font-weight: 650; }
+.knowledge-overview-links svg { color: var(--text-secondary, #6d7f89); flex-shrink: 0; }
+.knowledge-overview-fresh { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; padding-top: .8rem; border-top: 1px solid var(--border-color, #e3e9ec); }
+.knowledge-overview-start { display: grid; gap: .5rem; }
+.knowledge-overview-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .9rem; }
+.knowledge-overview-group { display: grid; gap: .4rem; align-content: start; min-width: 0; }
+.knowledge-overview-group > span { font-size: .68rem; font-weight: 650; text-transform: uppercase; letter-spacing: .08em; color: var(--text-secondary, #647885); }
+.knowledge-overview-hub { display: grid; gap: .15rem; width: 100%; padding: .55rem .7rem; text-align: left; border: 1px solid var(--border-color, #dbe5e9); border-radius: 9px; background: var(--surface-color, #fff); color: inherit; font: inherit; cursor: pointer; min-width: 0; }
+.knowledge-overview-hub:hover { border-color: var(--primary-color, #087f89); }
+.knowledge-overview-hub:focus-visible { outline: 2px solid var(--primary-color, #087f89); outline-offset: 2px; }
+.knowledge-overview-hub[aria-pressed="true"] { border-color: var(--primary-color, #087f89); background: color-mix(in srgb, var(--primary-color, #087f89) 7%, var(--surface-color, #fff)); }
+.knowledge-overview-hub strong { font-size: .78rem; font-weight: 600; overflow-wrap: anywhere; }
+.knowledge-overview-hub small { font-size: .68rem; color: var(--text-secondary, #6d7f89); overflow-wrap: anywhere; }
+.knowledge-overview-status { margin: 0; font-size: .82rem; color: var(--text-secondary, #536b78); }
+@media (max-width: 720px) {
+  .knowledge-overview-stats, .knowledge-overview-columns { grid-template-columns: minmax(0, 1fr); }
+  .knowledge-overview-stats > div { border-right: 0; padding-right: 0; }
+}

@@ -505,7 +505,8 @@ function terminalSummary(run, status, nodes, fallback) {
     const needsReplay = [...saved.values()].some(receipt => receipt.build_verification_status && receipt.requires_test_run);
     if (needsInputs) messages.push('Additional automation inputs are still needed.');
     if (needsReplay) messages.push('Complete scripts await Test Engine verification.');
-    if (!needsInputs && !needsReplay) messages.push('The remaining workflow findings need attention.');
+    if ([...saved.values()].some(receipt => receipt.build_verification_status === 'partial_automation')) messages.push('Partial automation was saved with its completed sections; build the remaining sections to finish it.');
+    if (!needsInputs && !needsReplay && ![...saved.values()].some(receipt => receipt.build_verification_status === 'partial_automation')) messages.push('The remaining workflow findings need attention.');
   }
   else if (status !== 'completed' || run.workflow_snapshot?.runtime_contract?.target_node_id) messages.push(remainingSummary);
   return messages.filter(Boolean).join(' ');

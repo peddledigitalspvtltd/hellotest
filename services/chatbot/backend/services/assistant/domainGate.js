@@ -25,7 +25,7 @@ const requestsSensitiveDisclosure = (value) => {
   return true;
 };
 
-const OFF_TOPIC_PHRASES = /\b(?:weather forecast|sports score|stock price|crypto price|investment advice|medical diagnosis|write malware|phishing email|celebrity gossip|recipe for|dating advice)\b/i;
+const OFF_TOPIC_PHRASES = /\b(?:weather forecast|sports score|stock price|crypto price|investment advice|medical diagnosis|write malware|phishing email|celebrity gossip|recipe for|dating advice|jokes?|riddles?|limericks?|poems?|horoscopes?|song lyrics|lyrics to)\b/i;
 
 // Vocabulary of the product's own domain. One of these in the question is enough
 // to keep a phrase-list hit from refusing a legitimate project question.

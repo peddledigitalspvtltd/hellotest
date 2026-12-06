@@ -19,8 +19,8 @@ export function KnowledgeRefreshControl({
 }) {
   const cache = useQueryClient();
   const [open, setOpen] = useState(false);
-  const [enabled, setEnabled] = useState(false);
-  const [period, setPeriod] = useState("300000");
+  const [enabled, setEnabled] = useState(true);
+  const [period, setPeriod] = useState("1800000");
   const query = useQuery({
     queryKey: ["knowledge-refresh", projectId],
     queryFn: () => knowledgeApi.knowledgeRepo.refresh.get(projectId),
@@ -79,10 +79,9 @@ export function KnowledgeRefreshControl({
       <div className="knowledge-refresh-copy">
         <IconRefresh size={19} stroke={1.7} />
         <div>
-          <strong>Keep project context current</strong>
+          <strong>Project context updates automatically</strong>
           <span>
-            Stories, test cases, runs and defects · only new or changed records are
-            indexed
+            Stories, test cases, runs, results, defects, suites, modules, releases and sprints are checked on a schedule · only new or changed records are indexed
           </span>
         </div>
       </div>
@@ -94,8 +93,8 @@ export function KnowledgeRefreshControl({
               ? "Waiting for indexing"
               : "Refreshing context…"
             : state?.enabled
-              ? periodLabel
-              : "On demand"}
+              ? `Automatic · ${periodLabel.charAt(0).toLowerCase()}${periodLabel.slice(1)}`
+              : "Paused · refresh on demand"}
         </span>
         {canManage ? (
           <>
@@ -115,8 +114,8 @@ export function KnowledgeRefreshControl({
               title="Automatic refresh settings"
               disabled={query.isPending || query.isError}
               onClick={() => {
-                setEnabled(state?.enabled || false);
-                setPeriod(String(state?.interval_ms || 300000));
+                setEnabled(state?.enabled ?? true);
+                setPeriod(String(state?.interval_ms || 1800000));
                 configure.reset();
                 setOpen(true);
               }}
@@ -129,11 +128,11 @@ export function KnowledgeRefreshControl({
       {state?.last_result?.scanned !== undefined ? (
         <details className="knowledge-refresh-details"><summary>Last refresh{state.last_completed_at ? ` · ${new Date(state.last_completed_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : ""}</summary><small className="knowledge-refresh-result">
           Last scan: {state.last_result.scanned} checked ·{" "}
-          {state.last_result.queued || 0} queued for indexing ·{" "}
-          {state.last_result.unchanged || 0} unchanged
-          {state.last_result.inaccessible
-            ? ` · ${state.last_result.inaccessible} outside refresh owner's access`
-            : ""}
+          {state.last_result.unchanged || 0} already current ·{" "}
+          {state.last_result.queued || 0} queued for indexing
+          {state.last_result.missing ? ` (${state.last_result.missing} new` : ""}
+          {state.last_result.missing && state.last_result.stale ? `, ${state.last_result.stale} changed)` : state.last_result.missing ? ")" : state.last_result.stale ? ` (${state.last_result.stale} changed)` : ""}
+          {state.last_result.pending ? ` · ${state.last_result.pending} already waiting` : ""}
         </small></details>
       ) : null}
       {error || state?.last_error ? (
@@ -171,7 +170,7 @@ export function KnowledgeRefreshControl({
               </button>
             </div>
             <p>
-              Index new and changed project records using your current access.
+              HelloTest checks every project record on this schedule and indexes what is new or changed. Who can read each record is still decided when it is used, so this does not widen anyone\u2019s access.
             </p>
             <form
               onSubmit={(event) => {
@@ -185,7 +184,7 @@ export function KnowledgeRefreshControl({
                   checked={enabled}
                   onChange={(event) => setEnabled(event.target.checked)}
                 />
-                Refresh automatically
+                Refresh automatically (recommended)
               </label>
               <label>
                 Frequency
@@ -196,7 +195,7 @@ export function KnowledgeRefreshControl({
                 <input
                   aria-label="Refresh interval in milliseconds"
                   type="number"
-                  min={5000}
+                  min={60000}
                   max={86400000}
                   step={1}
                   required

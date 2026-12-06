@@ -67,7 +67,7 @@ test('shared saved-build hooks commit one supported locator repair after the exa
   const f = fixture(), result = await f.verify();
   assert.equal(result.status, 'passed'); assert.equal(result.repair_count, 1);
   assert.equal(f.calls.runs.length, 2); assert.equal(f.calls.models.length, 1); assert.equal(f.calls.commits.length, 1);
-  assert.equal(f.calls.models[0].generationScope, 'verification_repair'); assert.equal(f.calls.models[0].timeoutMs, 30_000);
+  assert.equal(f.calls.models[0].generationScope, 'verification_repair'); assert.ok(f.calls.models[0].timeoutMs <= 30_000 && f.calls.models[0].timeoutMs > 29_000, 'the repair limit minus the few milliseconds already elapsed');
   assert.equal(f.calls.models[0].sectionId, 'upstream-step');
   assert.equal(f.calls.runs[0].sections[0].automation_code, f.source);
   const [before, after] = f.calls.runs.map(request => request.sections[0]);
@@ -162,7 +162,7 @@ test('both actual builder branches use the same replay adapter and upstream repa
     resolver: {redactUpstream: value => value.replaceAll('PRIVATE_VALUE', '[redacted]')}, integration: {}, featureKey: 'feature'});
   await complete({prompt: 'PRIVATE_VALUE', phase: 'verification_repair', step: {id: 'upstream-step'}, timeoutMs: 90_000, beforeDispatch: async () => access.push('verification')});
   assert.equal(trace[0].generation_scope, 'verification_repair'); assert.deepEqual(trace[0].generation_section_ids, ['upstream-step']);
-  assert.equal(requests[0].timeoutMs, 30_000); assert.equal(requests[0].maxAttempts, 1);
+  assert.ok(requests[0].timeoutMs <= 30_000 && requests[0].timeoutMs > 29_000); assert.equal(requests[0].maxAttempts, 1);
   assert.equal(requests[0].prompt, '[redacted]'); assert.deepEqual(access, ['build', 'verification']);
   assert.equal(requests[0].nativeTools, undefined); assert.equal(requests[0].browserActor, false);
 

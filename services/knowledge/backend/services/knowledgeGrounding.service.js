@@ -130,7 +130,7 @@ function validatePresentation(raw, packet, claims) {
   });
   let structured;
   if (type === "BULLET_LIST") {
-    if (!exactKeys(payload, ["items"]) || !array(payload.items).length || payload.items.length > 40) return fail();
+    if (!exactKeys(payload, ["items", "ordered"]) || (payload.ordered !== undefined && typeof payload.ordered !== "boolean") || !array(payload.items).length || payload.items.length > 40) return fail();
     const seen = new Set();
     const items = [];
     for (const item of payload.items) {
@@ -142,7 +142,7 @@ function validatePresentation(raw, packet, claims) {
       seen.add(key);
       items.push({ text: claim.statement, evidence_ids: claim.evidence_ids });
     }
-    structured = { items };
+    structured = { items, ...(payload.ordered === true ? { ordered: true } : {}) };
   } else if (CHART_TYPES.has(type)) {
     structured = validateChart(type, payload, packet, citedEvidence);
   } else if (type === "TABLE" || type === "COMPARISON") {

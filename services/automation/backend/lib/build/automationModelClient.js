@@ -72,10 +72,10 @@ const resolveLlmIntegration = async (integrationId, { allowFallback = true, user
   return integration;
 };
 
-const requestChatCompletion = async ({ integration, prompt, content, featureKey, signal, timeoutMs = LLM_TIMEOUT_MS, maxAttempts, onCapacityWait, onJsonRetry, onTransportEvent, activeGoal, browserActor = false, browserReview = false, nativeTools, browserActorInstructions, beforeDispatch, upstreamPhase }) => {
+const requestChatCompletion = async ({ integration, prompt, content, featureKey, signal, timeoutMs = LLM_TIMEOUT_MS, maxAttempts, onCapacityWait, onJsonRetry, onTransportEvent, activeGoal, onUsage, browserActor = false, browserReview = false, nativeTools, browserActorInstructions, beforeDispatch, upstreamPhase }) => {
   // Only these host-selected phases return buffered proposals/source. They do
   // not execute MCP or accept a browser action until one response is validated.
-  const bufferedUpstream = maxAttempts !== 1 && ['upstream_browser_actor','upstream_prerequisite_review','upstream_source','upstream_instruction_mapping','upstream_api_source'].includes(upstreamPhase);
+  const bufferedUpstream = maxAttempts !== 1 && ['upstream_browser_actor','upstream_prerequisite_review','upstream_intent_resolution','upstream_source','upstream_instruction_mapping','upstream_api_source'].includes(upstreamPhase);
   const bufferedAttempts = Math.min(3, Math.max(1, Number(maxAttempts || Number.parseInt(process.env.LLM_MAX_ATTEMPTS || '3', 10) || 3)));
   return retryActorJsonOutput(({timeoutMs: requestTimeoutMs}) => retryLlmCapacity(async ({timeoutMs: remainingMs}) => {
   const accessCheckStarted=Date.now();
@@ -125,6 +125,8 @@ const requestChatCompletion = async ({ integration, prompt, content, featureKey,
   }
 
   const payload = await response.json();
+  // Every attempt costs tokens, including one whose answer is later rejected, so each response is reported as it arrives.
+  try { onUsage?.(payload?.usage); } catch { /* metering never fails a generation */ }
   const toolCalls=payload?.choices?.[0]?.message?.tool_calls;
   if(tools&&Array.isArray(toolCalls)&&toolCalls.length){
     const names=new Set(tools.map(tool=>tool.name));

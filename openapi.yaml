@@ -5839,6 +5839,28 @@ paths:
       summary: Read agentic workflow runs
       responses:
         "200": { description: Successful response }
+  /agentic-workflow-runs/{id}/qe-report:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Automation]
+      summary: Read the SpecToScript QE report of a run
+      responses:
+        "200": { description: Successful response }
+  /agentic-workflow-runs/{id}/qe-report/invest:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Automation]
+      summary: Read the INVEST dashboard of a SpecToScript run as HTML
+      responses:
+        "200": { description: Successful response }
+  /agentic-workflow-qe-reports:
+    get:
+      tags: [Automation]
+      summary: Read SpecToScript runs that have QE reports
+      responses:
+        "200": { description: Successful response }
   /agentic-workflows:
     get:
       tags: [Automation]
@@ -9247,6 +9269,51 @@ paths:
           schema:
             type: string
             minLength: 1
+  /projects/{project_id}/knowledge/graph/overview:
+    get:
+      tags:
+        - Knowledge
+      summary: Summarize the project knowledge graph
+      operationId: review_get_projects_project_id_knowledge_graph_overview
+      description: Returns counts of the records and links the caller can read, the best-connected starting records per kind, links waiting for an unindexed record, and the automatic refresh status. Only records readable under current permissions are counted or listed.
+      responses:
+        "200":
+          description: Successful native response.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+        "409":
+          $ref: "#/components/responses/ErrorResponse"
+        "422":
+          $ref: "#/components/responses/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/ErrorResponse"
+      x-required-permissions:
+        - knowledge.view
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            type: string
+            minLength: 1
+        - in: query
+          name: app_type_id
+          required: false
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
   /projects/{project_id}/knowledge/graph/resolve:
     post:
       tags:

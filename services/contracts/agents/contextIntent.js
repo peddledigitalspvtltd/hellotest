@@ -213,8 +213,9 @@ const planContext = ({ prompt, agentId, specialist, requestedScopes = [], mode =
     });
   const priorityScopes = policy.priority_scopes.filter((scope) => effectiveScopes.includes(scope));
   const liveScopes = effectiveScopes.filter((scope) => scope !== "knowledge");
+  // A product guide question is answered from the built-in guides first, and also from the team's own how-to documents.
   const indexedSourceKinds = pureProductHelp
-    ? ["product_help"]
+    ? ["product_help", "knowledge_item", "text"]
     : unique([
         ...effectiveScopes.flatMap((scope) => SOURCE_KINDS_BY_SCOPE[scope] || []),
         ...(!agentId && hasProductHelpIntent ? ["product_help"] : [])

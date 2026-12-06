@@ -21,8 +21,9 @@ export function WorkflowNodeModelCalls({ projectId, runId, nodeId, live = false 
   if (!allowed) return <p className="studio-empty">Model call viewing permission is required to inspect this node's calls.</p>;
   const calls = query.isError ? [] : [...new Map((query.data?.pages.flatMap(page => page.items) || []).map(call => [call.id, call])).values()];
   const total = query.data?.pages[0]?.summary.calls;
+  const tokens = Number(query.data?.pages[0]?.summary.total_tokens);
   return <section className="studio-model-calls" aria-label="Node model calls">
-    <header><h3>Model calls</h3>{typeof total === 'number' && <span>{total} {total === 1 ? 'call' : 'calls'}</span>}</header>
+    <header><h3>Model calls</h3>{typeof total === 'number' && <span>{total} {total === 1 ? 'call' : 'calls'}{Number.isFinite(tokens) && tokens > 0 ? ` · ${tokens.toLocaleString()} tokens` : ''}</span>}</header>
     <p className="studio-caption">Requests in execution order, including planning, repairs and successor agents. Captures are retained for 14 days.</p>
     {query.isPending && <p role="status">Loading this node's model calls…</p>}
     {query.isError && <p role="alert">Model calls could not be loaded. <button type="button" className="ghost-button compact" onClick={() => void query.refetch()}>Retry model calls</button></p>}

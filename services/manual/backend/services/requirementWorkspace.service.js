@@ -251,7 +251,8 @@ const evidenceRefsFor = (sectionRefs, keys, extraRefs = []) => normalizeTextList
 
 const validEvidenceRefs = (value, allowedRefs, limit = 16) => normalizeTextList(value, limit, 255)
   .filter((ref) => allowedRefs.has(ref));
-const isFactualEvidenceSource = (item) => item.type !== "attachment" && item.type !== "external-reference";
+// An attached file is factual evidence only when its text was actually read; a name and size prove nothing about its content.
+const isFactualEvidenceSource = (item) => (item.type !== "attachment" || item.content_read === true) && item.type !== "external-reference";
 
 const check = ({ id, label, status, detail, evidenceRefs = [] }) => ({
   id,
@@ -821,11 +822,22 @@ exports.previewGrooming = lifecycle.withLifecycle("grooming", async ({ requireme
     ...item,
     body: boundedDescriptionSnapshot(item.body, 500)
   }));
+  // Read the Story's attached files (text only here): a specification or a CSV is evidence; the rest stay listed as not read.
+  const attached = evidenceAccess["attachment.view"] ? await require("@hellotest/ai/services/attachmentEvidence").loadAttachmentEvidence({ entityType: "requirement", records: [requirement],
+    projectId: project.id, user: user || (userId ? { id: userId } : null), vision: false, imageNote: "Grooming reads text only; this file's pictures were not inspected.", limits: { text_chars: 12000 } }) : { files: [] };
+  const readFiles = attached.files.filter(file => typeof file.excerpt === "string" && file.excerpt);
+  const readIds = new Set(readFiles.filter(file => !file.container).map(file => file.id));
+  const attachmentSources = [
+    ...attachments.filter(item => !readIds.has(item.id)).map((item) => ({ type: "attachment", ref: `attachment:${item.id}`, id: item.id, title: item.file_name, excerpt: `${item.mime_type}; ${item.size_bytes} bytes` })),
+    ...readFiles.map(file => ({ type: "attachment", ref: require("@hellotest/ai/services/attachmentEvidence").attachmentRef(file), id: file.id, title: `${file.container ? `${file.container}/` : ""}${file.name}`,
+      excerpt: file.excerpt, excerpt_truncated: file.excerpt_truncated === true, content_read: true }))
+  ];
+  omitted.attachment_text = Math.max(0, totals.attachments - readIds.size);
   const sources = [
     { type: "story", ref: `requirement:${requirement.id}`, id: requirement.display_id || requirement.id, title: normalizeText(requirement.title, 500), excerpt: description, acceptance_criteria: normalizeTextList(requirement.acceptance_criteria || requirement.additional_fields?.acceptance_criteria, 12, 600), status: requirement.status },
     ...(reviewedContext ? [{ type: "reviewed-context", ref: "review:context", id: "reviewed-context", title: "User-reviewed supporting context", excerpt: reviewedContext }] : []),
     ...boundedComments.map((item) => ({ type: "comment", ref: `comment:${item.id}`, id: item.id, title: "Story comment", excerpt: item.body })),
-    ...attachments.map((item) => ({ type: "attachment", ref: `attachment:${item.id}`, id: item.id, title: item.file_name, excerpt: `${item.mime_type}; ${item.size_bytes} bytes` })),
+    ...attachmentSources,
     ...externalReferencePointers.map((item, index) => ({ type: "external-reference", ref: `external-reference:${hash(item)}`, id: `REF-${index + 1}`, title: item, excerpt: "Pointer only; content was not fetched." })),
     ...linkedCases.map((item) => ({ type: "related-project-record", ref: `test-case:${item.id}`, id: item.display_id || item.id, title: item.title, status: item.status })),
     ...defects.map((item) => ({ type: "linked-ticket", ref: `issue:${item.id}`, id: item.jira_bug_key || item.id, title: item.title, status: item.status }))
@@ -902,7 +914,7 @@ exports.previewGrooming = lifecycle.withLifecycle("grooming", async ({ requireme
       model_execution: { model_calls: modelCalls, max_model_calls: 2, contract_repaired: modelCalls > 1 },
       requirement: { id: requirement.id, display_id: requirement.display_id || requirement.id, title: requirement.title, status: requirement.status, priority: requirement.priority },
       grooming,
-      context: { scope: { project_id: project.id, project_key: project.display_id || project.id }, bounded: true, limits: { comments: 20, attachments: 20, attachment_text_files: 0, attachment_text_bytes: 0, attachment_text_chars: 0, linked_tickets: 50, related_project_records: 50, external_references: 10, comment_chars: 500, description_chars: 4000, reviewed_context_chars: 12000 }, included: { reviewed_context: reviewedContext ? 1 : 0, comments: comments.length, attachments: attachments.length, attachment_text_files: 0, linked_tickets: defects.length, related_project_records: linkedCases.length, external_references: externalReferencePointers.length }, omitted, partial_sources: partialSources, unavailable_sources: [...restrictedSources, ...(totals.attachments ? ["attachment-text-extraction"] : [])], sources }
+      context: { scope: { project_id: project.id, project_key: project.display_id || project.id }, bounded: true, limits: { comments: 20, attachments: 20, attachment_text_files: readFiles.length, attachment_text_bytes: 0, attachment_text_chars: readFiles.reduce((total, file) => total + file.excerpt.length, 0), linked_tickets: 50, related_project_records: 50, external_references: 10, comment_chars: 500, description_chars: 4000, reviewed_context_chars: 12000 }, included: { reviewed_context: reviewedContext ? 1 : 0, comments: comments.length, attachments: attachments.length, attachment_text_files: 0, linked_tickets: defects.length, related_project_records: linkedCases.length, external_references: externalReferencePointers.length }, omitted, partial_sources: partialSources, unavailable_sources: [...restrictedSources, ...(totals.attachments ? ["attachment-text-extraction"] : [])], sources }
     }
   });
 });

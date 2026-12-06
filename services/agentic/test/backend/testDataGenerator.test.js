@@ -383,24 +383,42 @@ test('model-free analysis recognizes prior captured parameters and ignores unuse
   assert.equal(result.model_calls_attempted, 0);
   assert.equal(result.parameter_sources['t.name'].source, 'case');
   assert.deepEqual(result.parameter_sources['r.order_id'], { source: 'prior_step_capture', step_order: 1 });
-  assert.deepEqual(result.missing_parameter_details, [{ parameter: 't.region', reason: 'reviewed_input_required', step_orders: [2] }]);
+  // An input the case never supplied is generated for the case, not escalated to a reviewer.
+  assert.equal(result.missing_parameter_details, undefined);
+  assert.deepEqual(result.parameter_sources['t.region'], { source: 'case_ai_template' });
+  assert.deepEqual(result.pending_authored_intents, ['t.region']);
 });
 
-test('explicit empty inputs are preserved without inventing expected values or boundary data', async t => {
-  const model = t.mock.method(synthetic, 'preview', async () => { throw new Error('These case constraints need no model.'); });
+test('explicit empty inputs are preserved, and a boundary input is generated deliberately rather than escalated', async t => {
+  const prompts = [];
+  t.mock.method(synthetic, 'preview', async input => { prompts.push(input.prompt); return { suggestions: [{ value: `Boundary ${'x'.repeat(120)}` }] }; });
   const draft = { title: 'Check required inputs', steps: [
     { step_order: 1, action: 'Leave @t.password blank', expected_result: 'The form displays @t.error_message.' },
     { step_order: 2, action: 'Enter @t.display_name', expected_result: 'The length boundary warning appears.' },
   ] };
   const result = await generator.prepareCase({ run: run(), node: { data: {} }, user: { id: 'actor-1' },
     access: async () => {}, story, packet, draft, steps: draft.steps });
-  assert.equal(model.mock.callCount(), 0);
-  assert.deepEqual(result.parameter_values, { 't.password': '' });
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /display_name/);
+  assert.match(prompts[0], /deliberately be invalid, duplicate, too long or too short, or sit on the boundary/);
+  assert.equal(result.parameter_values['t.password'], '');
   assert.equal(result.parameter_sources['t.password'].source, 'case_instruction');
-  assert.deepEqual(result.missing_parameter_details, [
-    { parameter: 't.error_message', reason: 'reviewed_expectation_required', step_orders: [1] },
-    { parameter: 't.display_name', reason: 'synthetic_input_requires_review', step_orders: [2] },
-  ]);
+  assert.match(result.parameter_values['t.display_name'], /^Boundary x+$/);
+  // An expected message cannot be invented: the application decides it.
+  assert.deepEqual(result.missing_parameter_details, [{ parameter: 't.error_message', reason: 'reviewed_expectation_required', step_orders: [1] }]);
+});
+
+test('an authored AI-data request that the model cannot answer falls back to a safe generated value instead of a review', async t => {
+  t.mock.method(synthetic, 'preview', async () => { throw Object.assign(new Error('no model'), { code: 'AI_MODEL_REQUIRED' }); });
+  const draft = { title: 'Create a role', parameter_values: { 't.role_name': '{{aiData: a short fictional role name}}' }, steps: [
+    { step_order: 1, action: 'Enter @t.role_name', expected_result: 'The role is created.' }] };
+  const result = await generator.prepareCase({ run: run(), node: { data: {} }, user: { id: 'actor-1' },
+    access: async () => {}, story, packet, draft, steps: draft.steps });
+  assert.equal(result.status, 'ready');
+  assert.equal(typeof result.parameter_values['t.role_name'], 'string');
+  assert.ok(result.parameter_values['t.role_name'].length > 0);
+  assert.deepEqual(result.parameter_sources['t.role_name'], { source: 'deterministic_fallback', authored_intent: true });
+  assert.equal(result.deterministic_fallbacks.length, 1);
 });
 
 test('synthetic preparation preserves authored empty values and reports placeholder credentials as missing', async t => {
@@ -544,4 +562,56 @@ test('source binding rewrites authored references once while all parameter value
   assert.equal(result.steps[0].api_request.body.password, '@r.password');
   assert.match(result.gherkin_document, /enter @r.password/);
   assert.match(draft.gherkin_document, /enter @t.password/);
+});
+
+const isoIn = days => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+
+test('a Sprint case gets a start before its end, both in the future, accepted from the model without a fallback', async t => {
+  const asked = [];
+  const model = t.mock.method(synthetic, 'preview', async request => {
+    const context = JSON.parse(request.additionalContext);
+    asked.push(context);
+    return { suggestions: [{ value: context.date_rules?.some(rule => /after the start date/.test(rule)) ? isoIn(28) : isoIn(14) }] };
+  });
+  const draft = { client_id: 'sprint-dates', title: 'Create a Sprint with valid dates',
+    parameter_values: { 't.end_date': '[Required: Test Data]', 't.start_date': '[Required: Test Data]' },
+    steps: [{ action: 'Enter sprint dates on the form: Start Date = @t.start_date; End Date = @t.end_date.', expected_result: 'The form accepts both dates.' }] };
+  const result = await generator.prepareCase({ run: sprintV9(), node: { data: {} }, user: { id: 'actor-1' }, access: async () => {}, story, draft, steps: draft.steps });
+  assert.equal(model.mock.callCount(), 2);
+  assert.match(asked[0].input_to_fill, /start_date/, 'the start is prepared first even though the case lists the end first');
+  assert.ok(asked[1].date_rules.some(rule => rule.includes(result.parameter_values['t.start_date'])), 'the end is asked to follow the actual start');
+  assert.equal(asked[0].today, isoIn(0));
+  assert.equal(result.parameter_values['t.start_date'], isoIn(14));
+  assert.equal(result.parameter_values['t.end_date'], isoIn(28));
+  assert.equal(result.deterministic_fallbacks, undefined, 'a well-formed date is accepted, not mistaken for a phone number');
+});
+
+test('a refused or impossible date falls back to a coherent pair, never the same past date twice', async t => {
+  t.mock.method(synthetic, 'preview', async () => ({ suggestions: [{ value: '2026-02-06' }] }));
+  const draft = { client_id: 'sprint-dates-2', title: 'Create a Sprint with valid dates',
+    parameter_values: { 't.end_date': '[Required: Test Data]', 't.start_date': '[Required: Test Data]' },
+    steps: [{ action: 'Enter sprint dates on the form: Start Date = @t.start_date; End Date = @t.end_date.', expected_result: 'The form accepts both dates.' }] };
+  const result = await generator.prepareCase({ run: sprintV9(), node: { data: {} }, user: { id: 'actor-1' }, access: async () => {}, story, draft, steps: draft.steps });
+  const start = result.parameter_values['t.start_date'], end = result.parameter_values['t.end_date'];
+  assert.ok(start > isoIn(-1), `the start ${start} is not in the past`);
+  assert.ok(end > start, `the end ${end} follows the start ${start}`);
+  assert.equal(result.status, 'ready');
+});
+
+test('a provider refusal of one value does not stop later inputs from asking the model', async t => {
+  let calls = 0;
+  t.mock.method(synthetic, 'preview', async request => {
+    calls += 1;
+    if (calls === 1) throw Object.assign(new Error('The model output did not pass synthetic-data safety and count validation.'), { code: 'AI_SAMPLE_REJECTED', statusCode: 422 });
+    const context = JSON.parse(request.additionalContext);
+    return { suggestions: [{ value: context.input_type === 'city' ? 'Leeds' : 'Northwind Logistics' }] };
+  });
+  const draft = { client_id: 'place', title: 'Register a supplier', parameter_values: {},
+    steps: [{ action: 'Enter @t.city and @t.company_name.', expected_result: 'The supplier is saved.' }] };
+  const result = await generator.prepareCase({ run: sprintV9(), node: { data: {} }, user: { id: 'actor-1' }, access: async () => {}, story, draft, steps: draft.steps });
+  assert.equal(calls, 2);
+  assert.equal(result.parameter_sources['t.city'].source, 'deterministic_fallback');
+  assert.equal(result.parameter_sources['t.company_name'].source, 'llm');
+  assert.equal(result.parameter_values['t.company_name'], 'Northwind Logistics');
+  assert.match(result.parameter_values['t.city'], /^[A-Z][a-z]+$/, 'the fallback is a real place name');
 });

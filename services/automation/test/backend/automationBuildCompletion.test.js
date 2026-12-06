@@ -197,6 +197,19 @@ test('bound blank inputs correct a false parameter blocker without changing data
  }
 });
 
+test('a dependency that only asks which control, route or heading to use is corrected within the retry budget instead of stopping the case',async()=>{
+ const requests=[],previews=[];
+ const result=await completeAutomationBuild({steps,validate,onValidatedSection:async({step})=>{previews.push(step.id);},generate:async request=>{
+  requests.push(request);
+  return request.attempt===1?{steps:[candidate('one')],blocked_steps:[{step_id:'two',dependency_type:'external_context',reason:'No visible navigation to the Sprint list.',
+   required_context:['Exact UI control (role and accessible name) to open the Sprint list','Expected route or URL after navigation','Stable heading that identifies the Sprint list'],required_parameters:[]}]}
+   :{steps:[candidate('two')]};
+ }});
+ assert.equal(result.completion_attempts,2);assert.deepEqual(previews,['one','two']);
+ assert.equal(requests[1].feedback.validation_errors[0].code,'AUTOMATION_UI_CONTEXT_DISCOVERABLE');
+ assert.match(requests[1].feedback.validation_errors[0].message,/best-supported instructions from the authored wording/);
+});
+
 test('supplied parameters do not hide missing mailbox/context sources or remaining missing references',async()=>{
  for(const blocker of [
   {dependency_type:'mailbox',required_context:['Configured mailbox source'],required_parameters:['@t.verification_code']},

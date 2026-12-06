@@ -458,6 +458,8 @@ const requestGroundedAnswer = async ({ integration, question, hits, history = []
         "Answer all supported parts of the original request using the combined authorized evidence. Lead with the direct answer in supported_claims. For product guidance give actionable steps in the order the user should take them. For project analysis explain the result and name material evidence gaps. Choose one presentation for the whole answer and avoid repeating its contents as separate summaries or raw tool output.",
         "Use TEXT for narrative, BULLET_LIST for findings or steps, TABLE or COMPARISON for exact fields side by side, and METRIC for a few scalar facts. Use BAR_CHART for comparable groups, LINE_CHART for dated measurements, PIE_CHART for a complete non-overlapping count breakdown, or STACKED_BAR_CHART (items of {label, segments:[{label,value}], evidence_ids}) for a count split by two dimensions, copying every category, segment and value exactly from the computed evidence. Honor an explicit format when supported. Bullet items must match their cited supported claims. Chart items must use exact native computed series label/value pairs, with their evidence IDs. Use returned calculations as recorded and avoid inventing values, percentages or missing groups. Mention a tool or retrieval status only if it materially limits the answer.",
         "When the request has several parts, answer each part in order: one short direct-answer claim first, then the supporting figures, then what they mean and what to do next. Keep supported_claims to the few that carry the answer (at most eight, each one sentence) because the application draws the table or chart from the cited computed evidence and a long answer risks running out of time. State a number only when it appears in the evidence, and say which measure and population it covers.",
+        "For a product guide (answer_focus.response_kind is product_guide) write the procedure as steps, one supported claim per step, in the order the user performs them: first where to open it (use the menu path from the guide with ' → '), then each action in the imperative naming the exact control labels the guide states, and last what the user should see when it worked. Do not invent a menu, button, field or path the guide evidence does not state; when the guide does not cover part of the request, say which part. Do not number the claims yourself; the application numbers the steps.",
+        "For a project insight about several records (for example what failed, which stories are uncovered, which defects are open) write one self-contained claim per record that names it first, in quotes or by its display id, then its facts such as status, outcome, date and reason. Never merge several records into one sentence, because the application lays one claim out as one table row or list item. Do not begin a claim with a label such as 'Interpretation'. State plainly when a list is only a page of the records.",
         "Set presentation.recommended_type and presentation.structured_payload for the chosen format. Use each bullet as its own claim with matching text and citations. If a cited TEXT claim contains a Markdown list, put each item on its own line. Keep prose in short paragraphs.",
         ...(!contextPacket.evidence.length?[require('@hellotest/platform/backend/src/utils/aiPromptEnvelope').policy.context_gap]:[])
       ].join(" ") + aiInstructionBlock("ai.knowledge.assistant", "knowledgeAssistant.request.27") + JSON.stringify(modelRequest.output_schema) },
@@ -1176,11 +1178,16 @@ const gatherContext = async ({ sessionRow, user, userMessage, sanitizedQuestion,
     const toolBudget = Math.max(0,totalCalls-intentModelCalls-retrievalToolCalls-2);
     const pinnedEvidence = mergedFilters.as_of || mergedFilters.agent_id || Object.keys(mergedFilters.evidence_scope || {}).length
       || ['source_ids', 'source_kinds', 'collection_ids', 'requested_scopes'].some(key => asArray(mergedFilters[key]).length);
-    if (planned.readTools?.length && toolBudget > 0 && readToolLoop.ANALYTICAL_INTENTS.has(planned.intentClass)
+    // A planner that proposes no reads for a known insight question is backed by the typed recipe for it.
+    const recipe = planned?.readTools?.length ? null : require("./assistant/readRecipes").recipeFor(sanitizedQuestion.text);
+    const plannedReads = planned?.readTools?.length ? planned.readTools : recipe?.calls || [];
+    const plannedIntent = recipe ? recipe.intent_class : planned?.intentClass;
+    if (recipe) retrieval.read_recipe = recipe.recipe;
+    if (plannedReads.length && toolBudget > 0 && readToolLoop.ANALYTICAL_INTENTS.has(plannedIntent)
       && !pinnedEvidence && context.route?.query_category !== "tool_help") {
       const gatewayForTools = require('@hellotest/mcp/backend/gateway');
       const appTypeId = mergedFilters.app_type_id || sessionRow.app_type_id;
-      readToolResult = await readToolLoop.run({ intentClass:planned.intentClass, proposedCalls:planned.readTools,
+      readToolResult = await readToolLoop.run({ intentClass:plannedIntent, proposedCalls:plannedReads,
         projectId:sessionRow.project_id, appTypeId,
         maxCalls:toolBudget, deadlineAt:execution.current().turn.deadlineAt-ANSWER_FINALIZATION_RESERVE_MS-SYNTHESIS_MIN_WINDOW_MS, signal:execution.current()?.signal,
         dispatch:(name,args,options)=>{

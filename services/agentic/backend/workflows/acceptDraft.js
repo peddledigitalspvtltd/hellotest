@@ -6,6 +6,7 @@ const { fail } = require('./connections');
 const { normalizeDataOptions } = require('@hellotest/platform/backend/src/utils/scopedTestData');
 const { manualCaseSource } = require('./automationNodeInputs');
 const { incompleteAutomation, needsExecutionReview, pendingVerificationReason } = require('./automationResult');
+const securityGate = require('./qe/security');
 const { canonicalConnectedSprintNodes } = require('./sprintWorkflowMigration');
 const { pinnedGenerationOptions, sprintJourneyWorkflow } = require('./generationNodeOptions');
 
@@ -253,8 +254,11 @@ async function publishCase({ run, nodeId, packet, draft, caseIndex, kind, automa
       workflow_run_id: run.id, workflow_node_id: nodeId,
       title: draft.title, kind, saved: true, publication_mode: 'automatic', ai_generation_source: 'interactive',
       ai_generation_review_status: 'pending', review_status: 'pending', requires_review: true,
-      verification_status: kind === 'automation' ? 'unverified' : 'pending_review', requires_test_run: kind === 'automation',
-      ...(pendingVerification ? { build_verification_status: pendingVerification } : {}) };
+      verification_status: kind === 'automation' ? 'unverified' : 'pending_review',
+      // A partial case has nothing to replay yet: it needs its remaining sections built first.
+      requires_test_run: kind === 'automation' && pendingVerification !== 'partial_automation',
+      ...(pendingVerification ? { build_verification_status: pendingVerification } : {}),
+      ...(pendingVerification === 'partial_automation' ? { completed_sections: automated.completed_step_ids.length, total_sections: automated.steps.length } : {}) };
     await db.prepare('INSERT INTO workflow_draft_acceptances(run_id,node_id,story_id,case_index,kind,project_id,actor_id,request_hash,receipt) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(run.id, nodeId, story.id, caseIndex, kind, run.project_id, actor.id, digest, receipt);
     return receipt;
@@ -280,9 +284,13 @@ async function publishNodeArtifacts({ run, node, user, signal }) {
   const packets = (result.execution_context || result.output).data;
   if (!Array.isArray(packets) || packets.length > tasks.MAX_STORIES) throw fail('The native publication checkpoint is invalid.', 409);
   const receipts = [], seen = new Set();
+  // Security governance: a case whose text, data or automation holds a real-looking credential or personal value is never
+  // published, whichever node the workflow placed the gate in. Warnings are reported but do not stop a draft.
+  const withheld = [], warned = [];
   const saveCompleteDraftsForVerification = sprintJourneyWorkflow(stored.workflow_snapshot);
   const maxCases = pinnedGenerationOptions(stored).maxCases;
   const summary = status => ({ mode: 'automatic', status, receipts,
+    ...(withheld.length ? { withheld_by_security_gate: withheld } : {}), ...(warned.length ? { security_warnings: warned } : {}),
     manual_cases_saved: receipts.filter(item => item.kind === 'manual').length,
     automation_cases_saved: receipts.filter(item => item.kind === 'automation').length,
     requires_review: true, approved: false });
@@ -300,19 +308,27 @@ async function publishNodeArtifacts({ run, node, user, signal }) {
       let pendingVerification;
       if (task === 'automation-engineer') {
         if (automated == null) continue;
-        if (incompleteAutomation(automated)) continue;
+        // A build that stopped part-way still did real work. Its completed sections are saved with their code and the pending
+        // ones without, as an incomplete automation case, instead of being dropped with the section that could not continue.
+        const partial = saveCompleteDraftsForVerification && automated.completion_status === 'partial'
+          && Array.isArray(automated.completed_step_ids) && automated.completed_step_ids.length > 0 && automated.completed_step_ids.length < (automated.steps || []).length;
+        if (incompleteAutomation(automated) && !partial) continue;
         const assessed = packet.case_assurance?.[caseIndex];
         if (assessed?.verification?.status !== 'passed' || assessed.case_fingerprint !== tasks.fingerprint(draft)
           || (definition.data.readinessPolicy === 'require-ready' && assessed.assurance_review?.automation_readiness?.status !== 'ready')
-          || automated.case_fingerprint !== tasks.fingerprint(draft) || automated.validation?.status !== 'passed'
+          || automated.case_fingerprint !== tasks.fingerprint(draft) || (!partial && automated.validation?.status !== 'passed')
           || !['unverified','verified'].includes(automated.verification_status) || !Array.isArray(automated.steps) || !automated.steps.length) {
           throw fail('Automatic automation publication requires an assessed and validated native draft.', 409);
         }
-        if (needsExecutionReview(automated)) {
+        if (partial) pendingVerification = 'partial_automation';
+        else if (needsExecutionReview(automated)) {
           pendingVerification = saveCompleteDraftsForVerification && pendingVerificationReason(automated);
           if (!pendingVerification) continue;
         }
       }
+      const gate = securityGate.publicationGate({ packet, draft, automated, caseIndex, kind: task === 'test-case-generation' ? 'manual' : 'automation' });
+      if (!gate.publish) { withheld.push(gate.withheld); continue; }
+      if (gate.warning) warned.push(gate.warning);
       receipts.push(await publishCase({ run: stored, nodeId, packet, draft, caseIndex,
         kind: task === 'test-case-generation' ? 'manual' : 'automation', automated, pendingVerification, user, signal }));
     }

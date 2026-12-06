@@ -5,7 +5,7 @@ import {createRequire} from 'node:module';
 const require=createRequire(new URL('../../../platform/frontend/package.json',import.meta.url));
 const ts=require('typescript'),module={exports:{}};
 new Function('module','exports',ts.transpileModule(readFileSync(new URL('../../frontend/lib/knowledgeGraphView.ts',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText)(module,module.exports);
-const {filterGraph,layoutGraph,graphKindLabel,graphProofLabel,graphDate,canOpenGraphSource}=module.exports;
+const {filterGraph,layoutGraph,graphKindLabel,graphProofLabel,graphDate,canOpenGraphSource,graphKindPlural,graphRelationPlain,pickStartHub,groupHubs,graphCoverageNote,summarizeContextGraph}=module.exports;
 const nodes=[{id:'story-1',kind:'requirement',title:'Checkout acceptance',aliases:['Payments flow']},{id:'case-1',kind:'test_case',title:'Retry returns one order',ref_id:'TC_7'},{id:'run-1',kind:'execution',title:'Recorded checkout result'}];
 const edges=[{id:'tests',source:'case-1',target:'story-1',type:'TESTS',provenance_type:'DETERMINISTIC',evidence_ids:['proof-1']},{id:'executes',source:'run-1',target:'case-1',type:'EXECUTES',provenance_type:'HUMAN_VERIFIED',evidence_ids:['proof-2']}];
 test('display projection preserves exact directed edges and witnesses without adding connections',()=>{
@@ -42,4 +42,27 @@ test('built-in guides and task nodes cannot open an indexed source drawer',()=>{
   assert.equal(canOpenGraphSource({id:'live-project-p-stories',source_id:'live-project-p-stories',kind:'live_snapshot',title:'Recorded Stories'}),false);
   assert.equal(canOpenGraphSource({id:'unindexed',source_id:'unindexed',kind:'text',title:'Unindexed',metadata:{indexed:false}}),false);
   assert.equal(canOpenGraphSource({id:'source-1',source_id:'source-1',kind:'text',title:'Approved source'}),true);
+});
+
+test('every kind and relationship a person meets has a plain name, never a stored identifier',()=>{
+  for(const kind of ['task','context_packet','decision_event','source_evidence','knowledge_graph_edge','execution_result','test_suite','test_module','release','sprint'])assert.doesNotMatch(graphKindLabel(kind),/_/,`${kind} is labelled for a reader`);
+  assert.equal(graphKindLabel('task'),'AI task');assert.equal(graphKindLabel('context_packet'),'Evidence given to the AI');assert.equal(graphKindLabel('decision_event'),'What happened');
+  assert.equal(graphKindPlural('requirement'),'Stories');assert.equal(graphKindPlural('bug'),'Defects');assert.equal(graphKindPlural('sprint'),'Sprints');assert.equal(graphKindPlural('execution_result'),'Test results');
+  for(const type of ['TESTS','EXECUTED_IN','HAS_DEFECT','PART_OF','AUTOMATES','MENTIONS'])assert.ok(graphRelationPlain(type).length>12&&!/_/.test(graphRelationPlain(type)),`${type} reads as a sentence`);
+  assert.equal(graphRelationPlain('SOMETHING_NEW'),'Something new');
+});
+test('the graph opens on the best-connected everyday record and lists starting points in a fixed order',()=>{
+  const hubs=[{id:'b1',kind:'bug',connections:9},{id:'t1',kind:'test_case',connections:4},{id:'s1',kind:'requirement',connections:2},{id:'s2',kind:'requirement',connections:7},{id:'r1',kind:'release',connections:1}];
+  assert.equal(pickStartHub(hubs).id,'s2','a Story wins over a better-connected Defect, and the best Story wins among Stories');
+  assert.equal(pickStartHub([{id:'x',kind:'knowledge_item',connections:1}]).id,'x');assert.equal(pickStartHub([]),undefined);
+  assert.deepEqual(groupHubs(hubs).map(group=>group.kind),['requirement','test_case','bug','release']);
+  assert.deepEqual(groupHubs(hubs)[0].hubs.map(hub=>hub.id),['s2','s1']);
+});
+test('coverage and context summaries say what was found without claiming more',()=>{
+  assert.equal(graphCoverageNote(0,0),'Nothing is indexed yet.');assert.match(graphCoverageNote(200,150),/150 of 200 records \(75%\)/);
+  const event=title=>({id:title,kind:'decision_event',title});
+  assert.match(summarizeContextGraph([]),/No evidence was retrieved/);
+  const base=[{id:'p1',kind:'source_evidence',title:'p'},{id:'p2',kind:'source_evidence',title:'p'},{id:'r1',kind:'requirement',title:'Story'}];
+  assert.equal(summarizeContextGraph(base),'HelloTest retrieved 2 passages from 1 record for this task. The record does not confirm the evidence reached the model.');
+  assert.match(summarizeContextGraph([...base,event('Evidence sent to model'),event('Citations recorded')]),/handed to the model\. The answer recorded citations\./);
 });

@@ -86,4 +86,19 @@ async function detail(projectId, id, { includeContent = false, runId, nodeId } =
   if (!result.rows.length) throw Object.assign(new Error('Trace not found or its retention period has ended.'), { statusCode: 404 });
   return { ...result.rows[0], content_access: includeContent };
 }
-module.exports = { list, detail, _internals: { filters } };
+const tokens = path => `COALESCE(SUM(CASE WHEN ${path} ~ '^[0-9]{1,16}$' THEN (${path})::bigint ELSE 0 END),0)::text`;
+/** Model calls and tokens per node for one workflow run, from the traces every call already writes. */
+async function usageByRun(projectId, runId) {
+  const result = await db.pool.query({ text: `SELECT node_id, COUNT(*)::integer AS calls,
+      COUNT(*) FILTER (WHERE status IN ('failed','invalid','cancelled'))::integer AS failures,
+      ${tokens("usage->>'prompt_tokens'")} AS prompt_tokens, ${tokens("usage->>'completion_tokens'")} AS completion_tokens,
+      ${tokens("usage->'prompt_tokens_details'->>'cached_tokens'")} AS cached_tokens, ${tokens("usage->>'total_tokens'")} AS total_tokens,
+      COALESCE(SUM(duration_ms),0)::text AS duration_ms
+    FROM llm_request_traces WHERE project_id=$1 AND run_id=$2 AND expires_at > CURRENT_TIMESTAMP GROUP BY node_id ORDER BY MIN(started_at)`, values: [projectId, runId], query_timeout: 4000 });
+  const nodes = result.rows.map(row => ({ node_id: row.node_id || 'workflow', calls: row.calls, failures: row.failures, prompt_tokens: Number(row.prompt_tokens), completion_tokens: Number(row.completion_tokens),
+    cached_tokens: Number(row.cached_tokens), total_tokens: Number(row.total_tokens), duration_ms: Number(row.duration_ms) }));
+  const sum = key => nodes.reduce((total, node) => total + node[key], 0);
+  return { total: { calls: sum('calls'), failures: sum('failures'), prompt_tokens: sum('prompt_tokens'), completion_tokens: sum('completion_tokens'), cached_tokens: sum('cached_tokens'),
+    total_tokens: sum('total_tokens'), duration_ms: sum('duration_ms') }, nodes, retention_days: 14 };
+}
+module.exports = { list, detail, usageByRun, _internals: { filters } };

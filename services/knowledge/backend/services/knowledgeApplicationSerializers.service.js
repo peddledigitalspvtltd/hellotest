@@ -99,7 +99,7 @@ const serializeTestCase = async (row) => {
     SELECT step_order, action, expected_result, step_type, COUNT(*) OVER() AS total_step_count
     FROM test_steps WHERE test_case_id = ? ORDER BY step_order ASC
   `).all(row.id);
-  const [requirementLinks, modules] = await Promise.all([
+  const [requirementLinks, modules, automationLinks] = await Promise.all([
     db.prepare(`
       SELECT requirement_id, COUNT(*) OVER() AS total_link_count FROM (
         SELECT requirement_id FROM requirement_test_cases WHERE test_case_id = ?
@@ -111,8 +111,17 @@ const serializeTestCase = async (row) => {
       FROM test_case_module_cases links
       JOIN test_case_modules modules ON modules.id = links.module_id
       WHERE links.test_case_id = ? ORDER BY links.sort_order, modules.id
-    `).all(row.id)
+    `).all(row.id),
+    // Automation coverage: which manual cases this automation case automates, and which automation cases cover this manual one.
+    db.prepare(`
+      SELECT 'automates' AS direction, manual_test_case_id AS other_id FROM automation_case_links WHERE automation_test_case_id = ?
+      UNION ALL SELECT 'automated_by', automation_test_case_id FROM automation_case_links WHERE manual_test_case_id = ?
+      ORDER BY 1, 2
+    `).all(row.id, row.id)
   ]);
+  const automatesIds = automationLinks.filter((link) => link.direction === "automates").map((link) => normalizeId(link.other_id)).filter(Boolean);
+  const automatedByIds = automationLinks.filter((link) => link.direction === "automated_by").map((link) => normalizeId(link.other_id)).filter(Boolean);
+  const automationLabel = { not_automated: "not automated", ready: "ready", incomplete: "incomplete" }[row.automation_status] || row.automation_status;
   const requirementIds = [...new Set([
     normalizeId(row.requirement_id),
     ...requirementLinks.map((link) => normalizeId(link.requirement_id))
@@ -130,6 +139,10 @@ const serializeTestCase = async (row) => {
       `Priority: ${row.priority ?? "not recorded"}`,
       `Authoring mode: ${row.authoring_mode || "structured"}`,
       `Review status: ${row.review_status || "not_requested"}`,
+      row.test_case_type ? `Test type: ${row.test_case_type}` : "",
+      automationLabel ? `Automation status: ${automationLabel}` : "",
+      ...automatesIds.map(id => linkLine(LINK_LABELS.automatesTestCaseIds, id)),
+      ...automatedByIds.map(id => linkLine(LINK_LABELS.automatedByTestCaseIds, id)),
       ...requirementIds.map(id => linkLine(LINK_LABELS.requirementIds, id)),
       totalRequirementCount > requirementIds.length ? `Indexed Test Case relationship window: first ${requirementIds.length} of ${totalRequirementCount} linked Stories. Retrieve the current Test Case through MCP before assessing complete coverage.` : "",
       row.suite_id ? linkLine(LINK_LABELS.suiteId, row.suite_id) : "",
@@ -147,6 +160,10 @@ const serializeTestCase = async (row) => {
       status: row.status,
       priority: row.priority,
       review_status: row.review_status,
+      test_case_type: row.test_case_type || null,
+      automation_status: row.automation_status || null,
+      automates_test_case_ids: automatesIds,
+      automated_by_test_case_ids: automatedByIds,
       step_count: totalStepCount,
       indexed_step_count: steps.length,
       steps_truncated: totalStepCount > steps.length,

@@ -29,7 +29,7 @@ const tableCell = value => String(value ?? "").replace(/\r?\n/g, " ").replace(/\
 
 // Copies and exports carry every visual as text, so nothing the screen shows is lost.
 function renderPresentation({ recommended_type: type, structured_payload: payload }) {
-  if (type === "BULLET_LIST") return payload.items.map(item => `- ${item.text} ${citations(item.evidence_ids)}`).join("\n");
+  if (type === "BULLET_LIST") return payload.items.map((item, index) => `${payload.ordered ? `${index + 1}.` : "-"} ${item.text} ${citations(item.evidence_ids)}`).join("\n");
   if (type === "TABLE" || type === "COMPARISON") {
     const headings = [...payload.columns.map(column => tableCell(column.label)), "Evidence"];
     return [headings, headings.map(() => "---"), ...payload.rows.map(row => [...payload.columns.map(column => tableCell(row.cells[column.key])), citations(row.evidence_ids)])]

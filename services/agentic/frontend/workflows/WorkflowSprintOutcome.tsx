@@ -2,7 +2,7 @@ import { useState } from "react";
 import { automationBuildObserved, automationExecutionIssue, automationNeedsReconciliation, automationVerificationId, incompleteAutomation, type SprintDraftResult, type SprintPacket } from "./sprintDraftResults";
 import "./WorkflowSprintOutcome.css";
 
-function caseOutcome(packet: SprintPacket, index: number) {
+export function caseOutcome(packet: SprintPacket, index: number) {
   const assurance = packet.case_assurance?.[index];
   const assuranceFailure = packet.case_assurance_failures?.[index];
   const data = packet.test_data?.[index];

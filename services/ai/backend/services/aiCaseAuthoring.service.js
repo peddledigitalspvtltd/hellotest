@@ -41,6 +41,7 @@ const normalizeTextList = (values = [], limit = 20, itemLimit = 2000) =>
 
 
 const normalizeAiReferenceImages = images => normalizeReferenceImages(images);
+const attachmentEvidence = require('./attachmentEvidence');
 
 const isPlainObject = (value) => {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -142,7 +143,7 @@ const resolveChatCompletionsUrl = (baseUrl) => {
   return `${normalizedBaseUrl.replace(/\/+$/, "")}/chat/completions`;
 };
 
-const requestChatCompletion = async ({ integration, prompt, images = [], imageOnly = false, fallbackContent, contextState, testCaseTypes, featureKey = "ai.case_authoring.full_case", authoringMode = "structured", operation = "case-authoring.generate", signal }) => {
+const requestChatCompletion = async ({ integration, prompt, images = [], optionalImageUrls, imageOnly = false, fallbackContent, contextState, testCaseTypes, featureKey = "ai.case_authoring.full_case", authoringMode = "structured", operation = "case-authoring.generate", signal }) => {
   const headers = {
     "Content-Type": "application/json"
   };
@@ -176,7 +177,7 @@ const requestChatCompletion = async ({ integration, prompt, images = [], imageOn
           }
         ]
       })
-    }, { integration, operation, featureKey, persistReferenceImages:featureKey === 'ai.case_authoring.full_case', referenceImageNames:images.map(item=>item.name),
+    }, { integration, operation, featureKey, persistReferenceImages:featureKey === 'ai.case_authoring.full_case', referenceImageNames:images.map(item=>item.name), retainedImageUrls:optionalImageUrls, optionalImageUrls,
       onReferenceAttachments: items => { if (contextState) contextState.referenceAttachments = items; },
       nativeArtifactTestCaseTypes:testCaseTypes, contextRetrievalQuery:generationRetrievalQuery(userContent), contextFallbackContent: fallbackContent, contextFallbackInstructions: aiInstructionBlock(featureKey,"recovery.context_size"), onContextFallback: () => { if (contextState) contextState.reduced = true; } });
   } catch (error) {
@@ -203,7 +204,7 @@ const requestChatCompletion = async ({ integration, prompt, images = [], imageOn
   return messageContent;
 };
 
-const buildPrompt = ({ requirement, appType, currentCase, authoringMode, additionalContext, externalLinks, images, testCaseTypes }) => JSON.stringify({
+const buildPrompt = ({ requirement, appType, currentCase, authoringMode, additionalContext, externalLinks, images, testCaseTypes, attachments }) => JSON.stringify({
   application_contract:{output_schema:caseOutputSchema(authoringMode,{testCaseTypes}),authoring_mode:authoringMode,
     step_guidance: 'Use a separate step per observable action and expected result. Keep required session, fixture and starting-state checks as phase precondition (or Background in Gherkin). Do not assume unavailable fixtures or invent credentials.'},
   generation_request:splitGenerationContext(additionalContext),
@@ -211,7 +212,8 @@ const buildPrompt = ({ requirement, appType, currentCase, authoringMode, additio
   story:requirement ? storyAiSnapshot(requirement) : null,
   current_case:currentCase,
   external_references:externalLinks.map(url=>({url,content_retrieved:false})),
-  reference_images:images.map(image=>({name:image.name}))
+  ...(attachments?.files?.length ? { attached_files: { guidance: attachments.guidance, files: attachments.files } } : {}),
+  reference_images:images.map(image=>({name:image.name,...(image.source?{source:image.source}:{})}))
 });
 
 const buildStepRephrasePrompt = ({ requirement, appType, currentCase, step, additionalContext }) => JSON.stringify({
@@ -301,6 +303,18 @@ const normalizeStepPreview = (payload, currentStep, fallbackStepType) => {
   return step;
 };
 
+// Files attached to the linked Story and to the Test Case itself are optional evidence. They never block an improvement.
+const loadCaseAttachments = async ({ requirement, testCase, projectId, userId, integration, authored, signal, onProgress }) => {
+  if (!userId) return { files: [], images: [], guidance: '' };
+  const vision = integration?.config?.supports_vision !== false;
+  const [story, own] = await Promise.all([
+    requirement?.id ? attachmentEvidence.loadAttachmentEvidence({ entityType: 'requirement', records: [requirement], projectId, userId, vision, signal, onProgress }) : { files: [], images: [] },
+    testCase?.id ? attachmentEvidence.loadAttachmentEvidence({ entityType: 'test_case', records: [testCase], projectId, userId, vision, signal }) : { files: [], images: [] }
+  ]);
+  const files = [...story.files, ...own.files];
+  return { files, guidance: files.length ? attachmentEvidence.GUIDANCE : '', images: attachmentEvidence.fitOptionalImages([...story.images, ...own.images], authored) };
+};
+
 exports.previewCaseAuthoring = lifecycle.withLifecycle("case-authoring", async ({
   onProgress,
   requirement,
@@ -348,6 +362,8 @@ exports.previewCaseAuthoring = lifecycle.withLifecycle("case-authoring", async (
   await validateAuthoringIntent({ featureKey: 'ai.case_authoring.full_case', integration, additionalContext,
     requirements: requirement ? [requirement] : [], currentCase, images: safeImages, externalLinks,
     fetchCompletion: (url, init, options) => fetchLlmWithRetry(url, { ...init, signal }, options) });
+  const attached = await loadCaseAttachments({ requirement, testCase: test_case, projectId: appType.project_id || requirement?.project_id, userId: user_id, integration, authored: safeImages, signal, onProgress });
+  const modelImages = [...safeImages, ...attached.images];
   const prompt = buildPrompt({
     requirement,
     appType,
@@ -355,8 +371,9 @@ exports.previewCaseAuthoring = lifecycle.withLifecycle("case-authoring", async (
     authoringMode,
     additionalContext,
     externalLinks,
-    images: safeImages,
-    testCaseTypes
+    images: modelImages,
+    testCaseTypes,
+    attachments: attached
   });
   const contextState = { reduced: false };
   // A rejected optional-evidence budget may be reduced. The linked Story and
@@ -370,7 +387,7 @@ exports.previewCaseAuthoring = lifecycle.withLifecycle("case-authoring", async (
     externalLinks: [], images: [], testCaseTypes
   });
   await onProgress("specialist", "The configured model is drafting the Test Case proposal.");
-  const content = await requestChatCompletion({ integration, prompt, authoringMode, images: safeImages, imageOnly: safeImages.length > 0 && !splitGenerationContext(additionalContext).user_request, fallbackContent, contextState, testCaseTypes, signal });
+  const content = await requestChatCompletion({ integration, prompt, authoringMode, images: modelImages, optionalImageUrls: new Set(attached.images.map(image => image.url)), imageOnly: safeImages.length > 0 && !splitGenerationContext(additionalContext).user_request, fallbackContent, contextState, testCaseTypes, signal });
   await onProgress("outcome", "Checking the returned Test Case against the native output contract.");
   let parsed;
   try { parsed = extractJsonPayload(content); }

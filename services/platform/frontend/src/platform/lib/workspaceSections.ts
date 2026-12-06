@@ -70,7 +70,10 @@ export const AGENTIC_WORKFLOW_SECTION_ITEMS: WorkspaceSectionItem[] = [
   { to: `${WORKSPACE_ROUTES.agenticWorkflows}?view=workflows`, label: "Workflows", shortLabel: "Flows", icon: "traces", featureKeys: ["hellotest.ai.agentic_workflows"] },
 ];
 
-export const TEST_RUNS_SECTION_ITEMS: WorkspaceSectionItem[] = [];
+export const TEST_RUNS_SECTION_ITEMS: WorkspaceSectionItem[] = [
+  { to: `${WORKSPACE_ROUTES.executions}?view=suite-runs`, label: "Runs", icon: "executions", featureKeys: ["hellotest.manual.runs"] },
+  { to: `${WORKSPACE_ROUTES.executions}?view=qe-reports`, label: "QE Reports", shortLabel: "QE", icon: "traces", featureKeys: ["hellotest.ai.agentic_workflows"] }
+];
 export const TEST_PLAN_SECTION_ITEMS: WorkspaceSectionItem[] = [
   { to: WORKSPACE_ROUTES.design, label: "Test Suites", icon: "suites", featureKeys: ["hellotest.manual.suites"] },
   { to: `${WORKSPACE_ROUTES.executions}?view=scheduled-runs`, label: "Test Plans", icon: "executions", featureKeys: ["hellotest.manual.runs"] }
@@ -128,6 +131,7 @@ export const WORKSPACE_SECTION_LABEL_KEYS: Record<string, string> = {
   "/executions?view=suite-runs": "workspace.suiteRuns",
   "/executions?view=local-runs": "workspace.localRuns",
   "/executions?view=scheduled-runs": "workspace.scheduledRuns",
+  "/executions?view=qe-reports": "workspace.qeReports",
   "/?view=analytics": "workspace.qualityAnalytics",
   "/?view=readiness": "workspace.releaseReadiness",
   "/?view=custom": "workspace.customDashboards",

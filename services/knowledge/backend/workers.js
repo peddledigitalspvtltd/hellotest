@@ -30,10 +30,22 @@ module.exports = () => {
   return {
     tasks: [
       {
+        // The sweep that keeps every project's index complete and current. It was dropped from this list in an earlier
+        // refactor, which silently disabled both the schedule and "Refresh now". Due projects start straight away so a
+        // restart never delays catch-up.
+        intervalMs: configuredInt("KNOWLEDGE_CONTEXT_REFRESH_TICK_MS",5_000,1_000,60_000),
+        label: "Unable to refresh project knowledge",
+        run: () => runBatch("knowledge_context_refresh_batch",async () => {
+          const result=await require("./services/knowledgeRefresh.service").processDue();
+          return result?{processed:result.scanned||0,queued:result.queued||0,project_id:result.project_id,status:result.status||(result.more?"scanning":"completed")}:{processed:0};
+        }),
+        runImmediately: true
+      },
+      {
         intervalMs: configuredInt("KNOWLEDGE_NATIVE_OUTBOX_INTERVAL_MS",2_000,500,60_000),
         label: "Unable to process native Knowledge change events",
         run: () => runBatch("knowledge_native_outbox_batch",() => rag.processNativeChangeOutbox({
-          limit:configuredInt("KNOWLEDGE_NATIVE_OUTBOX_BATCH_SIZE",2,1,12),leaseMinutes:20
+          limit:configuredInt("KNOWLEDGE_NATIVE_OUTBOX_BATCH_SIZE",4,1,12),leaseMinutes:20
         })),
         runImmediately: false
       },
@@ -65,18 +77,20 @@ module.exports = () => {
         runImmediately: false
       },
       {
-        // This is a recovery sweep. Normal inserts, updates and deletes arrive
-        // through the native transactional outbox above.
-        intervalMs: configuredInt("KNOWLEDGE_SOURCE_RECONCILIATION_INTERVAL_MS",24*60*60*1000,60_000,7*24*60*60*1000),
+        // Recovery sweep for deleted records. Normal inserts, updates and deletes arrive through the native transactional
+        // outbox above. Both recovery sweeps run once at start and then every 30 minutes: a daily timer that restarts with
+        // the process never fires on a stack that is redeployed more often than that.
+        intervalMs: configuredInt("KNOWLEDGE_SOURCE_RECONCILIATION_INTERVAL_MS",30*60*1000,60_000,7*24*60*60*1000),
         label: "Unable to reconcile deleted Knowledge source records",
         run: () => runBatch("knowledge_source_reconciliation",() => require("./services/knowledgeSourceLifecycle.service").archiveMissingApplicationSources({limit:100})),
-        runImmediately: false
+        runImmediately: true
       },
       {
-        intervalMs: configuredInt("KNOWLEDGE_INDEX_GAP_RECONCILIATION_INTERVAL_MS",24*60*60*1000,60_000,7*24*60*60*1000),
+        // Independent of any project's schedule, so a paused project's missing records are still queued.
+        intervalMs: configuredInt("KNOWLEDGE_INDEX_GAP_RECONCILIATION_INTERVAL_MS",30*60*1000,60_000,7*24*60*60*1000),
         label: "Unable to queue missing native Knowledge indexes",
-        run: () => runBatch("knowledge_index_gap_reconciliation",() => rag.reconcileNativeIndexGaps({limit:20_000})),
-        runImmediately: false
+        run: () => runBatch("knowledge_index_gap_reconciliation",() => rag.reconcileNativeIndexGaps({limit:configuredInt("KNOWLEDGE_INDEX_GAP_RECONCILIATION_LIMIT",500,1,20_000)})),
+        runImmediately: true
       },
       {
         intervalMs: configuredInt("KNOWLEDGE_GRAPH_PROJECTION_INTERVAL_MS",15_000,1_000,300_000),

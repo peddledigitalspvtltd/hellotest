@@ -325,3 +325,18 @@ test("additional visuals for further calculations render after the primary one a
   assert.equal(markup.split("knowledge-answer-extra").length - 1, 1, "the unverifiable extra is not rendered");
   assert.equal(helpers.validateKnowledgeAnswer({ ...message(), answer_contract: { ...message().answer_contract } }).additionalPresentations.length, 0);
 });
+
+test("a table built from claims shows each claim once, as a row, and a numbered procedure renders as ordered steps", () => {
+  const claims = [{ claim_id: "c1", statement: "Run 'Nightly replay' failed with 2 failed results.", classification: "INTERPRETATION", evidence_ids: ["e1"] },
+    { claim_id: "c2", statement: "Run 'Smoke replay' failed with 1 failed result.", classification: "INTERPRETATION", evidence_ids: ["e1"] }];
+  const table = html(message({ claims, presentation: { recommended_type: "TABLE", structured_payload: { columns: [{ key: "item", label: "Item" }, { key: "finding", label: "Finding" }],
+    rows: [{ cells: { item: "Nightly replay", finding: "Failed with 2 failed results." }, evidence_ids: ["e1"] }, { cells: { item: "Smoke replay", finding: "Failed with 1 failed result." }, evidence_ids: ["e1"] }] } } }));
+  assert.match(table, /<table/);
+  assert.doesNotMatch(table, /Supporting details/, "the rows already show those claims");
+  const steps = html(message({ claims: [{ claim_id: "c1", statement: "Open Stories.", evidence_ids: ["e1"] }, { claim_id: "c2", statement: "Select Create Story.", evidence_ids: ["e1"] }],
+    presentation: { recommended_type: "BULLET_LIST", structured_payload: { ordered: true, items: [{ text: "Open Stories.", evidence_ids: ["e1"] }, { text: "Select Create Story.", evidence_ids: ["e1"] }] } } }));
+  assert.match(steps, /<ol class="knowledge-answer-steps"><li>Open Stories\./);
+  const interpreted = html(message({ claims: ["One.", "Two.", "Three."].map((statement, index) => ({ claim_id: `c${index}`, statement, classification: "INTERPRETATION", evidence_ids: ["e1"] })),
+    presentation: { recommended_type: "BULLET_LIST", structured_payload: { items: ["One.", "Two.", "Three."].map(text => ({ text, evidence_ids: ["e1"] })) } } }));
+  assert.equal((interpreted.match(/knowledge-interpretation-label/g) || []).length, 1, "a wholly interpreted list carries its label once");
+});

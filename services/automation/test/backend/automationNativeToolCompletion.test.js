@@ -92,9 +92,10 @@ test('saved-case and draft-preview share the adapter that forwards native tools 
   visit(tree);assert.equal(consumers,2);
   const requests=[],traces=[];
   const adapter=implementationFunctionSource('builder/programGeneration','browserModelCompletion');
-  const makeComplete=new Function('requestChatCompletion','require',`${adapter};return browserModelCompletion;`)(
+  const makeComplete=new Function('requestChatCompletion','require','LLM_TIMEOUT_MS',`${adapter};return browserModelCompletion;`)(
     async options=>{requests.push(options);return {done:true};},
-    id=>{assert.ok(id.endsWith('/llmTraceContext'));return {run:(trace,callback)=>{traces.push(trace);return callback();}};}
+    id=>{assert.ok(id.endsWith('/llmTraceContext'));return {run:(trace,callback)=>{traces.push(trace);return callback();}};},
+    90_000
   );
   const complete=makeComplete({assertAccess:async()=>{},resolver:{redactUpstream:value=>value},integration,featureKey:'ai.agentic.automation-engineer',
     trace:{project_id:'project',mcp_context:'not_required'}});

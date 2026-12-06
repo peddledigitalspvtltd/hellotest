@@ -60,6 +60,53 @@ test('automatic publication holds partial automation and validated automation wi
     requires_review: true, approved: false });
 });
 
+test('current Sprint publication saves partial automation with its completed sections and marks it as needing the rest built', async t => {
+  const actor = { id: 'actor' };
+  const draft = { client_id: 'case-0', title: 'Create sprint', description: 'Create a sprint', requirement_ids: ['story'],
+    steps: [{ action: 'Open sprints', expected_result: 'Sprints are listed', step_type: 'web' }, { action: 'Create a sprint', expected_result: 'The sprint is saved', step_type: 'web' }] };
+  const built = [{ ...draft.steps[0], id: 's1', automation_code: 'await page.goto("/sprints");' }, { ...draft.steps[1], id: 's2', automation_code: null }];
+  const partial = { case_fingerprint: tasks.fingerprint(draft), completion_status: 'partial', validation: { status: 'partial' }, verification_status: 'unverified',
+    completed_step_ids: ['s1'], completed_sections: 1, total_sections: 2, steps: built, execution_evidence: { verification: 'not_requested' } };
+  const none = { ...partial, completion_status: 'blocked', validation: { status: 'blocked' }, completed_step_ids: [], completed_sections: 0, steps: built.map(step => ({ ...step, automation_code: null })) };
+  const run = { id: 'run', status: 'running', created_by: actor.id, project_id: 'project', app_type_id: 'app', workflow_snapshot: {
+    execution_mode: 'review', settings: { template_id: 'sprint-automator', template_version: 9, library_publication_mode: 'automatic' },
+    nodes: [{ id: 'generate', data: { kind: 'artifactTask', artifactTask: 'test-case-generation', maxCasesPerStory: 10 } }, { id: 'build', data: { kind: 'artifactTask', artifactTask: 'automation-engineer' } }]
+  }, node_results: [{ node_id: 'build', node_type: 'artifactTask', status: 'completed', output: {
+    artifact_task: 'automation-engineer', generation_mode: 'native', verification: { status: 'needs_input' },
+    data: [{ story_id: 'story', story_revision: 'revision', cases: [draft, { ...draft, client_id: 'case-1' }], test_case_generation: { verification: { status: 'passed' }, cases: [draft, { ...draft, client_id: 'case-1' }] },
+      case_assurance: [draft, { ...draft, client_id: 'case-1' }].map(item => ({ case_fingerprint: tasks.fingerprint(item), verification: { status: 'passed' } })),
+      automation: [partial, { ...none, case_fingerprint: tasks.fingerprint({ ...draft, client_id: 'case-1' }) }] }]
+  } }] };
+  const saved = [], receipts = new Map();
+  t.mock.method(tasks, 'access', async () => {});
+  t.mock.method(tasks, 'loadStory', async () => ({ id: 'story', project_id: 'project' }));
+  t.mock.method(require('@hellotest/platform/backend/public/projectAccess'), 'getProject', async () => ({ id: 'project' }));
+  t.mock.method(require('@hellotest/platform/backend/public/applicationAccess'), 'getAppType', async () => ({ id: 'app', project_id: 'project', type: 'web' }));
+  t.mock.method(require('@hellotest/testing/backend/services/testCase.service'), 'createTestCase', async payload => { saved.push(payload); return { id: `saved-${saved.length}` }; });
+  t.mock.method(db, 'transaction', operation => async () => operation());
+  t.mock.method(db, 'prepare', sql => ({
+    get: async (...args) => {
+      if (sql.startsWith('SELECT * FROM agentic_workflow_runs')) return run;
+      if (sql.startsWith('SELECT status FROM agentic_workflow_runs')) return { status: 'running' };
+      if (sql.startsWith('SELECT id,status,is_workspace_admin')) return { id: actor.id, status: 'active' };
+      if (sql.startsWith('SELECT request_hash,receipt')) return receipts.get(args[2]);
+      if (sql.startsWith('SELECT receipt FROM workflow_draft_acceptances')) return { receipt: { id: `manual-${args[2]}` } };
+      return null;
+    },
+    run: async (...args) => { if (sql.startsWith('INSERT INTO workflow_draft_acceptances')) receipts.set(args[3], { request_hash: args[7], receipt: args[8] }); }
+  }));
+  const result = await publication.publishNodeArtifacts({ run, node: { id: 'build' }, user: actor });
+  assert.equal(result.automation_cases_saved, 1, 'a case with at least one completed section is saved; one with nothing built has nothing to save');
+  assert.deepEqual(saved[0].steps.map(step => Boolean(step.automation_code)), [true, false]);
+  assert.equal(saved[0].automation_status === undefined || saved[0].automation_status === 'incomplete', true);
+  const [receipt] = result.receipts;
+  assert.deepEqual([receipt.build_verification_status, receipt.completed_sections, receipt.total_sections, receipt.requires_test_run], ['partial_automation', 1, 2, false]);
+  const { terminalSummary } = require('../../backend/services/agenticWorkflowExecution.service')._internals;
+  const text = terminalSummary(run, 'needs_review', [{ output: { verification: { status: 'needs_input' }, library_publication: result } }], 'Finished');
+  assert.match(text, /Partial automation was saved with its completed sections/);
+  assert.doesNotMatch(text, /Complete scripts await Test Engine verification/);
+});
+
 test('current Sprint publication saves complete scripts that need a full replay and preserves review status', async t => {
   const actor = { id: 'actor' };
   const live = { status: 'blocked', stopped_at_step_order: 1 };

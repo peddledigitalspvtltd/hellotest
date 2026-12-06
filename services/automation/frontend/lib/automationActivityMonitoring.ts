@@ -103,6 +103,9 @@ const buildMilestone = new Map([
   ["automation.agent.model.proposal.retry", "Revising the model proposal"],
   ["automation.agent.upstream.observation.retry", "Refreshing application evidence"],
   ["automation.agent.prerequisite.approved", "Resolved an application prerequisite"],
+  ["automation.agent.intent.resolving", "Matching the case wording to the page"],
+  ["automation.agent.intent.resolved", "Matched the case wording to the page"],
+  ["automation.agent.intent.fidelity", "Reviewing the performed actions against the case"],
   ["automation.agent.source.correction", "Corrected the generated instructions"],
   ["automation.agent.validation.blocked", "Application validation needs review"],
 ]);
@@ -156,6 +159,8 @@ export type AutomationLiveValidationBlocker = {
   kind?: "runtime_dependency" | "missing_input" | "outcome_mismatch" | "application_blocker" | "observation_unavailable";
   reason?: string;
   requiredParameters: string[];
+  /** Questions the build agent could not settle itself; answering one adds guidance for the next build. */
+  questions: Array<{ id: string; question: string; options: Array<{ label: string; value: string }> }>;
 };
 
 /** Use the case receipt when present. Older builds recorded the blocker only
@@ -174,7 +179,12 @@ export function automationActivityLiveValidation(metadata: ErrorRecord, events: 
     const reason = summary(text(validation.reason));
     const kind = validation.kind === "runtime_dependency" || validation.kind === "missing_input" || validation.kind === "outcome_mismatch" || validation.kind === "application_blocker" || validation.kind === "observation_unavailable"
       ? validation.kind : reason === "This section uses response data captured by an earlier API step in the complete test run." ? "runtime_dependency" : undefined;
-    blockers.set(targetId, { caseId: targetId, ...(stepId ? { stepId } : {}), ...(stepOrder ? { stepOrder } : {}), ...(kind ? { kind } : {}), ...(reason ? { reason } : {}), requiredParameters });
+    const questions = records(validation.questions).slice(0, 3).flatMap((item, index) => {
+      const question = summary(text(item.question));
+      const options = records(item.options).slice(0, 4).map(option => ({ label: summary(text(option.label)).slice(0, 80), value: summary(text(option.value)).slice(0, 120) })).filter(option => option.label);
+      return question ? [{ id: text(item.id) || `q${index + 1}`, question, options }] : [];
+    });
+    blockers.set(targetId, { caseId: targetId, ...(stepId ? { stepId } : {}), ...(stepOrder ? { stepOrder } : {}), ...(kind ? { kind } : {}), ...(reason ? { reason } : {}), requiredParameters, questions });
   };
   for (const outcome of records(metadata.case_outcomes)) add(outcome, outcome.live_validation);
   add(metadata, metadata.live_validation);

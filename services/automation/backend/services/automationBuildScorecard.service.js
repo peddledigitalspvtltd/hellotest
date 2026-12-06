@@ -5,9 +5,12 @@ const number = value => Number.isFinite(Number(value)) && Number(value) >= 0 ? N
 
 function summarize(rows) {
   const durations = [], failures = new Map();
-  let generated = 0, firstPassed = 0, checkedFirstRuns = 0, repaired = 0;
+  let generated = 0, firstPassed = 0, checkedFirstRuns = 0, repaired = 0, adapted = 0, askedDecision = 0;
   for (const row of rows) {
     if (row.status === 'generated') generated++;
+    // How often the agent bridged wording to the page by itself, and how often it needed a person.
+    if (Array.isArray(row.intent_review) && row.intent_review.some(item => item?.resolution === 'use_equivalent')) adapted++;
+    if (row.needs_decision === true || row.needs_decision === 'true') askedDecision++;
     const verification = row.verification || {};
     const attempts = Number(verification.attempts);
     const firstStatus = verification.first_attempt_status || (attempts === 1 ? verification.execution_status : attempts === 2 && Number(verification.repair_count) > 0 ? 'failed' : undefined);
@@ -30,6 +33,7 @@ function summarize(rows) {
     first_run_sample: checkedFirstRuns, first_run_pass_rate: percent(firstPassed, checkedFirstRuns),
     repair_rate: percent(repaired, checkedFirstRuns), timed_attempts: durations.length,
     median_duration_ms: durations.length ? Math.round(median) : null,
+    intent_adapted_rate: percent(adapted, rows.length), needs_decision_rate: percent(askedDecision, rows.length),
     top_failure_codes: [...failures].map(([code, count]) => ({ code, count }))
       .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code)).slice(0, 5)
   };
@@ -42,6 +46,7 @@ async function load({projectId, canViewEnvironments}) {
     SELECT activity.metadata->>'test_environment_id' AS environment_id, outcome->>'status' AS status,
       COALESCE(outcome->'verification',activity.metadata->'verification_by_case'->(outcome->>'test_case_id')) AS verification,
       COALESCE(outcome->>'error_code',outcome->>'code') AS failure_code,
+      outcome->'intent_review' AS intent_review, outcome->'live_validation'->>'needs_decision' AS needs_decision,
       CASE WHEN outcome->>'duration_ms' IS NOT NULL THEN outcome->>'duration_ms'
         WHEN activity.metadata->>'total_items'='1' AND activity.started_at IS NOT NULL
         THEN (EXTRACT(EPOCH FROM (activity.completed_at-activity.started_at))*1000)::text END AS duration_ms

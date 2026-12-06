@@ -15,6 +15,18 @@ module.exports = async fastify => {
     }
     return { run, context: { projectId: run.project_id, runId: run.id, nodeId: req.params.nodeId } };
   };
+  // Token totals carry no prompt or response content, so workflow viewers can see them without operations access.
+  fastify.get('/agentic-workflow-runs/:id/model-usage', async (req, reply) => {
+    reply.header('cache-control', 'no-store');
+    await fastify.authenticate(req);
+    const run = await workflows.getWorkflowRun(req.params.id);
+    await projects.getProject(run.project_id, req.user.id);
+    await fastify.requirePermission('agentic_workflow.view', { projectId: run.project_id })(req);
+    const usage = await calls.usage({ projectId: run.project_id, runId: run.id });
+    const known = new Set((run.workflow_snapshot?.nodes || []).map(node => node.id));
+    // Only nodes of this run's own definition are named; anything else is grouped as "workflow".
+    return { ...usage, nodes: usage.nodes.map(node => ({ ...node, node_id: known.has(node.node_id) ? node.node_id : 'workflow' })) };
+  });
   fastify.get('/agentic-workflow-runs/:id/nodes/:nodeId/model-calls', async (req, reply) => {
     reply.header('cache-control', 'no-store');
     const { context } = await access(req);

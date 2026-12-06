@@ -103,6 +103,53 @@ function responsePath(expression) {
   } catch { return null; }
 }
 
+const ID_FIELD = /^(?:id|[a-z][a-z0-9]*[_-]?id)$/i;
+const jsonSchemaOf = response => {
+  const media = Object.entries(response?.content || {}).find(([type]) => /^application\/(?:json|[^;]+\+json)(?:;|$)/i.test(type));
+  return media ? media[1]?.schema : response?.schema;
+};
+
+/**
+ * REST routes say which call produces the id a later call needs: POST /pets returns an `id`, and GET /pets/{petId} takes it.
+ * That relationship is declared as a Link when the author wrote one; when none was written it is read from the route itself,
+ * but only when it is unmistakable: one POST, whose route is the exact collection prefix of the consumer's path, and whose
+ * documented success response has a string or integer id field that fits the path parameter. Anything less stays a warning.
+ * Returns the number of links added (as synthetic Link objects, so the ordering and capture logic is shared).
+ */
+export function inferOpenApiLinks(operations, resolve) {
+  const declaredTargets = new Set();
+  for (const source of operations) for (const declared of Object.values(source.response?.links || {})) {
+    try { const link = resolve(declared); declaredTargets.add(link?.operationId || link?.operationRef); } catch { /* reported by the linker */ }
+  }
+  let added = 0;
+  for (const target of operations) {
+    const targetRef = `#/paths/${escapePointer(target.path)}/${target.method.toLowerCase()}`;
+    if (declaredTargets.has(targetRef) || target.operationId && declaredTargets.has(target.operationId)) continue;
+    const pathBindings = target.bindings.filter(binding => binding.in === 'path');
+    if (!pathBindings.length) continue;
+    const parameters = {};
+    let producer;
+    for (const binding of pathBindings) {
+      const candidates = operations.filter(source => source !== target && source.method === 'POST' && source.response
+        && target.path.startsWith(`${source.path}/{${binding.name}}`));
+      if (candidates.length !== 1) { parameters.__ambiguous = true; break; }
+      let schema;
+      try { schema = resolve(jsonSchemaOf(candidates[0].response)); } catch { schema = undefined; }
+      const properties = schema?.type === 'object' ? schema.properties || {} : {};
+      const field = Object.keys(properties).filter(name => ID_FIELD.test(name) && (name === binding.name || name.toLowerCase() === 'id'));
+      const exact = field.find(name => name === binding.name) || (field.length === 1 ? field[0] : undefined);
+      let fieldType; try { fieldType = resolve(properties[exact])?.type; } catch { fieldType = undefined; }
+      if (!exact || !['string', 'integer'].includes(fieldType) || producer && producer !== candidates[0]) { parameters.__ambiguous = true; break; }
+      producer = candidates[0];
+      parameters[binding.name] = `$response.body#/${exact}`;
+    }
+    if (parameters.__ambiguous || !producer) continue;
+    producer.response = { ...producer.response, links: { ...producer.response.links, [`inferred_${added + 1}`]: { operationRef: targetRef, parameters } } };
+    added++;
+  }
+  return added;
+}
+
 /** Apply unambiguous, declared Link dependencies. Never infer relationships
  * from similar field names or choose between independent producers. */
 export function linkOpenApiSteps(operations, resolve, warn) {

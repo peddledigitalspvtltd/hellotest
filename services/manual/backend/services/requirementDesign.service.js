@@ -1,5 +1,5 @@
 const lifecycle = require("@hellotest/ai/services/generationLifecycle");
-const { normalizeReferenceImages, imageUserContent } = require('@hellotest/platform/backend/src/utils/aiReferenceImages');
+const { normalizeReferenceImages, imageUserContent, IMAGE_LIMITS } = require('@hellotest/platform/backend/src/utils/aiReferenceImages');
 const dropdownCatalog = require('@hellotest/platform/backend/services/dropdownCatalog.service');
 const { splitGenerationContext, generationRetrievalQuery } = require('@hellotest/platform/backend/src/utils/aiGenerationContext');
 const { caseOutputSchema, validateNativeArtifactOutput, normalizeGeneratedCaseParameterValues } = require('@hellotest/platform/backend/src/utils/aiGenerationContracts');
@@ -21,6 +21,7 @@ const { createSprintCaseJourney } = require('./sprintCaseJourney');
 
 const DEFAULT_CASE_LIMIT = 8;
 const referenceEvidence = require('@hellotest/platform/backend/services/aiAttachmentAccess.service');
+const attachmentEvidence = require('@hellotest/ai/services/attachmentEvidence');
 
 const normalizeText = (value) => {
   if (typeof value !== "string") {
@@ -45,6 +46,33 @@ const assertStoryProject = (requirements, appType) => {
 };
 
 const normalizeImageAssets = images => normalizeReferenceImages(images, { max_images: 4 });
+
+// Supporting evidence (Story files, workflow sources, API contracts) is trimmed to fit instead of being dropped whole: a long
+// attachment must never cost the request its reviewed API contract.
+const SUPPORTING_EVIDENCE_BYTES = 64 * 1024;
+const jsonBytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
+const fitSupportingEvidence = evidence => {
+  if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return undefined;
+  if (jsonBytes(evidence) <= SUPPORTING_EVIDENCE_BYTES) return evidence;
+  if (!Array.isArray(evidence.story_attachments)) return undefined;
+  const files = evidence.story_attachments.map(file => ({ ...file }));
+  for (let round = 0; round < 40 && jsonBytes({ ...evidence, story_attachments: files }) > SUPPORTING_EVIDENCE_BYTES; round++) {
+    const largest = files.filter(file => typeof file.excerpt === 'string' && file.excerpt.length > 240).sort((a, b) => b.excerpt.length - a.excerpt.length)[0];
+    if (!largest) break;
+    largest.excerpt = `${largest.excerpt.slice(0, Math.floor(largest.excerpt.length * 0.6))}\n… [shortened to fit the request] …`;
+    largest.excerpt_truncated = true;
+  }
+  const fitted = { ...evidence, story_attachments: files };
+  return jsonBytes(fitted) <= SUPPORTING_EVIDENCE_BYTES ? fitted : undefined;
+};
+// Story images share the request's image allowance with the author's own images, which always win.
+const normalizeStoryImages = (images, authored = []) => attachmentEvidence.fitOptionalImages(images, authored,
+  { max: IMAGE_LIMITS.max_images, maxChars: IMAGE_LIMITS.max_total_chars }).map(image => ({ ...image, source: 'story_attachment' }));
+// Fails soft: an unreadable attachment must never stop generation, it only narrows the evidence.
+const loadStoryAttachmentEvidence = async ({ requirements, projectId, userId, vision, signal, onProgress }) => {
+  const loaded = await attachmentEvidence.loadAttachmentEvidence({ entityType: 'requirement', records: requirements, projectId, userId, vision, signal, onProgress });
+  return { evidence: loaded.files.length ? { story_attachments: loaded.files, context_provenance: loaded.guidance } : undefined, images: loaded.images };
+};
 
 const buildRequirementReferenceMap = (requirements = []) =>
   uniqueById(requirements).map((requirement, index) => ({
@@ -270,7 +298,7 @@ const buildPrompt = ({ requirements, appType, maxCases, additionalContext, exter
       excerpt_truncated:String(item.content||item.description||'').length>1200})),
     knowledge_context:{available_count:available.length,provided_count:Math.min(6,items.length),omitted_count:Math.max(0,items.length-6),deduplicated_count:available.length-items.length,retrieval_status:knowledge?.retrieval?.status||null,limitations:knowledge?.retrieval?.gaps||[]},
     external_references:externalLinks.map(url=>({url,content_retrieved:false})),
-    reference_images:images.map(image=>({name:image.name}))
+    reference_images:images.map(image=>({name:image.name,...(image.source?{source:image.source}:{})}))
   });
 };
 
@@ -360,7 +388,7 @@ const requestChatCompletion = async ({ integration, content, fallbackContent, co
         }
       ]
     })
-  }, { integration, operation: "requirement-design.generate", featureKey: "ai.test_case.design", persistReferenceImages:true, referenceImageNames:imageNames,
+  }, { integration, operation: "requirement-design.generate", featureKey: "ai.test_case.design", persistReferenceImages:true, referenceImageNames:imageNames, retainedImageUrls:contextState?.storyImageUrls, optionalImageUrls:contextState?.storyImageUrls,
     mcpContextHandled:contextState?.mcpContextHandled,
     onReferenceAttachments: items => { if (contextState) contextState.referenceAttachments = items; },
     nativeArtifactTestCaseTypes:testCaseTypes,
@@ -396,7 +424,8 @@ const requestGeneratedCases = async ({
   maxCases,
   additionalContext,
   externalLinks,
-  images,
+  images: authoredImages,
+  storyImages = [],
   knowledge,
   authoringMode,
   testCaseTypes,
@@ -407,6 +436,9 @@ const requestGeneratedCases = async ({
   fetchCompletion,
   sprintJourney
 }) => {
+  // Mockups and recording frames from the Story follow the author's own images, in the order the prompt lists them.
+  const images = [...authoredImages, ...storyImages];
+  if (contextState) contextState.storyImageUrls = new Set(storyImages.map(image => image.url));
   const prompt = buildPrompt({
     requirements,
     appType,
@@ -435,7 +467,7 @@ const requestGeneratedCases = async ({
       ? await requestChatCompletion({
           integration,
           imageNames:images.map(image=>image.name),
-          imageOnly: !splitGenerationContext(additionalContext).user_request,
+          imageOnly: authoredImages.length > 0 && !splitGenerationContext(additionalContext).user_request,
           fallbackContent,
           contextState, authoringMode, testCaseTypes, signal, fetchCompletion, sprintJourney,
           content: [
@@ -494,6 +526,8 @@ exports.previewRequirementsTestCases = lifecycle.withLifecycle("case-design", as
   max_cases,
   additional_context,
   supporting_evidence,
+  story_evidence_images,
+  read_story_attachments = true,
   external_links,
   images,
   authoring_mode,
@@ -518,10 +552,9 @@ exports.previewRequirementsTestCases = lifecycle.withLifecycle("case-design", as
   const additionalContext = boundedText(additional_context, 18000);
   const externalLinks = boundedList(external_links, 10, 500);
   const normalizedImages = normalizeImageAssets(images);
-  // Only internal workflow callers supply this pre-scoped document. Its
-  // budget stays independent from the user's authoring instructions.
-  const supportingEvidence = supporting_evidence && typeof supporting_evidence === 'object'
-    && Buffer.byteLength(JSON.stringify(supporting_evidence), 'utf8') <= 12 * 1024 ? supporting_evidence : undefined;
+  // Only internal workflow callers supply this pre-scoped document. Its budget stays independent from the user's authoring
+  // instructions, and an oversized document is trimmed rather than dropped.
+  let supportingEvidence = fitSupportingEvidence(supporting_evidence);
   const authoringMode = normalizeAuthoringMode(authoring_mode);
   const sprintJourney = sprint_story_journey === true && scopedRequirements.length === 1
     ? createSprintCaseJourney(buildRequirementReferenceMap(scopedRequirements)[0], maxCases, authoringMode, sprint_input_catalog) : null;
@@ -534,6 +567,15 @@ exports.previewRequirementsTestCases = lifecycle.withLifecycle("case-design", as
     projectId: appType.project_id || scopedRequirements[0]?.project_id,
     usageKey: "ai.test_case.design"
   });
+  // The files attached to the Story: read once, compressed into one bundle, and shown to the model with a manifest of every
+  // file so it can use what is relevant and ignore the rest. Callers that already hydrated them pass `read_story_attachments: false`.
+  let storyImages = normalizeStoryImages(story_evidence_images, normalizedImages);
+  if (read_story_attachments && supporting_evidence === undefined && user_id) {
+    const loaded = await loadStoryAttachmentEvidence({ requirements: scopedRequirements, projectId: appType.project_id || scopedRequirements[0]?.project_id,
+      userId: user_id, vision: integration.config?.supports_vision !== false, signal, onProgress });
+    supportingEvidence = fitSupportingEvidence(loaded.evidence);
+    storyImages = normalizeStoryImages(loaded.images, normalizedImages);
+  }
   await validateAuthoringIntent({ featureKey: 'ai.test_case.design', integration, additionalContext,
     requirements: scopedRequirements, images: normalizedImages, externalLinks,
     fetchCompletion: (url, init, options) => fetchCompletion(url, { ...init, signal }, options) });
@@ -561,6 +603,7 @@ exports.previewRequirementsTestCases = lifecycle.withLifecycle("case-design", as
     additionalContext,
     externalLinks,
     images: normalizedImages,
+    storyImages,
     knowledge,
     authoringMode,
     testCaseTypes,

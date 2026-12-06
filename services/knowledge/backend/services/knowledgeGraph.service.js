@@ -264,7 +264,45 @@ function createGraph(dependencies={}) {
     }
     return packGraph({...graph,paths,limitations:{...graph.limitations,gaps:paths.length?graph.limitations.gaps:[...graph.limitations.gaps,resolved.ambiguous?'The target identifier is ambiguous. Choose an exact canonical source ID.':'No authorized witnessed path was found within the requested bounds.']}},input.maxTokens);
   };
+  // A readable summary of what the graph holds, for the page that opens before anyone picks a record. Every count uses the
+  // same visibility gate as expand and resolve, so a record or link the caller cannot read is neither counted nor listed.
+  // Hubs are the best-connected records of each everyday kind: the natural places to start exploring.
+  const HUB_KINDS=['requirement','test_case','execution','bug','release','sprint'];
+  const overview=async(options={})=>{
+    const work=execution({...options,timeoutMs:options.timeoutMs||8000}),access=await scope(options,work),appTypeId=options.app_type_id||options.appTypeId||undefined;
+    const gate=visible('sources',access,appTypeId);
+    const row=await work.run(()=>store.prepare(`WITH visible_nodes AS MATERIALIZED(
+        SELECT nodes.id,nodes.entity_type AS kind,nodes.entity_key AS ref_id,sources.title,sources.metadata->>'display_id' AS display_id FROM ai_knowledge_graph_nodes nodes
+        JOIN ai_knowledge_sources sources ON sources.id=nodes.source_id AND sources.project_id=nodes.project_id
+        WHERE nodes.project_id=? AND nodes.tombstoned_at IS NULL AND ${gate.sql}),
+      visible_edges AS MATERIALIZED(
+        SELECT edges.id,edges.source_node_id,edges.target_node_id,edges.relation_type FROM ai_knowledge_graph_edges edges
+        JOIN visible_nodes origin ON origin.id=edges.source_node_id JOIN visible_nodes target ON target.id=edges.target_node_id
+        WHERE edges.project_id=? AND edges.status='ACTIVE' AND edges.valid_to IS NULL AND edges.provenance_type IN('DETERMINISTIC','SOURCE_EXPLICIT','HUMAN_VERIFIED')
+          AND EXISTS(SELECT 1 FROM ai_knowledge_graph_edge_evidence proof WHERE proof.edge_id=edges.id AND proof.project_id=edges.project_id)),
+      degree AS(SELECT id,COUNT(*)::INTEGER AS degree FROM(SELECT source_node_id AS id FROM visible_edges UNION ALL SELECT target_node_id FROM visible_edges) ends GROUP BY id),
+      ranked AS(SELECT nodes.id,nodes.kind,nodes.ref_id,nodes.title,nodes.display_id,degree.degree,ROW_NUMBER() OVER(PARTITION BY nodes.kind ORDER BY degree.degree DESC,nodes.id) AS place
+        FROM degree JOIN visible_nodes nodes ON nodes.id=degree.id WHERE nodes.kind IN(${HUB_KINDS.map(()=>'?').join(',')}))
+      SELECT
+        (SELECT COUNT(*)::INTEGER FROM visible_nodes) AS total_records,
+        (SELECT COUNT(*)::INTEGER FROM degree) AS connected_records,
+        (SELECT COUNT(*)::INTEGER FROM visible_edges) AS total_relationships,
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object('kind',kind,'count',count) ORDER BY count DESC,kind),'[]'::jsonb) FROM(SELECT kind,COUNT(*)::INTEGER AS count FROM visible_nodes GROUP BY kind) kinds) AS records,
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object('type',relation_type,'count',count) ORDER BY count DESC,relation_type),'[]'::jsonb) FROM(SELECT relation_type,COUNT(*)::INTEGER AS count FROM visible_edges GROUP BY relation_type) types) AS relationships,
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object('id',id,'kind',kind,'ref_id',COALESCE(display_id,ref_id),'title',title,'connections',degree) ORDER BY kind,place),'[]'::jsonb) FROM ranked WHERE place<=3) AS hubs,
+        (SELECT COUNT(*)::INTEGER FROM ai_knowledge_graph_unresolved_refs waiting JOIN ai_knowledge_documents documents ON documents.id=waiting.document_id AND documents.is_active=TRUE
+          JOIN visible_nodes owners ON owners.id=documents.source_id WHERE waiting.project_id=? AND waiting.reason='target_not_indexed') AS waiting_links`)
+      .get(access.projectId,...gate.params,access.projectId,...HUB_KINDS,access.projectId));
+    const refresh=await work.run(()=>store.prepare('SELECT enabled,interval_ms,status,requested,next_at,last_completed_at,last_result FROM ai_knowledge_refresh WHERE project_id=?').get(access.projectId));
+    return {schema_version:'knowledge-graph-overview/1',project_id:access.projectId,generated_at:new Date().toISOString(),
+      total_records:Number(row?.total_records||0),connected_records:Number(row?.connected_records||0),total_relationships:Number(row?.total_relationships||0),
+      records:list(row?.records,30),relationships:list(row?.relationships,20),
+      hubs:list(row?.hubs,24).map(hub=>({...hub,title:sanitizeAiText(text(hub.title,200)).text})),waiting_links:Number(row?.waiting_links||0),
+      refresh:refresh?{enabled:Boolean(refresh.enabled),interval_ms:Number(refresh.interval_ms),status:refresh.status,next_at:date(refresh.next_at),last_completed_at:date(refresh.last_completed_at),
+        scanned:Number(refresh.last_result?.scanned||0),unchanged:Number(refresh.last_result?.unchanged||0),queued:Number(refresh.last_result?.queued||0)}:null,
+      limitations:{visible_records_only:true,counts_are_not_exhaustive_of_project:true}};
+  };
   const reconcilePage=async(options={})=>{const work=execution({...options,timeoutMs:options.timeoutMs||20000});await scope(options,work);if(!await work.run(()=>grants.hasPermission(options.user,'knowledge.manage',options.projectId)))throw fail('Permission required: knowledge.manage','KNOWLEDGE_GRAPH_FORBIDDEN',403);return work.run(signal=>projection.reconcilePage({...options,signal}));};
-  return {describe,resolve,resolveNodes:resolve,expand,trace,readWitnessedEdges,reconcilePage,syncDocument:projection.syncDocument,archiveSource:projection.archiveSource,processBackfill:projection.processBackfill,_internals:{visible,adjacent,evidenceHit}};
+  return {describe,overview,resolve,resolveNodes:resolve,expand,trace,readWitnessedEdges,reconcilePage,syncDocument:projection.syncDocument,archiveSource:projection.archiveSource,processBackfill:projection.processBackfill,_internals:{visible,adjacent,evidenceHit}};
 }
 module.exports={...createGraph(),createGraph};

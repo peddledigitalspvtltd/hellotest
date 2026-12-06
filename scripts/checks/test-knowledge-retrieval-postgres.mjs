@@ -27,11 +27,13 @@ const stamp = Date.now();
 const runs = process.argv.length > 2 ? process.argv.slice(2).map(file => ({ file, env: {} })) : [
   { file: 'services/knowledge/test/backend/knowledgeRetrieval.postgres.test.js', env: {} },
   { file: 'services/knowledge/test/backend/knowledgeGraph.postgres.test.js', env: {} },
+  { file: 'services/knowledge/test/backend/knowledgeContextSweep.postgres.test.js', env: {} },
   { file: 'services/knowledge/test/backend/knowledgeRetrievalEvaluation.postgres.test.js', env: {} },
   { file: 'services/knowledge/test/backend/knowledgeRetrievalEvaluation.postgres.test.js', env: {
     KNOWLEDGE_GOLDEN_SET: 'services/knowledge/test/golden/retrieval.launchpad-curated.json'
   } },
-  { file: 'services/chatbot/test/backend/knowledgeAssistantTurn.postgres.test.js', env: {} }
+  { file: 'services/chatbot/test/backend/knowledgeAssistantTurn.postgres.test.js', env: {} },
+  { file: 'services/chatbot/test/backend/knowledgeAssistantOutcomeForms.postgres.test.js', env: {} }
 ];
 const admin = new Client({ connectionString: adminUrl.href });
 await admin.connect();

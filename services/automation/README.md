@@ -123,6 +123,48 @@ instruction is editable under Admin AI Controls.
 
 Edit section and Edit instructions split JavaScript into complete statements or blocks, with selection, copy, paste, insert, reorder and delete controls. Loops, conditionals and multiline literals remain intact. Invalid drafts remain editable instead of being silently rewritten. Expanded Instructions and Gherkin present readable actions such as Click, Type and Press with repository field names and parameter references. Source retains the executable statements; Full source adds the complete Playwright wrapper and data bindings.
 
+### API cases from a contract or a capture
+
+cURL, Postman, HAR and OpenAPI/Swagger sources become one API step per request (`shared/apiSourceIntake.mjs`); nothing is
+sent while importing. What each source can prove becomes the step's assertions:
+
+- **HAR and a single saved Postman example**: the observed status, the response media type and a JSON Schema built from
+  field names and types only (`shared/apiResponseInference.mjs`). No observed value (an ID, a total, a timestamp) is copied
+  into an assertion, and a `null` only asserts that the key exists.
+- **Postman tests**: unconditional status, JSON-field, header and body checks, plus `pm.*.set` as a response variable.
+- **OpenAPI**: the documented success status and response schema. When a `POST /pets` returns an `id` and `GET
+  /pets/{petId}` takes it, the id is captured into an `@r.` variable and the producer is ordered first, but only when the
+  route is the exact collection prefix, there is one POST, and the id field is a string or integer. An explicit response
+  Link always wins, and anything ambiguous stays a review note.
+- **cURL**: has no response, so the expected result of the manual case supplies the checks. The authored text accepts
+  status, `$.field` comparisons (`eq ne contains exists lt lte gt gte`), headers, body text, response time and
+  `capture $.id as @r.order`.
+
+Response variables (`@r.name`) are available to every later step, including web steps. The import preview lists each
+request's checks and variables. JSON-field and header assertions keep their comparison in the editor snippet and in the
+exported spec, which share one builder (`shared/apiValidation.mjs`).
+
+When the build reaches an API section whose request already has a URL and at least one response assertion, the contract is
+adopted without a model call (`reviewed_api_contract`) after passing the same rules a model proposal must pass. A rejected
+contract goes to the model with the reason, so reviewed methods, URLs and assertions are never rewritten.
+
+Known gap: a recorded drag-and-drop is refused with a clear message (the recorder captures both locators, but the replay
+runtime has no `dragTo` yet); author that step with the Automation Engineer.
+
+### Inputs the case used but never supplied
+
+A manual case that says "enter the role name" or "type a description" is complete: a tester makes the value up. The build does
+the same instead of stopping for it. Before the build starts, any missing `@t.` input that is a plain business field (a
+record name, first or last name, email, phone number, description or note, company name) is given a generator template such as
+`QA Record {{randomString:8}}`; it is saved with the draft's parameter values, so the build and every later run agree, and the
+activity stream reports which inputs were generated. In the workflow Test Data node, negative and boundary inputs ("too long",
+"invalid email") are generated deliberately, an AI-data request the model cannot answer falls back to a safe deterministic value,
+and a case with more inputs than the model-call budget (8 by default) still generates all of them.
+
+The build still stops, and says why, only when the application cannot accept an invented value: credentials and secrets, the
+identity used to sign in, anything described as existing, registered or seeded, application identifiers and codes, and an
+expected value the application alone decides. Values the case, a Test Data Set or the environment supplies are never replaced.
+
 ### Shared upstream Automation Engineer
 
 Case Build and the Automation Engineer workflow node share

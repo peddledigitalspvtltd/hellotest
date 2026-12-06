@@ -18,6 +18,7 @@
     "./client": "./frontend/api.client.ts",
     "./frontend/api.client": "./frontend/api.client.ts",
     "./frontend/components/AgenticExperience": "./frontend/components/AgenticExperience.tsx",
+    "./frontend/pages/SpecToScriptReports": "./frontend/pages/SpecToScriptReports.tsx",
     "./frontend/index": "./frontend/index.ts",
     "./frontend/lib/qualityAgentContracts": "./frontend/lib/qualityAgentContracts.ts",
     "./frontend/pages/AgenticWorkflowsPage": "./frontend/pages/AgenticWorkflowsPage.tsx",

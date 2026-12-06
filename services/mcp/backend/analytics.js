@@ -11,7 +11,7 @@ const { permit, fail } = require('./auth');
 const { withDeadline } = require('./mcpDeadline');
 const aggregates = require('@hellotest/knowledge/backend/services/knowledgeAggregates.service');
 
-const DIMENSIONS = ['status', 'severity', 'priority', 'automation_status', 'execution_mode'];
+const DIMENSIONS = aggregates.DIMENSIONS;
 const schema = z.object({
   entity: z.enum(Object.keys(aggregates.TOOL_ENTITIES)),
   measure: z.enum(['count', 'average_duration']).default('count'),
@@ -52,6 +52,6 @@ async function query(actor, args, signal) {
   }, { signal, timeoutMs: args.timeout_ms });
 }
 
-const description = 'Compute an exact, permission-checked breakdown of project records: counts or average duration of defects, test_cases, test_runs, test_results or stories, optionally grouped by up to two dimensions (status, severity, priority, automation_status, execution_mode; availability varies by entity), filtered by exact values, or trended over the last 2-30 complete UTC days by creation date. Use this for totals, distributions, comparisons and trends instead of paging records. Returns complete groups with totals as cited evidence, or a gap that lists valid values. No SQL, joins or free text.';
+const description = 'Compute an exact, permission-checked breakdown of project records: counts or average duration of defects, test_cases, test_runs, test_results or stories, optionally grouped by up to two dimensions (defects: status, severity, priority; test_cases: status, priority, automation_status, traceability; test_runs: status, execution_mode; stories: status, priority, sprint, coverage, automation_coverage), filtered by exact values, or trended over the last 2-30 complete UTC days by creation date. Use this for totals, distributions, comparisons and trends instead of paging records. Returns complete groups with totals as cited evidence, or a gap that lists valid values. No SQL, joins or free text.';
 
 module.exports = { schema, query, description, DIMENSIONS };

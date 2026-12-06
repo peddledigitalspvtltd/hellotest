@@ -40,10 +40,10 @@ test('draft review follows the generated case receipt and supports scoped histor
   {phase:'automation.agent.validation.blocked',details:{test_case_id:'unrelated',live_validation:earlier}}];
  const metadata={manual_step_progress:[{test_case_id:'output',manual_test_case_id:'source'}],step_progress:[{test_case_id:'output',step_id:'select',step_order:2}]};
  assert.deepEqual(automationActivityLiveValidation(metadata,events,'source'), [{caseId:'output',stepId:'select',stepOrder:2,
-  reason:earlier.reason,requiredParameters:['@t.email','@r.[full name]']}]);
+  reason:earlier.reason,requiredParameters:['@t.email','@r.[full name]'],questions:[]}]);
  const receipt={test_case_id:'output',source_test_case_id:'source',live_validation:{...earlier,kind:'runtime_dependency',reason:'Capture the token in an earlier step.',stopped_at_step_id:'select',stopped_at_step_order:2,required_parameters:['@r.[Session token]']}};
  assert.deepEqual(automationActivityLiveValidation({...metadata,case_outcomes:[receipt]},events,'source'), [{caseId:'output',stepId:'select',stepOrder:2,
-  kind:'runtime_dependency',reason:receipt.live_validation.reason,requiredParameters:['@r.[session token]']}]);
+  kind:'runtime_dependency',reason:receipt.live_validation.reason,requiredParameters:['@r.[session token]'],questions:[]}]);
  assert.deepEqual(automationActivityLiveValidation(metadata,events,'another-case'),[]);
 });
 
@@ -408,4 +408,13 @@ test('historical assertion status is repaired only from its matching real comple
  assert.equal(automationActivityBrowserMetadata(metadata,[failed]),metadata);
  const unknown={step_progress:[{test_case_id:'at',step_id:'one',browser_actions:[{...action,status:'unknown'}]}]};
  assert.equal(automationActivityBrowserMetadata(unknown,[completed]),unknown,'unknown outcomes remain unknown');
+});
+
+test('a blocked section carries the agent\'s bounded questions so the owner can answer them', () => {
+ const metadata={step_progress:[{test_case_id:'output',step_id:'one',step_order:1}],case_outcomes:[{test_case_id:'output',live_validation:{status:'blocked',kind:'application_blocker',reason:'Which control starts creation?',
+  stopped_at_step_id:'one',stopped_at_step_order:1,needs_decision:true,questions:[
+   {id:'q1',question:'Which control starts creation?',options:[{label:'Create role',value:'e4'},{label:'',value:'drop'},{label:'Search roles',value:'e6'}]},
+   {id:'q2',question:'   '}]}}]};
+ const [blocker]=automationActivityLiveValidation(metadata,[],undefined);
+ assert.deepEqual(blocker.questions,[{id:'q1',question:'Which control starts creation?',options:[{label:'Create role',value:'e4'},{label:'Search roles',value:'e6'}]}]);
 });

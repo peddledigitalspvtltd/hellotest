@@ -36,20 +36,19 @@ async function excerpt({ item, projectId, user, timeoutMs = 600, signal: parentS
   }
 }
 
-async function readStoryAttachments({ storyId, projectId, user, signal }) {
-  signal?.throwIfAborted();
-  const access = await require('@hellotest/platform/backend/services/optionalEvidenceAccess.service')
-    .getOptionalEvidenceAccess(user, projectId, ['requirement.view', 'attachment.view']);
-  if (!access['requirement.view'] || !access['attachment.view']) return [];
-  const rows = await require('@hellotest/platform/backend/src/db').prepare(`
-    SELECT id, entity_id AS story_id, file_name, mime_type, size_bytes
-    FROM attachments WHERE project_id = ? AND entity_type = 'requirement' AND entity_id = ?
-    ORDER BY created_at DESC NULLS LAST, id DESC LIMIT 3
-  `).all(projectId, storyId);
-  return await Promise.all(rows.map(async item => ({
-    story_id: storyId, name: String(item.file_name || '').slice(0, 160), media_type: item.mime_type,
-    ...await excerpt({ item, projectId, user, signal })
-  })));
+/**
+ * Every file attached to the Story, as one record per file (and per member of a zip). Text, Word, PowerPoint, Excel and (with
+ * a configured extractor) PDF files carry a compressed excerpt; mockups and recording frames are returned through `onImages`
+ * for the caller to attach to the model request. See storyEvidenceBundle.js for the budgets and what each status means.
+ *
+ * `vision` may be a boolean or an async function; it is only consulted when an image or recording is present.
+ */
+async function readStoryAttachments({ storyId, projectId, user, signal, story, vision = true, exclude, onImages, entityType, limits, imageNote }) {
+  const bundle = await require('./storyEvidenceBundle').buildStoryEvidence({
+    stories: [{ ...story, id: storyId }], projectId, user, signal, exclude, vision, entityType, limits, imageNote
+  });
+  if (bundle.images.length) onImages?.(bundle.images);
+  return bundle.records;
 }
 
 module.exports = { excerpt, isTextAttachment, readStoryAttachments };

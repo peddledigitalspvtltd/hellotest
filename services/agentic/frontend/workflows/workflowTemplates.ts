@@ -11,7 +11,7 @@ export type WorkflowTemplate = {
 
 export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
   { id: "sprint-automator", name: "Sprint Automator", description: "Generate end-to-end Test Cases for each Sprint Story, prepare their data, and build automation for each case." },
-  { id: "spec-to-script", name: "SpecToScript", description: "Use Sprint Stories and optional repository evidence to build linked manual cases, API coverage, and automation drafts." },
+  { id: "spec-to-script", name: "SpecToScript", description: "Take each Sprint Story through INVEST intake, API contract, business rules, existing-test reuse and scenario design, then build manual cases, API coverage and automation drafts behind a security gate, with a QE report." },
 ];
 
 type NodeDefinition = [id: string, kind: WorkflowNodeKind, data: AgenticWorkflowNodeData];
@@ -35,6 +35,16 @@ const sourceStages: NodeDefinition[] = [
   ["source-barrier", "aggregator", { label: "Join Sprint and source branches", mergeMode: "chooseInput", mergeChooseInput: "1" }],
 ];
 
+const qeStage = (id: string, task: string): NodeDefinition => [id, "artifactTask", { label: String(nativeTaskDefaults(task).label), artifactTask: task }];
+const qeStoryStages: NodeDefinition[] = [
+  qeStage("story-intake", "story-intake"),
+  qeStage("contract-comprehension", "contract-comprehension"),
+  qeStage("business-rule-discovery", "business-rule-discovery"),
+  qeStage("existing-test-reuse", "existing-test-reuse"),
+  qeStage("scenario-design", "scenario-design"),
+];
+const qeSecurityStage = qeStage("security-governance", "security-governance");
+
 export function draftFromTemplate(template: WorkflowTemplate): { draft: WorkflowDraft; input: string } {
   const draft = createWorkflowDraft();
   const withSource = template.id === "spec-to-script";
@@ -50,16 +60,19 @@ export function draftFromTemplate(template: WorkflowTemplate): { draft: Workflow
       label: "For each Story", loopItemFailure: "continue", loopSourceKey: withSource ? "input.0.items" : "input.items",
       loopMaxIterations: "100", loopBatchSize: "1", loopAction: "workflow", timeoutMs: "3600000", outputKey: "story_packets",
     }],
+    // SpecToScript runs the QE intake, contract, rule, reuse and scenario agents before assurance and case generation.
+    ...(withSource ? qeStoryStages : []),
     ["story-assurance", "artifactTask", { label: "AI Story Assurance", artifactTask: "story-assurance" }],
     ["test-case-generation", "artifactTask", { label: withSource ? "Generate Manual and API Test Cases" : "AI Test Case Generator", artifactTask: "test-case-generation",
-      ...(withSource ? { generationInstructions: "Create readable manual cases grounded in the Story. Include API cases when the Story calls for a documented API behavior. Use relevant approved source evidence to ground the exact routes, assertions, and object references. Identify unresolved contracts and fixtures." }
+      ...(withSource ? { maxCasesPerStory: 10, generationInstructions: "Create readable manual cases grounded in the Story. Include API cases when the Story calls for a documented API behavior. Use relevant approved source evidence to ground the exact routes, assertions, and object references. Identify unresolved contracts and fixtures." }
         : { ...sprintCaseGenerationGuidance, maxCasesPerStory: DEFAULT_SPRINT_CASES_PER_STORY }) }],
     ["each-test-case", "loop", { label: "For each Test Case", loopItemFailure: "continue", loopSourceKey: "input.0.cases", loopMaxIterations: "10", loopBatchSize: "1", loopAction: "workflow", timeoutMs: "3600000", outputKey: "case_automation" }],
     ["test-case-assurance", "artifactTask", { label: "AI Test Case Quality Assurance", artifactTask: "test-case-assurance" }],
     ["test-data-generator", "artifactTask", { label: "AI Test Data Generator", artifactTask: "test-data-generator", testDataSource: "synthetic", testDataSetId: "" }],
     ["automation-engineer", "artifactTask", { label: "Automation Build Agent", artifactTask: "automation-engineer", automationSource: "sprint",
       automationBrowserMode: withSource ? "read_only" : "perform_steps" }],
-    ["sprint-output", "output", { label: "Sprint results and Library cases" }],
+    ...(withSource ? [qeSecurityStage] : []),
+    ["sprint-output", "output", { label: withSource ? "Sprint results, QE report and Library cases" : "Sprint results and Library cases" }],
   ];
   draft.nodes = definitions.map(([id, kind, data], index) => ({
     id, type: "agenticStep", position: { x: 0, y: 0 },
@@ -77,13 +90,23 @@ export function draftFromTemplate(template: WorkflowTemplate): { draft: Workflow
       stage("repository-context", "source-barrier", { targetHandle: "input-2" }),
     ] : []),
     stage(withSource ? "source-barrier" : "sprint-stories", "each-story"),
-    stage("each-story", "story-assurance", { sourceHandle: "loop" }),
+    ...(withSource ? [
+      stage("each-story", "story-intake", { sourceHandle: "loop" }),
+      stage("story-intake", "contract-comprehension"),
+      stage("contract-comprehension", "business-rule-discovery"),
+      stage("business-rule-discovery", "existing-test-reuse"),
+      stage("existing-test-reuse", "scenario-design"),
+      stage("scenario-design", "story-assurance"),
+    ] : [stage("each-story", "story-assurance", { sourceHandle: "loop" })]),
     stage("story-assurance", "test-case-generation"),
     stage("test-case-generation", "each-test-case"),
     stage("each-test-case", "test-case-assurance", { sourceHandle: "loop" }),
     stage("test-case-assurance", "test-data-generator"),
     stage("test-data-generator", "automation-engineer"),
-    stage("automation-engineer", "each-test-case", { targetHandle: "continue" }),
+    ...(withSource ? [
+      stage("automation-engineer", "security-governance"),
+      stage("security-governance", "each-test-case", { targetHandle: "continue" }),
+    ] : [stage("automation-engineer", "each-test-case", { targetHandle: "continue" })]),
     stage("each-test-case", "each-story", { sourceHandle: "done", targetHandle: "continue" }),
     stage("each-story", "sprint-output", { sourceHandle: "done" }),
   ];
@@ -91,7 +114,7 @@ export function draftFromTemplate(template: WorkflowTemplate): { draft: Workflow
   draft.description = template.description;
   draft.nodes = layoutWorkflow(draft.nodes, draft.edges);
   draft.settings = {
-    execution_mode: "review", maxDurationMs: 3600000, template_id: template.id, template_version: withSource ? 1 : SPRINT_JOURNEY_TEMPLATE_VERSION,
+    execution_mode: "review", maxDurationMs: 3600000, template_id: template.id, template_version: withSource ? 2 : SPRINT_JOURNEY_TEMPLATE_VERSION,
     library_publication_mode: "automatic", requires_human_review: false, processing_mode: withSource ? "parallel" : "sequential",
     ...(withSource ? {
       max_parallel_nodes: 3,

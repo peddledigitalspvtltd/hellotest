@@ -37,8 +37,9 @@ function validateProposedSyntheticSamples(rows, context, existingNames) {
   const candidates=flowParameterNames(rows).filter(key=>safeAutomationSampleTemplate(key)&&!existingNames.includes(key));
   if(!candidates.length)return;
   const intent=String(context?.user_request||'');
-  const syntheticIntention=/\b(?:creat(?:e|ing)|add(?:ing)?|new|draft|register(?:ing)?|synthetic|fictional|random|arbitrary|sample|(?:use|enter|type)\s+any)\b/i.test(intent);
-  if(!syntheticIntention)throw failure('The brief does not request a new record or permit sample data. Preserve the required supplied inputs instead of adding synthetic aliases.');
+  // A brief that says nothing about its data still needs some: a tester makes up the name and the note. Sample data is only
+  // refused when the brief says the record already exists, because an invented value cannot find a real one.
+  if(/\b(?:existing|already (?:registered|exists?)|registered|seeded|provisioned|known (?:record|account|user))\b/i.test(intent))throw failure('The brief refers to an existing record, so an invented sample cannot stand in for it. Preserve the required supplied inputs instead of adding synthetic aliases.');
   for(const parameter of candidates){
     const initial=rows.find(row=>flowParameterNames([row]).includes(parameter));
     const clause=authoredActionClauses(initial?.action).find(action=>flowParameterNames([{action}]).includes(parameter));

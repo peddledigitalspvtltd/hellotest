@@ -1183,7 +1183,8 @@ test('sign-in identity recovery grounds Username in the observed Email field and
     'await expect(page.getByRole("textbox",{name:"Password",exact:true})).not.toHaveValue("");'].join('\n')};
   }});
  const result=await f.run();
- assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_find','browser_snapshot','browser_type','browser_type']);
+ // The empty first page is read once more after a short wait before the model decides anything.
+ assert.deepEqual(f.calls.map(call=>call.name),['browser_navigate','browser_snapshot','browser_find','browser_snapshot','browser_type','browser_type']);
  assert.equal(result.browser_evidence.live_validation.status,'observed');
  assert.equal(f.saved.length,2);
  assert.match(f.saved[1].automation_code,/getByLabel\("Email",\{exact:true\}\)\.fill\(params\["r.username"\]\)/);

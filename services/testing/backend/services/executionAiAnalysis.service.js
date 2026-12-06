@@ -124,7 +124,19 @@ const simplifyWebDetail = (detail) => {
   };
 };
 
-const buildAnalysisInput = ({ execution, caseSnapshot, steps, result, logs, instruction, interactionMode }) => {
+// The screenshots recorded for failed steps, in step order, at most three. They are optional evidence: a model that cannot see
+// images, or a screenshot that is not a supported raster, narrows the analysis and never fails it.
+const FAILED_STEP = /\b(?:fail|failed|error|blocked|broken)\b/i;
+const failureScreenshots = (steps, logs) => {
+  const statuses = logs.stepStatuses || {}, evidence = logs.stepEvidence || {};
+  const candidates = steps.filter(step => FAILED_STEP.test(String(statuses[step.snapshot_step_id] || "")) && typeof evidence[step.snapshot_step_id]?.dataUrl === "string").slice(0, 3)
+    .map(step => ({ name: `Step ${step.step_order} (${statuses[step.snapshot_step_id]}) screenshot`, url: evidence[step.snapshot_step_id].dataUrl, step_id: step.snapshot_step_id }));
+  const fitted = require("@hellotest/ai/services/attachmentEvidence").fitOptionalImages(candidates, [], { max: 3, maxChars: 600_000 });
+  const byUrl = new Map(candidates.map(item => [item.url, item]));
+  return fitted.map(image => ({ ...image, step_id: byUrl.get(image.url)?.step_id }));
+};
+
+const buildAnalysisInput = ({ execution, caseSnapshot, steps, result, logs, instruction, interactionMode, images = [] }) => {
   const stepStatuses = logs.stepStatuses || {};
   const stepNotes = logs.stepNotes || {};
   const stepApiDetails = logs.stepApiDetails || {};
@@ -165,6 +177,8 @@ const buildAnalysisInput = ({ execution, caseSnapshot, steps, result, logs, inst
           created_at: result.created_at || null
         }
       : null,
+    ...(images.length ? { attached_images: { note: "Failed-step screenshots are attached in this order. Use them only where they show the failure; a step without one has no screenshot.",
+      images: images.map((image, index) => ({ index, name: image.name, step_id: image.step_id })) } } : {}),
     steps: steps.map((step) => ({
       id: step.snapshot_step_id,
       step_order: step.step_order,
@@ -197,7 +211,7 @@ const buildPrompt = (input) => {
   ].join("\n");
 };
 
-const requestChatCompletion = async ({ integration, prompt }) => {
+const requestChatCompletion = async ({ integration, prompt, images = [] }) => {
   const baseUrl = (integration.base_url || "https://api.openai.com/v1").replace(/\/$/, "");
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), AI_ANALYSIS_TIMEOUT_MS);
@@ -219,12 +233,12 @@ const requestChatCompletion = async ({ integration, prompt }) => {
           },
           {
             role: "user",
-            content: prompt
+            content: images.length ? [{ type: "text", text: prompt }, ...images.map((image) => ({ type: "image_url", image_url: { url: image.url } }))] : prompt
           }
         ]
       }),
       signal: controller.signal
-    }, { integration, timeoutMs: AI_ANALYSIS_TIMEOUT_MS, operation: "execution-analysis.generate" });
+    }, { integration, timeoutMs: AI_ANALYSIS_TIMEOUT_MS, operation: "execution-analysis.generate", optionalImageUrls: new Set(images.map((image) => image.url)) });
 
     if (!response.ok) {
       const raw = await response.text();
@@ -289,6 +303,7 @@ exports.analyzeExecutionCase = async ({ execution, testCaseId, requestedBy, inst
       return { recorded: false };
     }
 
+    const images = integration.config?.supports_vision === false ? [] : failureScreenshots(steps, existingLogs);
     const prompt = buildPrompt(buildAnalysisInput({
       execution,
       caseSnapshot,
@@ -296,9 +311,10 @@ exports.analyzeExecutionCase = async ({ execution, testCaseId, requestedBy, inst
       result: existingResult,
       logs: existingLogs,
       instruction,
-      interactionMode
+      interactionMode,
+      images
     }));
-    const content = truncateText(await requestChatCompletion({ integration, prompt }), MAX_AI_RESPONSE_LENGTH);
+    const content = truncateText(await requestChatCompletion({ integration, prompt, images }), MAX_AI_RESPONSE_LENGTH);
 
     if (!content) {
       return { recorded: false };

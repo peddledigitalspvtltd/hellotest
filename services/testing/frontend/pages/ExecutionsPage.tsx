@@ -17,7 +17,7 @@ import { type ExecutionEvidenceReceipt } from "../lib/executionRunSummary";
 import { type AiDesignImageInput, type TestDataOptions, type Execution, type ExecutionResult, type ExecutionSchedule, type Issue, type RequirementIteration, type RequirementRelease, type SmartExecutionPreviewResponse, type TestCase, type TestStep } from "@hellotest/platform/frontend/src/types";
 import { capabilityView } from "@hellotest/platform/frontend/src/platform/capabilities/CapabilityView";
 import { mapRunHooksToExecutionHooks } from "../lib/runHooks";
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { IconAlertTriangle, IconArrowLeft, IconCheckbox, IconCircleCheck, IconClock, IconDatabase, IconFlag, IconFolder, IconInfoCircle, IconListDetails, IconPlayerPlay, IconShieldCheck, IconSparkles, IconUser } from "@tabler/icons-react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
@@ -95,7 +95,17 @@ const AiReferenceImages = capabilityView<import('react').ComponentProps<typeof i
 const AiAssurancePanel = capabilityView<import("react").ComponentProps<typeof import("@hellotest/ai/frontend/components/AiAssurancePanel")["AiAssurancePanel"]> & {}>("ai", "AiAssurancePanel", () => import("@hellotest/ai/frontend/components/AiAssurancePanel"), "ai");
 const AiInsightPreviewDialog = capabilityView<import("react").ComponentProps<typeof import("@hellotest/ai/frontend/components/AiInsightPreviewDialog")["AiInsightPreviewDialog"]> & {}>("ai", "AiInsightPreviewDialog", () => import("@hellotest/ai/frontend/components/AiInsightPreviewDialog"), "ai");
 
+/** Executions has one workspace for runs and one for SpecToScript QE reports; the view in the URL chooses. */
+const SpecToScriptReports = lazy(() => import("@hellotest/agentic/frontend/pages/SpecToScriptReports"));
 export function ExecutionsPage() {
+  const [searchParams] = useSearchParams();
+  if (searchParams.get("view") === "qe-reports") {
+    return <div className="page-content page-content--executions-full"><Suspense fallback={<LoadingState label="Loading reports" />}><SpecToScriptReports /></Suspense></div>;
+  }
+  return <ExecutionsWorkspace />;
+}
+
+function ExecutionsWorkspace() {
   const queryClient = useQueryClient();
   const location = useLocation();
   const navigate = useNavigate();

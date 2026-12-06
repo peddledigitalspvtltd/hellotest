@@ -2088,17 +2088,20 @@
       "acceptance_criteria": [
         "Open a workflow attempt and inspect its recorded step statuses and outputs.",
         "Retain errors and timing when a configured provider or step fails.",
-        "Associate each output with its originating attempt rather than overwriting prior evidence."
+        "Associate each output with its originating attempt rather than overwriting prior evidence.",
+        "Open the Spec-to-Script QE report of a run to read its INVEST dashboard, scenarios, automation plan and security gate."
       ],
       "boundary": "An interrupted step must not appear completed merely because the workflow definition contains an output node.",
       "capabilities": [
-        "workflow-history"
+        "workflow-history",
+        "qe-reports"
       ],
       "feature_keys": [
         "hellotest.ai.agentic_workflows"
       ],
       "routes": [
-        "/agentic-workflows?view=runs"
+        "/agentic-workflows?view=runs",
+        "/executions?view=qe-reports"
       ],
       "source_files": [
         "services/knowledge/frontend/pages/KnowledgeRepoPage.tsx",

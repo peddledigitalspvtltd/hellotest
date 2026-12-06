@@ -16,7 +16,8 @@ const boundedExecutionAiContext = (input, limit = 18000) => {
   const steps = Array.isArray(input.steps) ? input.steps : [];
   const result = {
     reviewer_request: compact(input.reviewer_request), execution: compact(input.execution),
-    test_case: compact(input.test_case), result: compact(input.result), steps: [],
+    test_case: compact(input.test_case), result: compact(input.result),
+    ...(input.attached_images ? { attached_images: compact(input.attached_images) } : {}), steps: [],
     evidence_boundary: { total_steps: steps.length, included_steps: 0, omitted_steps: steps.length,
       note: 'Text and nested telemetry are bounded excerpts. Missing detail does not prove absence.' }
   };

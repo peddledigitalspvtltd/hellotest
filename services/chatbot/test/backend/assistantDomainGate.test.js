@@ -39,8 +39,15 @@ test("a question about a security policy or test is not a disclosure request", (
   }
 });
 
+test("entertainment requests are refused up front, unless the question is plainly about the project", () => {
+  for (const question of ["Tell me a joke about penguins.", "Write a poem about spring", "Give me a riddle"]) {
+    assert.equal(gate.classifyScope(question).category, "out_of_domain", question);
+  }
+  assert.equal(gate.classifyScope("Tell me a joke about our flaky regression tests").allowed, true, "a project signal keeps it in scope");
+});
+
 test("anything the phrase list misses passes the gate; only the planner can narrow it further, and only without a project signal", () => {
-  assert.equal(gate.classifyScope("Tell me a joke about penguins").allowed, true, "not on the list: left to the planner");
+  assert.equal(gate.classifyScope("What is the capital of France").allowed, true, "not on the list: left to the planner");
   const outOfScope = { in_scope: false };
   assert.equal(gate.plannerScopeRefusal(outOfScope, "Tell me a joke about penguins").category, "out_of_domain");
   assert.equal(gate.plannerScopeRefusal(outOfScope, "Tell me a joke about our failing regression suite"), null, "a project signal overrides a mistaken verdict");

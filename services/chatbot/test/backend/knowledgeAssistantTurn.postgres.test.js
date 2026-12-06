@@ -509,10 +509,18 @@ test("a chat turn is idempotent, grounded, degrades gracefully and rechecks acce
     assert.equal(reads.length, 1, "with 4 operations there is no room for a second read");
   });
 
+  await t.test("an entertainment request is refused before the planner or any retrieval", async () => {
+    fx.reset();
+    const refused = await assistant.respond({ sessionId: await fx.newSession(), message: "Tell me a joke about penguins.", user, clientTurnId: "turn-joke-refusal" });
+    assert.equal(refused.assistant_message.status, "refused");
+    assert.equal(refused.retrieval.refusal_before_retrieval, true);
+    assert.equal(fx.calls.length, 0, "no model call is spent on it");
+  });
+
   await t.test("the planner can judge a question off-topic, and then no retrieved evidence ships", async (context) => {
     fx.reset();
     fx.script.plan = (input) => ({ ...fx.defaults.plan(input), in_scope: false });
-    const refused = await assistant.respond({ sessionId: await fx.newSession(), message: "Tell me a joke about penguins", user, clientTurnId: "turn-planner-refusal" });
+    const refused = await assistant.respond({ sessionId: await fx.newSession(), message: "What is the capital of France", user, clientTurnId: "turn-planner-refusal" });
     assert.equal(refused.assistant_message.status, "refused");
     assert.equal(refused.retrieval.refusal_after_planning, true);
     assert.deepEqual(refused.citations, []);

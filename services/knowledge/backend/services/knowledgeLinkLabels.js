@@ -23,7 +23,9 @@ const LINK_LABELS = Object.freeze({
   releaseIds: "Release IDs",
   sprintIds: "Sprint IDs",
   executionId: "Test Run ID",
-  parentSuiteId: "Parent Suite ID"
+  parentSuiteId: "Parent Suite ID",
+  automatesTestCaseIds: "Automates Test Case IDs",
+  automatedByTestCaseIds: "Automated by Test Case IDs"
 });
 // Special witnessed links whose endpoints come from a result row rather than
 // its generic relationship fields (the graph projects Case -> Run, not Result -> Run).
@@ -44,7 +46,11 @@ const LINK_FIELDS = Object.freeze({
   test_case: Object.freeze([
     { field: "requirement_ids", countField: "requirement_count", label: LINK_LABELS.requirementIds, kind: "requirement", type: "TESTS", reverse: false },
     { field: "suite_id", countField: null, label: LINK_LABELS.suiteId, kind: "test_suite", type: "PART_OF", reverse: false },
-    { field: "module_ids", countField: "module_count", label: LINK_LABELS.moduleIds, kind: "test_module", type: "PART_OF", reverse: false }
+    { field: "module_ids", countField: "module_count", label: LINK_LABELS.moduleIds, kind: "test_module", type: "PART_OF", reverse: false },
+    // An automation case points at the manual cases it automates; the manual case lists its automation. Both witness one edge,
+    // directed automation -> manual.
+    { field: "automates_test_case_ids", countField: null, label: LINK_LABELS.automatesTestCaseIds, kind: "test_case", type: "AUTOMATES", reverse: false },
+    { field: "automated_by_test_case_ids", countField: null, label: LINK_LABELS.automatedByTestCaseIds, kind: "test_case", type: "AUTOMATES", reverse: true }
   ]),
   test_suite: Object.freeze([
     { field: "test_case_ids", countField: "test_case_count", label: LINK_LABELS.testCaseIds, kind: "test_case", type: "PART_OF", reverse: true },

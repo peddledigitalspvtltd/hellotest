@@ -78,7 +78,8 @@ export function validateKnowledgePresentation(input: unknown, evidenceIds: Set<s
     const items = payload.items.map(record);
     if (items.some(item => !evidence(item) || !dropRawCitationTokens(text(item.text, 5000), strings(item.evidence_ids))
       || item.classification !== undefined && item.classification !== "SUPPORTED" && item.classification !== "INTERPRETATION")) return fallback;
-    return { type, payload: { items: items.map(item => ({ text: dropRawCitationTokens(text(item.text, 5000), strings(item.evidence_ids)), classification: item.classification, evidence_ids: strings(item.evidence_ids) })) } };
+    if (payload.ordered !== undefined && typeof payload.ordered !== "boolean") return fallback;
+    return { type, payload: { ordered: payload.ordered === true, items: items.map(item => ({ text: dropRawCitationTokens(text(item.text, 5000), strings(item.evidence_ids)), classification: item.classification, evidence_ids: strings(item.evidence_ids) })) } };
   }
   if (isKnowledgeChart(type)) {
     if (!Array.isArray(payload.items) || payload.items.length < (type === "LINE_CHART" ? 2 : 1) || payload.items.length > 60) return fallback;
@@ -180,7 +181,7 @@ export function validateKnowledgeAnswer(message: KnowledgeAssistantMessage) {
       const claim = claims.find(candidate => bulletMatchesClaim(item, candidate));
       return claim ? { ...item, classification: claim.classification } : null;
     });
-    presentation = items.every(Boolean) ? { type: "BULLET_LIST", payload: { items } } : { type: "TEXT", payload: {} };
+    presentation = items.every(Boolean) ? { type: "BULLET_LIST", payload: { items, ordered: presentation.payload.ordered === true } } : { type: "TEXT", payload: {} };
   }
   // Further exact visuals for the other calculations a multi-part answer cites. One that fails validation is dropped.
   const additionalPresentations = (Array.isArray(contract.additional_presentations) ? contract.additional_presentations : []).slice(0, 3)
@@ -221,7 +222,14 @@ export function structuredKnowledgeProse(answer: NonNullable<ReturnType<typeof v
   const supportsLead = type === "TABLE" || type === "COMPARISON" || isKnowledgeChart(type) || isKnowledgeStackedChart(type);
   const leadClaim = supportsLead ? answer.claims.find(claim => claim.classification === "INTERPRETATION" && claim.text.length <= 360
     && !knowledgeClaimIsBlock(claim) && !/\p{N}/u.test(claim.text)) : undefined;
-  const details = answer.proseGroups.map(group => group.filter(claim => claim !== leadClaim && !bullets.some(item => item.classification === claim.classification
+  // A table built from claims shows each claim as a row, so repeating it under "Supporting details" adds nothing.
+  const rows = type === "TABLE" ? (payload.rows as Array<{ cells: Record<string, string>; evidence_ids: string[] }>) : [];
+  const comparable = (value: string) => value.toLowerCase().replace(/[\s.!?]+/g, " ").trim();
+  const shownAsRow = (claim: { text: string; evidenceIds: string[] }) => rows.some(row => {
+    const text = comparable(claim.text), finding = comparable(row.cells.finding || ""), item = comparable(row.cells.item || "");
+    return Boolean(finding) && text.includes(finding) && (!item || text.includes(item)) && row.evidence_ids.every(id => claim.evidenceIds.includes(id));
+  });
+  const details = answer.proseGroups.map(group => group.filter(claim => claim !== leadClaim && !shownAsRow(claim) && !bullets.some(item => item.classification === claim.classification
     && bulletMatchesClaim(item, claim)))).filter(group => group.length);
   return { lead: leadClaim ? [[leadClaim]] : [], details };
 }

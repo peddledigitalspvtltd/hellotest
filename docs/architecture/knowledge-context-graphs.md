@@ -98,6 +98,9 @@ by [W3C PROV-DM](https://www.w3.org/TR/prov-dm/).
 - **Budgets are bytes.** Graph packets are measured in UTF-8 bytes (`maxBytes`, 256–8,000, default 4,000; `maxTokens` remains an alias). Real citations carry several hashes each, so a request expected to return more than a couple of citations should raise it.
 - **Questions anchor the walk.** Retrieval resolves the identifiers a question names and starts the graph walk there, returning the neighbouring records' content under their own source access rather than only the proof of the link. A question that names no identifier gets no graph anchor.
 
+- **Automation.** An automation Test Case is linked to the manual case it automates by an `AUTOMATES` edge (automation to manual). Both cases witness the one edge from their own link lines, so it appears whichever is indexed first. The Test Case passage also states its test type and automation status in plain words, which lets "which cases are not automated" match the passage and lets the analytics tool answer "how many test cases are not automated" as an exact computed count.
+- **Superseded revisions.** When a source gets a new revision, the unresolved links recorded for its older revisions are dropped, so waiting-link counts describe current text only.
+
 Not yet modelled: `EXECUTED_IN` (execution to environment and configuration) needs new node kinds and a decision on their permission mapping. Until then those questions are answered from passage retrieval.
 
 ## Authorization and source states
@@ -169,6 +172,14 @@ submitted or cited evidence. MCP exposes
 records events or approves actions. History pages contain at most 20 traces.
 Exploration bounds nodes, edges, event count and serialized size and reports
 unavailable, stale and truncated evidence explicitly.
+
+## Reading the two graphs
+
+The Knowledge graph answers "how do my records connect?". The Context graph answers "what evidence did the AI use for this one answer?". The page says so before anything else and uses plain names (Story, Test Case, Test Run, Defect; AI task, Evidence given to the AI, Source passage, What happened) instead of stored identifiers.
+
+The Knowledge tab opens on an overview, `GET /projects/:project_id/knowledge/graph/overview`. It reports how many records the caller can read by kind, how many are linked, the links by relationship in a plain sentence each, links still waiting for a record that is not indexed yet, and when the automatic refresh last ran. It also lists the best-connected Stories, Test Cases, Runs, Defects, Releases and Sprints as one-click starting points, and the page opens on the best-connected Story one step out, so it is never an empty canvas. Every count and every listed record uses the same visibility gate as expansion and resolution: a record the caller cannot read, and any link that touches one, is neither counted nor named.
+
+The Context tab explains the four steps of a trace, offers quick date ranges (any time, 24 hours, 7 days, 30 days) with exact dates folded away, labels each task option with its time and the number of passages it received, and summarizes the selected task in one sentence. Team-wide evidence health sits below the trace, folded by default.
 
 Knowledge and Context modes share a directed graph renderer, search/filter
 controls, relationship lists and an inspector. Knowledge inspection exposes

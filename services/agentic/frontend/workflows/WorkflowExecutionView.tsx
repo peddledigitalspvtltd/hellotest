@@ -17,6 +17,7 @@ import { findReviewIteration } from "./workflowRunIterations";
 import { collectSprintDrafts, savedSprintCaseIds } from './sprintDraftResults';
 import "./WorkflowStudio.css";
 
+import { WorkflowUsageTable, compactTokens, useRunModelUsage } from "./WorkflowRunUsage";
 const WorkflowSprintDrafts = lazy(() => import("./WorkflowSprintDrafts").then(module => ({ default: module.WorkflowSprintDrafts })));
 
 function LiveDuration({ start, end, active }: { start?: string | null; end?: string | null; active: boolean }) {
@@ -75,6 +76,7 @@ export function WorkflowExecutionView({
   const [openedResultsRunId, setOpenedResultsRunId] = useState("");
   const openSprintResults = () => { setOpenedResultsRunId(run.id); setTab("results"); };
   const active = ["running", "queued"].includes(run.status);
+  const { usage: modelUsage, forNode: usageForNode } = useRunModelUsage(run.id, active);
   useEffect(() => { setSelection(undefined); setExpanded(false); setTab("steps"); setFollowing(presentation === "live"); }, [run.id, presentation]);
   useEffect(() => setExportNotice(""), [run.id]);
   useEffect(() => {
@@ -282,12 +284,14 @@ export function WorkflowExecutionView({
         <span><strong>{completedCount}/{run.node_results.length}</strong>{storyLoop ? "latest steps completed" : "completed"}</span>
         <span><strong>{run.node_results.filter(item => item.status === "failed").length}</strong>{storyLoop ? "latest steps failed" : "failed"}</span>
         <span><strong>{run.node_results.filter(item => item.status === "skipped").length}</strong>{storyLoop ? "latest steps skipped" : "skipped"}</span>
+        {modelUsage && modelUsage.total.calls > 0 && <span title={`${modelUsage.total.prompt_tokens.toLocaleString()} input · ${modelUsage.total.completion_tokens.toLocaleString()} output`}><strong>{compactTokens(modelUsage.total.total_tokens)}</strong>model tokens</span>}
       </div>
       </details>
       {active && <div className="studio-run-progress">
         <progress aria-label="Recorded execution progress" aria-valuetext={sprintProgress?.message} max={Math.max(1, storyLoop ? totalStories ?? 1 : run.node_results.length)} value={storyLoop ? processedStories : processedSteps} />
         <span>{sprintProgress?.message || (run.status === "queued" ? "Waiting for a worker" : "Execution in progress")}</span>
       </div>}
+      {modelUsage && <WorkflowUsageTable usage={modelUsage} names={Object.fromEntries(((run.workflow_snapshot?.nodes ?? []) as Array<{ id: string; data?: { label?: string } }>).map(node => [node.id, node.data?.label || node.id]))} />}
       {hasSprintResults && openedResultsRunId === run.id && <div className="studio-execution-document" hidden={tab !== "results"}>
         <Suspense fallback={<p role="status">Loading Sprint results…</p>}><WorkflowSprintDrafts key={run.id} run={run} drafts={sprintDrafts} /></Suspense>
       </div>}
@@ -333,6 +337,7 @@ export function WorkflowExecutionView({
                         {Number(item.attempts) > 1
                           ? ` · ${item.attempts} attempts`
                           : ""}
+                        {usageForNode(String(item.node_id))?.total_tokens ? ` · ${compactTokens(usageForNode(String(item.node_id))!.total_tokens)} tokens` : ""}
                       </small>
                     </span>
                     <i data-status={String(item.status)} />
@@ -405,6 +410,7 @@ export function WorkflowExecutionView({
               onOpenReview={onOpenReview}
               onOpenSource={onOpenSource}
               onOpenSprintResults={hasSprintResults ? openSprintResults : undefined}
+              modelUsage={usageForNode(selected.id)}
             />
             {canRun && ["failed","interrupted","cancelled","needs_review"].includes(run.status) && onResumed && (runtime?.orchestrator === "local"
               ? <p className="studio-caption">Checkpoint resume requires the durable Temporal worker. Previously saved results are available in this execution.</p>

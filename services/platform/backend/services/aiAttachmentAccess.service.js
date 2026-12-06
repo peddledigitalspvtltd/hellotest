@@ -74,13 +74,18 @@ async function prepareImages(init, options = {}) {
   const payload = JSON.parse(init.body);
   const parts = (payload.messages || []).flatMap(message => Array.isArray(message.content) ? message.content : []).filter(part => part?.type === 'image_url');
   if (!parts.length) return init;
+  // Images read from a Story's own attachments are already retained evidence. Copying them would duplicate files and their
+  // permissions, so only the images the author supplied are persisted; every image still goes to the model.
+  const retained = options.retainedImageUrls instanceof Set ? options.retainedImageUrls : new Set();
+  const persistable = parts.map((part, index) => ({ part, index })).filter(({ part }) => !retained.has(part.image_url?.url));
+  if (!persistable.length) return init;
   const scope = traceContext.current(options.integration);
   if (!scope.actor_id || !scope.project_id) throw fail('A signed-in user and project are required to retain AI reference evidence.');
   const user = await actor(scope.actor_id);
   for (const code of ['attachment.create', 'attachment.view']) {
     if (!await permissions.hasPermission(user, code, scope.project_id)) throw fail(`Permission required to retain AI reference evidence: ${code}`);
   }
-  const images = normalizeReferenceImages(parts.map((part, index) => ({ url: part.image_url.url, name: options.referenceImageNames?.[index] })));
+  const images = normalizeReferenceImages(persistable.map(({ part, index }) => ({ url: part.image_url.url, name: options.referenceImageNames?.[index] })));
   const stored = [];
   const replacements = new Map();
   for (const image of images) {

@@ -213,7 +213,7 @@ const stackedChartPayload = object({
 }, ["items"]);
 const presentationPayloads = {
   TEXT: object({}),
-  BULLET_LIST: object({ items: array(object({ text: string(2000), evidence_ids: evidenceIds }, ["text", "evidence_ids"]), 40) }, ["items"]),
+  BULLET_LIST: object({ items: array(object({ text: string(2000), evidence_ids: evidenceIds }, ["text", "evidence_ids"]), 40), ordered: { type: "boolean" } }, ["items"]),
   TABLE: tablePayload,
   COMPARISON: tablePayload,
   BAR_CHART: chartPayload,

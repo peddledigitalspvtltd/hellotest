@@ -473,7 +473,7 @@ test("Ask HelloTest combines intent routing, live project facts, and indexed ret
 test("context routing separates tool help, project facts, and mixed questions", () => {
   const help = contextOrchestrator.planContext({ prompt: "How do I create a Gherkin Test Case?" });
   assert.equal(help.query_category, "tool_help");
-  assert.deepEqual(help.indexed_source_kinds, ["product_help"]);
+  assert.deepEqual(help.indexed_source_kinds, ["product_help", "knowledge_item", "text"]);
   assert.deepEqual(help.live_scopes, []);
   assert.equal(contextOrchestrator.planContext({ prompt: "What features does the chatbot have?" }).query_category, "tool_help");
   assert.equal(contextOrchestrator.planContext({ prompt: "What can I do in the Knowledge Repository?" }).query_category, "tool_help");

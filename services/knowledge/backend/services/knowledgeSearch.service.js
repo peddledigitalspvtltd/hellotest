@@ -568,6 +568,7 @@ function createKnowledgeSearchService(ports = {}) {
     if (/\b(?:cover|coverage|covers|covered|traceab|verif|validat|tested by|tests for|test cases? (?:for|of))\b/.test(text)) preferred.push("TESTS");
     if (/\b(?:defect|defects|bug|bugs|regress|failure|failures|failing|failed|broken)\b/.test(text)) preferred.push("HAS_DEFECT", "TESTS");
     if (/\b(?:run|runs|execut|executed|result|results)\b/.test(text)) preferred.push("EXECUTED_IN", "HAS_DEFECT");
+    if (/\b(?:automat\w*|script|scripts)\b/.test(text)) preferred.push("AUTOMATES", "TESTS");
     if (/\b(?:mention|mentions|mentioned|referenced|reference|document|documents|notes?)\b/.test(text)) preferred.push("MENTIONS");
     return [...new Set(preferred)];
   };

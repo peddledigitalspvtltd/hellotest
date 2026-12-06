@@ -12,3 +12,13 @@
 .studio-sprint-journey li p span { margin-inline-end: 4px; }
 .studio-sprint-journey blockquote { margin: 4px 0 0; padding-inline-start: 8px; border-inline-start: 2px solid var(--border); }
 .studio-sprint-journey pre { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.studio-sprint-brief { display: grid; gap: 4px; margin: 6px 0 10px; }
+.studio-sprint-brief > div { display: grid; grid-template-columns: minmax(6rem, max-content) 1fr; gap: 2px 12px; }
+.studio-sprint-brief dt { font-weight: 600; color: var(--text-secondary, currentColor); }
+.studio-sprint-brief dd { margin: 0; overflow-wrap: anywhere; }
+.studio-sprint-inputs { width: 100%; border-collapse: collapse; font-size: .875rem; margin-block: 6px; }
+.studio-sprint-inputs :is(th, td) { padding: 6px 10px; text-align: start; vertical-align: top; border-block-end: 1px solid var(--border); }
+.studio-sprint-inputs thead th { color: var(--text-secondary, currentColor); font-weight: 600; }
+.studio-sprint-inputs small { display: block; margin-block-start: 2px; color: var(--text-secondary, currentColor); font-weight: 400; }
+.studio-case-status { margin: 6px 0 10px; padding: 8px 12px; border-inline-start: 3px solid var(--border); background: var(--surface-muted, transparent); border-radius: 4px; }
+.studio-case-status[data-attention="true"] { border-inline-start-color: var(--ds-text-warning); }

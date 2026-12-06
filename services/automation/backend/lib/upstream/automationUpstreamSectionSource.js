@@ -16,19 +16,49 @@ const gapText=(value,redact,limit)=>String(require('@hellotest/platform/backend/
 const sourceResponseContract='Return exactly one result. Use {automation_code:"the executable section"} when the requirements and available evidence support source. If specific required input is missing, use {input_required:{reason:"what is missing and why",required_context:["specific missing fixture, locator context or setup"],required_parameters:["exact configured parameter name"]}}. A missing-input response must provide at least one concrete item the user can resolve. Do not include source code in that response.';
 const assertionResponseContract=sourceResponseContract.replace('automation_code:"the executable section"','assertions_code:"the executable assertions after the captured actions"');
 
-function checkSourceResponse(proposal, step, redact, assertionOnly) {
+const { CREDENTIAL_NEED, OPEN_CHOICE, isUiDiscoverable } = require('./automationInputPolicy');
+const canonicalParameter = name => String(name || '').trim().replace(/^@/, '').toLowerCase();
+
+/**
+ * The model may report missing input, but only a real gap stops a build. A parameter the case never references is not
+ * a gap, a parameter that already has a value is not a gap, and a project, date, name, list item or option the case
+ * leaves open is a choice for the agent, not something a person must supply. What remains is a referenced value with no
+ * source, or a credential the application demands.
+ */
+function admitInputRequired(input, step, redact, known) {
+  const items=(value, count, limit)=>[...new Set((Array.isArray(value)?value:[])
+   .filter(item=>typeof item==='string'&&item.trim()).slice(0,count).map(item=>gapText(item.trim(),redact,limit)).filter(Boolean))];
+  const context=items(input.required_context,10,300), parameters=items(input.required_parameters,20,100);
+  const referenced=new Set((step.parameter_references||[]).map(canonicalParameter));
+  const supplied=new Set((known?.supplied||[]).map(canonicalParameter));
+  // A referenced parameter that has no value is a gap. An unreferenced name is the model's own invention and a supplied value is no gap.
+  const gaps=parameters.filter(name=>referenced.has(canonicalParameter(name))&&!supplied.has(canonicalParameter(name)));
+  const needsCredentials=[...context,...parameters.filter(name=>!referenced.has(canonicalParameter(name)))].some(item=>CREDENTIAL_NEED.test(item));
+  const configured=['r.username','r.password'].filter(name=>supplied.has(name));
+  const credentialGuidance=!needsCredentials?[]:configured.length===2
+    ? ['The application shows a sign-in page and this case has no sign-in step. Add steps that sign in with @r.username and @r.password before this section; the Test Environment already provides them.']
+    : ['The application requires sign-in. Add the variables username and password (password as a protected value) to the selected Test Environment, then add sign-in steps that use @r.username and @r.password, or select an environment with an authenticated storage state.'];
+  // Which control opens a screen, its name, the route and the heading that proves arrival are read off the page, never requested.
+  const fixtures=context.filter(item=>!CREDENTIAL_NEED.test(item)&&!OPEN_CHOICE.test(item)&&!isUiDiscoverable(item));
+  const required_context=[...credentialGuidance,...fixtures].slice(0,10);
+  const required_parameters=[...new Set([...gaps,...(needsCredentials&&configured.length<2?['r.username','r.password'].filter(name=>!supplied.has(name)):[])])].slice(0,20);
+  return required_context.length||required_parameters.length?{required_context,required_parameters}:null;
+}
+
+function checkSourceResponse(proposal, step, redact, assertionOnly, known) {
  const codeKey=assertionOnly?'assertions_code':'automation_code';
  const code=proposal?.[codeKey], input=proposal?.input_required;
  const competingCode=proposal?.[assertionOnly?'automation_code':'assertions_code'];
  if(competingCode!==undefined)throw fail(`Return only ${codeKey} or a concrete input_required response for this source proposal.`,'AUTOMATION_UPSTREAM_SOURCE_RESPONSE_INVALID');
  if (typeof code==='string'&&code.trim()&&input===undefined) return code;
  if (code===undefined&&input&&typeof input==='object'&&!Array.isArray(input)&&typeof input.reason==='string'&&input.reason.trim()) {
-  const items=(value, count, limit)=>[...new Set((Array.isArray(value)?value:[])
-   .filter(item=>typeof item==='string'&&item.trim()).slice(0,count).map(item=>gapText(item.trim(),redact,limit)).filter(Boolean))];
-  const required_context=items(input.required_context,10,300), required_parameters=items(input.required_parameters,20,100);
-  if(required_context.length||required_parameters.length) throw Object.assign(fail('The draft needs the missing application or test-input contract before executable source can be generated.','AUTOMATION_DEPENDENCY_MISSING'),{
-   blocked_steps:[{step_id:step.id,reason:gapText(input.reason,redact,500),required_context,required_parameters}]
+  const admitted=admitInputRequired(input,step,redact,known);
+  if(admitted) throw Object.assign(fail('The draft needs the missing application or test-input contract before executable source can be generated.','AUTOMATION_DEPENDENCY_MISSING'),{
+   blocked_steps:[{step_id:step.id,reason:gapText(input.reason,redact,500),...admitted}]
   });
+  // Not a real gap: the section is authored from the supplied values and the observed or likely controls, as an unverified draft.
+  const concrete=(Array.isArray(input.required_context)&&input.required_context.some(item=>typeof item==='string'&&item.trim()))||(Array.isArray(input.required_parameters)&&input.required_parameters.some(item=>typeof item==='string'&&item.trim()));
+  if(concrete)throw fail('That is not missing input. Which control opens a screen, its accessible name, the route and the heading that proves arrival are yours to work out from the authored step, the browser observations so far, the steps already performed and the manual case: write the best-supported locator from the authored wording and mark nothing as missing. A project, date, name, list item or option the case leaves open is yours to choose: use the scoped parameter values already supplied, select an observed or typical enabled option, and write the section. Only a referenced parameter with no value, or a credential the application demands, is missing input.','AUTOMATION_UPSTREAM_SOURCE_RESPONSE_INVALID');
  }
  throw fail(`Return either one executable ${codeKey} string or one input_required response with a concrete missing context item or scoped parameter.`,'AUTOMATION_UPSTREAM_SOURCE_RESPONSE_INVALID');
 }
@@ -203,7 +233,7 @@ function validateAuthoredSource(source, step, {
 }
 
 /** Source/model work only. Native execution and persistence belong to callers. */
-async function generateUpstreamSectionSource({step,startUrl,emitted,lockedNativeActions='',brief='',taskContext,sourceContext,sourceBindings,privateScope,completed=[],interactive=true,authoringOnly=false,authoredActionReceipts,retainSavedAssertions=true,referenceImages=[],sourceOutcomes,dialogAssertionTargets,selectedLabel,availableOption,editableTexts=[],complete,validate,guard=async()=>{},redact=value=>value,onProgress=async()=>{},identity=id=>({step_id:id,active_step_id:id}),onStage=()=>{},signal}){
+async function generateUpstreamSectionSource({suppliedParameterNames=[],step,startUrl,emitted,lockedNativeActions='',brief='',taskContext,sourceContext,sourceBindings,privateScope,completed=[],interactive=true,authoringOnly=false,authoredActionReceipts,retainSavedAssertions=true,referenceImages=[],sourceOutcomes,dialogAssertionTargets,selectedLabel,availableOption,editableTexts=[],complete,validate,guard=async()=>{},redact=value=>value,onProgress=async()=>{},identity=id=>({step_id:id,active_step_id:id}),onStage=()=>{},signal}){
  const {validateSectionSource,preserveNativeActions}=require("./automationUpstreamEngineer");
  const outcomes = [...(sourceOutcomes||authoredOutcomeRequirements(step))];
  const signInOutcomes = outcomes.filter(outcome=>outcome.kind==='sign-in control');
@@ -310,7 +340,7 @@ async function generateUpstreamSectionSource({step,startUrl,emitted,lockedNative
      continue;
     }
     try{
-     const generated=checkSourceResponse(proposal,step,redact,assertionOnly);
+     const generated=checkSourceResponse(proposal,step,redact,assertionOnly,{supplied:[...suppliedParameterNames,...Object.keys(sourceBindings?.parameterValues||{}).filter(name=>String(sourceBindings.parameterValues[name]??'').trim()&&!/^\[(?:Required|Missing):/i.test(String(sourceBindings.parameterValues[name]))),...Object.values(sourceBindings?.secretBindings||{})]});
      if(assertionOnly){
       const operations=deterministicSectionInstructions(step,generated)?.steps[0].operations||[];
       if(!operations.some(operation=>operation.kind==='assertion')||operations.some(operation=>!['setup','assertion'].includes(operation.kind))){

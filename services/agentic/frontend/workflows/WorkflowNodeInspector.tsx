@@ -27,6 +27,8 @@ import { WorkflowSkills } from "./WorkflowSkills";
 import { specialistDefaults } from "./specialistProfiles";
 import { WorkflowDataView } from "./WorkflowDataView";
 import { WorkflowNodeModelCalls } from "./WorkflowNodeModelCalls";
+import { WorkflowNodeStatusStrip } from "./WorkflowNodeStatusStrip";
+import type { WorkflowModelUsageRow } from "../api.client";
 import { WorkflowLibraryReviewActions } from "./WorkflowLibraryReviewActions";
 import { WorkflowExecutionLog, executionDuration } from "./WorkflowExecutionLog";
 import { WorkflowFailureDetails, WorkflowFailureResolution } from './WorkflowFailureDetails';
@@ -84,6 +86,8 @@ export type WorkflowNodeInspectorProps = {
   onOpenReview?: (agent: string, session: string) => void;
   onOpenSource?: (agent: string, run: string) => void;
   onOpenSprintResults?: () => void;
+  /** Model calls and tokens this node used in the open run. */
+  modelUsage?: WorkflowModelUsageRow;
   onTestApi?: () => void;
   testingApi?: boolean;
 };
@@ -177,7 +181,7 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
   const agentOutput = (nodeKinds.kinds[kind as WorkflowNodeKind] as { agent_output?: string } | undefined)?.agent_output;
   const finalOnly = agentOutput === 'final' || agentOutput === 'loop-review' && node.data.loopAction === 'customAI';
   const caseGenerationRun = Boolean(run) && kind === 'artifactTask' && node.data.artifactTask === 'test-case-generation';
-  const availableTabs: (typeof tab)[] = artifactOutput ? ["parameters", "output"] : finalOnly && !caseGenerationRun
+  const availableTabs: (typeof tab)[] = automationAgent && run ? ["parameters", "output", "logs", "model calls"] : artifactOutput ? ["parameters", "output"] : finalOnly && !caseGenerationRun
     ? ["parameters", "input", "output"] : ["parameters", "input", "output", "logs", "model calls"];
   const selectedTab = availableTabs.includes(tab) ? tab : "output";
   const splitData = expanded && !artifactOutput && !["logs", "model calls"].includes(selectedTab) && (!run || editable || selectedTab !== "parameters");
@@ -671,6 +675,7 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
             </button>
           )}
         </header>
+        <WorkflowNodeStatusStrip result={result} usage={props.modelUsage} />
         {iterations.length > 0 && <div className="studio-iteration-selector">
           <label><span>Loop batch result</span><select aria-label="Loop batch result" value={snapshot ? iteration : "latest"} onChange={event => selectIteration(event.target.value)}>
             <option value="latest">Latest recorded result</option>
@@ -695,6 +700,8 @@ export function WorkflowNodeInspector(props: WorkflowNodeInspectorProps) {
               onClick={() => setTab(item)}
             >
               {item === "model calls" ? "Model calls" : item[0].toUpperCase() + item.slice(1)}
+              {item === "model calls" && props.modelUsage?.calls ? <small>{props.modelUsage.calls}</small> : null}
+              {item === "logs" && Array.isArray(result?.logs) && result.logs.length > 0 ? <small>{result.logs.length}</small> : null}
             </button>
           ))}
         </nav>

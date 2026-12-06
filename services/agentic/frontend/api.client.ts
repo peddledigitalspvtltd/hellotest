@@ -27,6 +27,14 @@ export type AgentProposalReceipt = { id: string; kind: 'story' | 'test_case' | '
 export type AgentEvidenceScopeOption = { id: string; label: string; description?: string };
 export type AgentScorecard = { key: string; runs: number; completed: number; drafts: number; accepted: number; median_duration_ms: number | null; duration_samples: number; median_tokens: number | null; token_samples: number; failure_codes: Record<string, number> };
 export const agenticApi = {
+  qeReports: {
+    list: (query: { project_id: string; app_type_id?: string; limit?: number }, options?: { signal?: AbortSignal }) =>
+      request<import("./lib/qeReport").QeReportRun[]>(`/agentic-workflow-qe-reports${toQueryString(query)}`, { signal: options?.signal, cache: "no-store" }),
+    get: (runId: string, options?: { signal?: AbortSignal }) =>
+      request<import("./lib/qeReport").QeReport>(`/agentic-workflow-runs/${encodeURIComponent(runId)}/qe-report`, { signal: options?.signal, cache: "no-store" }),
+    investHtml: (runId: string, download = false) =>
+      requestBlob(`/agentic-workflow-runs/${encodeURIComponent(runId)}/qe-report/invest${download ? "?download=true" : ""}`)
+  },
   evidenceScope: {
     options: evidenceScopeOptions,
   },
@@ -200,6 +208,8 @@ agenticWorkflows: {
       request<AgenticWorkflowRun[]>(`/agentic-workflow-runs${toQueryString(query)}`, { signal: options?.signal }),
     getRun: (id: string, options?: { signal?: AbortSignal }) =>
       request<AgenticWorkflowRun>(`/agentic-workflow-runs/${encodeURIComponent(id)}`, { signal: options?.signal, cache: "no-store" }),
+    modelUsage: (runId: string, signal?: AbortSignal) =>
+      request<WorkflowModelUsage>(`/agentic-workflow-runs/${encodeURIComponent(runId)}/model-usage`, { signal, cache: 'no-store' }),
     nodeModelCalls: (runId: string, nodeId: string, cursor?: string, signal?: AbortSignal) =>
       request<import('@hellotest/trace/client').LlmTracePage>(`/agentic-workflow-runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/model-calls${toQueryString({ cursor })}`, { signal, cache: 'no-store' }),
     nodeModelCall: (runId: string, nodeId: string, callId: string, signal?: AbortSignal) =>
@@ -277,3 +287,6 @@ export type WorkflowConnectionSettingsInput = {
 export type ManagedWorkflowConnection = WorkflowConnectionSettingsInput & { id: string; authenticated: boolean; updated_at: string };
 export type McpToolDefinition = { name: string; description: string; inputSchema: Record<string, unknown>; outputSchema?: Record<string, unknown>; annotations?: Record<string, unknown> };
 export type McpDiscoveryResult = { tools: McpToolDefinition[]; serverInfo?: { name: string; version: string }; protocolVersion: string; discovered_at: string };
+
+export type WorkflowModelUsageRow = { calls: number; failures: number; prompt_tokens: number; completion_tokens: number; cached_tokens: number; total_tokens: number; duration_ms: number };
+export type WorkflowModelUsage = { total: WorkflowModelUsageRow; nodes: Array<WorkflowModelUsageRow & { node_id: string }>; retention_days: number };

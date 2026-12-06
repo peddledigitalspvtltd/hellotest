@@ -5,132 +5,158 @@ const permissions = require("../../../platform/backend/services/permission.servi
 const flags = require("../../../platform/backend/services/featureFlag.service");
 const rag = require("../../backend/services/knowledgeRag.service");
 const refresh = require("../../backend/services/knowledgeRefresh.service");
+
+// A scripted database: each statement kind is answered from the options, and every write is recorded.
 function setup(t, options = {}) {
-  const writes = [],
-    queued = [],
-    checked = [];
-  const row = {
-    project_id: "p",
-    created_by: "u",
-    enabled: true,
-    interval_ms: 300000,
-    cursor: "",
-    last_result: {},
-  };
+  const writes = [], enqueued = [], checked = [];
+  const row = { project_id: "p", created_by: null, enabled: true, requested: false, interval_ms: 1800000, cursor: options.cursor || "", last_result: options.lastResult || {} };
+  const records = options.records || [
+    { kind: "requirement", id: "unchanged", cursor: "requirement:unchanged" },
+    { kind: "test_case", id: "new", cursor: "test_case:new" },
+    { kind: "bug", id: "changed", cursor: "bug:changed" },
+  ];
+  const states = options.states || [
+    { kind: "requirement", id: "unchanged", status: "ready", healthy: true },
+    { kind: "bug", id: "changed", status: "ready", healthy: true },
+  ];
   t.mock.method(db, "transaction", (task) => () => task());
   t.mock.method(db, "prepare", (sql) => ({
-    get: async () =>
-      sql.includes("FROM ai_knowledge_refresh WHERE (enabled")
-        ? row
-        : sql.includes("FROM users")
-          ? options.missingActor ? undefined : { id: "u" }
-          : sql.includes("FROM ai_knowledge_ingestion_jobs")
-            ? options.pending
-            : undefined,
+    get: async () => sql.includes("FROM ai_knowledge_refresh WHERE (enabled")
+      ? (options.noDue ? undefined : row)
+      : sql.includes("FROM ai_knowledge_native_outbox WHERE project_id")
+        ? { count: options.backlog || 0 }
+        : undefined,
     all: async (...args) => {
-      assert.match(sql, /WHERE project_id = \?/);
-      assert.deepEqual(args, ["p", "", 30]);
-      return [
-        {
-          kind: "requirement",
-          id: "unchanged",
-          cursor: "requirement:unchanged",
-        },
-        { kind: "test_case", id: "new", cursor: "test_case:new" },
-        { kind: "bug", id: "changed", cursor: "bug:changed" },
-        ...(options.includeRuns ? [{ kind: "execution", id: "run-new", cursor: "execution:run-new" }] : []),
-      ];
+      if (sql.includes("INSERT INTO ai_knowledge_native_outbox")) { enqueued.push(args); return args[1].filter((item) => !options.alreadyQueued?.includes(item.id)); }
+      if (sql.includes("FROM ai_knowledge_sources sources")) return states;
+      if (sql.includes("INSERT INTO ai_knowledge_refresh")) return options.created || [];
+      if (sql.includes("WITH records AS")) { assert.match(sql, /WHERE project_id = \?/); return records; }
+      return [];
     },
-    run: async (...args) => {
-      writes.push({ sql, args });
-    },
+    run: async (...args) => { writes.push({ sql, args }); },
   }));
-  t.mock.method(
-    permissions,
-    "hasPermission",
-    async (_user, permission, project) => {
-      assert.equal(project, "p");
-      return !options.denied?.includes(permission);
-    },
-  );
-  t.mock.method(flags, "areEnabled", async () => options.enabled !== false);
-  t.mock.method(
-    rag,
-    "isApplicationRecordIndexed",
-    async (project, kind, id) => {
-      checked.push({ project, kind, id });
-      return id === "unchanged";
-    },
-  );
-  t.mock.method(rag, "enqueueIngestion", async (input) => {
-    queued.push(input);
-    return { job: { id: "job-1" } };
+  t.mock.method(rag, "isApplicationRecordIndexed", async (project, kind, id) => {
+    checked.push({ project, kind, id });
+    if (options.gone?.includes(id)) throw Object.assign(new Error("gone"), { statusCode: 404 });
+    return id === "unchanged";
   });
-  return { writes, queued, checked };
+  return { writes, enqueued, checked, row };
 }
-test("incremental refresh skips indexed records and queues new/changed evidence in one bounded batch", async (t) => {
-  const { queued, writes } = setup(t);
+const lastUpdate = (writes) => writes.filter((write) => write.sql.includes("UPDATE ai_knowledge_refresh SET cursor")).at(-1);
+
+test("the sweep queues missing, changed and unhealthy records through the outbox and leaves current ones alone", async (t) => {
+  const { enqueued, writes, checked } = setup(t);
   const result = await refresh.processDue();
   assert.equal(result.scanned, 3);
   assert.equal(result.unchanged, 1);
+  assert.equal(result.missing, 1, "a record with no index at all is queued");
+  assert.equal(result.stale, 1, "a record whose snapshot fingerprint differs is queued");
   assert.equal(result.queued, 2);
-  assert.deepEqual(queued[0].inputs, [
-    { kind: "test_case", entity_id: "new" },
-    { kind: "bug", entity_id: "changed" },
-  ]);
-  assert.equal(queued[0].projectId, "p");
-  assert.equal(queued[0].user.id, "u");
-  assert.equal(writes.at(-1).args[0], "");
-  assert.equal(writes.at(-1).args[1], false);
-});
-test("refresh respects record permissions and does not queue inaccessible data", async (t) => {
-  const { queued } = setup(t, { denied: ["feedback.view"] });
-  const result = await refresh.processDue();
-  assert.equal(result.inaccessible, 1);
-  assert.deepEqual(queued[0].inputs, [{ kind: "test_case", entity_id: "new" }]);
-});
-test("refresh includes run summaries and respects run permissions independently", async t => {
-  assert.match(refresh._internals.RECORDS_SQL, /'execution', id, project_id FROM executions/);
-  const { queued } = setup(t, { includeRuns: true, denied: ['feedback.view'] });
-  const result = await refresh.processDue();
-  assert.equal(result.scanned, 4);
-  assert.deepEqual(queued[0].inputs, [{ kind: 'test_case', id: 'new' }, { kind: 'execution', id: 'run-new' }].map(({ kind, id }) => ({ kind, entity_id: id })));
+  assert.deepEqual(enqueued[0][1], [{ kind: "test_case", id: "new" }, { kind: "bug", id: "changed" }]);
+  assert.equal(enqueued[0][0], "p");
+  assert.deepEqual(checked.map((item) => item.id), ["unchanged", "changed"], "a missing record is queued without loading it");
+  assert.deepEqual(result.by_kind.test_case, { scanned: 1, queued: 1 });
+  const update = lastUpdate(writes);
+  assert.equal(update.args[0], "", "the cycle finished, so the cursor resets");
+  assert.equal(update.args[2], "completed");
+  assert.equal(update.args[5], 1800000, "the next cycle is one interval away");
 });
 
-test("run access revocation excludes runs without blocking other permitted refresh sources", async t => {
-  const { queued } = setup(t, { includeRuns: true, denied: ['run.view'] });
+test("a project whose index exists but is not ready is repaired, and archived sources stay archived", async (t) => {
+  const { enqueued } = setup(t, {
+    records: [{ kind: "test_case", id: "unready", cursor: "test_case:unready" }, { kind: "bug", id: "archived", cursor: "bug:archived" }],
+    states: [{ kind: "test_case", id: "unready", status: "ready", healthy: false }, { kind: "bug", id: "archived", status: "archived", healthy: false }],
+  });
   const result = await refresh.processDue();
-  assert.equal(result.inaccessible, 1);
-  assert.ok(!queued[0].inputs.some(input => input.kind === 'execution'));
+  assert.equal(result.repaired, 1);
+  assert.equal(result.unchanged, 1);
+  assert.deepEqual(enqueued[0][1], [{ kind: "test_case", id: "unready" }]);
 });
-test("pending ingestion applies backpressure before scanning or enqueueing", async (t) => {
-  const { queued, checked } = setup(t, { pending: { id: "existing" } });
-  assert.equal((await refresh.processDue()).status, "waiting");
-  assert.equal(queued.length, 0);
+
+test("records already waiting in the outbox count as pending, and a record deleted mid-scan is left to archiving", async (t) => {
+  const { enqueued } = setup(t, { alreadyQueued: ["new"], gone: ["changed"] });
+  const result = await refresh.processDue();
+  assert.equal(result.deleted, 1);
+  assert.equal(result.queued, 0);
+  assert.equal(result.pending, 1);
+  assert.deepEqual(enqueued[0][1], [{ kind: "test_case", id: "new" }]);
+});
+
+test("a long outbox backlog applies backpressure before any record is read", async (t) => {
+  const { enqueued, checked, writes } = setup(t, { backlog: refresh._internals.OUTBOX_BACKLOG_LIMIT });
+  const result = await refresh.processDue();
+  assert.equal(result.status, "waiting");
+  assert.equal(enqueued.length, 0);
   assert.equal(checked.length, 0);
+  assert.match(writes[0].sql, /status = 'waiting'/);
 });
-test("a revoked owner or disabled capability stops automatic refresh", async (t) => {
-  const { writes, queued } = setup(t, { denied: ["knowledge.manage"] });
-  assert.equal((await refresh.processDue()).status, "blocked");
-  assert.match(writes[0].sql, /enabled = FALSE/);
-  assert.equal(queued.length, 0);
+
+test("a full batch keeps the cursor and the manual request flag so the scan continues", async (t) => {
+  const records = Array.from({ length: refresh._internals.BATCH_SIZE }, (_, index) => ({ kind: "bug", id: `b${index}`, cursor: `bug:b${index}` }));
+  const { writes, row } = setup(t, { records, states: records.map((r) => ({ kind: r.kind, id: r.id, status: "ready", healthy: true })) });
+  row.requested = true;
+  const result = await refresh.processDue();
+  assert.equal(result.more, true);
+  const update = lastUpdate(writes);
+  assert.equal(update.args[0], records.at(-1).cursor);
+  assert.equal(update.args[1], true, "a manual request keeps going even for a paused project");
+  assert.equal(update.args[2], "scanning");
 });
-test("a suspended or deleted refresh owner is blocked before permission checks and record reads", async (t) => {
-  const { writes, queued, checked } = setup(t, { missingActor: true });
-  t.mock.method(permissions, "hasPermission", () => assert.fail("An inactive administrator must not enter the admin permission fast path."));
-  assert.equal((await refresh.processDue()).status, "blocked");
-  assert.match(writes[0].sql, /enabled = FALSE/);
-  assert.equal(queued.length, 0);assert.equal(checked.length, 0);
-  await assert.rejects(refresh.configure("p", { enabled: true, interval_ms: 5000 }, { id: "u", is_workspace_admin: true }), { statusCode: 403 });
+
+test("nothing is due returns quietly", async (t) => {
+  setup(t, { noDue: true });
+  assert.equal(await refresh.processDue(), null);
 });
+
+test("every native kind is swept, in an order that does not depend on the database locale", () => {
+  const { RECORDS_SQL, parseCursor, NATIVE_KINDS } = refresh._internals;
+  for (const kind of NATIVE_KINDS) assert.match(RECORDS_SQL, new RegExp(`'${kind}'`), `${kind} is part of the sweep`);
+  // Regression: comparing the joined text 'kind:id' under en_US collation ranked 'execution:' after 'execution_result:'
+  // and skipped every run result.
+  assert.match(RECORDS_SQL, /\(kind COLLATE "C", id COLLATE "C"\) > \(\?, \?\)/);
+  assert.deepEqual(parseCursor(""), ["", ""]);
+  assert.deepEqual(parseCursor("execution_result:abc:def"), ["execution_result", "abc:def"]);
+});
+
+test("every project gets a schedule without anyone opting in", async (t) => {
+  const { writes } = setup(t, { created: [{ project_id: "a" }, { project_id: "b" }] });
+  assert.equal(await refresh.ensureSchedules({ force: true }), 2);
+  assert.equal(refresh.DEFAULT_INTERVAL_MS, 30 * 60 * 1000);
+  assert.equal(writes.length, 0);
+  assert.equal((await refresh.get("none")).enabled, true, "an unconfigured project reads as automatic");
+});
+
+test("the Knowledge worker runs the sweep and recovers on start instead of waiting a day", () => {
+  const tasks = require("../../backend/workers")().tasks;
+  const sweep = tasks.find((task) => task.label === "Unable to refresh project knowledge");
+  assert.ok(sweep, "the sweep must be registered; dropping it silently disabled Refresh now and the schedule");
+  assert.equal(sweep.runImmediately, true);
+  for (const label of ["Unable to reconcile deleted Knowledge source records", "Unable to queue missing native Knowledge indexes"]) {
+    const task = tasks.find((item) => item.label === label);
+    assert.equal(task.runImmediately, true, `${label} runs at start`);
+    assert.ok(task.intervalMs <= 30 * 60 * 1000, `${label} runs at least every 30 minutes`);
+  }
+});
+
 test("refresh intervals are validated and denied writes never reach the database", async (t) => {
-  for (const ms of [0, -1, 300, 4999, 86400001, "NaN", 5000.5])
-    assert.throws(() => refresh._internals.interval(ms), /interval/);
+  for (const ms of [0, -1, 300, 5000, 59999, 86400001, "NaN", 60000.5]) assert.throws(() => refresh._internals.interval(ms), /interval/);
   assert.equal(refresh._internals.interval("300000"), 300000);
-  const { writes } = setup(t, { denied: ["knowledge.manage"] });
+  const { writes } = setup(t);
+  t.mock.method(permissions, "hasPermission", async () => false);
+  t.mock.method(flags, "areEnabled", async () => true);
+  t.mock.method(db, "prepare", (sql) => ({ get: async () => (sql.includes("FROM users") ? { id: "u" } : undefined), run: async (...args) => { writes.push({ sql, args }); } }));
   await assert.rejects(refresh.request("p", { id: "u" }), { statusCode: 403 });
+  await assert.rejects(refresh.configure("p", { enabled: true, interval_ms: 60000 }, { id: "u" }), { statusCode: 403 });
   assert.equal(writes.length, 0);
 });
+
+test("a suspended or deleted person cannot start or configure a sweep", async (t) => {
+  t.mock.method(db, "prepare", (sql) => ({ get: async () => (sql.includes("FROM users") ? undefined : { count: 0 }), run: async () => assert.fail("no write expected") }));
+  t.mock.method(permissions, "hasPermission", () => assert.fail("An inactive administrator must not enter the admin permission fast path."));
+  await assert.rejects(refresh.configure("p", { enabled: true, interval_ms: 60000 }, { id: "u", is_workspace_admin: true }), { statusCode: 403 });
+  await assert.rejects(refresh.request("p", { id: "u", is_workspace_admin: true }), { statusCode: 403 });
+});
+
 test("archived sources remain archived and child-content fingerprints detect changes", async (t) => {
   let metadata = null;
   t.mock.method(db, "prepare", (sql) => ({

@@ -18,7 +18,10 @@ return (<>
         <label><span>Native task</span><select aria-label="Native task" value={String(data.artifactTask || "story-assurance")} onChange={event => onChange({ ...nativeTaskDefaults(event.target.value), prompt: "" })}>
           {Object.entries(nativeTaskProfiles).map(([value, profile]) => <option key={value} value={value}>{profile.label}</option>)}
         </select></label>
-        {!automation && <div className="studio-parameter-group">{guidance}</div>}
+        {!automation && <div className="studio-parameter-group">{guidance}
+          {(data.artifactTask === "contract-comprehension" || data.artifactTask === "security-governance") && <p className="studio-caption">This agent runs without a model: its result is computed from the evidence and can be reproduced. The guidance above documents its policy.</p>}
+          {data.artifactTask === "security-governance" && <p className="studio-caption">Place it after the Automation Build Agent inside For each Test Case. A failed gate withholds the case from the Library whatever its position.</p>}
+        </div>}
         {automation && <AutomationBuildFields {...props} />}
         {data.artifactTask === "test-case-generation" && <div className="studio-parameter-group">
           <h4>Case generation</h4>

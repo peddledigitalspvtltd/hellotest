@@ -141,19 +141,21 @@ function crossTab(fact, evidenceId) {
 }
 
 const requestedForm = question => {
-  const table = /\btable\b/i.test(question);
+  const table = /\b(?:tables?|tabular|tabulate[ds]?)\b/i.test(question);
   const pie = /\b(?:pie|donut|doughnut)(?: chart)?\b/i.test(question);
   const line = /\bline chart\b/i.test(question);
   const stacked = /\bstack(?:ed)?\b/i.test(question);
   const bar = /\bbar (?:chart|graph)\b/i.test(question);
   const chart = /\b(?:chart|plot|graph)\b/i.test(question) || stacked;
-  const requested = table ? "TABLE" : stacked ? "STACKED_BAR_CHART" : pie ? "PIE_CHART" : line ? "LINE_CHART" : bar ? "BAR_CHART" : null;
-  return { table, pie, line, stacked, bar, chart, requested };
+  const numbered = /\bnumbered (?:list|steps?)\b/i.test(question);
+  const bullets = numbered || /\b(?:bullet(?:ed|s)?(?: list| points)?|(?:in|as) (?:a )?list|point[- ]?wise)\b/i.test(question);
+  const requested = table ? "TABLE" : stacked ? "STACKED_BAR_CHART" : pie ? "PIE_CHART" : line ? "LINE_CHART" : bar ? "BAR_CHART" : bullets ? "BULLET_LIST" : null;
+  return { table, pie, line, stacked, bar, chart, bullets, numbered, requested };
 };
 
 // The table or chart that shows one native calculation exactly. `form` says what the reader asked for.
 function composeFromFact({ source, fact }, packet, claimIds, form) {
-  const { table, pie, line, bar, chart } = form;
+  const { table, pie, line, bar, chart, stacked } = form;
   const multi = isTwoDimensional(fact) && fact.metric === "count";
   const metric = fact.metric === "average" ? "Average" : "Count";
   const valueLabel = chartLabel(fact.unit) ? `${metric} (${fact.unit})`.slice(0, 120) : metric;
@@ -164,6 +166,11 @@ function composeFromFact({ source, fact }, packet, claimIds, form) {
       rows: entries.map(item => ({ cells: { group: item.label, value: item.value === null ? "No samples" : String(item.value) }, evidence_ids: [source.evidence_id] }))
     }
   });
+  // A list was asked for: one item per group, each exactly as the native calculation reports it.
+  if (fact.series && form.bullets && !table && !chart && fact.series.length && fact.series.every(item => item.value !== null && chartLabel(item.label))) {
+    return { recommended_type: "BULLET_LIST", structured_payload: { ...(form.numbered ? { ordered: true } : {}),
+      items: fact.series.map(item => ({ text: `${item.label} · ${item.value}${chartLabel(fact.unit) ? ` ${fact.unit}` : ""}`, evidence_ids: [source.evidence_id] })) } };
+  }
   if (!fact.series) {
     const label = fact.metric === "average" ? "Average duration" : `Count of ${fact.entity}`;
     const value = fact.value != null && chartLabel(fact.unit) ? `${fact.value} ${fact.unit}` : fact.value;
@@ -174,7 +181,7 @@ function composeFromFact({ source, fact }, packet, claimIds, form) {
     if (structured_payload) return { recommended_type: "STACKED_BAR_CHART", structured_payload };
   } else if (fact.series.length >= 2 && fact.series.every(item => chartNumber(item.value)) && !table) {
     const dated = fact.group_by === "day";
-    const recommended_type = pie || chart && !bar && !line && !dated && fact.partition === true ? "PIE_CHART"
+    const recommended_type = pie || chart && !bar && !line && !stacked && !dated && fact.partition === true ? "PIE_CHART"
       : line || dated && !bar ? "LINE_CHART" : "BAR_CHART";
     const payload = { items: fact.series.map(item => ({ label: item.label, value: item.value, evidence_ids: [source.evidence_id] })) };
     const structured_payload = validateChart(recommended_type, payload, packet, claimIds);
@@ -200,7 +207,11 @@ function computedPresentation(packet, claims, current) {
   if (plainRequested(question)) return null;
   const claimIds = new Set(claims.flatMap(claim => claim.evidence_ids));
   const form = requestedForm(question);
-  const entry = computedSources(packet, claimIds).find(({ fact }) => fact.series?.length || form.table && !fact.series);
+  const entries = computedSources(packet, claimIds).filter(({ fact }) => fact.series?.length || form.table && !fact.series);
+  // A stacked chart needs two dimensions: use the cited calculation that has them before one that cannot be stacked.
+  const entry = form.stacked
+    ? entries.find(({ fact }) => isTwoDimensional(fact) && fact.metric === "count" && fact.partition === true) || entries[0]
+    : entries[0];
   if (!entry) return null;
   const { fact } = entry;
   const multi = isTwoDimensional(fact) && fact.metric === "count";

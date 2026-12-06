@@ -226,9 +226,9 @@ function browserModelCompletion({ integration, featureKey, resolver, assertAcces
   // These fields are authored by the host. Keep their order fixed so providers
   // can reuse the prefix while every proposal still receives fresh evidence.
   const actorContractKeys = ['role', 'diagnostics_contract', 'runtime_contract', 'completion', 'prerequisite_contract',
-    'choice_control_contract', 'input_action_contract', 'expected_result_contract', 'native_verification_contract',
+    'choice_control_contract', 'input_decision_contract', 'input_action_contract', 'expected_result_contract', 'native_verification_contract',
     'native_reference_contract', 'browser_context_contract'];
-  return async ({ prompt, phase, step, nativeTools, referenceImages, timeoutMs, beforeDispatch }) => {
+  return async ({ prompt, phase, step, nativeTools, referenceImages, timeoutMs, beforeDispatch, onUsage }) => {
     const started = Date.now();
     await assertAccess();
     signal?.throwIfAborted();
@@ -279,7 +279,7 @@ function browserModelCompletion({ integration, featureKey, resolver, assertAcces
       automation_case_generation: true, automation_browser_loop: true, mcp_context_depth: 1
     }, () => ports.requestChatCompletion({
       integration, featureKey, prompt: input, content, signal,
-      upstreamPhase: phase, browserActor: actor, browserReview: !actor,
+      upstreamPhase: phase, browserActor: actor, browserReview: !actor, onUsage,
       nativeTools: actor ? nativeTools : undefined,
       ...(browserActorInstructions ? { browserActorInstructions } : {}),
       timeoutMs: remainingMs, ...(repair ? { maxAttempts: 1 } : {}),
@@ -306,6 +306,8 @@ async function generateWebProgram({ steps, automationCaseType, resolver, engine,
     brief: projectedBrief,
     context: { ...promptContext, assertion_timeout_ms: engine.config?.assertion_timeout_ms, navigation_timeout_ms: engine.config?.navigation_timeout_ms },
     parameterBindings: resolver.upstreamBindings(), redact: resolver.redactUpstream, complete,
+    intentResolution: process.env.HELLOTEST_AUTOMATION_INTENT_RESOLUTION === 'off' ? null : { maxCalls: 8 },
+    tokenBudget: Number(process.env.HELLOTEST_AUTOMATION_TOKEN_BUDGET) || undefined,
     validate: require('.././automationReadiness.service').inspectExecutablePlan,
     getApiSectionBlocker:apiContext.getSectionBlocker,
     apiPrompt: step => buildPrompt({ ...nativeContext.prompt, steps: [step] }),
@@ -497,14 +499,29 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
   const featureProfile=await require('@hellotest/platform/backend/services/aiConfiguration.service').resolve(featureKey);
   const integration = await ports.resolveLlmIntegration(integration_id,{userId:user_id,projectId:project_id,usageKey:featureKey});
   if (!integration) throw Object.assign(new Error('Configure an active LLM integration before generating automation.'),{statusCode:422});
-  const resolver=test_environment_id || selectedDataSetId
+  // A value the case used but never supplied (a name, a description, an email) is made up here, as a tester would, instead of
+  // stopping the build to ask for it. Only the resolver's own list of missing inputs is used, so nothing supplied by the case, a
+  // Test Data Set or the environment is shadowed; credentials, sign-in identities and application identifiers stay named inputs.
+  const makeResolver=async extra=>{
+    const caseValues={...extra,...(draft.parameter_values||{}),...runtime_parameter_values};
+    return test_environment_id || selectedDataSetId
     ? await require("../../lib/parameters/automationBrowserParameters").loadBrowserParameterResolver({testCase:{...draft,project_id,app_type_id,automation_start_url:startUrl},projectId:project_id,userId:user_id,
-      caseValues:{...(draft.parameter_values||{}),...runtime_parameter_values},privateParameterNames:[...(draft.test_data_options?.private_parameter_names||[]),...Object.keys(runtime_parameter_values)],
+      caseValues,privateParameterNames:[...(draft.test_data_options?.private_parameter_names||[]),...Object.keys(runtime_parameter_values)],
       steps:dataReferenceSteps,test_environment_id,test_data_set_id:selectedDataSetId || undefined,protectSelectedDataSet:true,
       expectedEnvironmentRevision:expected_test_environment_revision,
       expectedSelectedDataSetRevision:expected_test_data_set_revision,materialize:allow_browser_actions})
-    : require("../../lib/parameters/automationBrowserParameters").createBrowserParameterResolver({testCase:draft,caseValues:{...(draft.parameter_values||{}),...runtime_parameter_values},
+    : require("../../lib/parameters/automationBrowserParameters").createBrowserParameterResolver({testCase:draft,caseValues,
       privateParameterNames:[...(draft.test_data_options?.private_parameter_names||[]),...Object.keys(runtime_parameter_values)],steps:dataReferenceSteps,materialize:allow_browser_actions});
+  };
+  let resolver=await makeResolver({});
+  const generatedInputs=require('../../lib/build/automationBuildInputPreflight').sampleInputs({
+    missing:resolver.buildData({steps:dataReferenceSteps}).missing_parameter_references||[],steps:dataReferenceSteps,
+    protectedNames:new Set((draft.test_data_options?.private_parameter_names||[]).map(name=>require('@hellotest/platform/backend/src/utils/stepParameterResolution').normalizeParameterKey(name,'t')))});
+  if(Object.keys(generatedInputs).length){
+    resolver=await makeResolver(generatedInputs);
+    await onProgress({phase:'automation.agent.inputs.generated',level:'info',message:`Generated sample values for ${Object.keys(generatedInputs).length} input${Object.keys(generatedInputs).length===1?'':'s'} the case used without supplying: ${Object.keys(generatedInputs).map(name=>`@${name}`).join(', ')}.`,
+      details:{generated_parameters:Object.keys(generatedInputs)}});
+  }
   const assertAccess = async () => {
     const current = await readAccess();
     if (previewPermissions.some(permission => !current[permission])) throw Object.assign(new Error('Automation preview access changed.'), { statusCode: 403 });
@@ -664,7 +681,7 @@ async function previewAutomationDraft({ draft, runtime_parameter_values = {}, te
     const nativeSteps = nativeStepsFor(build);
     const nativeDraft = previewDraft(draft, nativeSteps, automationCaseType, resolver);
     const executable = await ports.createArtifactContent({ testCase: nativeDraft, updates: build.updates, values: resolver.exportParameterValues, baseURL: startUrl });
-    return {draft:nativeDraft,steps:nativeSteps,parameter_values:nativeDraft.parameter_values,automation_start_url:startUrl,test_environment_id:executionContext.test_environment_id,execution_context:executionContext,summary:build.summary,instructions:previewInstructions(nativeSteps),executable:{filename:'automation.spec.ts',language:'typescript',framework:'playwright',code:executable},verification_status:verification?.status==='passed'?'verified':'unverified',...(verification?{verification}:{}),live_validation:build.browser_evidence?.live_validation,...(Array.isArray(build.browser_evidence?.sections)?{browser_checks:build.browser_evidence.sections}:{}),validation:{status:'passed',checks:['upstream_playwright_source','source_parameter_binding','expected_result_assertions','source_preserving_instruction_mapping',...(nativeSteps.some(step=>step.step_type==='api')?['native_api_contract']:[])]},generation_mode:'llm',build_engine:'upstream-playwright-v1',warnings:build.warnings||[],...(detailed ? { browser_evidence: build.browser_evidence } : {}),
+    return {draft:nativeDraft,steps:nativeSteps,parameter_values:nativeDraft.parameter_values,automation_start_url:startUrl,test_environment_id:executionContext.test_environment_id,execution_context:executionContext,summary:build.summary,instructions:previewInstructions(nativeSteps),executable:{filename:'automation.spec.ts',language:'typescript',framework:'playwright',code:executable},verification_status:verification?.status==='passed'?'verified':'unverified',...(verification?{verification}:{}),live_validation:build.browser_evidence?.live_validation,...(build.intent_review?.length?{intent_review:require('../../lib/build/automationBuildOutcome').publicIntentReview(build.intent_review)}:{}),...(build.token_usage?{token_usage:require('../../lib/build/automationTokenUsage').publicTokenUsage(build.token_usage)}:{}),...(Array.isArray(build.browser_evidence?.sections)?{browser_checks:build.browser_evidence.sections}:{}),validation:{status:'passed',checks:['upstream_playwright_source','source_parameter_binding','expected_result_assertions','source_preserving_instruction_mapping',...(nativeSteps.some(step=>step.step_type==='api')?['native_api_contract']:[])]},generation_mode:'llm',build_engine:'upstream-playwright-v1',warnings:build.warnings||[],...(detailed ? { browser_evidence: build.browser_evidence } : {}),
       ...(resolver.syntheticTestData?.length?{synthetic_test_data:resolver.syntheticTestData}:{}),...(planFromBrief?{flow_source:'agent_brief'}:{}),
       side_effects:{cases_saved:0,target_requests:1,browser_actions:build.side_effects?.browser_actions||0,browser_effect_dispatched:build.side_effects?.browser_effect_dispatched===true},
       completion_attempts:1,integration:{id:integration.id,name:integration.name,model:integration.model},parameter_bindings:{private_parameter_references:resolver.privateParameterNames,required_external_parameters:resolver.referencedParameterNames(nativeSteps).filter(name=>resolver.privateParameterNames.includes(name)&&!Object.hasOwn(nativeDraft.parameter_values,name))}};
@@ -1153,7 +1170,7 @@ const buildCaseCore = async ({
       let artifact;const warnings=[...(result.warnings||[])];
       const exportValues = browserParameters.exportParameterValues;
       if(transaction_id)try{artifact=await ports.workspaceTransactionService.createTransactionArtifact(transaction_id,{file_name:`${testCase.display_id||testCase.id}-automation.spec.ts`,mime_type:'text/typescript; charset=utf-8',content:await ports.createArtifactContent({testCase,updates:result.updates,values:exportValues,sensitiveNames:browserParameters.privateParameterNames,baseURL:startUrl})});}catch(error){if(execution_guard?.signal?.aborted||[401,403].includes(error.statusCode))throw error;warnings.push('Instructions were saved. The optional downloadable source artifact could not be stored.');}
-      return {test_case_id,source_test_case_id:preparedTarget.source_test_case_id,title:testCase.title,automated:'yes',automation_status:incomplete?'incomplete':'ready',generated_step_count:stepUpdates.length,completion_attempts:1,verification_status:verification.status==='passed'?'verified':'unverified',verification,warnings,learned_locator_count:0,cache_hits:0,fallback_used:false,integration:{id:integration.id,name:integration.name,model:integration.model},summary:result.summary,artifact_id:artifact?.id||null,step_updates:stepUpdates,manual_coverage:manualLineage.manualCoverage,build_engine:'upstream-playwright-v1',browser_evidence:result.browser_evidence,live_validation:result.browser_evidence?.live_validation,side_effects:result.side_effects};
+      return {test_case_id,source_test_case_id:preparedTarget.source_test_case_id,title:testCase.title,automated:'yes',automation_status:incomplete?'incomplete':'ready',generated_step_count:stepUpdates.length,completion_attempts:1,verification_status:verification.status==='passed'?'verified':'unverified',verification,warnings,learned_locator_count:0,cache_hits:0,fallback_used:false,integration:{id:integration.id,name:integration.name,model:integration.model},summary:result.summary,artifact_id:artifact?.id||null,step_updates:stepUpdates,manual_coverage:manualLineage.manualCoverage,build_engine:'upstream-playwright-v1',browser_evidence:result.browser_evidence,live_validation:result.browser_evidence?.live_validation,...(result.intent_review?.length?{intent_review:require('../../lib/build/automationBuildOutcome').publicIntentReview(result.intent_review)}:{}),...(result.token_usage?{token_usage:require('../../lib/build/automationTokenUsage').publicTokenUsage(result.token_usage)}:{}),side_effects:result.side_effects};
     }catch(error){
       require('../../lib/build/automationBuildOutcome').preserveCommittedBuild(error,{savedStepIds:[...savedWebSectionIds],allStepIds:steps.map(step=>step.id),result});
       await require("../../lib/browser/automationBrowserDiagnosticArtifact").retainBrowserDiagnostic({

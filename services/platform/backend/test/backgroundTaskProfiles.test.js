@@ -58,7 +58,7 @@ for (const profile of [...Object.keys(expected), 'all']) {
     const callCount = called.length;
     for (const run of captured) await run();
     assert.equal(called.length, callCount, 'No queued callback may start work after shutdown');
-    const ownedLazy = [...(profile==='knowledge'||profile==='all'?['knowledgeMaintenance','knowledgeVectorIndex','knowledgeContextGraph','knowledgeSourceLifecycle','knowledgeGraph','knowledgeVectorProjection']:[]),...(profile==='agentic'||profile==='all'?['workflowTriggers','agentActivity']:[])];
+    const ownedLazy = [...(profile==='knowledge'||profile==='all'?['knowledgeMaintenance','knowledgeVectorIndex','knowledgeContextGraph','knowledgeSourceLifecycle','knowledgeGraph','knowledgeVectorProjection','knowledgeRefresh']:[]),...(profile==='agentic'||profile==='all'?['workflowTriggers','agentActivity']:[])];
     assert.ok(called.every(call => [...owners,...ownedLazy].includes(call.split('.')[0])));
   });
 }

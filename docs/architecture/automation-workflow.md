@@ -216,6 +216,156 @@ The HelloTest MCP domain tool prepares the existing build job. It has no browser
 orchestration of its own. HelloTest context MCP remains responsible for authorized
 project/Knowledge retrieval, separately from upstream browser MCP.
 
+### Intent resolution: when the case wording and the page differ
+
+A manual case is written in people's words ("Username", "Initiate creation", one step that says "enter the name
+and select the ability"). The page says "Email", "Create role" and shows a collapsed group. The host rails stay
+exact, because source authority and replay safety depend on them. Intent resolution gives the agent the step a
+human tester takes between "exact match" and "fail the case": decide with the model, verify with the host, and
+tell the reviewer. Source: `lib/upstream/automationIntentResolution.js`, wired into
+`buildWithUpstreamPlaywright` (`intentResolution` option, on by default from `programGeneration.js`).
+
+| Mode | When it runs | What the model decides | What the host verifies |
+|---|---|---|---|
+| `plan` | Once per section, before its first action, only when an authored label has no exact observed control but a near one exists, or the step bundles several UI actions | `proceed`, `use_equivalent`, `decompose` into granular sub-actions, or `explore` (ranked routes, recorded as hints) | Each chosen control is an observed ref with a name, role and enabled state from the current snapshot |
+| `reconcile` | The agent reports a blocker it cannot prove (no failed native check) or an application blocker or outcome mismatch | Is there an observed control with the same purpose? If not, which up to three routes should be tried, best first? | The replaced wording appears in the authored section; opposite meanings (create/delete, save/cancel, sign in/sign out) and destructive targets never qualify; low confidence becomes a question, never a silent substitution |
+| `fidelity` | After a section's actions when the step is bundled or performed noticeably more actions than authored | Which authored action has no matching successful action, which control was wrong, which action was extra | Findings are advisory; a skipped or mis-aimed authored action earns exactly one correction turn |
+
+Outcomes:
+
+- `use_equivalent` rewrites the section's authored requirement to the observed control (`authored_target` keeps the
+  original wording), clears a native check that failed only because it searched the old wording, and tells the
+  actor and the source author which control was matched. The reviewer sees
+  `"Username" was matched to the observed textbox "Email" (high confidence)`.
+- `decompose` and likely steps are hints for the current section only. Each still needs a fresh observed target and
+  none replaces an authored requirement.
+- `explore` replaces the old `ask_user`. The agent never hands a question to a person: when no single control is
+  certain the model ranks up to three routes (a collapsed navigation group to expand, a tab, a link), the host merges
+  them with its own ranking and the agent tries them in order. See "Finding the way when a control is not on the page".
+- A blocker the model asserts without a failing check no longer fails the case after three rejected proposals. The
+  section degrades to an unverified draft marked `model_asserted`, with every earlier section kept.
+
+Budget and safety: at most 8 intent model calls per build (`maxCalls`), each bounded by 45 seconds and the build
+deadline. A model failure, invalid answer or exhausted budget returns "no decision" and the previous behaviour
+applies. Provider phase `upstream_intent_resolution` uses buffered, retry-safe requests because no browser action
+depends on it. Set `HELLOTEST_AUTOMATION_INTENT_RESOLUTION=off` to disable the feature without a deploy of code.
+
+Owner guidance: text a case owner has added to **Additional guidance** (including answers recorded by earlier builds,
+`Section N: <question> Answer: <option>.`) reaches the intent model as `case_guidance`, which resolves the ambiguity when
+the answered control is observed and never authorizes an unobserved one. New builds no longer produce questions, so
+`needs_decision_rate` falls toward zero as the agent resolves its own gaps. The scorecard reports `intent_adapted_rate` (builds where the agent bridged wording itself)
+and `needs_decision_rate` (builds that needed a person) beside the existing build success and repair rates.
+
+Where reviewers see it: progress phases `automation.agent.intent.resolving|resolved|fidelity`, `warnings`, the
+bounded `intent_review` list on the case outcome (Build tab activity) and the workflow node output, and the
+"Agent decisions" panel next to the node's evidence.
+
+### Finding the way when a control is not on the page
+
+A step such as "Open the project's Sprint list" assumes the tester can find the way. When the page shows no Sprint
+control, a person opens the navigation group that most plausibly holds it, looks, and tries the next one. The agent does
+the same instead of reporting the step as missing. Source: `lib/upstream/automationRouteAlternatives.js`,
+`automationFormCompletion.js`, `automationInputPolicy.js` (`isUiDiscoverable`), wired into `reconcileBlocker` in
+`automationUpstreamEngineer.js`.
+
+| Situation | What the agent does | Budget |
+|---|---|---|
+| The page does not show the next control (application blocker or outcome mismatch) | Ranks routes from the Playwright snapshot: controls that name the target or a synonym (Sprint is Iteration), collapsed groups, navigation tabs and menus, using the authored text, the steps already performed, the page headings and the model's own ranking. Sign out, delete, help and disabled controls are never routes. The actor is told to open the best route, observe, and continue; a route that revealed nothing is never offered again | Three routes per section |
+| A submit control stays disabled | Reads the open dialog or form from the snapshot, lists its empty fields (required first; filled, credential-like and outside fields are ignored) and tells the actor to fill them with realistic generated values, then continue. It only acts when a control is actually disabled | Two attempts per section |
+| The model asks for "the exact UI control, route or heading" as context | Rejected as discoverable: the agent derives them from the page and the authored case and writes the best-supported locator. Only a mailbox, one-time code, seeded fixture, credential or unconfigured parameter remains a real dependency | Normal completion retry budget |
+| A server error or crashed page | Not a navigation problem: no route is tried | none |
+
+When all routes fail the section is still authored as an unverified draft; the case outcome lists `explored_routes` and
+`completed_form_fields` (plain text, no refs) and the node shows them under "Routes tried". Nobody is asked to decide.
+
+Partial automation is saved. For a Sprint journey, a build that completed some sections but not all is published to the
+Library as an incomplete automation case: completed sections keep their code, pending sections are saved without it, and
+the receipt carries `build_verification_status: partial_automation` with `completed_sections` / `total_sections` and no
+replay requirement. A case with nothing built has nothing to save.
+
+### Open inputs, synthetic data and real gaps
+
+A build stops only for what a person alone can supply. The same rules apply to the Case Build tab and the Automation Engineer
+workflow node because both run the shared engine.
+
+| Kind of input | Who provides it | What a build does |
+|---|---|---|
+| Credentials, protected values, a fixture or record that must already exist, an exact value the case fixes | A person | Stops that section as an unverified draft and names exactly what to add |
+| An ordinary value the case leaves open (name, date, city, quantity, title) | The Test Data step (workflow) as realistic synthetic data | Uses the prepared value |
+| A choice the case leaves open (any or the selected project, a list item, a dropdown option, a radio button, a checkbox) | The agent, from the controls it observes | Chooses an enabled, non-placeholder option and records the choice |
+
+- **Synthetic data** (`workflowSyntheticSamples.js`) is shaped by the field and the case: people, emails, phones in the
+  reserved range, real cities with their state and country, companies, job titles, product names, `example.com` URLs, amounts,
+  and dates. Dates are real calendar dates on or after today (birth dates excepted); a start precedes its end by about two
+  weeks and the end is prepared after the start so it can be checked against it. A value the model returns is checked with
+  the same rules, and a refused value falls back to a coherent deterministic one. A refused sample is reported as
+  `AI_SAMPLE_REJECTED` and does not stop later inputs from asking the model; only a provider failure does. The safety check
+  no longer mistakes an ISO date or a timestamp for a telephone number.
+- **Build-time admission** (`automationInputPolicy.js`, `automationUpstreamSectionSource.js`): a model report of missing
+  input is reduced to real gaps. A parameter the case does not reference is the model's invention and is dropped, a
+  parameter that already has a value is dropped, and context about choosing a project, date, name, list item or option is
+  dropped. If nothing real remains the section is authored instead of stopped. A `missing_input` blocker about an open choice
+  is sent back once as `AUTOMATION_UPSTREAM_OPEN_CHOICE`; a sign-in form, a credential or a fixture is always real.
+- **Credentials.** A sign-in wall without credentials reports `r.username` and `r.password` and tells the owner to add the
+  `username` and `password` variables (password protected) to the selected Test Environment. When the environment already
+  provides them it says to add sign-in steps that use them. The Sprint case generator is told to begin a signed-out journey
+  with those steps.
+- **Stale readiness.** Case Quality Assurance runs before the Test Data step. It is told that a `[Required: Test Data]`
+  placeholder and an open choice are not missing context, and the build brief marks any readiness finding about an input
+  the Test Data step has since prepared as resolved (`readiness_resolved_since`).
+
+### What the decision model is given, and what keeps it cheap and recoverable
+
+Each browser decision is made from four things, in this order, and the prompt carries each in a fixed place:
+
+1. **The authored manual case**: `authored_flow` and `current_section` (action and expected result).
+2. **The data available**: `parameters` (public values, protected ones only as tokens in `private_parameter_tokens`) and
+   `available_inputs`, an inventory of every configured input with its kind (environment, test data), whether it is
+   protected and whether this section may use it. The inventory is what lets the model choose instead of reporting a gap.
+3. **The page**: current snapshot and recent observations, compacted to the current section.
+4. **Authorized setup**: `sign_in_setup`. When the application opens on a sign-in form, the case never signs in, and the
+   selected Test Environment supplies `username` and `password`, the environment is the authorization for the first section
+   to sign in as its setup. The credentials stay protected tokens, never reach the model or the saved source, and the setup is
+   part of that section's native actions. A model that still reports credentials missing is told once that they exist
+   (`AUTOMATION_UPSTREAM_SIGN_IN_AVAILABLE`).
+
+`input_decision_contract` states the rule in one place: use a supplied value exactly; use the prepared synthetic value for
+an open value; select an observed option for an open choice; report missing input only for credentials, protected values,
+fixtures, or exact values the case fixes.
+
+**Recovery ladder.** The build agent corrects itself before it gives up, in this order, each step bounded and reported:
+
+| Situation | What the agent does |
+|---|---|
+| The page has drawn nothing (an empty snapshot, usual for a single-page app right after navigation or a redirect to `/login`) | Waits 1.2 s, 2.5 s, then 4 s, re-reading the page each time (`automation.agent.page.settling`), and remembers how long the application needed so the next navigation waits that long first. If it is still empty the model is told so (`page_state: blank`), and a blocker reported from an empty page is sent back to look again (`AUTOMATION_UPSTREAM_BLANK_PAGE`, twice at most) because nothing observed supports it |
+| A sign-in wall (password field, or a sign-in address on an empty page) and the Test Environment supplies credentials | Authorizes them for the first section and signs in as setup; a model that still says credentials are missing is corrected once |
+| A wording difference between the case and the page | Plans, reconciles (an observed equivalent control) or asks one specific question (see Intent resolution) |
+| An open choice or value reported as missing input | Sent back once to choose an observed option or use the prepared synthetic value |
+| A timeout, a size error or a truncated answer from the model | One retry with a compacted prompt (model governor) |
+| A finished section whose actions do not match what the step asked | One correction turn from the fidelity review |
+
+**Tokens.** In a full 8-section build the browser decision phase was about 75% of all model tokens (36 calls of about 9,000
+input tokens). The per-turn weight is cut without changing what the model can do: tool schemas keep names, parameters,
+enums and requirements with shorter prose (about 20% of that block); the full Story and case brief goes with the first
+decision of each section and a digest after it (about 55% of the brief); and rarely needed tools (tabs, dialogs, drag, and
+the console, network and screenshot diagnostics) appear only when the section's wording or a failure calls for them and
+then stay for the rest of the section so the prompt prefix stays stable. Together this is about 16% of the decision phase
+from schemas and brief alone, before tool gating. Mapping of readable instructions is deterministic first; the model is used
+only for a section the closed grammar cannot express.
+
+**Model governor** (`automationModelGovernor.js`), one per build:
+
+| Concern | Behaviour |
+|---|---|
+| Tokens | Every provider response reports usage; it is summed per phase (input, output, cached) and reported as each section completes and in the case outcome (`token_usage`, counts only) |
+| Allowance | `HELLOTEST_AUTOMATION_TOKEN_BUDGET` (default 1,200,000). Past 70% prompts are compacted before sending; past 100% the build stops with `AUTOMATION_TOKEN_BUDGET_EXHAUSTED` and its saved sections intact |
+| Compaction | Long evidence strings are shortened and repeated lists trimmed (recent observations, completed sections, authored flow, ranked candidates). The current section, host feedback, tool contracts and private tokens are never touched, the packet says it was shortened, and prompts that carry code (source, mapping) are never compacted |
+| Recovery | A timeout, a context-size error or a truncated answer earns exactly one retry with a compacted prompt and a shorter wait, only if at least 15 seconds of the build remain. Authentication, quota and model errors are final. Transport errors keep the retry policy below this layer. Each recovery appears as `automation.agent.model.recovery` |
+
+**Workflow totals.** `GET /agentic-workflow-runs/:id/model-usage` aggregates calls, input, output, cached tokens and model time
+per node and for the whole run from the model call records every node already writes (14 days). It carries no prompt or
+response content and needs only workflow view access. The run view shows it as one summary line with a per-step table.
+
 ### Input, permissions and data
 
 The domain builder resolves project/application membership and feature

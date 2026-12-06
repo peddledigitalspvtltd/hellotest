@@ -52,9 +52,51 @@ function publicLiveValidation(validation) {
     ...(Number.isSafeInteger(validation.stopped_at_step_order) ? { stopped_at_step_order: validation.stopped_at_step_order } : {}),
     ...(parameters.length ? { required_parameters: parameters } : {}),
     ...(['parameter', 'runtime_fixture'].includes(validation.dependency_type) ? { dependency_type: validation.dependency_type } : {}),
-    ...(evidence.length ? { evidence } : {})
+    ...(evidence.length ? { evidence } : {}),
+    ...(validation.needs_decision === true ? { needs_decision: true } : {}),
+    ...(publicRoutes(validation.explored_routes).length ? { explored_routes: publicRoutes(validation.explored_routes) } : {}),
+    ...(publicNames(validation.completed_form_fields).length ? { completed_form_fields: publicNames(validation.completed_form_fields) } : {}),
+    ...(validation.model_asserted === true ? { model_asserted: true } : {}),
+    ...(publicQuestions(validation.questions).length ? { questions: publicQuestions(validation.questions) } : {})
   };
 }
+
+const INTENT_MODES = ['plan', 'reconcile', 'fidelity'];
+const INTENT_RESOLUTIONS = ['proceed', 'use_equivalent', 'decompose', 'explore', 'ask_user', 'blocked', 'fidelity'];
+const clip = (value, length) => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, length) : '';
+const publicNames = names => (Array.isArray(names) ? names : []).filter(name => typeof name === 'string').map(name => clip(name, 80)).filter(Boolean).slice(0, 12);
+/** Routes the agent tried (or ranked) when a control was not on the page: bounded plain text, no refs. */
+const publicRoutes = routes => (Array.isArray(routes) ? routes : []).slice(0, 3).map((item, index) => ({
+  rank: Number.isSafeInteger(item?.rank) && item.rank >= 1 && item.rank <= 9 ? item.rank : index + 1, role: clip(item?.role, 40), name: clip(item?.name, 120),
+  action: ['expand', 'open'].includes(item?.action) ? item.action : 'open', ...(clip(item?.rationale, 240) ? { rationale: clip(item.rationale, 240) } : {})
+})).filter(item => item.name);
+const publicQuestions = questions => (Array.isArray(questions) ? questions : []).slice(0, 3).map((item, index) => ({
+  id: /^q[1-9]$/.test(item?.id) ? item.id : `q${index + 1}`, question: clip(item?.question, 300),
+  options: (Array.isArray(item?.options) ? item.options : []).slice(0, 4).map(option => ({ label: clip(option?.label, 80), value: clip(option?.value, 120) })).filter(option => option.label)
+})).filter(item => item.question);
+
+/** The model's reasoning about wording, granularity and fidelity, projected to bounded plain text for reviewers. */
+function publicIntentReview(items) {
+  return (Array.isArray(items) ? items : []).slice(0, 60).flatMap(item => {
+    if (!INTENT_MODES.includes(item?.mode) || !INTENT_RESOLUTIONS.includes(item.resolution)) return [];
+    const equivalents = (Array.isArray(item.equivalents) ? item.equivalents : []).slice(0, 4).map(match => ({
+      authored_label: clip(match?.authored_label, 120), name: clip(match?.name, 120), role: clip(match?.role, 40),
+      confidence: ['high', 'medium', 'low'].includes(match?.confidence) ? match.confidence : 'low', rationale: clip(match?.rationale, 240)
+    })).filter(match => match.authored_label && match.name);
+    const gaps = (Array.isArray(item.gaps) ? item.gaps : []).slice(0, 4).map(gap => ({ kind: clip(gap?.kind, 60), detail: clip(gap?.detail, 200) })).filter(gap => gap.kind && gap.detail);
+    const substeps = (Array.isArray(item.substeps) ? item.substeps : []).slice(0, 6).map(value => clip(value, 240)).filter(Boolean);
+    const questions = publicQuestions(item.questions);
+    const alternatives = publicRoutes(item.alternatives);
+    if (item.resolution === 'proceed' && !substeps.length) return [];
+    return [{
+      ...(safeIdentifier(item.step_id) ? { step_id: item.step_id } : {}), ...(Number.isSafeInteger(item.step_order) ? { step_order: item.step_order } : {}),
+      mode: item.mode, resolution: item.resolution, ...(equivalents.length ? { equivalents } : {}), ...(substeps.length ? { substeps } : {}),
+      ...(questions.length ? { questions } : {}), ...(alternatives.length ? { alternatives } : {}), ...(gaps.length ? { gaps } : {}), ...(clip(item.summary, 400) ? { summary: clip(item.summary, 400) } : {})
+    }];
+  });
+}
+
+const { publicTokenUsage } = require('./automationTokenUsage');
 
 function caseBuildFailure(error, { caseId, title, duration } = {}) {
   const incomplete = hasSavedSections(error) || ['AUTOMATION_BUILD_INCOMPLETE', 'AUTOMATION_DEPENDENCY_MISSING'].includes(error.code);
@@ -101,8 +143,10 @@ function caseBuildSuccess(result, duration) {
       browser_driver: 'playwright_mcp_upstream', browser_evidence: { transport: browserEvidence.transport, interaction_mode: browserEvidence.interaction_mode,
         observation_count: browserEvidence.observation_count, sections: browserEvidence.sections }
     } : {}),
-    ...(liveValidation ? { live_validation: liveValidation } : {})
+    ...(liveValidation ? { live_validation: liveValidation } : {}),
+    ...(publicIntentReview(result.intent_review).length ? { intent_review: publicIntentReview(result.intent_review) } : {}),
+    ...(publicTokenUsage(result.token_usage) ? { token_usage: publicTokenUsage(result.token_usage) } : {})
   };
 }
 
-module.exports = { caseBuildFailure, caseBuildSuccess, canRestartBuild, canRetryBuildAutomatically, preserveCommittedBuild };
+module.exports = { publicTokenUsage, publicIntentReview, caseBuildFailure, caseBuildSuccess, canRestartBuild, canRetryBuildAutomatically, preserveCommittedBuild };

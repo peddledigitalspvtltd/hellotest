@@ -20,7 +20,7 @@ for (const question of [
   const route = planContext({ prompt: question });
   assert.equal(route.query_category, 'tool_help');
   assert.deepEqual(route.live_scopes, []);
-  assert.deepEqual(route.indexed_source_kinds, ['product_help']);
+  assert.deepEqual(route.indexed_source_kinds, ['product_help', 'knowledge_item', 'text']);
   assert.ok(route.outcome_sections.includes('ordered usage steps'));
 });
 
@@ -66,10 +66,11 @@ test('product guides cannot be widened into project reads by model planning or d
     });
     assert.equal(result.route.query_category, 'tool_help');
     assert.deepEqual(result.route.live_scopes, []);
-    assert.deepEqual(result.route.indexed_source_kinds, ['product_help']);
+    // The default scope also searches the team's own how-to documents; an explicit scope choice stays on the built-in guides.
+    assert.deepEqual(result.route.indexed_source_kinds, filters.requested_scopes ? ['product_help'] : ['product_help', 'knowledge_item', 'text']);
   }
   assert.equal(searches.length, 2);
-  assert.ok(searches.every(input => input.filters.source_kinds.join() === 'product_help'));
+  assert.deepEqual(searches.map(input => input.filters.source_kinds.join()), ['product_help,knowledge_item,text', 'product_help']);
 });
 
 test('explicit source domains cannot be bypassed by a product guidance route', async () => {
@@ -91,4 +92,25 @@ for (const [question, id] of [
   ['How do I visualize the Knowledge Graph and Context Graph?', 'knowledge-context-graphs']
 ]) test(`product catalog supplies feature-specific evidence: ${id}`, () => {
   assert.equal(catalog.rankProductHelpSections(question)[0].id, id);
+});
+
+for (const [question, id] of [
+  ['How do I create a story?', 'how-to-create-story'],
+  ['How to create a test case', 'how-to-create-test-case'],
+  ['How do I report a bug?', 'how-to-report-defect'],
+  ['How do I automate a test case with the build agent?', 'how-to-build-automation']
+]) test(`a how-to question finds its procedural guide first: ${id}`, () => {
+  const [top] = catalog.rankProductHelpSections(question);
+  assert.equal(top.id, id);
+  assert.match(top.content, /^Where: .+\n(?:Before you start: .+\n)?1\. /, 'the guide is a numbered procedure');
+});
+
+test('every how-to guide is a numbered procedure that ends with its result', () => {
+  const guides = catalog.PRODUCT_HELP_SECTIONS.filter(section => section.kind === 'how_to');
+  assert.ok(guides.length >= 5);
+  for (const guide of guides) {
+    const lines = guide.content.split('\n');
+    assert.ok(lines.filter(line => /^\d+\. /.test(line)).length >= 4, guide.id);
+    assert.match(lines.at(-1), /^Result: /, guide.id);
+  }
 });

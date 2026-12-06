@@ -32,6 +32,55 @@ Live provider speed and grounding depend on configured integrations and availabl
 project knowledge. Structured artifact generation presents validated complete
 proposals, not raw provider token streams.
 
+### Files attached to a Story
+
+Test Case generation reads every file attached to the Story, not only the three newest text files. A provider request
+cannot take an archive, so the host does what an archive would have done for a person
+(`backend/services/storyEvidenceBundle.js`): it opens the files, compresses what it finds and sends one bounded bundle.
+
+- **Manifest.** Every file is listed with what happened to it (`excerpt`, `attached`, `metadata_only`, `unavailable`,
+  `handled_elsewhere`) and a reason when it was not read. The model is told to use a file only when it matches the Story's
+  title, description or acceptance criteria and to ignore the rest, so an unrelated file costs one line.
+- **Text.** Text, Markdown, CSV, JSON, HTML, Word, PowerPoint and Excel files are reduced to their words: markup and repeated
+  whitespace removed, repeated lines dropped, long files kept head and tail. Up to 24,000 characters are shared fairly, so one
+  long document cannot starve a short one. PDFs are read when the Knowledge text extractor (Apache Tika) is configured and are
+  reported as not inspected otherwise.
+- **Zip files.** A `.zip` is opened (40 members, size and ratio bounded, nothing written to disk, encrypted and nested
+  archives refused) and each member is listed under its container.
+- **Mockups and screenshots.** Up to four images go to the model as bounded PNG/JPEG/WebP. An image that does not fit is
+  re-encoded smaller when ffmpeg is installed (`HELLOTEST_FFMPEG_PATH` overrides the binary) and is reported as not inspected
+  otherwise. Images from the Story are never copied again as project evidence.
+- **Screen recordings.** Up to three evenly spaced frames of each video (120 MB limit) become ordered, time-stamped images, so
+  a recorded flow reaches the model as the screens it passes through. This needs ffmpeg; without it the video is listed with
+  that reason. Audio and motion between frames are not inspected.
+- **Model support.** When the selected integration is configured without image support, no image or frame is sent and the
+  manifest says so. Unreadable files never stop generation.
+
+The workflow Test Case Generation node, the interactive designer and the background generation job all use it. Attachments
+carrying a Postman collection, HAR, OpenAPI document or cURL stay on the reviewed API contract path.
+
+#### Which features read attachments
+
+Every feature uses the same helper (`backend/services/attachmentEvidence.js`), so the files are opened, compressed, ranked and
+bounded the same way and none of them can fail because of a file.
+
+| Feature | Reads | Images |
+| --- | --- | --- |
+| Test Case generation (designer, job, workflow node) | Story files | up to 4 mockups or recording frames |
+| Test Case improvement | Story files and the Test Case's own files | optional, shared allowance with the author's images |
+| Story completion | Story files, cited like any other evidence | optional, shared allowance |
+| Story Assurance and Story impact analysis | Story files, cited by reference | up to 2 |
+| Test Case Assurance and Test Case impact analysis | the Test Case's files and those of the first two linked Stories | up to 2 |
+| Grooming | Story files (text); a file counts as evidence only when its text was read | none (text only) |
+| Failure Analyst | screenshots of the first three failed steps | up to 3 |
+
+Images that come from saved attachments are optional input. If the selected integration is configured without image support,
+or the provider rejects images, the request is sent again without them and the model is told they were not delivered
+(`optionalImageUrls` in `llmHttpClient`); images the author supplied stay required and still stop the request with an
+actionable error. Each reviewed result reports what was used (`attachment_evidence`: files, read, images sent, not inspected).
+Defect drafting and triage keep their own grounded run-evidence images; the shared review engine shortens long evidence text
+instead of refusing a request that is only slightly over its 48 KB input budget (`evidence_trimmed`).
+
 ### Artifact and screenshot contracts
 
 The shared model boundary validates the native artifact fields before feature-specific

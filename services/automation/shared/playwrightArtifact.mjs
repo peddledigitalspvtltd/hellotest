@@ -742,27 +742,8 @@ function runtimeForUsage(usage) {
     return source;
 }
 function exportValidation(validation) {
-    if (validation.kind !== "json_path" && validation.kind !== "header")
-        return buildApiValidationAssertionCode(validation, "response");
-    const expression = validation.kind === "header" ? `response.headers[${JSON.stringify((validation.target || "").toLowerCase())}]` : `readJsonPath(response.body,${JSON.stringify(validation.target || "$")})`;
-    const raw = validation.expected || "";
-    let expected = JSON.stringify(raw);
-    if (validation.kind === "json_path") {
-        if (apiAssertionParameterExpression(raw)) expected = `parseApiExpected(${apiAssertionParameterExpression(raw)})`;
-        else {
-        try {
-            expected = JSON.stringify(JSON.parse(raw));
-        }
-        catch { }
-        }
-    }
-    const operator = validation.operator || "eq";
-    if (operator === "exists")
-        return `expect(${expression}).toBeDefined();`;
-    if (operator === "matches")
-        return `expect(String(${expression})).toMatch(new RegExp(${JSON.stringify(raw)}));`;
-    const methods = { eq: "toEqual", ne: "not.toEqual", contains: "toContain", lt: "toBeLessThan", lte: "toBeLessThanOrEqual", gt: "toBeGreaterThan", gte: "toBeGreaterThanOrEqual" };
-    return `expect(${expression}).${methods[operator] || "toEqual"}(${expected});`;
+    // header and json_path comparisons come from the shared builder, so the editor snippet and the exported spec cannot drift.
+    return buildApiValidationAssertionCode(validation, "response").replace("readJsonPath(response.body, ", "readJsonPath(response.body,");
 }
 export function createPlaywrightExecutionOptions(runtimeSettings = {}) {
     const timeout = (key, fallback, min, max) => {

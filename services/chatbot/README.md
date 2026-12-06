@@ -93,3 +93,42 @@ several calculations shows one exact visual for each (`additional_presentations`
 up to three). Every table and chart can be copied as CSV, and copied or
 exported answers carry each visual as text. Percentages are accepted in claims
 only when they are exact shares of a complete count partition.
+
+### Choosing the form of an answer
+
+The route decides what kind of answer a question gets (`context_route.query_category`): `tool_help` is a product
+guide, `project_facts` and `project_analysis` are project insights, `mixed` is both.
+
+- **Product guide.** Procedures live in the product catalog as `how_to` sections written as numbered steps
+  (`knowledgeProductCatalog.service.js`: create a Story, a Test Case, a Run, a Defect, build automation). They rank
+  by the task wording and are cited like any other evidence. A guide held in the Knowledge Repository is retrieved
+  the same way. The model writes one claim per step and the application numbers them, so the answer is an ordered
+  list (`BULLET_LIST` with `ordered: true`) that copies and exports as `1. 2. 3.`.
+- **Records.** A request for a table, or for what failed, which stories are uncovered and similar, is answered with
+  one claim per record. A model-proposed table is only accepted when every cell is a verbatim quote of its evidence,
+  which a summary never is, so the application also builds the table from the claims that already passed grounding
+  (`knowledgeClaimPresentation.js`): an `Item` column when every claim leads with a quoted name or display id, a
+  `Finding` column otherwise, and each row cites its claim's evidence. Table detection accepts "tabular" and
+  "tabulate" as well as "table".
+- **Quoted guides.** When one how-to guide clearly answers a single-action question (relevance at least 0.85 and a
+  0.2 lead over the next guide), the answer is that guide's own steps, quoted without a model call
+  (`assistant/guideAnswer.js`, `retrieval.synthesis_shortcut = "verbatim_guide"`). Questions with two actions
+  ("create a run and report a defect") or about prerequisites ("what do I need before ...") go to the model, which
+  can combine guides. Guide routing (`tool_help`) searches the built-in catalogue and Knowledge Repository text.
+- **Record pages.** When the question asks for a table and the answer cites an authorized record page of two or more
+  records, the table is read from that page: one row per record, with the record's own `name`, `status` and other
+  values, each row citing the page (`recordsTable`). This holds even when the model summarised the records in one
+  claim.
+- **Read recipes.** Planner models sometimes answer an insight question with no read tools. For Sprint health,
+  per-day trends, automation coverage, not-automated test cases and failed runs, `assistant/readRecipes.js`
+  supplies the typed read-only calls, used only when the planner proposed none
+  (`retrieval.read_recipe`).
+- **Out of scope.** Entertainment requests (jokes, poems, riddles) with no project vocabulary are refused before
+  the planner runs, so no model call is spent on them. A chart request that no exact calculation can draw falls back
+  to a list of the grounded claims rather than a paragraph.
+- **Insights.** Exact counts, shares, distributions and trends come from the analytics tool, never from sampled
+  records. Beyond status, severity and priority it groups Stories by `sprint`, `coverage` (any linked Test Case) and
+  `automation_coverage` (a linked case that is automation ready, manual only, or none), and Test Cases by
+  `traceability`. Defect breakdown, automation coverage and Sprint health are ordinary calls of that tool.
+- **Default.** Three or more findings become a list instead of a paragraph. "In plain text" and "without a table"
+  are honoured. Wholly interpreted lists carry one "Interpretation" label instead of one per line.

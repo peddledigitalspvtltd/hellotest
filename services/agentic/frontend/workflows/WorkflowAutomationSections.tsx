@@ -49,9 +49,21 @@ export function WorkflowAutomationSections({ draft, scriptOnly = false }: { draf
   if (scriptOnly && !incompleteAutomation(draft) && draft.executable?.code) {
     return <WorkflowCodeView code={draft.executable.code} filename={draft.executable.filename} />;
   }
+  const isPending = (step: (typeof sections)[number]) => incompleteAutomation(draft) && !completedSteps.has(step.id || '');
+  const pendingSections = sections.filter(isPending);
+  // Sections that were never built only repeat the manual steps, so they are listed once, collapsed.
+  const collapsePending = pendingSections.length > 1 && !scriptOnly;
   return <>
+    {collapsePending && <details aria-label="Sections not built yet">
+      <summary>{pendingSections.length} sections not built yet</summary>
+      <ol>{pendingSections.map((step, index) => <li key={step.id ?? step.step_order ?? index}>
+        {step.action}
+        <small className="studio-caption"> · {blockedByStep.get(step.id || '') ? 'Blocked here · see what is needed above' : 'Waiting for the earlier section'}</small>
+      </li>)}</ol>
+    </details>}
     {sections.map((step, index) => {
-      const pending = incompleteAutomation(draft) && !completedSteps.has(step.id || '');
+      const pending = isPending(step);
+      if (pending && collapsePending) return null;
       const api = !pending && (step.step_type || step.runtime) === 'api' ? step.api_request : undefined;
       const instructions = pending || scriptOnly ? undefined : step.automation_instructions?.instructions;
       const source = !pending && !api && !instructions?.length ? step.automation_code : null;
@@ -60,8 +72,8 @@ export function WorkflowAutomationSections({ draft, scriptOnly = false }: { draf
       if (!api && !instructions?.length && !source && !step.action && !step.expected_result && !check) return null;
       return <section key={step.id ?? step.step_order ?? index} aria-label={`Automation section ${step.step_order ?? index + 1}`}>
         {step.action && <h4>{step.action}</h4>}
-        {step.expected_result && <p><strong>Expected result</strong> {step.expected_result}</p>}
-        {pending && <p className="studio-caption">Pending automation{blockedByStep.get(step.id) ? ` · ${blockedByStep.get(step.id)}` : ''}</p>}
+        {step.expected_result && !pending && <p><strong>Expected result</strong> {step.expected_result}</p>}
+        {pending && <p className="studio-caption">{blockedByStep.get(step.id || '') ? 'Blocked here · see what is needed above' : 'Waiting for the earlier section'}</p>}
         {check && <p className="studio-caption">{check}</p>}
         {api && <ApiAutomationSection api={api}/>}
         {source && (scriptOnly || !draft.executable?.code) && <WorkflowCodeView code={source} filename={`section-${step.step_order ?? index + 1}.js`} framework={runtime === 'android' || runtime === 'ios' ? 'Appium' : 'Playwright'} />}

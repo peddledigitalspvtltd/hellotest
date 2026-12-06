@@ -4,7 +4,16 @@ export type SprintDraft = { client_id?: string; title: string; description?: str
   story_outcome?: { evidence_ref: string; source_excerpt: string } };
 type CaseFailure = { case_index: number; client_id?: string; code?: string; message: string };
 type Assessment = { client_id?: string; case_index?: number; analysis: AiArtifactAssuranceAnalysis; assurance_review?: AiArtifactAssuranceReview; verification?: {status?: string; limitations?: string[]}; failure?: {code?: string; message?: string} };
-export type SprintLiveValidation = { status: "blocked" | "observed" | "not_run"; reason?: string; stopped_at_step_id?: string; stopped_at_step_order?: number;
+export type AutomationIntentQuestion = { id: string; question: string; options: Array<{ label: string; value: string }> };
+export type AutomationRoute = { rank: number; role?: string; name: string; action: 'open' | 'expand'; rationale?: string };
+export type AutomationIntentReviewItem = {
+  step_id?: string; step_order?: number; mode: 'plan' | 'reconcile' | 'fidelity';
+  resolution: 'proceed' | 'use_equivalent' | 'decompose' | 'explore' | 'ask_user' | 'blocked' | 'fidelity';
+  equivalents?: Array<{ authored_label: string; name: string; role?: string; confidence: 'high' | 'medium' | 'low'; rationale?: string }>;
+  substeps?: string[]; questions?: AutomationIntentQuestion[]; alternatives?: AutomationRoute[]; gaps?: Array<{ kind: string; detail: string }>; summary?: string;
+};
+export type SprintLiveValidation = { status: "blocked" | "observed" | "not_run"; reason?: string; kind?: string; stopped_at_step_id?: string; stopped_at_step_order?: number;
+  needs_decision?: boolean; model_asserted?: boolean; questions?: AutomationIntentQuestion[]; explored_routes?: AutomationRoute[]; completed_form_fields?: string[];
   evidence?: Array<{id:string;tool:string;status:'observed'|'error'}> };
 export type AutomationArtifactSection = {
   id?: string; step_order?: number; action?: string; expected_result?: string; step_type?: string; runtime?: string;
@@ -24,7 +33,7 @@ export type SprintAutomation = { client_id?: string; case_index?: number; title?
   status?: string; verification_id?: string; message?: string; repair_count?: number;
   outcome_unknown?: boolean; execution_status?: string; execution_driver?: string; assertion_count?: number; completed_operations?: number;
   failure?: { step_id?: string; operation_index?: number; action_outcome?: string };
-}; live_validation?: SprintLiveValidation;
+}; live_validation?: SprintLiveValidation; intent_review?: AutomationIntentReviewItem[];
   browser_checks?: Array<{step_id: string; expected_result_evidence: 'blocked' | 'preview_only' | 'no_authored_expected_result' | 'native_check_observed' | 'source_assertions_pending_execution'}>;
   execution_evidence?: {grounding: 'blocked' | 'observed' | 'entry_inspected' | 'not_established'; verification: 'passed' | 'not_requested' | 'live_validation_blocked' | 'failed' | 'blocked' | 'receipt_missing' | 'receipt_mismatch' | 'unsupported'; limitation?: string} };
 export const automationArtifactSections = (draft: SprintAutomation) => draft.steps?.length ? draft.steps : draft.instructions || [];
@@ -107,7 +116,7 @@ export type SprintPacket = { story_id: string; story_revision?: string; story?: 
 type StageRow = Omit<Partial<SprintPacket>, "case_assurance" | "test_data"> & {case_index?: number; client_id?: string; case_assurance?: Assessment | Array<Assessment | null>; test_data?: SprintTestData | Array<SprintTestData | null> | Record<string, SprintTestData>};
 export type SprintAutomationRow = Pick<StageRow, 'case_index' | 'client_id' | 'story' | 'story_id' | 'test_data' | 'automation' | 'automation_input_required' | 'automation_failures'> & { title?: string };
 type PublicationReceipt = { id: string; story_id?: string; case_index?: number; client_id?: string; title?: string; kind: 'manual' | 'automation'; saved: true;
-  build_verification_status?: 'live_validation_blocked' | 'isolated_verification_unsupported' };
+  build_verification_status?: 'live_validation_blocked' | 'isolated_verification_unsupported' | 'partial_automation'; completed_sections?: number; total_sections?: number };
 
 export function workflowPublicationReceipts(value: unknown) {
   const publication = value as {mode?: string; receipts?: PublicationReceipt[]} | undefined;

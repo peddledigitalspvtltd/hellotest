@@ -242,7 +242,26 @@ const readReviewResponse = async (response) => {
   }
 };
 
-async function reviewArtifact({ artifactType, savedArtifact, proposedChange, baseline, linkedEvidence = [], evidenceBoundary, user, projectId, integrationId, promptGuidance, additionalContext, reviewPurpose = 'assurance', assessAutomationReadiness = false, automationInputEvidence, signal }) {
+/** The attachments a review may use, as citable sources plus at most two images (never required, so never a reason to fail). */
+async function reviewAttachments({ artifactType, savedArtifact, linkedEvidence, user, projectId, integrationId, featureKey, enabled, signal }) {
+  const none = { files: [], sources: [], images: [], optionalUrls: new Set(), guidance: '', summary: () => ({}) };
+  if (enabled === false || !user?.id || !projectId) return none;
+  const evidence = require('./attachmentEvidence');
+  const vision = async () => (await selection.resolveLlmIntegrationForUsage({ integrationId, userId: user.id, projectId, usageKey: featureKey, fallback: 'project-then-global', allowMissing: true }))?.config?.supports_vision !== false;
+  const stories = artifactType === 'story' ? [savedArtifact] : linkedEvidence.filter(item => item.kind === 'requirement').slice(0, 2);
+  const limits = { text_chars: 12000, images: 2 };
+  const loads = [evidence.loadAttachmentEvidence({ entityType: 'requirement', records: stories, projectId, user, vision, signal, limits })];
+  if (artifactType === 'test-case') loads.push(evidence.loadAttachmentEvidence({ entityType: 'test_case', records: [savedArtifact], projectId, user, vision, signal, limits }));
+  const loaded = await Promise.all(loads);
+  const files = loaded.flatMap(item => item.files), found = loaded.flatMap(item => item.images);
+  if (!files.length) return none;
+  const images = evidence.fitOptionalImages(found, [], { max: 2, maxChars: 450_000 });
+  return { files, sources: loaded.flatMap(item => item.sources), images, optionalUrls: new Set(images.map(image => image.url)), guidance: evidence.GUIDANCE, imagesDropped: false,
+    summary() { return { files: files.length, read: files.filter(file => file.excerpt).length, images_sent: this.imagesDropped ? 0 : images.length,
+      not_inspected: files.filter(file => ['metadata_only', 'unavailable', 'unreadable'].includes(file.status)).length }; } };
+}
+
+async function reviewArtifact({ artifactType, savedArtifact, proposedChange, baseline, linkedEvidence = [], evidenceBoundary, user, projectId, integrationId, promptGuidance, additionalContext, reviewPurpose = 'assurance', assessAutomationReadiness = false, automationInputEvidence, readAttachments = true, signal }) {
   if (signal?.aborted) throw Object.assign(new Error('Workflow cancelled.'), { statusCode: 499, publicMessage: 'Workflow cancelled.' });
   const featureKey = reviewPurpose === 'change-impact'
     ? (artifactType === 'story' ? 'ai.requirement.change_impact' : 'ai.test_case.change_impact')
@@ -280,12 +299,18 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
       ...(item.kind !== 'test-case' && item.kind !== 'requirement' && item.context ? { context: object(item.context) } : {})
     };
   })];
+  // Files attached to the Story (or the Test Case and the Stories it covers) are evidence like any other source: opened,
+  // compressed and cited by reference. An unrelated or unreadable file narrows the evidence; it never fails the review.
+  const attachments = await reviewAttachments({ artifactType, savedArtifact, linkedEvidence, user, projectId, integrationId, featureKey, enabled: readAttachments, signal });
+  sources.push(...attachments.sources);
   const reviewedContext = text(additionalContext, 12000);
   if (reviewPurpose === 'change-impact') sources.push({ ref: `saved:${artifactType}:${savedArtifact.id}`, type: artifactType,
     content: artifactType === 'story' ? storyAiSnapshot(savedArtifact) : testCaseAiSnapshot(savedArtifact) });
   if (reviewedContext) sources.push({ ref: "review:context", type: "reviewed-context", content: reviewedContext });
   const readinessRequested = artifactType === 'test-case' && assessAutomationReadiness === true;
+  const OPEN_INPUT_RULE = 'Judge readiness by what only a person can supply. A "[Required: Test Data]" placeholder or an @t parameter for an ordinary value (a name, date, city, quantity, title or similar) is prepared by the connected Test Data step as realistic synthetic data, so it is NOT missing test data unless the case fixes an exact value or needs an existing record. A choice the case leaves open, such as any or the selected project, a list item, a dropdown option, a radio button or a checkbox, is made by the automation agent from the controls it observes, so it is NOT an application_context gap. Report missing context only for credentials or protected values, a fixture or existing record that must already exist, an exact value the case fixes, or a route no evidence supports. When a case would otherwise be buildable, report ready.';
   const workflowInputEvidence = readinessRequested && automationInputEvidence ? [
+    OPEN_INPUT_RULE,
     'Use the host-checked workflow configuration for input availability. A configured Web Start URL can come from the workflow or reviewed evidence outside the case text. An environment parameter listed as configured has a supplied value. Report any distinct missing routes, fixtures or credentials. Configuration alone establishes neither business behavior nor successful execution.',
     ...(automationInputEvidence.test_data_plan ? ['The host-checked Test Data plan describes the exact case and the authorized downstream sources. A binding from test_data_set, test_environment, case, case_instruction or case_template is supplied by that source, even when the draft shows a Test Data placeholder. A fresh_sample generator is configured to produce a fresh value for each run. Accept it for a new identity that needs a fresh sample while keeping any existing-record, exact-value and application-wide uniqueness requirements explicit. A pending_synthetic binding is eligible for later preparation. An unresolved binding with a missing_reason still needs input. If the selected Story explicitly establishes a named built-in or preconfigured choice and the authored journey selects it in the application, treat availability as a runtime prerequisite to check. Ask for input only when its identity or an actual required setup action is missing. Treat authored context as a requirement, and do not claim it establishes current environment state. Preserve the distinction between expected result logic and Test Data availability.'] : []),
     JSON.stringify({ checked_automation_inputs: automationInputEvidence })
@@ -326,6 +351,7 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
     [aiInstructionBlock(featureKey, "artifactAssurance.service.prompt.segment.5"),String(JSON.stringify(text(promptGuidance, 12000))),""].join(''),
     [aiInstructionBlock(featureKey, "artifactAssurance.service.prompt.segment.6"),String(JSON.stringify(lockedScores)),""].join(''),
     [aiInstructionBlock(featureKey, "artifactAssurance.service.prompt.segment.7"),String(JSON.stringify(sources)),""].join(''),
+    ...(attachments.files.length ? [attachments.guidance + ' Cite an attachment by its ref like any other source; a file listed only in attachments:manifest was not read.'] : []),
     aiInstructionBlock(featureKey, 'artifactAssurance.reviewFocus'),
     ...(storyReviewRule ? [storyReviewRule] : []),
     JSON.stringify({ review_contract: outputContract, step_references: stepReferences,
@@ -361,7 +387,8 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
       if (operation.endsWith('.repair')) repairAttempted = true;
       return fetchLlmWithRetry(url, { method: "POST", headers, signal, body: JSON.stringify({
       model: integration.model,  response_format: { type: "json_object" }, messages
-    }) }, { integration, operation, featureKey, outputSchema:transportSchema, providerOutputSchema, outputSchemaName:'artifact_assurance_review', timeoutMs: remaining, maxOutputTokens, maxAttempts: 1, compatibility: false, contextFallback: false })
+    }) }, { integration, operation, featureKey, outputSchema:transportSchema, providerOutputSchema, outputSchemaName:'artifact_assurance_review', timeoutMs: remaining, maxOutputTokens, maxAttempts: 1, compatibility: false, contextFallback: false,
+        optionalImageUrls: attachments.optionalUrls, onOptionalImagesDropped: () => { attachments.imagesDropped = true; } })
         .then(response => { receivedGeneration ||= response.ok; return response; });
     };
     const allowedRefs = new Set(sources.map(item => item.ref));
@@ -371,7 +398,7 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
     try {
       const result = await readReviewResponse(await request([
         { role: "system", content: [aiInstructionBlock(featureKey, "artifactAssurance.result.9"), responseScope].join('\n') },
-        { role: "user", content: prompt }
+        { role: "user", content: attachments.images.length ? [{ type: 'text', text: prompt }, ...attachments.images.map(image => ({ type: 'image_url', image_url: { url: image.url } }))] : prompt }
       ], { operation: `quality-assurance.${artifactType}`, maxOutputTokens: ASSURANCE_MAX_OUTPUT_TOKENS }));
       originalContent = result.content;
       review = normalizeReview(result.parsed, dimensionIds, allowedRefs, normalization);
@@ -407,6 +434,7 @@ async function reviewArtifact({ artifactType, savedArtifact, proposedChange, bas
     return { assurance_review: review, generation_mode: "hybrid", fallback_used: false, fallback_reason: null,
       response_repaired: repaired,
       execution_status: "completed", publication_status: "proposal",
+      ...(attachments.files.length ? { attachment_evidence: attachments.summary() } : {}),
       verification: { status: "passed", verifier_version: "artifact-assurance/2", checks: ["output_shape", "evidence_references", ...(storyScenarios ? ["recorded_assertion_contradictions"] : [])], limitations: ["Citation matching does not verify factual correctness or readiness."] },
       model_execution: { model_calls: modelCalls, max_model_calls: maxModelCalls, deadline_ms: timeoutMs, format_repair_attempted: repairAttempted },
       integration: { id: integration.id, name: integration.name, type: integration.type, model: integration.model, generation_mode: "hybrid", direct_model_invocation: true } };

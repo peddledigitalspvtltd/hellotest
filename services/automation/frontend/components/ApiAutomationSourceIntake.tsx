@@ -5,6 +5,20 @@ import './ApiAutomationSourceIntake.css';
 
 export type { ApiAutomationSourceResult };
 
+const CHECK_NAMES: Record<string,string> = { status:'status', header:'header', header_present:'header', json_path:'field', json_schema:'JSON shape', body_contains:'body text', body_not_contains:'body exclusion', response_time:'response time' };
+/** A short, readable list of what a request asserts, so a reviewer can see the checks without opening each step. */
+function describeChecks(validations: ApiAutomationSourceResult['steps'][number]['api_request']['validations']) {
+  const counts = new Map<string,number>();
+  const parts: string[] = [];
+  for (const check of validations) {
+    if (check.kind === 'status') { parts.push(`status ${check.expected}`); continue; }
+    const name = CHECK_NAMES[check.kind] || check.kind;
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  for (const [name, count] of counts) parts.push(count > 1 ? `${count} ${name} checks` : `${name} check`);
+  return parts.join(' · ');
+}
+
 /** Source parsing is local and deterministic; applying a draft never sends a target request. */
 export function ApiAutomationSourceIntake({disabled = false,hasSteps = false,compact = false,onApply}: {
   disabled?: boolean;
@@ -43,7 +57,9 @@ export function ApiAutomationSourceIntake({disabled = false,hasSteps = false,com
     {error && !result ? <p role="alert" className="api-source-intake-error">{error}</p> : null}
     {result?<div className="api-source-intake-review" aria-label="Imported API request preview">
       <strong>{result.steps.length} request{result.steps.length===1?'':'s'} prepared · {result.title}</strong>
-      <ol>{result.steps.map(step=><li key={step.step_order}><span className="api-source-method">{step.api_request.method}</span><span>{step.action}</span><code className="api-source-url">{step.api_request.url}</code><small>{step.api_request.validations.length?`${step.api_request.validations.length} response assertion${step.api_request.validations.length===1?'':'s'} retained`:'No response assertion supplied'}{step.api_request.captures.length?` · ${step.api_request.captures.length} response capture${step.api_request.captures.length===1?'':'s'}`:''}</small></li>)}</ol>
+      <ol>{result.steps.map(step=><li key={step.step_order}><span className="api-source-method">{step.api_request.method}</span><span>{step.action}</span><code className="api-source-url">{step.api_request.url}</code>
+        <small>{step.api_request.validations.length?`Checks: ${describeChecks(step.api_request.validations)}`:'No response assertion supplied: add one before relying on a passing run'}</small>
+        {step.api_request.captures.length?<small>Variables: {step.api_request.captures.map(capture=><code key={`${capture.path}${capture.parameter}`}>{capture.path} → {capture.parameter.startsWith('@')?capture.parameter:`@${capture.parameter}`} </code>)}</small>:null}</li>)}</ol>
       {result.warnings.length?<ul className="api-source-warnings" aria-label="API source review notes">{result.warnings.map(warning=><li key={warning}>{warning}</li>)}</ul>:null}
       {result.private_parameter_names.length?<p>Private inputs to set before running: {result.private_parameter_names.map(name=><code key={name}>@{name} </code>)}</p>:null}
       {hasSteps?<label className="form-field"><span>Apply to current draft</span><select aria-label="Apply API requests" value={mode} disabled={disabled} onChange={event=>{setMode(event.target.value as 'append'|'replace');setError('');}}><option value="append">Add after the current steps</option><option value="replace">Replace the current draft steps</option></select></label>:null}

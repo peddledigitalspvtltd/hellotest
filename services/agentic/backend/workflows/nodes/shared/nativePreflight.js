@@ -7,7 +7,8 @@ module.exports=async({workflow,node,user,payload})=>{
         const automationInputs = require('../../automationNodeInputs');
         const manual = automationInputs.manualCaseSource(node.data);
         const dataOptions = task === 'test-data-generator' ? require('../../testDataGenerator').validateNodeOptions(node.data) : null;
-        const codes = task === 'story-assurance' ? ['requirement.view', 'requirement.ai']
+        const qe = require('../../qe/tasks');
+        const codes = qe.TASKS.has(task) ? [...qe.PERMISSIONS[task]] : task === 'story-assurance' ? ['requirement.view', 'requirement.ai']
           : task === 'automation-engineer' ? [manual ? 'testcase.view' : 'requirement.view', 'automation.ai', 'automation.build', 'automation.code.view']
             : task === 'test-data-generator' ? dataOptions.source === 'dataset' ? ['data.view'] : ['data.ai']
               : ['requirement.view', 'testcase.ai'];
@@ -27,6 +28,6 @@ module.exports=async({workflow,node,user,payload})=>{
         }
         // Test Data Generator has a safe deterministic fallback and does not
         // block dataset-backed workflows on an unrelated model connection.
-        if (task !== 'test-data-generator') await nodeAiConfiguration.runNode(node, {}, () => agentRegistry.resolveModel(workflow.project_id, user?.id, node.data.llmIntegrationId || text(payload.integration_id) || undefined,
+        if (task !== 'test-data-generator' && !(qe.TASKS.has(task) && !qe.MODEL_TASKS.has(task))) await nodeAiConfiguration.runNode(node, {}, () => agentRegistry.resolveModel(workflow.project_id, user?.id, node.data.llmIntegrationId || text(payload.integration_id) || undefined,
           require('../../artifactTasks').taskUsageKey(task)));
 };

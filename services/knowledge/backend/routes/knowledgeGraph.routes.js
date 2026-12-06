@@ -69,6 +69,11 @@ module.exports = async function registerKnowledgeGraph(fastify) {
     await authorize(req, reply);
     return graph.describe();
   });
+  fastify.get(`${base}/overview`, { schema: { querystring: object({ app_type_id: id }) } }, async (req, reply) => {
+    await authorize(req, reply);
+    return connected(req, reply, signal => graph.overview({ projectId: req.params.project_id, user: req.user,
+      appTypeId: req.query.app_type_id, signal, timeoutMs: 8000 }), 12_000);
+  });
   fastify.post(`${base}/resolve`, closedBody({ ...object({
     identifiers: { type: 'array', maxItems: 20, items: id }, query: { type: 'string', maxLength: 255 },
     limit: { type: 'integer', minimum: 1, maximum: 30 }, app_type_id: id

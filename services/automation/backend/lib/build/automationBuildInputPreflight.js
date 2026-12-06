@@ -91,4 +91,63 @@ function assertCurrentBuildInputs({stepId,parameterReferences=[]},resolver){
     failure_stage:'context',automation_stage:'context',current_step_generation_provider_requests:0,current_step_browser_actions:0
   });
 }
-module.exports={missingBuildInputs,assertBuildInputs,assertCurrentBuildInputs,liveBuildInputBlocker,protectedEnvironmentParameters,isUnresolvedBuildValue};
+/**
+ * Sample values for inputs a manual case uses but never supplied.
+ *
+ * "Enter the role name", "type a description" and "fill in the email" are complete instructions to a person: they make
+ * something up. A build that stops and asks for `@t.role_name` is asking a human to do what the agent can do. This module
+ * proposes a value for the plain business fields a tester would invent, as the same generator templates an author could
+ * have written ("QA Record {{randomString:8}}"), so the build, the saved case and every later run agree on them.
+ *
+ * What it will not invent, because the application cannot accept an invented value:
+ *   - credentials and secrets (password, token, one-time code, card or account numbers);
+ *   - the identity used to sign in, or any value described as existing, registered or seeded;
+ *   - an identifier, code or selection from the application's own data.
+ * Those stay named inputs, because the case cannot be performed without a real one.
+ */
+const SENSITIVE = /password|passwd|secret|token|credential|api.?key|authorization|cookie|session|csrf|xsrf|private.?key|passcode|(?:^|[._ -])pin(?:$|[._ -])|otp|verification|one.?time|cvv|cvc|card.?number|iban|routing|account.?number|ssn/i;
+const EXISTING = /\b(?:sign|log)[ -]?in\b|\bauthenticat\w*|\bcredentials?\b|\bexisting\b|\bregistered\b|\bpre[- ]?existing\b|\bseeded\b|\bprovisioned\b|\bknown (?:record|account|user)\b|\btest account\b|\b(?:select|choose|pick|look up|find|search for)\b/i;
+const IDENTIFIER = /(?:^|[._ -])(?:id|ids|identifier|uuid|sku|code|key)(?:$|[._ -])/i;
+
+const FIRST_NAME = /\bfirst name\b|\bgiven name\b|\bforename\b/;
+const LAST_NAME = /\blast name\b|\bsurname\b|\bfamily name\b/;
+const PERSON = /\b(?:full|display|contact|person|employee|customer|author|reporter|owner|manager) name\b|^name$/;
+
+/** A generator template for the field, or null when the field is not one a tester would simply make up. */
+function sampleTemplate(reference, evidence = '') {
+  const field = String(reference || '').replace(/^[a-z]\./i, '').replace(/[._-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().trim();
+  if (!field || SENSITIVE.test(field) || SENSITIVE.test(reference) || EXISTING.test(evidence) || IDENTIFIER.test(` ${field} `.replace(/ /g, '.'))) return null;
+  if (/\be ?mail\b/.test(field)) return 'qa-{{randomString:10}}@example.invalid';
+  if (/\b(?:phone|mobile|telephone|cell)\b/.test(field)) return '555{{randomNumber:7}}';
+  if (/\buser ?name\b|\blogin( name)?\b|\bhandle\b/.test(field)) return 'qauser{{randomString:8}}';
+  if (FIRST_NAME.test(field)) return 'Alex';
+  if (LAST_NAME.test(field)) return 'Morgan';
+  if (/\b(?:company|organi[sz]ation|employer|business|team|department|group) name\b|^(?:company|organi[sz]ation|employer|business)$/.test(field)) return 'QA Org {{randomString:6}}';
+  if (PERSON.test(field) && !/\b(?:role|project|file|sprint|release|suite|module|story|test|rule|policy|report|plan)\b/.test(field)) return 'Alex Morgan';
+  if (/(?:^|\s)(?:name|title|label|subject|summary|heading|topic)$/.test(field)) return 'QA Record {{randomString:8}}';
+  if (/\b(?:description|comments?|notes?|details|message|reason|remarks?|bio|feedback|body|text)\b/.test(field)) return 'Sample text for functional testing';
+  return null;
+}
+
+/**
+ * The missing `t.` inputs of a case that can be generated, with the template for each.
+ * `missing` is the resolver's own list, so values from a Test Data Set, the environment or the case are never shadowed.
+ */
+function sampleInputs({ missing = [], steps = [], protectedNames = new Set(), captured = new Set() } = {}) {
+  const plain = value => String(value || '').replace(/<[^>]*>/g, ' ');
+  const result = {};
+  for (const reference of new Set(missing)) {
+    if (!/^t\./i.test(reference) || protectedNames.has(reference) || captured.has(reference)) continue;
+    const bare = reference.slice(2);
+    // The clause that uses the field is the evidence for what it is for, so "enter @t.name, then sign in as @t.email" keeps the two apart.
+    const mention = new RegExp(`@(?:${reference.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}|${bare.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(?![\\w.-])`, 'i');
+    const evidence = steps.flatMap(step => [step.action, step.expected_result]).map(plain)
+      .flatMap(text => text.split(/[,;\n]+|\.(?=\s|$)|\bthen\b/i)).filter(clause => mention.test(clause)).join(' ');
+    const template = sampleTemplate(reference, evidence);
+    if (template) result[reference] = template;
+  }
+  return result;
+}
+
+
+module.exports={missingBuildInputs,assertBuildInputs,assertCurrentBuildInputs,liveBuildInputBlocker,protectedEnvironmentParameters,isUnresolvedBuildValue,sampleTemplate,sampleInputs};

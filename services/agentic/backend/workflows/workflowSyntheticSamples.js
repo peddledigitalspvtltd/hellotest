@@ -4,6 +4,14 @@ const givenNames = ['Avery', 'Maya', 'Noah', 'Priya', 'Owen', 'Leila', 'Sam', 'N
 const familyNames = ['Brooks', 'Stone', 'Chen', 'Shah', 'Rivera', 'Martin', 'Taylor', 'Patel'];
 const departmentNames = ['Customer Operations', 'Business Systems', 'Product Support', 'Service Delivery', 'Finance Operations'];
 const projectNames = ['Harbor Ridge', 'Cedar Point', 'Westbridge', 'Maple Grove', 'Northstar', 'Silver Creek'];
+// Real places and organisation-style names, so a form that validates a city or country accepts them and a reviewer
+// reads them as plausible. None identifies a customer or a live record.
+const cityPlaces = [['Portland', 'Oregon', 'United States'], ['Austin', 'Texas', 'United States'], ['Denver', 'Colorado', 'United States'],
+  ['Toronto', 'Ontario', 'Canada'], ['Manchester', 'England', 'United Kingdom'], ['Leeds', 'England', 'United Kingdom'], ['Sydney', 'New South Wales', 'Australia'],
+  ['Hamburg', 'Hamburg', 'Germany']];
+const companyNames = ['Northwind Logistics', 'Bluebird Analytics', 'Summit Ridge Partners', 'Lakeside Health Group', 'Evergreen Systems', 'Pioneer Retail Co'];
+const jobTitles = ['QA Engineer', 'Product Manager', 'Operations Analyst', 'Support Lead', 'Finance Associate', 'Delivery Manager'];
+const productNames = ['Trail Backpack 30L', 'Insulated Water Bottle', 'Wireless Desk Lamp', 'Ergonomic Keyboard', 'Canvas Tote Bag'];
 
 const words = value => String(value || '').replace(/([a-z\d])([A-Z])/g, '$1 $2').replace(/[_.-]+/g, ' ').toLowerCase();
 const isoDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value))
@@ -22,6 +30,14 @@ const profilePatterns = [
   ['integer', /\b(?:quantity|count|units|headcount)\b/],
   ['date', /\b(?:(?:start|end|due|birth|appointment|target|expiry|expiration) ?)?date\b/],
   ['street_address', /\b(?:address|street)\b/],
+  ['city', /\b(?:city|town)\b/],
+  ['state', /\b(?:state|province|region)\b/],
+  ['country', /\bcountry\b/],
+  ['company', /\b(?:company|organi[sz]ation|employer|vendor|supplier)(?: ?name)?\b/],
+  ['job_title', /\b(?:job ?title|position|designation)\b/],
+  ['product', /\b(?:product|item|sku) ?name\b/],
+  ['url', /\b(?:url|website|link)\b/],
+  ['time', /\btime\b/],
   ['department', /\bdepartment\b/],
   ['project', /\b(?:project|workspace) ?(?:name|title|label)\b/],
   ['role_name', /\brole ?(?:name|title|label)\b/],
@@ -29,6 +45,46 @@ const profilePatterns = [
   ['description', /\b(?:description|note|remarks)\b/],
   ['full_name', /\b(?:full|display|customer|employee|contact|person) ?name\b/],
 ];
+
+const DAY = 86_400_000;
+const utcDay = now => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+const addDays = (date, days) => new Date(date.getTime() + days * DAY).toISOString().slice(0, 10);
+const dateRole = field => /\b(?:birth|dob)\b/.test(field) ? 'birth'
+  : /\b(?:end|finish|until|expiry|expiration|due|target|completion|close|closing)\b/.test(field) ? 'end'
+    : /\b(?:start|begin|from|since|effective|appointment|opening)\b/.test(field) ? 'start' : 'point';
+const dateGroup = field => field.replace(/\b(?:birth|dob|end|finish|until|expiry|expiration|due|target|completion|close|closing|start|begin|from|since|effective|appointment|opening|date)\b/g, ' ').replace(/\s+/g, ' ').trim();
+/** The prepared date of the same group that this one must precede or follow, if any. */
+function counterpartDate(reference, prepared) {
+  const field = words(reference.slice(2)), role = dateRole(field), group = dateGroup(field);
+  if (role !== 'start' && role !== 'end') return null;
+  const wanted = role === 'start' ? 'end' : 'start';
+  const entry = Object.entries(prepared || {}).find(([name, value]) => name !== reference && isoDate(String(value))
+    && dateRole(words(name.slice(2))) === wanted && dateGroup(words(name.slice(2))) === group);
+  return entry ? { role: wanted, value: entry[1] } : null;
+}
+/** Start-like dates are prepared before end-like dates so an end can be derived from its start. */
+const preparationRank = reference => ({ start: 0, end: 2 }[dateRole(words(reference.slice(2)))] ?? 1);
+
+function dateSample({ reference, prepared, seed, now }) {
+  const role = dateRole(words(reference.slice(2))), today = utcDay(now), jitter = seed[4] % 14, counterpart = counterpartDate(reference, prepared);
+  if (role === 'birth') return addDays(today, -(365 * (28 + seed[4] % 20) + 30));
+  if (role === 'start') return counterpart ? addDays(new Date(counterpart.value), -14) > addDays(today, 0) ? addDays(new Date(counterpart.value), -14) : addDays(today, 1) : addDays(today, 7 + jitter);
+  if (role === 'end') return counterpart ? addDays(new Date(counterpart.value), 14) : addDays(today, 21 + jitter);
+  return addDays(today, 14 + jitter);
+}
+
+/** Cross-field rules a single field cannot express: an end follows its start, a schedule is not in the past, a birth date is an adult's. */
+function validDate(value, { reference, prepared, now = new Date() } = {}) {
+  if (!isoDate(value)) return false;
+  if (!reference) return true;
+  const role = dateRole(words(reference.slice(2))), today = utcDay(now), at = new Date(value);
+  if (role === 'birth') { const age = (today - at) / (365.25 * DAY); return age >= 18 && age <= 90; }
+  if (at < today) return false;
+  const counterpart = counterpartDate(reference, prepared);
+  if (!counterpart) return true;
+  const other = new Date(counterpart.value);
+  return role === 'end' ? at > other : at < other;
+}
 
 function sampleProfile(reference, title) {
   const field = words(reference.slice(2));
@@ -59,8 +115,13 @@ function valueShape(value) {
   return 'text';
 }
 
-function sampleDataContext({ reference, profile, supplied, prepared }) {
+function sampleDataContext({ reference, profile, supplied, prepared, now = new Date() }) {
+  const counterpart = profile === 'date' ? counterpartDate(reference, Object.fromEntries(prepared)) : null;
   return JSON.stringify({
+    ...(profile === 'date' ? { today: utcDay(now).toISOString().slice(0, 10),
+      date_rules: [`Use a real calendar date in YYYY-MM-DD, on or after today unless the field is a birth date.`,
+        ...(counterpart ? [counterpart.role === 'start' ? `It must be after the start date ${counterpart.value}; a two-week span reads naturally.` : `It must be before the end date ${counterpart.value}.`] : [])] } : {}),
+    ...(['city', 'state', 'country', 'company', 'job_title', 'product', 'url'].includes(profile) ? { realism: `Use a real, plausible ${profile.replace('_', ' ')} that suits the test case, not a placeholder like "Test ${profile}".` } : {}),
     input_to_fill: reference,
     input_type: profile,
     ...(personProfiles.has(profile) ? { fictional_identity_group: identityGroup(reference, profile) || 'case contact' } : {}),
@@ -71,11 +132,11 @@ function sampleDataContext({ reference, profile, supplied, prepared }) {
   });
 }
 
-function validContextSample(value, profile, safeSample) {
+function validContextSample(value, profile, safeSample, context) {
   if (typeof value !== 'string' || !value) return false;
   // The shared arbitrary-text check treats digit groups as possible telephone
   // numbers. A valid, exact calendar date is safe for an authored date field.
-  if (profile === 'date') return isoDate(value);
+  if (profile === 'date') return validDate(value, context);
   if (!safeSample(value)) return false;
   if (profile === 'email') return contactEmail.test(value);
   if (profile === 'telephone') return examplePhone.test(value);
@@ -86,10 +147,14 @@ function validContextSample(value, profile, safeSample) {
   if (profile === 'money') return /^\d{1,7}\.\d{2}$/.test(value);
   if (profile === 'integer') return /^\d{1,6}$/.test(value);
   if (profile === 'slug') return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
+  if (profile === 'city' || profile === 'state' || profile === 'country') return personName.test(value) && value.length <= 60;
+  if (profile === 'company' || profile === 'job_title' || profile === 'product') return /^[\p{L}\p{N}][\p{L}\p{N} &'’.,-]{1,79}$/u.test(value);
+  if (profile === 'url') return /^https:\/\/(?:[a-z0-9-]+\.)*example\.(?:test|com|org)(?:\/[\w./%-]*)?$/i.test(value);
+  if (profile === 'time') return /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
   return true;
 }
 
-function contextualSample({ run, draft, reference, profile, prepared }) {
+function contextualSample({ run, draft, reference, profile, prepared, now = new Date() }) {
   const group = identityGroup(reference, profile);
   const seed = createHash('sha256').update(JSON.stringify([run.id || run.project_id, draft.client_id || draft.title, group])).digest();
   const fieldSeed = createHash('sha256').update(reference).digest()[0];
@@ -111,7 +176,15 @@ function contextualSample({ run, draft, reference, profile, prepared }) {
     case 'street_address': return `${120 + seed[4] % 80} Cedar Lantern Way`;
     case 'money': return (17.95 + fieldSeed % 60).toFixed(2);
     case 'integer': return String(2 + fieldSeed % 8);
-    case 'date': return new Date(Date.UTC(new Date().getUTCFullYear(), 0, 10 + seed[4] % 120)).toISOString().slice(0, 10);
+    case 'date': return dateSample({ reference, prepared, seed, now });
+    case 'city': return cityPlaces[seed[5] % cityPlaces.length][0];
+    case 'state': return cityPlaces[seed[5] % cityPlaces.length][1];
+    case 'country': return cityPlaces[seed[5] % cityPlaces.length][2];
+    case 'company': return companyNames[(seed[5] + fieldSeed) % companyNames.length];
+    case 'job_title': return jobTitles[(seed[5] + fieldSeed) % jobTitles.length];
+    case 'product': return productNames[(seed[5] + fieldSeed) % productNames.length];
+    case 'url': return 'https://www.example.com/products';
+    case 'time': return `${String(9 + seed[4] % 8).padStart(2, '0')}:${['00', '15', '30', '45'][seed[5] % 4]}`;
     case 'department': return departmentNames[(seed[4] + fieldSeed) % departmentNames.length];
     case 'project': return `${projectNames[seed[4] % projectNames.length]} QA ${suffix}`;
     case 'role_name': return `QA Access Reviewer ${suffix}`;
@@ -121,4 +194,4 @@ function contextualSample({ run, draft, reference, profile, prepared }) {
   }
 }
 
-module.exports = { sampleProfile, sampleDataContext, validContextSample, contextualSample };
+module.exports = { sampleProfile, sampleDataContext, validContextSample, contextualSample, preparationRank, counterpartDate };

@@ -22,13 +22,14 @@ type CaseOutcome={test_case_id:string;source_test_case_id?:string;active_step_id
 type StepProgress=AutomationAgentWorkspaceStep;
 type ActivitySummary=Pick<WorkspaceTransaction,"id"|"project_id"|"app_type_id"|"status"|"description"|"created_at"> & {cancelled?:boolean};
 const strings=(value:unknown)=>Array.isArray(value)?value.filter((item):item is string=>typeof item==="string"):[];
-export function AutomationAgentActivity({projectId,appTypeId,caseId,caseTitle,initialSteps=[],initialManualSteps=[],initialManualLoading=false,initialParameterValues={},transactionId,submitting=false,onUpdate,onReview,onReviewInputs,onRetry,onStop,stoppingActivityId,onReviewSource,sourceIntegrationId}: {
- projectId:string;appTypeId:string;caseId?:string;caseTitle?:string;initialSteps?:AutomationAgentInitialStep[];initialManualSteps?:AutomationAgentInitialManualStep[];initialManualLoading?:boolean;initialParameterValues?:Record<string,string>;transactionId?:string;submitting?:boolean;onUpdate?:(activity:AutomationAgentActivityRecord)=>void;onReview?:(caseId:string)=>void;onReviewInputs?:(caseId:string)=>void;onRetry?:(caseIds:string[])=>void;onStop?:(transactionId:string)=>void;stoppingActivityId?:string;sourceIntegrationId?:string;onReviewSource?:(proposal:AutomationSourceProposal)=>void;
+export function AutomationAgentActivity({projectId,appTypeId,caseId,caseTitle,initialSteps=[],initialManualSteps=[],initialManualLoading=false,initialParameterValues={},transactionId,submitting=false,onUpdate,onReview,onReviewInputs,onAnswerQuestion,onRetry,onStop,stoppingActivityId,onReviewSource,sourceIntegrationId}: {
+ projectId:string;appTypeId:string;caseId?:string;caseTitle?:string;initialSteps?:AutomationAgentInitialStep[];initialManualSteps?:AutomationAgentInitialManualStep[];initialManualLoading?:boolean;initialParameterValues?:Record<string,string>;transactionId?:string;submitting?:boolean;onUpdate?:(activity:AutomationAgentActivityRecord)=>void;onReview?:(caseId:string)=>void;onReviewInputs?:(caseId:string)=>void;onAnswerQuestion?:(guidance:string)=>void;onRetry?:(caseIds:string[])=>void;onStop?:(transactionId:string)=>void;stoppingActivityId?:string;sourceIntegrationId?:string;onReviewSource?:(proposal:AutomationSourceProposal)=>void;
 }) {
  const {can}=useCapabilityAccess(projectId);
  const allowed=["automation.view","automation.build","automation.code.view","automation.ai"].every(permission=>can(permission));
  const update=useRef(onUpdate);update.current=onUpdate;
  const [selectedId,setSelectedId]=useState("");
+ const [answered,setAnswered]=useState<Record<string,string>>({});
  const [older,setOlder]=useState<{scope:string;items:ActivitySummary[];next:string|null}|null>(null);
  const [historyError,setHistoryError]=useState("");
  const [loadingHistory,setLoadingHistory]=useState(false);
@@ -154,6 +155,16 @@ export function AutomationAgentActivity({projectId,appTypeId,caseId,caseTitle,in
       <strong>{caseId ? "Browser validation stopped" : outcomes.find(item=>item.test_case_id===blocker.caseId)?.title||"Automation case"}{blocker.stepOrder ? ` · section ${blocker.stepOrder}` : ""}</strong>
       {blocker.reason ? <p>{richTextToPlainText(blocker.reason)}</p> : null}
       <p>{runtimeDependency ? "Run the complete saved plan to capture the earlier API response and verify this section." : needsInputs ? "Supply the required test data, then run the saved plan to verify the draft." : "Review the saved plan and resolve the blocker before running it."}</p>
+      {blocker.questions.length ? <div className="automation-agent-draft-questions" role="group" aria-label="Questions from the build agent">
+        {blocker.questions.map(item => {
+          const key=`${activity?.id||""}:${blocker.caseId}:${item.id}`;
+          return <div key={key}><p>{richTextToPlainText(item.question)}</p>
+            {answered[key] ? <p className="muted" role="status">Added to Additional guidance: “{answered[key]}”. Build again to apply it.</p>
+              : item.options.length && onAnswerQuestion ? <div className="automation-agent-draft-actions">{item.options.map(option=><button key={option.label} className="ghost-button compact" type="button"
+                onClick={()=>{onAnswerQuestion(`${blocker.stepOrder?`Section ${blocker.stepOrder}: `:""}${item.question} Answer: ${option.label}.`);setAnswered(current=>({...current,[key]:option.label}));}}>{option.label}</button>)}</div> : null}
+          </div>;
+        })}
+      </div> : null}
       {can("data.view") && blocker.requiredParameters.length ? <div className="automation-agent-draft-parameters" aria-label={runtimeDependency?"Earlier response captures":"Required test data"}>{blocker.requiredParameters.map(token=><code key={token}>{token}</code>)}</div> : null}
       {onReview || openInputs ? <div className="automation-agent-draft-actions">
         {onReview ? <button className="ghost-button compact" type="button" onClick={()=>onReview(blocker.caseId)}>Review saved plan</button> : null}

@@ -109,7 +109,8 @@ test('automation results require reconciliation for an unknown browser outcome a
   }));
   assert.match(markup, /Generated, unverified · Browser action outcome needs review/);
   assert.match(markup, /Reconcile the application state before rerunning/);
-  assert.match(markup, /itemId<\/code> · Selected Test Data Set/);
+  assert.match(markup, /aria-label="Prepared inputs"/);
+  assert.match(markup, /<code>itemId<\/code>[\s\S]*Selected Test Data Set/);
   assert.match(markup, /Required parameters"><li><code>@t.productId/);
   assert.match(markup, /1 automation draft saved for review/);
   assert.match(markup, /href="\/automation\?case=saved-cart"/);
@@ -160,7 +161,7 @@ test('Sprint and direct proposals show validated sections and blockers without w
   })];
   for (const view of views) {
     const markup = renderToStaticMarkup(view);
-    for (const label of ['Partial automation','1 of 2 sections generated','/products/one','Pending automation','reviewed inventory route','@t.inventory_route']) assert.ok(markup.includes(label),label);
+    for (const label of ['Partial automation','1 of 2 sections generated','/products/one','Blocked here','reviewed inventory route','@t.inventory_route']) assert.ok(markup.includes(label),label);
     assert.doesNotMatch(markup,/INCOMPLETE_EXPORT|\/unvalidated|Save automation draft|Accept automation into Library|Verified in an isolated browser check/);
   }
 });
@@ -221,4 +222,49 @@ test('automation artifacts render mapped web instructions and source, or native 
   assert.match(api, /validations.*200/);
   assert.match(api, /EXECUTABLE_API_SOURCE/);
   assert.doesNotMatch(api, /HelloTest instructions/);
+});
+
+test('the Test Case description reads as a labelled brief, and prepared inputs as one table with plain-language sources', () => {
+  const { describeCase } = load('../../frontend/workflows/WorkflowSprintStageResult.tsx', { './WorkflowSprintStageResult.css': {}, './WorkflowFailureDetails': failureDetails });
+  assert.deepEqual(describeCase('- Objective: Validate valid dates. - Scope: Primary journey for Story R1. - Actor: Delivery lead (authorization assumed).'),
+    [{ label: 'Objective', text: 'Validate valid dates.' }, { label: 'Scope', text: 'Primary journey for Story R1.' }, { label: 'Actor', text: 'Delivery lead (authorization assumed).' }]);
+  assert.deepEqual(describeCase('A plain description with no labels.'), [{ label: '', text: 'A plain description with no labels.' }]);
+  assert.deepEqual(describeCase(''), []);
+  const markup = renderToStaticMarkup(React.createElement(testData.WorkflowTestDataDetails, { data: { status: 'ready', source: 'synthetic',
+    parameter_values: { 't.start_date': '2026-12-23', 't.end_date': '2027-01-06' },
+    parameter_sources: { 't.start_date': { source: 'llm' }, 't.end_date': { source: 'deterministic_fallback' } }, parameter_step_orders: { 't.start_date': [4], 't.end_date': [4, 6] },
+    deterministic_fallbacks: [{ parameter: 't.end_date', reason: 'AI generation did not provide an accepted sample. Used a deterministic synthetic value.' }] } }));
+  assert.match(markup, /<table class="studio-sprint-inputs" aria-label="Prepared inputs">/);
+  assert.match(markup, /<code>t\.start_date<\/code><small>Step 4<\/small>[\s\S]*<code>2026-12-23<\/code>[\s\S]*Generated sample/);
+  assert.match(markup, /Fallback sample<small>The generated value did not pass the field checks, so a realistic fallback was used\.<\/small>/);
+  assert.doesNotMatch(markup, /Deterministic sample|AI generation did not provide|Prepared parameter values/);
+});
+
+test('model usage reads as one summary line with a per-step table that totals the whole workflow', () => {
+  const api = { agenticApi: { agenticWorkflows: {} } };
+  const { WorkflowUsageTable, compactTokens } = load('../../frontend/workflows/WorkflowRunUsage.tsx', { '@tanstack/react-query': { useQuery: () => ({}) }, '../api.client': api, './WorkflowRunUsage.css': {} });
+  assert.deepEqual([999, 1500, 12_400, 2_300_000].map(compactTokens), ['999', '1.5k', '12k', '2.3M']);
+  const row = (calls, prompt, completion, cached, ms, failures = 0) => ({ calls, failures, prompt_tokens: prompt, completion_tokens: completion, cached_tokens: cached, total_tokens: prompt + completion, duration_ms: ms });
+  const markup = renderToStaticMarkup(React.createElement(WorkflowUsageTable, { names: { 'story-assurance': 'AI Story Assurance', 'automation-engineer': 'Automation Build Agent' },
+    usage: { retention_days: 14, total: row(8, 48_346, 14_000, 12_000, 120_000, 1), nodes: [{ node_id: 'story-assurance', ...row(1, 2962, 2424, 0, 21_063) }, { node_id: 'automation-engineer', ...row(2, 14_081, 1103, 12_000, 14_448, 1) }] } }));
+  assert.match(markup, /<strong>Model usage<\/strong> · 8 calls · 62k tokens · 25% of input cached · 1 failed/);
+  assert.match(markup, /AI Story Assurance[\s\S]*Automation Build Agent<small>1 failed<\/small>/);
+  assert.match(markup, /Whole workflow<\/th><td>8<\/td>/);
+  assert.equal(renderToStaticMarkup(React.createElement(WorkflowUsageTable, { names: {}, usage: { retention_days: 14, nodes: [], total: row(0, 0, 0, 0, 0) } })), '', 'nothing to show without model calls');
+});
+
+test('a node shows its status, elapsed time, attempts, model tokens and output size in one line', () => {
+  const usageModule = load('../../frontend/workflows/WorkflowRunUsage.tsx', { '@tanstack/react-query': { useQuery: () => ({}) }, '../api.client': { agenticApi: {} }, './WorkflowRunUsage.css': {} });
+  const { WorkflowNodeStatusStrip } = load('../../frontend/workflows/WorkflowNodeStatusStrip.tsx', { './WorkflowRunUsage': usageModule, './WorkflowNodeStatusStrip.css': {} });
+  const markup = renderToStaticMarkup(React.createElement(WorkflowNodeStatusStrip, { result: { status: 'needs_review', duration_ms: 17_887, attempts: 2, output_size_bytes: 52_000 },
+    usage: { calls: 2, failures: 0, prompt_tokens: 14_081, completion_tokens: 1103, cached_tokens: 0, total_tokens: 15_184, duration_ms: 14_448 } }));
+  assert.match(markup, /data-status="needs_review"/);
+  assert.match(markup, /Needs review/);
+  assert.match(markup, /<strong>18s<\/strong>elapsed/);
+  assert.match(markup, /<strong>2<\/strong>attempts/);
+  assert.match(markup, /<strong>15k<\/strong>tokens · 2 calls/);
+  assert.match(markup, /title="14,081 input · 1,103 output"/);
+  assert.match(markup, /<strong>51 KB<\/strong>output/);
+  assert.equal(renderToStaticMarkup(React.createElement(WorkflowNodeStatusStrip, { result: undefined })), '');
+  assert.doesNotMatch(renderToStaticMarkup(React.createElement(WorkflowNodeStatusStrip, { result: { status: 'completed', duration_ms: 900 } })), /tokens|attempts/, 'nothing is shown for facts that do not exist');
 });
